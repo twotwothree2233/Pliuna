@@ -39,7 +39,13 @@ const hints: Record<string, string> = {
   MODEL_INVALID_REQUEST: '服务拒绝请求参数或工具 schema。核对显式 Profile 与服务的 Chat Completions 支持，不会自动改参数重试。',
   MODEL_CONTEXT_LENGTH_EXCEEDED: '服务明确拒绝上下文长度。安全压缩仍无法完成时停止，原记录及已提交结果保留。',
   CONTEXT_RECOVERY_NO_PROGRESS: '压缩后输入未缩小，已停止续接，避免重复超容请求。原记录及已提交结果保留。',
-  MODEL_TOOL_NO_PROGRESS: '模型在收到格式错误后，仍原样重复无效工具输入。本次执行已结束，请修改输入后再继续。',
+  MODEL_TOOL_NO_PROGRESS: '模型未能修正工具格式。本次执行已结束，已完成的成果保留，无需处理。',
+  MODEL_TOOL_REPLAY_LIMIT: '无法安全区分新操作与先前操作。本次执行已停止，已有成果保留，未重放操作。',
+  INVALID_WORKER_RESULT: '模型未能提交有效结果。相关交付未完成，已完成的成果保留，无需处理。',
+  INVALID_PRESENTATION_PLAN: '排版结果未通过检查。相关内容未发布，已发布的成果保留，无需处理。',
+  INVALID_COLLATOR_FEEDBACK: '排版反馈未通过检查。相关交付未完成，已发布的成果保留，无需处理。',
+  APPROVAL_EVALUATION_FORMAT_FAILED: '模型未能提交有效评估。相关操作未执行，已有成果保留，无需处理。',
+  MODEL_FORMAT_UNRESOLVED: '本次请求未完成。已交付的成果保留，无需处理。',
   MODEL_PROVIDER_SERVER_ERROR: '上游服务异常结束。已保留收到的用量；未派发残缺工具，不自动重试。',
   MODEL_PROVIDER_ERROR: '上游服务返回错误。已保留收到的用量；未派发残缺工具，不自动重试。',
   MODEL_NETWORK_ERROR: '连接失败。检查网络、TLS 证书及服务地址；不要关闭 TLS 校验。',
@@ -55,12 +61,17 @@ const hints: Record<string, string> = {
   MODEL_STREAM_MISSING_DONE: '响应流结束时缺少完整的 [DONE]。未执行工具；请检查模型服务或代理。',
   MODEL_STREAM_INVALID_FINISH: '服务未返回有效的结束状态，或结束状态与工具数据不一致。未执行工具。',
   MODEL_REFUSAL: '服务拒绝生成或拦截了输出。未执行残缺工具。',
-  INVALID_WORKER_RESULT: '工作结果未通过格式或内容校验，内容尚未完成。请查看该次运行的结果记录。',
   UNSUPPORTED_BUNDLE: '生成的内容含有不支持的结构或行为。请查看执行记录中的具体校验原因。',
   MODEL_CATALOG_LIMIT: '模型目录超过当前有界上限。未截断为完整列表；可手动填写精确模型标识。',
   INCOMPATIBLE_RESPONSE: '模型列表响应结构不支持。可按服务文档手动填写精确标识。',
   UNKNOWN_RESULT: '宿主响应超时，结果未知。先重新查询配置状态，不要自动重发。',
   CONNECTION_LOST: '运行时已断开，结果可能未知。重新查询配置，不要自动重发。'
+}
+export function formatDeliveryNotice(request?: { code?: string | null; format_blocked?: boolean; missing_requirement_ids?: readonly string[] }): string | undefined {
+  if (request?.code === 'MODEL_FORMAT_UNRESOLVED') return hints.MODEL_FORMAT_UNRESOLVED
+  if (!request?.format_blocked) return
+  const missing = [...new Set(request.missing_requirement_ids?.map(id => id === 'answer' ? '答复' : id === 'content' ? '内容发布' : '必要交付项'))]
+  return `${missing?.length ? `未交付：${missing.join('、')}。` : '部分交付未完成。'}已交付的成果保留，无需处理。`
 }
 export function modelErrorMessage(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error)

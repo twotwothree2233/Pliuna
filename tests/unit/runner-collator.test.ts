@@ -167,6 +167,25 @@ describe('frozen Collator metadata', () => {
     const rebuilt = JSON.stringify(await collator.context([{ role: 'tool', content: 'SECRET BODY' }], { overflow: true, partial: 'SECRET BODY' }))
     expect(rebuilt).not.toContain('SECRET BODY')
   })
+
+  it('rebuilds frozen metadata with only the latest read or plan correction', async () => {
+    const collator = createCollator(fixture()), s = setup(collator)
+    s.complete.mockResolvedValueOnce(completion('', [tool('read', { kind: 'runner_batch', id: 'batch', cursor: 'REJECTED CURSOR' })]))
+      .mockResolvedValueOnce(completion(JSON.stringify({ ...collator.rulePlan(), batch_id: 'REJECTED BATCH' })))
+      .mockResolvedValueOnce(modelResult(collator))
+    await s.run([{ role: 'user', content: 'UNRELATED HISTORY' }])
+    expect(s.dispatch).not.toHaveBeenCalled()
+    expect(s.onResult).toHaveBeenCalledExactlyOnceWith(collator.rulePlan())
+    expect(s.sent).toHaveLength(3)
+    expect(s.sent[1]!.messages.at(-1)?.content).toContain('"path":"/cursor"')
+    expect(s.sent[2]!.messages.at(-1)?.content).toContain('"path":"/batch_id"')
+    expect(JSON.stringify(s.sent[2]!.messages)).not.toContain('"path":"/cursor"')
+    for (const { messages } of s.sent) {
+      expect(messages.every(message => message.role === 'system' || message.role === 'user')).toBe(true)
+      expect(JSON.stringify(messages)).not.toMatch(/REJECTED CURSOR|REJECTED BATCH|UNRELATED HISTORY/)
+      expect(JSON.parse(messages[1]!.content!).batch.batch_id).toBe('batch')
+    }
+  })
 })
 
 describe('PresentationPlan validation', () => {
@@ -241,6 +260,17 @@ describe('structural Collator feedback', () => {
     expect(collator.feedback(result)).toEqual({ result, issues })
     expect(JSON.stringify(collator.initial())).toContain('structural_issues')
     expect(JSON.stringify(s.sent[1]!.messages)).not.toContain('SECRET BODY')
+  })
+
+  it('corrects a feedback report without retaining the rejected evidence ID', async () => {
+    const { input, result } = structuralFixture(), collator = createCollator(input), s = setup(collator)
+    const rejected = structuredClone(result); rejected.reports[0]!.evidence_id = 'UNAUTHORIZED EVIDENCE'
+    s.complete.mockResolvedValueOnce(completion(JSON.stringify(rejected))).mockResolvedValueOnce(completion(JSON.stringify(result)))
+    await s.run()
+    expect(s.sent[1]!.messages.at(-1)?.content).toContain('/reports/0/evidence_id')
+    expect(JSON.stringify(s.sent[1]!.messages)).not.toContain('UNAUTHORIZED EVIDENCE')
+    expect(s.dispatch).not.toHaveBeenCalled()
+    expect(s.onResult).toHaveBeenCalledExactlyOnceWith(result)
   })
 
   it.each([

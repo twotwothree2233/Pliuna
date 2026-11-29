@@ -20,6 +20,7 @@ import { requestDelivery } from '../../src/runtime/runner/delivery-state'
 import { liveRunnerFlow } from '../../src/runtime/runner/live-flow'
 import { conversationDependencyResult } from '../../src/runtime/runner/conversation-query'
 import type { LiveFlowSnapshot } from '../../src/shared/types'
+import { formatDeliveryNotice } from '../../src/renderer/src/model-errors'
 
 const cleanups: (() => void)[] = []
 afterEach(() => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); vi.restoreAllMocks() })
@@ -100,6 +101,76 @@ async function approveAndConfirm(s: ReturnType<typeof setup>, actionId?: string)
   try { await s.store.handle({ type: 'surface.respond', task_id: s.task, action_id: pending.action_id, proceed: true, confirm_discard: false }) }
   catch { throw Error((s.db.prepare('SELECT result_json FROM actions WHERE id=?').get(pending.action_id) as { result_json: string }).result_json) }
 }
+
+
+it.each(['corrected', 'changed decision', 'oversized', 'cancelled', 'expired', 'changed binding'] as const)('resolves a bound publication assessment without handing format repair to a user (%s)', async scenario => {
+  const succeeds = scenario === 'corrected', oversized = scenario === 'oversized', formatFailed = oversized || scenario === 'changed decision'
+  const s = setup(true, true), independent = s.source('independent'), affected = s.source('affected')
+  const previous = s.store.prepareRunnerComposition(s.task, 'independent', { artifact_ids: [independent.artifactId] })
+  const preserved = s.store.publishRunnerComposition(s.task, previous.batch.batch_id, previous.collator.rulePlan())
+  await approveAndConfirm(s, previous.batch.action_id)
+  await expect(preserved).resolves.toMatchObject({ state: 'published' })
+  const existingView = s.store.snapshot(s.task).views[0]!.id
+  s.db.prepare(`UPDATE requests SET config_selection_json=json_set(config_selection_json,'$.approval_mode','assisted','$.approval_id','assessor','$.approval_revision',1) WHERE id='affected'`).run()
+  s.record(s.task, 'runner.delivery.opened', { request_id: 'affected', intent_revision: 1, input_event_id: 'input-affected', state: 'open' })
+  const prepared = s.store.prepareRunnerComposition(s.task, 'affected', { artifact_ids: [affected.artifactId] })
+  const assessments: { id: string; expires: string; original: unknown }[] = []
+  let releaseReply: (() => void) | undefined
+  const model = vi.spyOn(s.models, 'request').mockImplementation(async (_lease, _task, messages, tools, _signal, _text, _limit, onStart, purpose) => {
+    const completion = (text: string) => ({ text, finish: 'stop' as const, calls: [], usage: { prompt_tokens: 20, completion_tokens: 10 } })
+    if (purpose !== 'approval') return completion(JSON.stringify(prepared.collator.rulePlan()))
+    onStart?.()
+    expect(tools).toBeUndefined()
+    const pending = s.store.snapshot(s.task).approvals.find(item => item.handling === 'evaluating')!
+    assessments.push({ id: pending.id, expires: pending.expires_at, original: messages.slice(0, 2) })
+    if (oversized) return completion(`\`\`\`json\n${' '.repeat(16 * 1024)}{"decision":"approve","reason":"Bound publication"}\n\`\`\``)
+    if (assessments.length === 1) return completion('{"decision":"approve","sentinel":"PRIVATE EVALUATION"}')
+    expect(messages.at(-1)?.content).toContain('"locked_decision":"approve"')
+    expect(messages.at(-1)?.content).toContain('"path":"/reason"')
+    expect(JSON.stringify(messages)).not.toContain('PRIVATE EVALUATION')
+    if (!succeeds && !formatFailed) await new Promise<void>(resolve => { releaseReply = resolve })
+    return completion(formatFailed ? '{"decision":"escalate","reason":"Changed decision"}' : '{"decision":"approve","reason":"Bound publication"}')
+  })
+  const run = s.executePrepared('affected', prepared)
+  if (succeeds) {
+    await vi.waitFor(() => expect(s.store.snapshot(s.task).surface_updates).toHaveLength(1))
+    expect(s.store.snapshot(s.task).views).toHaveLength(1)
+    await s.store.handle({ type: 'surface.respond', task_id: s.task, action_id: prepared.batch.action_id, proceed: true, confirm_discard: false })
+  } else if (!formatFailed) {
+    await vi.waitFor(() => expect(releaseReply).toBeDefined())
+    try {
+      const approvalId = assessments[0]!.id
+      if (scenario === 'cancelled') s.store.handle({ type: 'run.cancel', task_id: s.task, run_id: prepared.run_id })
+      else if (scenario === 'expired') s.db.prepare('UPDATE approvals SET expires_at=? WHERE id=?').run('2000-01-01T00:00:00.000Z', approvalId)
+      else s.db.prepare("UPDATE approvals SET binding_json=json_set(binding_json,'$.request','changed') WHERE id=?").run(approvalId)
+    } finally { releaseReply!() }
+  }
+  await run
+  expect(assessments).toHaveLength(oversized ? 1 : 2)
+  if (!oversized) expect(assessments[0]).toEqual(assessments[1])
+  expect(model.mock.calls.filter(call => call[8] === 'approval')).toHaveLength(assessments.length)
+  const outcome = s.store.snapshot(s.task)
+  const approval = outcome.approvals.find(item => item.id === assessments[0]!.id)
+  if (succeeds) expect(approval).toMatchObject({ result: 'success', handling: 'resolved' })
+  else if (formatFailed) expect(approval).toMatchObject({ result: 'not_executed', decision: 'pending', validity: 'revoked', handling: 'resolved', evaluation: { code: 'APPROVAL_EVALUATION_FORMAT_FAILED' } })
+  else if (scenario === 'cancelled') {
+    expect(outcome.runs.find(item => item.id === prepared.run_id)).toMatchObject({ state: 'cancelled', primary_reason: 'user_cancelled' })
+    expect(approval).toMatchObject({ decision: 'pending', validity: 'revoked', result: 'cancelled' })
+  } else if (scenario === 'expired') expect(approval).toMatchObject({ decision: 'pending', validity: 'expired', result: 'not_executed' })
+  else expect(approval).toMatchObject({ decision: 'pending', validity: 'revoked', result: 'not_executed', evaluation: { code: 'APPROVAL_BINDING_CHANGED' } })
+  const failures = outcome.records.filter(record => record.kind === 'approval.evaluation.format_failed')
+  expect(failures).toHaveLength(formatFailed ? 1 : 0)
+  if (oversized) expect(failures[0]?.payload.diagnostic).toMatchObject({ next_action: { kind: 'stop' }, issues: [expect.objectContaining({ code: 'SIZE_LIMIT' })] })
+  expect(outcome.approvals.some(item => item.handling === 'awaiting_human' && item.validity === 'valid' && item.decision === 'pending')).toBe(false)
+  expect(outcome.surface_updates).toHaveLength(0)
+  expect(outcome.views).toHaveLength(succeeds ? 2 : 1)
+  expect(outcome.views.some(view => view.id === existingView)).toBe(true)
+  const delivery = requestDelivery(s.db, s.task, 'affected')
+  if (succeeds || formatFailed) {
+    expect(delivery).toMatchObject(succeeds ? { state: 'complete' } : { state: 'incomplete', format_blocked: true, missing_requirement_ids: ['content'] })
+    expect(formatDeliveryNotice(delivery?.state === 'incomplete' ? delivery : undefined)).toBe(succeeds ? undefined : '未交付：内容发布。已交付的成果保留，无需处理。')
+  } else expect(delivery).not.toMatchObject({ state: 'complete' })
+})
 
 it.each([['worker', false, 'new', false], ['router', false, 'new', false], ['worker', true, 'new', false], ['worker', false, 'denied', false], ['worker', false, 'draft', false], ['worker', false, 'conflict', false], ['worker', false, 'new', true]] as const)('sends scoped feedback to %s (no progress: %s, replacement: %s, failed source Run: %s) without blocking an independent publication', async (recipient, noProgress, replacement, failedSource) => {
   const s = setup(true, true), affected = s.source('affected', bundle('Affected body'), true, replacement === 'new' && !failedSource, 'model', 1, failedSource), independent = s.source('independent', bundle('Independent body'))
@@ -280,14 +351,14 @@ it.each(['receipt', 'worker', 'router', 'router shutdown', 'cancelled', 'unknown
           reportedFalseBlock = true
           return done({ kind: 'blocked' })
         }
-        expect(messages[0]!.content).toContain('A repair plan was installed. Return updated without dispatching again.')
+        expect(messages.at(-1)?.content).toContain('A repair plan was installed. Return updated without dispatching again.')
         return done({ kind: 'updated' })
       }
       if (!reportedPrematureUpdate) {
         reportedPrematureUpdate = true
         return done({ kind: 'updated' })
       }
-      expect(messages[0]!.content).toContain('No repair plan was installed.')
+      expect(messages.at(-1)?.content).toContain('No repair plan was installed.')
       return invoke('recover-route', { capability: ROUTE_WORK, input_json: JSON.stringify({ action: 'dispatch', base_revision: bound.base_revision, assignments: [
         { assignment_key: 'repair', instructions: 'Return the compact fragment.', required: true, requirement_ids: ['content'], outputs: [{ output_key: 'fixed', kind: 'artifact', exposure: 'publish' }] }
       ] }) })
@@ -317,7 +388,12 @@ it.each(['receipt', 'worker', 'router', 'router shutdown', 'cancelled', 'unknown
     if (router) {
       expect(next.records('runner.repair.plan')).toHaveLength(1)
       await vi.waitFor(() => expect((next.records('runner.repair.response') as { payload_json: string }[]).map(row => JSON.parse(row.payload_json).kind)).toEqual(['updated']))
-      expect((next.records('worker.result.rejected') as { payload_json: string }[]).map(row => JSON.parse(row.payload_json)).filter(row => row.code === 'RUNNER_PLAN_CONFLICT').map(row => row.value)).toEqual(['updated', 'blocked'])
+      const rejections = (next.records('worker.result.rejected') as { payload_json: string }[]).map(row => JSON.parse(row.payload_json)).filter(row => row.code === 'RUNNER_PLAN_CONFLICT')
+      expect(rejections).toHaveLength(2)
+      for (const rejection of rejections) {
+        expect(rejection).toMatchObject({ diagnostic: { contract: 'work-router-v1', issues: [{ path: '/kind' }] } })
+        expect(rejection).not.toHaveProperty('value')
+      }
     }
     if (repair) {
       const current = next.state.work(repair.work_id)

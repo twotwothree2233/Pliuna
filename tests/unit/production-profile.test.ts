@@ -89,11 +89,12 @@ it('guides an internal text handoff without borrowing the request’s final answ
   const text = 'Node.js 20 End: 2026-04-30. RISK-NODE20-EOL.'
   expect(profile.system).toContain('Return the assigned text directly as plain text.')
   expect(profile.resultCorrection).toContain('assigned requirement_ids []')
+  expect(JSON.parse(profile.system.split('Bound data: ').at(-1)!).goal.requirements).toEqual([])
   expect(profile.system).not.toContain('For artifact construction')
   expect(profile.resultCorrection).not.toContain('complete draft JSON')
   const accepted = { version: 1, complete: true, answer: text, artifacts: [], requirement_ids: [], unresolved: [] }
   expect(profile.parseResult(final(text))).toEqual(accepted)
-  expect(() => profile.parseResult(final(JSON.stringify({ ...accepted, requirement_ids: ['answer'] })))).toThrow(expect.objectContaining({ code: 'INVALID_WORKER_RESULT' }))
+  expect(() => profile.parseResult(final(JSON.stringify({ ...accepted, requirement_ids: ['answer'] })))).toThrow(expect.objectContaining({ code: 'INVALID_WORKER_RESULT', path: 'requirement_ids', message: expect.stringContaining('Set requirement_ids and unresolved to []') }))
 })
 
 it('guides a publishing assignment to return a card without chat text or display titles as resource keys', () => {
@@ -110,6 +111,10 @@ it('guides a publishing assignment to return a card without chat text or display
   expect(profile.system).toContain('never display titles')
   const accepted = result({ answer: null, requirement_ids: ['document'] })
   expect(profile.parseResult(final(JSON.stringify(producerDraft(accepted))))).toEqual(accepted)
+  expect(JSON.parse(profile.system.split('Bound data: ').at(-1)!).goal.requirements.map((requirement: { requirement_id: string }) => requirement.requirement_id)).toEqual(['document'])
+  for (const draft of [producerDraft({ ...accepted, requirement_ids: ['private-id'] }), producerDraft({ ...accepted, artifacts: [candidate({ requirement_ids: ['private-id'] })] })]) {
+    expect(() => profile.parseResult(final(JSON.stringify(draft)))).toThrow(expect.objectContaining({ code: 'INVALID_WORKER_RESULT', message: expect.stringContaining('["document"]') }))
+  }
 })
 
 it.each(['missing', 'undeclared'] as const)('reports the %s output key to the model before accepting a corrected submission', async problem => {
@@ -135,10 +140,12 @@ it.each(['missing', 'undeclared'] as const)('reports the %s output key to the mo
   await runAgent(service, lease, 'task', [], host, new AbortController().signal, undefined, { profile, onResult })
 
   expect(requests).toHaveBeenCalledTimes(2)
-  const correction = requests.mock.calls[1]?.[2][0]?.content
-  expect(correction).toContain(JSON.stringify({ path: 'artifacts[0].output_key', message }))
+  expect(requests.mock.calls[1]?.[2][0]?.content).toBe(profile.system)
+  const correction = requests.mock.calls[1]?.[2].at(-1)?.content
+  expect(correction).toContain('/artifacts/0/output_key')
+  expect(correction).toContain(JSON.stringify(message))
   expect(correction).not.toContain('unassigned_private_fragment')
-  expect(record).toHaveBeenCalledWith('worker.result.rejected', { code: 'INVALID_WORKER_RESULT', path: 'artifacts[0].output_key', message })
+  expect(record).toHaveBeenCalledWith('worker.result.rejected', expect.objectContaining({ code: 'INVALID_WORKER_RESULT', path: 'artifacts[0].output_key', message }))
   expect(onResult).toHaveBeenCalledExactlyOnceWith(accepted)
   expect(tool).not.toHaveBeenCalled()
 })
@@ -210,10 +217,17 @@ it('recognizes malformed protocol keys and truncated or conflicting result envel
 it.each([
   ['   ', 'final result is empty'],
   ['<|DSML| calls>\n</|DSML| calls>', 'Tool protocol markup is not a result'],
-  ['{"answer":"PRIVATE BODY",}', 'not valid JSON'],
   ['{"version":1,"complete":true,"answer":null,"artifacts":[]', 'result object was left open']
 ])('reports a bounded syntax reason for %j', (text, reason) => {
   expect(() => createProducerProfile(artifactSource()).parseResult(final(text))).toThrow(expect.objectContaining({ code: 'INVALID_WORKER_RESULT', path: '$', message: expect.stringContaining(reason) }))
+})
+
+it('locates invalid result JSON without exposing its submitted value', () => {
+  expect(() => createProducerProfile(artifactSource()).parseResult(final('{"answer":"PRIVATE BODY",}'))).toThrow(expect.objectContaining({
+    code: 'INVALID_WORKER_RESULT', message: expect.not.stringContaining('PRIVATE BODY'), diagnostic: expect.objectContaining({
+      issues: [expect.objectContaining({ code: 'INVALID_JSON', path: '', location: { line: 1, column: 26 } })]
+    })
+  }))
 })
 
 it('does not combine unrelated object fields or inspect JSON string contents as an envelope', () => {
@@ -454,6 +468,9 @@ it('validates Router outline proposals while preserving unrelated section metada
   const input = source('router'), current = currentOutline(), profile = createRouterProfile({ ...input, outline: current })
   expect(profile.id).toBe('router-outline-v1')
   expect(profile.tools).toEqual([])
+  expect(() => profile.parseResult(final('{"version":0,"outline":null}'))).toThrowError(expect.objectContaining({
+    diagnostic: expect.objectContaining({ contract: 'router-outline-v1', issues: [expect.objectContaining({ path: '/version', expected: '1' })] })
+  }))
   expect(profile.parseResult(final(JSON.stringify({ version: 1, outline: current })))).toEqual({ version: 1, outline: current })
   const next: Outline = { ...current, outline_revision: 4, base_outline_revision: 3, sections: [...current.sections, { section_id: 'new-section', request_id: 'goal', intent_revision: 1, position_revision: 1, order_key: 'last' }] }
   expect(profile.parseResult(final(JSON.stringify({ version: 1, outline: next })))).toEqual({ version: 1, outline: next })
@@ -567,17 +584,17 @@ it('corrects draft identity and rejects supplied execution metadata without repl
     const correction = history[2]!
     expect(correction[0]?.role).toBe('system')
     expect(correction[0]?.content).toContain(selected.system)
-    expect(correction[0]?.content).toContain(selected.resultCorrection)
+    expect(correction.at(-1)?.content).toContain(selected.resultCorrection)
     expect(selected.resultCorrection).toContain('section_id from ["section"]')
     expect(selected.resultCorrection).toContain('Do not supply candidate IDs or execution metadata')
     expect(selected.resultCorrection).toContain('New artifacts use output_key')
-    expect(correction).toContainEqual({ role: 'assistant', content: JSON.stringify(invalidRevision) })
+    expect(correction).not.toContainEqual({ role: 'assistant', content: JSON.stringify(invalidRevision) })
     expect(correction.filter(message => message.role === 'tool')).toHaveLength(1)
-    expect(history[3]).toContainEqual({ role: 'assistant', content: JSON.stringify(invalidDependencies) })
+    expect(history[3]).not.toContainEqual({ role: 'assistant', content: JSON.stringify(invalidDependencies) })
     expect(host.tool).toHaveBeenCalledOnce()
     expect(records.filter(item => item.kind === 'model.tool_result')).toHaveLength(1)
     expect(records.find(item => item.kind === 'model.tool_result')?.payload.message).toMatchObject({ tool_call_id: 'create-bundle' })
-    expect(records.filter(item => item.kind === 'worker.result.rejected')).toEqual(['candidate_id', 'dependencies'].map(field => ({ kind: 'worker.result.rejected', payload: { code: 'INVALID_WORKER_RESULT', path: `artifacts[0].${field}`, message: 'This field is bound by the host. Omit it from the draft.' } })))
+    expect(records.filter(item => item.kind === 'worker.result.rejected')).toMatchObject(['candidate_id', 'dependencies'].map(field => ({ kind: 'worker.result.rejected', payload: { code: 'INVALID_WORKER_RESULT', path: `artifacts[0].${field}`, diagnostic: { issues: [expect.objectContaining({ path: `/artifacts/0/${field}` })] } } })))
     expect(records.filter(item => item.kind === 'message.assistant').map(item => item.payload.text)).toEqual([JSON.stringify(producerDraft(result()))])
     expect(budget.state).toMatchObject({ model_requests: 4, tool_requests: 1 })
   } finally { requests.mockRestore() }
@@ -597,7 +614,7 @@ it.each([false, true])('stops repeated invalid results even when JSON keys are r
     expect(requests).toHaveBeenCalledTimes(2)
     expect(installed).not.toHaveBeenCalled()
     expect(host.tool).not.toHaveBeenCalled()
-    expect(records.mock.calls.filter(([kind]) => kind === 'worker.result.rejected')).toHaveLength(1)
+    expect(records.mock.calls.filter(([kind]) => kind === 'worker.result.rejected')).toHaveLength(2)
     expect(records.mock.calls.some(([kind]) => kind === 'message.assistant')).toBe(false)
   } finally { requests.mockRestore() }
 })

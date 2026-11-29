@@ -4,6 +4,7 @@ import defaults from '../../shared/contracts/development-defaults.json'
 import { ContractError, validateModel } from '../../shared/validation'
 import type { ExecutionScope, ModelRequest } from '../../shared/contracts.generated'
 import { captureExecutionScope } from '../model/request-evidence'
+import { readOnlyToolResult } from '../model/tool-input'
 import type { ToolAccountingPhase } from '../runner/budget-accounting'
 import type { PluginControl } from './control'
 import type { PluginDirectory } from './directory'
@@ -90,14 +91,16 @@ export class PluginCalls {
         await this.saveOutput(task, id, entry.instance, resolved.digest, copy.manifest.access_level === 'global', Buffer.from(encoded))
       }
       await this.derivations?.prepare(id, valid)
-      const result = { request_type: 'call', operation_id: id, execution: 'success', delivery: 'delivered', truncated, data: truncated ? { preview: encoded.slice(0, 1000), notice: 'Preview only. Read the immutable result resource for complete JSON; no path is read automatically.' } : output }
-      this.db.transaction(() => {
+      const result = this.db.transaction(() => {
         valid()
         const resources = this.commitUploads(id)
         this.derivations?.commit(id, resources, this.record, copy.manifest.version)
-        if (resources.length) Object.assign(result, { resources })
+        const dependentWork = resolved.capability.effect === 'read' && !resources.length && this.db.prepare('SELECT id FROM actions WHERE call_id=? UNION ALL SELECT id FROM calls WHERE parent_call_id=? LIMIT 1').get(id, id)
+        const result = { request_type: 'call', operation_id: id, execution: 'success', delivery: 'delivered', truncated, data: truncated ? { preview: encoded.slice(0, 1000), notice: 'Preview only. Read the immutable result resource for complete JSON; no path is read automatically.' } : output,
+          ...(resources.length ? { resources } : {}), [readOnlyToolResult]: resolved.capability.effect === 'read' && !resources.length && !dependentWork }
         this.db.prepare("UPDATE calls SET state='ended',execution='success',delivery='delivered',result_json=?,commit_valid=0,ended_at=? WHERE id=?").run(JSON.stringify(result), now(), id)
         this.record(task, 'plugin.call.ended', { call_id: id, package_digest: resolved.digest, execution: 'success', ...(owner ? { owner: { ...owner } } : {}) })
+        return result
       })()
       committed = true
       return result

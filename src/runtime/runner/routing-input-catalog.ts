@@ -5,6 +5,8 @@ import { ContractError } from '../../shared/validation'
 import { AssignmentContent, type PublishedInput, type RequestScope } from './assignment-content'
 import { ChapterState } from './chapter-state'
 import { ContentTreeState } from './content-tree-state'
+import { capabilityInputError, capabilityValidator } from '../model/capability-input'
+import { DISCOVER_INPUTS } from './orchestration-tool'
 
 type Kind = 'material' | 'published' | 'output'
 type Filter = { kind?: Kind; name_query?: string; limit: number }
@@ -12,7 +14,10 @@ type Entry = { kind: Kind; name: string; status: 'available' | 'published' | 'ac
 export type CatalogOutput = Entry & { kind: 'output'; reference: RouteWorkRunnerOutputBinding }
 const pageBytes = 8192, maxItems = 32
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
-const cursorError = () => new ContractError('RUNNER_CATALOG_CURSOR_INVALID', 'Catalog cursor expired, changed scope or belongs to another routing execution; restart the query')
+const cursorError = () => capabilityInputError(DISCOVER_INPUTS, 'RUNNER_CATALOG_CURSOR_INVALID', '/cursor', 'The next cursor for this exact catalog query', 'Use its next_cursor or omit cursor to restart.')
+const validateCatalogInput = capabilityValidator<Partial<Filter> & { cursor?: string }>(DISCOVER_INPUTS, 'INVALID_RUNNER_CONTRACT', {
+  type: 'object', additionalProperties: false, properties: { kind: { enum: ['material', 'published', 'output'] }, name_query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: maxItems }, cursor: {} }
+})
 const key = (entry: Entry) => JSON.stringify([entry.kind, entry.reference])
 const bounded = (text: string, bytes = 256): string => {
   let end = 0, used = 0
@@ -26,9 +31,8 @@ export class RoutingInputCatalog {
   constructor(private readonly db: Database.Database, private readonly scope: RequestScope, private readonly outputs: () => Iterable<CatalogOutput>) {}
 
   page(raw: unknown) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(field => !['kind', 'name_query', 'limit', 'cursor'].includes(field))) throw new ContractError('INVALID_RUNNER_CONTRACT', 'Catalog expects kind, name_query, limit and/or cursor')
-    const args = raw as { kind?: Kind; name_query?: string; limit?: number; cursor?: string }
-    if (args.kind !== undefined && !['material', 'published', 'output'].includes(args.kind) || args.name_query !== undefined && (typeof args.name_query !== 'string' || Buffer.byteLength(args.name_query) > 256) || args.limit !== undefined && (!Number.isSafeInteger(args.limit) || args.limit < 1 || args.limit > maxItems)) throw new ContractError('INVALID_RUNNER_CONTRACT', 'Invalid catalog kind, name query or page limit')
+    const args = validateCatalogInput(raw)
+    if (args.name_query !== undefined && Buffer.byteLength(args.name_query) > 256) throw capabilityInputError(DISCOVER_INPUTS, 'INVALID_RUNNER_CONTRACT', '/name_query', 'A name query of at most 256 bytes', 'Shorten the name query.')
     if (args.cursor !== undefined && (typeof args.cursor !== 'string' || args.cursor.length !== 36)) throw cursorError()
     const previous = args.cursor ? this.cursors.get(args.cursor) : undefined
     if (args.cursor && (!previous || args.kind !== undefined && args.kind !== previous.filter.kind || args.name_query !== undefined && args.name_query !== previous.filter.name_query || args.limit !== undefined && args.limit !== previous.filter.limit)) throw cursorError()

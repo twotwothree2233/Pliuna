@@ -1,11 +1,13 @@
 import template from './prompts/summary-v0.1.txt?raw'
 import { ModelError, type ChatMessage, type ToolDefinition } from './adapter'
 import type { ModelLease, ModelService } from './service'
-import { RunBudget, type ContextRecovery } from './agent'
+import { correctionMessage, RunBudget, type ContextRecovery } from './agent'
 import { attachEvidence, captureExecutionScope, messageEvidence, type RequestLink } from './request-evidence'
 import { serializedInput } from './capacity'
 import type { ExecutionScope } from '../../shared/contracts.generated'
 import { ContractError } from '../../shared/validation'
+import { inputDiagnostic, issue, type InputDiagnostic } from '../../shared/input-diagnostic'
+import { noToolsIssue, rejectedTools, resultFormat } from './result-input'
 
 export interface HistoryRecord { id: string; sequence: number; kind: string; payload: Record<string, any> }
 export interface HistoryGroup { messages: ChatMessage[]; records: HistoryRecord[]; through: number; current?: boolean; complete?: boolean }
@@ -85,6 +87,7 @@ export interface CompactionHost {
   valid(): void
   state(reason: string): void
   budget(): void
+  rejected?(payload: { code: string; diagnostic: InputDiagnostic; phase: 'initial' | 'correction'; request_link?: RequestLink }): void
   install(value: InstalledSummary): void
 }
 export async function compactContext(service: ModelService, lease: ModelLease, task: string, budget: RunBudget, signal: AbortSignal, messages: ChatMessage[], through: number, tools: ToolDefinition[] | undefined, host: CompactionHost, recovery?: ContextRecovery): Promise<ChatMessage[]> {
@@ -103,21 +106,36 @@ export async function compactContext(service: ModelService, lease: ModelLease, t
   // No reconstruction or previews: only the current input and the organizing instruction.
   const deferred = recovery ? interactions(messages).at(-1) ?? [] : []
   const input: ChatMessage[] = [...messages.filter(message => !deferred.includes(message)), { role: 'system', content: template }]
-  const reservation = budget.reserve(input, undefined, lease.config, 'summary-input', !!recovery || budget.hasUsage())
-  host.budget(); host.state('context_compacting')
   let result
-  try { result = await service.request(summaryLease, task, input, undefined, signal, undefined, lease.config.max_output_tokens, undefined, 'summary') }
-  catch (error) {
-    budget.abandon(reservation)
-    if (!recovery && error instanceof ModelError && error.code === 'MODEL_CONTEXT_LENGTH_EXCEEDED') {
-      valid()
-      return compactContext(service, summaryLease, task, budget, signal, messages, through, tools, host, { overflow: true })
+  let correction: InputDiagnostic | undefined
+  for (;;) {
+    valid()
+    const request = correction ? [...input, correctionMessage(correction)] : input
+    const reservation = budget.reserve(request, undefined, lease.config, 'summary-input', !correction && (!!recovery || budget.hasUsage()))
+    host.budget(); host.state('context_compacting')
+    let link: RequestLink | undefined, forbiddenTools = false
+    try { result = await service.request(summaryLease, task, request, undefined, signal, undefined, lease.config.max_output_tokens, valid, 'summary', value => { link = value }) }
+    catch (error) {
+      if (error instanceof ModelError && rejectedTools(error)) {
+        forbiddenTools = true
+        result = { text: '', calls: [], finish: 'stop' as const, usage: error.usage }
+      } else {
+        budget.abandon(reservation)
+        if (!correction && !recovery && error instanceof ModelError && error.code === 'MODEL_CONTEXT_LENGTH_EXCEEDED') {
+          valid()
+          return compactContext(service, summaryLease, task, budget, signal, messages, through, tools, host, { overflow: true })
+        }
+        throw error
+      }
     }
-    throw error
+    valid()
+    try { budget.settle(reservation, result) } finally { host.budget() }
+    if (!result.calls.length && result.text.trim()) break
+    const diagnostic = inputDiagnostic(resultFormat('summary-v0.1'), [forbiddenTools || result.calls.length ? noToolsIssue() : issue('EMPTY_RESULT', '', 'A nonempty plain-text summary', 'Summarize the supplied context in plain text; do not use tools.')])
+    host.rejected?.({ code: 'SUMMARY_INVALID_FORMAT', diagnostic, phase: correction ? 'correction' : 'initial', ...(link ?? result.request_link ? { request_link: link ?? result.request_link } : {}) })
+    if (correction) throw new ModelError('SUMMARY_INVALID_FORMAT', false, false, undefined, undefined, diagnostic)
+    correction = diagnostic
   }
-  valid()
-  try { budget.settle(reservation, result) } finally { host.budget() }
-  if (result.calls.length || !result.text.trim()) throw new ModelError('SUMMARY_INVALID_FORMAT')
   const notice = recovery ? '\n\n当前请求处理到一半，压缩后继续。最近完整交互保留在后文，已执行工具不重放。' + (recovery.partial ? '\n以下是被中断响应的未完成文字，不是已完成结果：\n' + recovery.partial : '') : ''
   const candidate: InstalledSummary = { version: 2, text: result.text + notice, through_sequence: through, latest_user_id: latest ?? null, retained_interactions: ids, template: 'summary-v0.1', model_id: lease.id, model_revision: lease.revision, installed_at: new Date().toISOString(), ...(result.request_link ? { request_link: result.request_link } : {}), ...(owner ? { owner } : {}) }
   const next = retainedContext(messages, candidate)

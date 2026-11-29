@@ -1,6 +1,7 @@
 import type { ModelConfiguration, ProviderTokenUsage } from '../../shared/contracts.generated'
 import defaults from '../../shared/contracts/development-defaults.json'
-import { jsonDiagnostic } from './json-diagnostic'
+import { jsonDiagnostic, jsonIssue } from './json-diagnostic'
+import { diagnosticContext, inputDiagnostic, issue, type InputDiagnostic, type InputIssue } from '../../shared/input-diagnostic'
 import { modelRequestDeadline } from './limits'
 
 const terminalUsageWaitMs = 250
@@ -12,8 +13,14 @@ export interface Completion { request_link?: import('./request-evidence').Reques
 export interface ModelCandidate { id: string; context_tokens?: number; max_output_tokens?: number; conflicts: string[] }
 export interface ModelCatalogue { models: ModelCandidate[]; source: 'service'; fetched_at: string }
 export class ModelError extends Error {
-  constructor(readonly code: string, readonly partial = false, readonly retryable = false, readonly usage?: Completion['usage'], readonly inputDiagnostic?: string) { super(inputDiagnostic ? `${code}: ${inputDiagnostic}` : code) }
+  constructor(readonly code: string, readonly partial = false, readonly retryable = false, readonly usage?: Completion['usage'], readonly inputDiagnostic?: string, readonly formatDiagnostic?: InputDiagnostic) { super(inputDiagnostic ? `${code}: ${inputDiagnostic}` : code) }
 }
+export class ToolBatchError extends ModelError {
+  constructor(code: string, usage: Completion['usage'], legacy: string | undefined, diagnostic: InputDiagnostic, readonly rejectedTools: readonly string[]) {
+    super(code, true, false, usage, legacy, diagnostic)
+  }
+}
+const invalidHostResponse = (contract: string, problem: InputIssue): ModelError => new ModelError('INCOMPATIBLE_RESPONSE', false, false, undefined, undefined, inputDiagnostic(diagnosticContext(contract, 'host_response', 'stop'), [problem]))
 function contextOverflow(error: unknown): boolean {
   if (!object(error)) return false
   if (['context_length_exceeded', 'context_window_exceeded', 'max_context_length_exceeded'].includes(error.code) || ['context_length_exceeded', 'context_window_exceeded'].includes(error.type)) return true
@@ -37,12 +44,13 @@ export class ChatAdapter {
       const response = await this.transport(endpoint(config.base_url, 'models'), { headers: key ? { Authorization: `Bearer ${key}` } : {}, redirect: 'error', signal })
       if (!response.ok) { await response.body?.cancel(); throw this.httpError(response.status) }
       const text = await boundedText(response, signal)
-      const data: unknown = JSON.parse(text)
-      if (!object(data) || !Array.isArray(data.data)) throw new ModelError('INCOMPATIBLE_RESPONSE')
+      let data: unknown
+      try { data = JSON.parse(text) } catch { throw invalidHostResponse('model.catalogue', jsonIssue(text, '', 'A JSON model catalogue object')) }
+      if (!object(data) || !Array.isArray(data.data)) throw invalidHostResponse('model.catalogue', issue('INVALID_TYPE', object(data) ? '/data' : '', 'An object containing a data array', 'Use a service that returns a model catalogue in this format.'))
       if (data.data.length > 1000) throw new ModelError('MODEL_CATALOG_LIMIT')
       const rows = new Map<string, Record<string, any>[]>()
-      for (const value of data.data) {
-        if (!object(value) || typeof value.id !== 'string' || !value.id.trim() || value.id.length > 200 || /[\x00-\x1f]/.test(value.id)) throw new ModelError('INCOMPATIBLE_RESPONSE')
+      for (const [index, value] of data.data.entries()) {
+        if (!object(value) || typeof value.id !== 'string' || !value.id.trim() || value.id.length > 200 || /[\x00-\x1f]/.test(value.id)) throw invalidHostResponse('model.catalogue', issue('INVALID_MODEL_ENTRY', `/data/${index}${object(value) ? '/id' : ''}`, 'A model object with a non-empty string ID', 'Use a service that returns valid model IDs.'))
         rows.set(value.id, [...(rows.get(value.id) ?? []), value])
       }
       const models = [...rows].map(([id, values]): ModelCandidate => {
@@ -78,8 +86,8 @@ export class ChatAdapter {
       const text = await boundedText(response, signal)
       let data: unknown
       try { data = JSON.parse(text) }
-      catch { throw new ModelError('INCOMPATIBLE_RESPONSE') }
-      if (!object(data)) throw new ModelError('INCOMPATIBLE_RESPONSE')
+      catch { throw invalidHostResponse('model.connection', jsonIssue(text, '', 'A JSON connection response object')) }
+      if (!object(data)) throw invalidHostResponse('model.connection', issue('INVALID_TYPE', '', 'A JSON object', 'Use a service that returns a JSON connection response.'))
       if (data.error) throw new ModelError('MODEL_PROVIDER_ERROR')
     } catch (error) {
       if (error instanceof ModelError) throw error
@@ -147,7 +155,7 @@ export class ChatAdapter {
           if (delta.content) { partial = true; text += delta.content; onText?.(text) }
         }
         if (delta.tool_calls !== undefined) {
-          if (!tools || !Array.isArray(delta.tool_calls) || finish) throw new ModelError('UNEXPECTED_TOOL_CALL', partial)
+          if (!Array.isArray(delta.tool_calls) || finish) throw new ModelError('UNEXPECTED_TOOL_CALL', partial)
           for (const part of delta.tool_calls) {
             partial = true
             if (!object(part) || !Number.isInteger(part.index) || part.index < 0 || part.index >= defaults.model.tool_calls) throw new ModelError('INVALID_TOOL_DELTA', true)
@@ -184,18 +192,49 @@ export class ChatAdapter {
       if (!done) throw new ModelError('MODEL_STREAM_MISSING_DONE', partial)
       if (!finish || (finish === 'stop' && calls.size) || (finish === 'tool_calls' && !calls.size)) throw new ModelError('MODEL_STREAM_INVALID_FINISH', partial)
       const ordered = [...calls].sort(([a], [b]) => a - b)
+      if (ordered.length && !tools?.length) {
+        if (ordered.some(([index, call], position) => index !== position || !call.id)) throw new ModelError('INVALID_TOOL_CALL', true)
+        const diagnostic = inputDiagnostic(diagnosticContext('model_result', 'model_result', 'resubmit_result'), [issue('UNEXPECTED_TOOL_CALL', '/tool_calls', 'A final response without tool calls', 'Return the required final result directly. Do not call any tool.')])
+        throw new ModelError('UNEXPECTED_TOOL_CALL', true, false, usage, undefined, diagnostic)
+      }
+      const context = diagnosticContext('assistant.tool_calls', 'tool_batch', 'resubmit_tool_batch')
+      const problems: InputIssue[] = []
+      const rejectedTools = new Set<string>()
+      const knownTools = ['list', 'read', 'write', 'call']
+      let code: string | undefined, legacy: string | undefined
+      let untrusted = false
+      let unoffered = false
       for (let i = 0; i < ordered.length; i++) {
         const [index, call] = ordered[i]!
-        if (index !== i || !call.id || !['list', 'read', 'write', 'call'].includes(call.function.name)) throw new ModelError('INVALID_TOOL_CALL', true)
+        const path = `/tool_calls/${i}/function`
+        const name = call.function.name
+        if (index !== i || !call.id) { untrusted = true; code ??= 'INVALID_TOOL_CALL'; continue }
+        const known = knownTools.includes(name)
+        if (!known) code ??= 'INVALID_TOOL_CALL'
+        const offered = known && tools?.some(tool => tool.function.name === name)
+        const problemCount = problems.length
         let args: unknown
-        try { args = JSON.parse(call.function.arguments) } catch { throw new ModelError('INVALID_TOOL_ARGUMENTS', true, false, usage, jsonDiagnostic(call.function.arguments, 'tool arguments')) }
-        if (!object(args)) throw new ModelError('INVALID_TOOL_ARGUMENTS', true, false, usage, 'tool arguments must be a JSON object; no input was executed')
+        try { args = JSON.parse(call.function.arguments) } catch {
+          if (!code) { code = 'INVALID_TOOL_ARGUMENTS'; legacy = jsonDiagnostic(call.function.arguments, 'tool arguments') }
+          problems.push(jsonIssue(call.function.arguments, path + '/arguments', 'A JSON object encoded as a string'))
+        }
+        if (args !== undefined && !object(args)) {
+          if (!code) { code = 'INVALID_TOOL_ARGUMENTS'; legacy = 'tool arguments must be a JSON object; no input was executed' }
+          problems.push(issue('INVALID_TYPE', path + '/arguments', 'A JSON object encoded as a string', 'Encode the tool parameter object once and resubmit only needed calls.'))
+        }
+        if (!offered) {
+          unoffered = true
+          problems.push(issue('UNKNOWN_TOOL', path + '/name', `An offered tool: ${tools?.map(tool => tool.function.name).join(', ')}`, 'Choose an offered tool name and use its declared arguments.'))
+        } else if (problems.length > problemCount) rejectedTools.add(name)
       }
+      if (untrusted) throw new ModelError(code ?? 'INVALID_TOOL_CALL', true, false, usage, legacy)
+      if (code || unoffered) throw new ToolBatchError(code ?? 'INVALID_TOOL_CALL', usage, legacy, inputDiagnostic(context, problems), [...rejectedTools])
       return { text, calls: ordered.map(([, c]) => c), finish, usage }
     } catch (caught) {
       if (signal.aborted && signal.reason !== modelRequestDeadline) throw new ModelError('MODEL_CANCELLED', partial, false, usage)
       const e = upstream ?? caught
-      if (e instanceof ModelError) throw new ModelError(e.code, partial || e.partial, !partial && e.retryable, usage ?? e.usage, e.inputDiagnostic)
+      if (e instanceof ToolBatchError) throw e
+      if (e instanceof ModelError) throw new ModelError(e.code, partial || e.partial, !partial && e.retryable, usage ?? e.usage, e.inputDiagnostic, e.formatDiagnostic)
       throw new ModelError(signal.aborted ? 'MODEL_CANCELLED' : partial ? 'MODEL_STREAM_INTERRUPTED' : 'MODEL_NETWORK_ERROR', partial, !partial && !signal.aborted, usage)
     } finally { clearTimeout(terminalTimer) }
   }

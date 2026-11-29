@@ -13,7 +13,7 @@ export interface TaskMessage {
   execution?: Run
   request_state?: MessageRequestState
 }
-export interface MessageRequestState { id: string; state: string; code: string | null }
+export interface MessageRequestState { id: string; state: string; code: string | null; format_blocked?: boolean; missing_requirement_ids?: string[] }
 export interface TaskMessagePage {
   items: TaskMessage[]; older_cursor: string | null; update_cursor: string; more_updates: boolean
 }
@@ -86,6 +86,6 @@ export type HostRunnerRequest =
   | { type: 'host.runner.flow'; task_id: string; pages?: Partial<Record<RunnerFlowRole, number>>; focus_run_id?: string }
   | { type: 'host.runner.input'; task_id: string; input_event_id: string; kind: 'query' | 'explanation' | 'correction' | 'cancel_work' | 'cancel_run' | 'stop_task' | 'withdraw_goal'; text?: string; request_id?: string; run_id?: string; work_id?: string }
 export type HostRequest = IpcRequest | HostModelRequest | HostPluginRequest | ExportRequest | HostRunnerRequest | HostMessageRequest | { type: 'host.messages.latest' | 'host.task.usage'; task_id: string } | { type: 'host.run.activity' | 'host.run.usage'; task_id: string; run_id: string } | { type: 'host.run.accounting'; task_id: string; run_id: string; cursor?: string } | { type: 'host.run.results'; task_id: string; run_id: string; offset: number } | { type: 'host.views.page'; task_id: string; offset: number; expected_revision: number } | { type: 'host.tasks' } | { type: 'host.cache.clear' } | { type: 'host.directory.clear' } | { type: 'host.directory.lookup'; base_url: string; provider_id: string; wire_model_id: string; refresh: boolean }
-export type HostResponse = { ok: true; data: unknown } | { ok: false; error: { code: string; message: string } }
+export type HostResponse = { ok: true; data: unknown } | { ok: false; error: { code: string; message: string; diagnostic?: import('./input-diagnostic').InputDiagnostic } }
 export interface Bridge { readonly platform: string; readonly transport?: 'desktop' | 'web'; request(request: HostRequest): Promise<HostResponse> }
 declare global { interface Window { pliuna: Bridge } }

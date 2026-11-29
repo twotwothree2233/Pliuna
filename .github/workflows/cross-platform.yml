@@ -85,6 +85,13 @@ jobs:
       - name: Windows core process lifecycle (Node ABI)
         if: runner.os == 'Windows'
         run: pnpm exec vitest run --config vitest.process.config.ts tests/unit/platform-process-tree.test.ts tests/unit/monty-lifecycle.test.ts
+      - name: Harness input correction (Node ABI)
+        if: "!cancelled() && steps.build.outcome == 'success' && steps.portable.outcome == 'success'"
+        run: >-
+          pnpm exec vitest run --maxWorkers=1
+          tests/unit/agent-approval.test.ts tests/unit/agent-rejection.test.ts
+          tests/unit/runner-conversation-runtime.test.ts tests/unit/tool-interface-runtime.test.ts
+          tests/unit/runner-composition-runtime.test.ts
       # Independent checks keep running after a filesystem failure. No failure
       # is ignored: any unsuccessful step still fails the matrix job.
       - name: Filesystem behavior (synthetic integrity, Node ABI)

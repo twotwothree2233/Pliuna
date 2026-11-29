@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from 'vitest'
 import { modelToolRequest } from '../../src/runtime/model/tool-input'
-import { DISCOVER_INPUTS, dispatchOrchestrationTool, InitialWorkDraft, READ_BOUND_INPUT, REPORT_MISSING_INPUT, ROUTE_WORK } from '../../src/runtime/runner/orchestration-tool'
+import { DISCOVER_INPUTS, dispatchOrchestrationTool, InitialWorkDraft, READ_BOUND_INPUT, READ_WORK_OUTPUT, REPORT_MISSING_INPUT, ROUTE_WORK, validateWorkOutputInput } from '../../src/runtime/runner/orchestration-tool'
+import { validateBoundInput } from '../../src/runtime/runner/assignment-content'
+import { RoutingInputCatalog } from '../../src/runtime/runner/routing-input-catalog'
+import { CONTENT_OPERATIONS, parseContentRequest } from '../../src/runtime/runner/content-tree-host'
+import { MONTY_ID, validateMontyInput } from '../../src/runtime/monty/contract'
 import { createConversationRouterProfile, createWorkRouterProfile } from '../../src/runtime/runner/chapter-router'
 import { createWorkerProfile } from '../../src/runtime/runner/worker-profile'
 import type { ContentPlan, ExecutionScope, ModelRequest, RouteWork } from '../../src/shared/contracts.generated'
@@ -28,6 +32,29 @@ function fixture(revision = 0) {
 }
 
 describe('orchestration capability dispatch', () => {
+  it('pinpoints malformed inputs for each builtin before applying it', () => {
+    const host = fixture()
+    const catalog = new RoutingInputCatalog(null!, null!, () => [])
+    const cases = [
+      [MONTY_ID, '/inputs', () => validateMontyInput({ code: 'result = 1', inputs: [] })],
+      [ROUTE_WORK, '/assignments/0/required', () => dispatchOrchestrationTool(call(ROUTE_WORK, { ...dispatch, assignments: [{ ...assignment, required: 'yes' }] }).input, owner, host)],
+      [DISCOVER_INPUTS, '/limit', () => catalog.page({ limit: 100 })],
+      [REPORT_MISSING_INPUT, '/wait', () => dispatchOrchestrationTool(call(REPORT_MISSING_INPUT, { missing: 'data', impact: 'incomplete', wait: 'yes' }).input, worker, host)],
+      [READ_WORK_OUTPUT, '/result_revision', () => validateWorkOutputInput({ ...binding, result_revision: '2' })],
+      [READ_BOUND_INPUT, '/input_ref', () => validateBoundInput({ input_ref: [] })],
+      [CONTENT_OPERATIONS, '/operations/0/html', () => parseContentRequest({ action: 'register', operations: [{ type: 'replace', html: 'private' }] })]
+    ] as const
+    for (const [contract, path, execute] of cases) expect(execute).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ contract, layer: 'capability_input', issues: expect.arrayContaining([expect.objectContaining({ path })]) }) }))
+    expect(host.route).not.toHaveBeenCalled()
+    expect(host.report).not.toHaveBeenCalled()
+  })
+  it('keeps truncation evidence when a nested content operation diagnostic is rebased', () => {
+    const operations = [{ type: 'replace', node_ids: ['valid'] }, { type: 'replace', node_ids: Array.from({ length: 9 }, () => 0) }]
+    expect(() => parseContentRequest({ action: 'register', operations })).toThrow(expect.objectContaining({ code: 'CONTENT_OPERATION_INVALID', diagnostic: expect.objectContaining({
+      issues_truncated: true,
+      issues: Array.from({ length: 8 }, (_, index) => expect.objectContaining({ path: `/operations/1/node_ids/${index}` }))
+    }) }))
+  })
   it('offers metadata discovery to both Router roles without requiring it for dispatch', () => {
     const host = { ...fixture(), catalog: vi.fn(() => ({ items: [], next_cursor: null })) }
     const discovery = call(DISCOVER_INPUTS, { kind: 'material' }), read = call(READ_BOUND_INPUT, { input_ref: 'attempt:0' })
@@ -74,8 +101,21 @@ describe('orchestration capability dispatch', () => {
       expect(() => draft.propose(call(ROUTE_WORK, { ...dispatch, assignments: [{ ...assignment, inputs }] }).input)).toThrow(expect.objectContaining({ code: 'INVALID_RUNNER_CONTRACT' }))
     }
     const cyclic = { ...dispatch, assignments: [{ ...assignment, inputs: [material, { assignment_key: 'writer', output_key: 'answer' }] }] }
-    expect(() => draft.propose(call(ROUTE_WORK, cyclic).input)).toThrow(expect.objectContaining({ code: 'RUNNER_DEPENDENCY_CYCLE' }))
+    expect(() => draft.propose(call(ROUTE_WORK, cyclic).input)).toThrow(expect.objectContaining({ code: 'RUNNER_DEPENDENCY_CYCLE', diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ path: '/assignments/0/inputs/1/assignment_key' })] }) }))
     expect(draft.decision()).toBeUndefined()
+  })
+
+  it('locates a cycle in the incoming draft rather than in the saved assignments', () => {
+    const draft = new InitialWorkDraft()
+    draft.propose(call(ROUTE_WORK, dispatch).input)
+    const next = { action: 'dispatch', base_revision: 1, assignments: [
+      { ...assignment, assignment_key: 'first', inputs: [{ assignment_key: 'second', output_key: 'answer' }] },
+      { ...assignment, assignment_key: 'second', inputs: [{ assignment_key: 'first', output_key: 'answer' }] }
+    ] }
+    expect(() => draft.propose(call(ROUTE_WORK, next).input)).toThrow(expect.objectContaining({
+      code: 'RUNNER_DEPENDENCY_CYCLE', diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ path: '/assignments/1/inputs/0/assignment_key' })] })
+    }))
+    expect(draft.decision()).toEqual(dispatch)
   })
 
   it('passes direct assignments, local edges and exact installed results to the host', () => {
@@ -96,10 +136,13 @@ describe('orchestration capability dispatch', () => {
     ] }) satisfies Extract<RouteWork, { action: 'dispatch' }>
     for (const outputs of [[...draft.outputs], [answer]]) {
       expect(() => checkAssignmentRequirements(plan(outputs, ['report']), needs)).toThrow(expect.objectContaining({
-        code: 'RUNNER_PLAN_CONFLICT', message: expect.stringContaining('Assignment "prepare" claims final artifact requirements ["report"]')
+        code: 'RUNNER_PLAN_CONFLICT', message: expect.stringContaining('Assignment 1 claims final artifact requirements')
       }))
       expect(() => checkAssignmentRequirements(plan(outputs, []), needs)).not.toThrow()
     }
+    expect(() => checkAssignmentRequirements(plan([...draft.outputs], ['unknown']), needs)).toThrow(expect.objectContaining({
+      code: 'RUNNER_PLAN_CONFLICT', message: '/assignments/0/requirement_ids contains an undeclared requirement. Use "report"; use [] for internal handoffs'
+    }))
     const valid = plan([...draft.outputs], []), append = { ...valid, assignments: [valid.assignments[0]!] }
     const source = { task_id: 'task', run_id: 'run', request_id: 'request', intent_revision: 1, dependencies: [] }
     const goal = { ...source, input_event_id: 'input', state: 'active', requirements: needs } satisfies ContentPlan
@@ -137,9 +180,59 @@ describe('orchestration capability dispatch', () => {
     const host = fixture()
     const text = { ...dispatch, assignments: [{ ...assignment, outputs: [{ ...answer, exposure: 'handoff' }] }] }
     const artifact = { ...dispatch, assignments: [{ ...assignment, outputs: [answer, { output_key: 'card', kind: 'artifact' }] }] }
-    expect(() => dispatchOrchestrationTool(call(ROUTE_WORK, text).input, owner, host)).toThrow('Remove exposure from text output writer.answer')
-    expect(() => dispatchOrchestrationTool(call(ROUTE_WORK, artifact).input, owner, host)).toThrow('Artifact output writer.card requires exposure')
+    expect(() => dispatchOrchestrationTool(call(ROUTE_WORK, text).input, owner, host)).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ path: '/assignments/0/outputs/0/exposure' })] }) }))
+    expect(() => dispatchOrchestrationTool(call(ROUTE_WORK, artifact).input, owner, host)).toThrow('Artifact output requires exposure')
     expect(host.route).not.toHaveBeenCalled()
+  })
+
+  it('explains how to repair a final answer object or invalid assignment reference', () => {
+    const host = fixture(), draft = new InitialWorkDraft()
+    for (const final_answer of [{ instructions: 'Do not echo this', outputs: [answer] }, 'unknown']) {
+      const invalid = call(ROUTE_WORK, { ...dispatch, assignments: [{ ...assignment, required: 'yes' }], final_answer })
+      if (typeof final_answer === 'object') {
+        expect(() => draft.propose(invalid.input)).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({
+          issues: expect.arrayContaining([expect.objectContaining({ path: '/assignments/0/required' }), expect.objectContaining({ path: '/final_answer' })])
+        }) }))
+      }
+      const request = call(ROUTE_WORK, { ...dispatch, final_answer })
+      const diagnostic = expect.objectContaining({ code: 'INVALID_RUNNER_CONTRACT', message: expect.not.stringContaining('Do not echo this'), diagnostic: expect.objectContaining({
+        contract: ROUTE_WORK, next_action: { kind: 'resubmit_tool_call' }, issues: [expect.objectContaining({
+          path: '/final_answer', expected: expect.stringContaining('assignment_key'), fix: expect.stringContaining('"final_answer":"reply"')
+        })]
+      }) })
+      expect(() => draft.propose(request.input)).toThrow(diagnostic)
+      expect(() => dispatchOrchestrationTool(request.input, owner, host)).toThrow(diagnostic)
+    }
+    expect(draft.decision()).toBeUndefined()
+    expect(host.route).not.toHaveBeenCalled()
+    expect(draft.propose(call(ROUTE_WORK, dispatch).input)).toEqual({ revision: 1, assignment_keys: ['writer'] })
+  })
+
+  it('points to the offending entry in both initial and installed routing', () => {
+    const draft = new InitialWorkDraft(), host = fixture()
+    const cases = [
+      [{ ...dispatch, assignments: [assignment, assignment] }, '/assignments/1/assignment_key'],
+      [{ ...dispatch, assignments: [{ ...assignment, outputs: [answer, answer] }] }, '/assignments/0/outputs/1/output_key'],
+      [{ ...dispatch, assignments: [{ ...assignment, outputs: [answer, { ...answer, output_key: 'extra' }] }] }, '/assignments/0/outputs/1/kind'],
+      [{ ...dispatch, assignments: [{ ...assignment, inputs: [material, material] }] }, '/assignments/0/inputs/1'],
+      [{ ...dispatch, assignments: [{ ...assignment, inputs: [{ assignment_key: 'missing', output_key: 'answer' }] }] }, '/assignments/0/inputs/0/assignment_key'],
+      [{ ...dispatch, assignments: [{ ...assignment, inputs: [{ assignment_key: 'writer', output_key: 'missing' }] }] }, '/assignments/0/inputs/0/output_key']
+    ] as const
+    const diagnostic = (path: string) => expect.objectContaining({ code: 'INVALID_RUNNER_CONTRACT', diagnostic: expect.objectContaining({ contract: ROUTE_WORK,
+      next_action: { kind: 'resubmit_tool_call' }, issues: [expect.objectContaining({ path, fix: expect.any(String) })]
+    }) })
+    for (const [input, path] of cases) {
+      const request = call(ROUTE_WORK, input)
+      expect(() => draft.propose(request.input)).toThrow(diagnostic(path))
+      expect(() => dispatchOrchestrationTool(request.input, owner, host)).toThrow(diagnostic(path))
+    }
+    expect(draft.decision()).toBeUndefined()
+    expect(host.route).not.toHaveBeenCalled()
+    expect(draft.propose(call(ROUTE_WORK, dispatch).input)).toEqual({ revision: 1, assignment_keys: ['writer'] })
+    expect(() => draft.propose(call(ROUTE_WORK, { ...dispatch, base_revision: 1 }).input)).toThrow(diagnostic('/assignments/0/assignment_key'))
+    expect(draft.decision()).toEqual(dispatch)
+    const revise = call(ROUTE_WORK, { action: 'revise', base_revision: 0, changes: [{ work_id: 'writer', inputs: [{ assignment_key: 'local', output_key: 'answer' }] }] })
+    expect(() => dispatchOrchestrationTool(revise.input, owner, host)).toThrow(diagnostic('/changes/0/inputs/0'))
   })
 
   it('accepts a bounded Worker report but never grants it dispatch authority', () => {

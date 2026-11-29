@@ -1298,6 +1298,51 @@
         }
       ]
     },
+    "input_diagnostic": {
+      "type": "object",
+      "properties": {
+        "version": { "const": 1 },
+        "contract": { "type": "string", "minLength": 1, "maxLength": 256 },
+        "layer": { "enum": ["tool_batch", "tool_arguments", "operation_input", "capability_input", "model_result", "host_input", "host_response"] },
+        "issues": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "properties": {
+              "code": { "type": "string", "minLength": 1 },
+              "path": { "type": "string", "pattern": "^(?:/(?:[^~/]|~[01])*)*$" },
+              "expected": { "type": "string", "minLength": 1 },
+              "fix": { "type": "string", "minLength": 1 },
+              "location": {
+                "type": "object",
+                "properties": {
+                  "line": { "type": "integer", "minimum": 1 },
+                  "column": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["line", "column"],
+                "additionalProperties": false
+              }
+            },
+            "required": ["code", "path", "expected", "fix"],
+            "additionalProperties": false
+          }
+        },
+        "next_action": {
+          "type": "object",
+          "properties": {
+            "kind": { "enum": ["resubmit_tool_batch", "resubmit_tool_call", "resubmit_result", "resubmit_sample_stage", "reassess_bound_action", "stop"] },
+            "locked_decision": { "enum": ["approve", "deny", "escalate"] }
+          },
+          "required": ["kind"],
+          "additionalProperties": false
+        },
+        "issues_truncated": { "const": true }
+      },
+      "required": ["version", "contract", "layer", "issues", "next_action"],
+      "additionalProperties": false
+    },
     "error": {
       "type": "object",
       "properties": {
@@ -1314,6 +1359,9 @@
         },
         "suggestion": {
           "type": "string"
+        },
+        "diagnostic": {
+          "$ref": "#/$defs/input_diagnostic"
         }
       },
       "required": [

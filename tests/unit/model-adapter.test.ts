@@ -25,9 +25,28 @@ describe('Chat Completions wire adapter via real HTTP', () => {
     const adapter = new ChatAdapter(async () => new Response(frame({ tool_calls: [{ index: 0, id: 'c', type: 'function', function: { name: 'write', arguments: payload } }] }) + frame({}, 'tool_calls') + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } }))
     try { await adapter.complete(config('https://example.invalid'), '', [], tool, new AbortController().signal); throw Error('must reject') } catch (error) {
       expect(error).toMatchObject({ code: 'INVALID_TOOL_ARGUMENTS', partial: true, retryable: false, inputDiagnostic: expect.stringContaining('tool arguments: invalid JSON at offset ' + payload.indexOf('}')) })
+      expect(error).toMatchObject({ formatDiagnostic: { layer: 'tool_batch', issues: [
+        { path: '/tool_calls/0/function/arguments', location: { line: 3, column: 6 } },
+        { path: '/tool_calls/0/function/name', code: 'UNKNOWN_TOOL' }
+      ] } })
       expect((error as Error).message).toContain('line 3, column 6')
       expect((error as Error).message).not.toContain('PRIVATE_SENTINEL')
     }
+  })
+  it('keeps the old error for an unknown tool with invalid JSON while reporting both issues', async () => {
+    const adapter = new ChatAdapter(async () => new Response(frame({ tool_calls: [{ index: 0, id: 'unknown', type: 'function', function: { name: 'unknown', arguments: '{' } }] }) + frame({}, 'tool_calls') + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } }))
+    await expect(adapter.complete(config('https://example.invalid'), '', [], modelTools, new AbortController().signal)).rejects.toMatchObject({
+      code: 'INVALID_TOOL_CALL', message: 'INVALID_TOOL_CALL', rejectedTools: [], formatDiagnostic: { issues: [{ code: 'INVALID_JSON' }, { code: 'UNKNOWN_TOOL' }] }
+    })
+  })
+  it('rejects a tool that is not offered in the current request batch', async () => {
+    const adapter = new ChatAdapter(async () => new Response(frame({ tool_calls: [
+      { index: 0, id: 'read', type: 'function', function: { name: 'list', arguments: '{}' } },
+      { index: 1, id: 'write', type: 'function', function: { name: 'write', arguments: '{}' } }
+    ] }) + frame({}, 'tool_calls') + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } }))
+    await expect(adapter.complete(config('https://example.invalid'), '', [], tool, new AbortController().signal)).rejects.toMatchObject({
+      code: 'INVALID_TOOL_CALL', formatDiagnostic: { issues: [expect.objectContaining({ path: '/tool_calls/1/function/name', code: 'UNKNOWN_TOOL' })] }
+    })
   })
   it('keeps outer JSON failure coordinates in the existing bounded request error field', async () => {
     const payload = '{"private":"PRIVATE_SENTINEL","x":}'
@@ -251,6 +270,29 @@ describe('real API connection onboarding and cancellable role tests', () => {
       expect(server.exchanges.every(e => e.body.max_tokens === config(server.url).max_output_tokens)).toBe(true)
     } finally { service.close() }
   })
+  it('corrects only the synthetic final step and does not replay the successful list', async () => {
+    let requests = 0
+    const server = await modelServer(({ body }, res) => {
+      if (++requests === 1) hostToolStream(res, 'list', { kind: 'capability' })
+      else if (requests === 2) hostToolStream(res, 'write', { private_value: 'REJECTED FINAL TOOL' })
+      else {
+        expect(body.tools).toBeUndefined()
+        expect(body.messages.filter((message: { role: string }) => message.role === 'tool')).toHaveLength(1)
+        expect(body.messages.at(-1).content).toContain('sample.main.final')
+        expect(body.messages.at(-1).content).toContain('Reply PLIUNA_OK without calling any tool.\nDo not return or quote the diagnostic.')
+        expect(JSON.stringify(body.messages)).not.toContain('REJECTED FINAL TOOL')
+        textStream(res, 'PLIUNA_OK')
+      }
+    }); cleanups.push(server.close)
+    const service = new ModelService()
+    try {
+      service.configure({ type: 'model.configure', configuration: config(server.url), api_key: '', confirm_memory_only: true })
+      await expect(service.test('configured', 'main')).resolves.toMatchObject({ enabled: true })
+      expect(server.exchanges).toHaveLength(3)
+      expect(server.exchanges[0]!.body.tools).toHaveLength(4)
+      expect(server.exchanges.slice(1).every(exchange => exchange.body.tools === undefined)).toBe(true)
+    } finally { service.close() }
+  })
   for (const failure of ['text-command', 'wrong-target', 'wrong-approval']) it('does not record a capability sample for ' + failure, async () => {
     const server = await modelServer((_x, res) => {
       if (failure === 'text-command') textStream(res, 'PLIUNA_OK list({"kind":"capability"})')
@@ -264,7 +306,7 @@ describe('real API connection onboarding and cancellable role tests', () => {
       expect(service.list()).toMatchObject([{ roles: [] }])
       if (role === 'approval') expect(() => service.acquire('configured', role)).toThrow(expect.objectContaining({ code: 'APPROVAL_MODEL_UNVERIFIED' }))
       else service.acquire('configured', role).release()
-      expect(server.exchanges).toHaveLength(1)
+      expect(server.exchanges).toHaveLength(2)
     } finally { service.close() }
   })
   it('cancels an active role test, holds its lock through cleanup and permits an explicit retest', async () => {

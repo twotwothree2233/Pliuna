@@ -1,4 +1,6 @@
 import type Database from 'better-sqlite3'
+import { capabilityValidator } from '../model/capability-input'
+import { READ_BOUND_INPUT } from './orchestration-tool'
 import { isDeepStrictEqual } from 'node:util'
 import type { Bundle, ChapterManifest, ContentNode, LogicalWork, ModelRequest } from '../../shared/contracts.generated'
 import { ContractError } from '../../shared/validation'
@@ -24,7 +26,7 @@ export function boundContentInputs(work: LogicalWork): ContentInput[] {
 }
 
 export class BoundContentError extends ContractError {
-  constructor(readonly input: ContentInput, reason: string, assignment?: string) {
+  constructor(readonly input: ContentInput, readonly reason: string, assignment?: string) {
     const source = input.kind === 'material' ? `material ${input.resource_id}` : `published ${input.view_id}/${input.node_id}@${input.revision}`
     super('RUNNER_DEPENDENCY_INVALID', `${assignment ? `Assignment ${assignment}: ` : ''}${source}: ${reason}`)
   }
@@ -121,6 +123,10 @@ export class AssignmentContent {
   }
 }
 
+export const validateBoundInput = capabilityValidator<{ input_ref: string; cursor?: string }>(READ_BOUND_INPUT, 'INVALID_RUNNER_CONTRACT', {
+  type: 'object', additionalProperties: false, required: ['input_ref'], properties: { input_ref: { type: 'string' }, cursor: { type: 'string', maxLength: 2048 } }
+})
+
 export class BoundContentReader {
   private readonly pager = new RepresentationPager()
 
@@ -130,9 +136,7 @@ export class BoundContentReader {
   }
 
   async read(db: Database.Database, work: LogicalWork, attempt: string, raw: unknown, bundle: (resource: string) => Bundle, material: (request: ReadRequest, source: string) => unknown): Promise<unknown> {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(key => !['input_ref', 'cursor'].includes(key))) throw new ContractError('INVALID_RUNNER_CONTRACT', 'Use input_ref and an optional next cursor')
-    const args = raw as { input_ref?: unknown; cursor?: unknown }
-    if (typeof args.input_ref !== 'string' || args.cursor !== undefined && (typeof args.cursor !== 'string' || args.cursor.length > 2048)) throw new ContractError('INVALID_RUNNER_CONTRACT', 'Invalid bound input reference or cursor')
+    const args = validateBoundInput(raw)
     const content = new AssignmentContent(db), binding = boundContentInputs(work).find((_input, index) => `${attempt}:${index}` === args.input_ref)
     if (!binding) throw new ContractError('WORKER_CAPABILITY_DENIED', 'Input entry does not belong to this Worker attempt')
     content.checkInstalled(work.task_id, binding, work.work_id)

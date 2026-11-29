@@ -70,7 +70,7 @@ it.each(['cancel', 'new-input', 'disk', 'empty', 'network'] as const)('keeps old
   const promise = new Promise<void>(resolve => { release = resolve })
   s.models.request = async (...args) => {
     const response = await original(...args)
-    if (args[2].at(-1)?.content === instruction) {
+    if (args[2].some(message => message.content === instruction)) {
       if (failure === 'cancel') { started = true; await promise }
       if (failure === 'new-input') (s.store as any).record(s.task, 'message.user', { text: 'During compaction', run_id: 'external' })
       if (failure === 'empty') return { ...response, text: ' ' }

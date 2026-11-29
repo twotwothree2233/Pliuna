@@ -25,6 +25,11 @@ function owner(update = chapterUpdate()): Extract<ExecutionScope, { purpose: 'pr
 function mappingChecker(loadCandidate: (resourceId: string) => Bundle): (proposal: ChapterProposal) => void {
   return proposal => validateChapterMapping(loadCandidate(proposal.bundle_resource_id), proposal.replacements.flatMap(group => group.chapters))
 }
+function candidateDiagnostic(code: string, fix?: RegExp) {
+  return expect.objectContaining({ code: 'INVALID_WORKER_RESULT', diagnostic: expect.objectContaining({
+    contract: 'chapter-producer-v1', issues: [expect.objectContaining({ path: '/bundle_resource_id', expected: expect.stringContaining(code), ...(fix ? { fix: expect.stringMatching(fix) } : {}) })]
+  }) })
+}
 
 function contentFixture() {
   const bundle = { ...chapterBundle(), html: '<p>First</p><p>Second</p><p>Unchanged</p>' }, tree = buildContentTree(bundle.html)
@@ -266,10 +271,8 @@ describe('chapter producer results', () => {
     candidate.html = '<h2>A</h2><p>First paragraph</p><p>Second paragraph</p>'
     const profile = createChapterProfile(update, owner(update), [], mappingChecker(resourceId => { loaded.push(resourceId); return candidate }))
     expect(() => profile.authorize(createResource(candidate))).not.toThrow()
-    expect(() => profile.parseResult(final(result(update)))).toThrowError(expect.objectContaining({ code: 'INVALID_WORKER_RESULT' }))
+    expect(() => profile.parseResult(final(result(update)))).toThrowError(candidateDiagnostic('CHAPTER_MAPPING_INVALID', /unique letter-starting IDs/))
     expect(loaded).toEqual(['created-bundle'])
-    expect(profile.resultCorrection).toContain('CHAPTER_MAPPING_INVALID')
-    expect(profile.resultCorrection).toContain('Chapter boundary does not exist in the exact source')
     expect(profile.resultCorrection).not.toContain(candidate.html)
   })
 
@@ -281,8 +284,7 @@ describe('chapter producer results', () => {
     }
     const profile = createChapterProfile(update, owner(update), [], mappingChecker(resourceId => { loaded.push(resourceId); return candidates[resourceId]! }))
     output.bundle_resource_id = 'broken'
-    expect(() => profile.parseResult(final(output))).toThrowError(expect.objectContaining({ code: 'INVALID_WORKER_RESULT' }))
-    expect(profile.resultCorrection).toContain('Candidate check: CHAPTER_MAPPING_INVALID')
+    expect(() => profile.parseResult(final(output))).toThrowError(candidateDiagnostic('CHAPTER_MAPPING_INVALID'))
     output.bundle_resource_id = 'repaired'
     expect(profile.parseResult(final(output))).toMatchObject({ bundle_resource_id: 'repaired', replacements: output.replacements })
     expect(loaded).toEqual(['broken', 'repaired'])
@@ -296,12 +298,11 @@ describe('chapter producer results', () => {
       return resourceId === 'broken' ? { ...chapterBundle(), html: '<h2>A</h2><p>Missing boundaries</p>' } : chapterBundle()
     }))
     output.bundle_resource_id = 'broken'
-    expect(() => profile.parseResult(final(output))).toThrowError(expect.objectContaining({ code: 'INVALID_WORKER_RESULT' }))
-    expect(profile.resultCorrection).toContain('Candidate check: CHAPTER_MAPPING_INVALID')
+    expect(() => profile.parseResult(final(output))).toThrowError(candidateDiagnostic('CHAPTER_MAPPING_INVALID'))
     const invalid = result(update)
     invalid.replacements[0]!.chapters[0]!.dependencies = []
     const response = reason === 'JSON' ? { ...final(invalid), text: '{' } : final(invalid)
-    expect(() => profile.parseResult(response)).toThrowError(expect.objectContaining({ code: 'INVALID_WORKER_RESULT' }))
+    expect(() => profile.parseResult(response)).toThrowError(expect.objectContaining({ code: 'INVALID_WORKER_RESULT', diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ path: reason === 'JSON' ? '' : '/replacements' })] }) }))
     expect(profile.resultCorrection).not.toContain('Candidate check:')
     output.bundle_resource_id = 'repaired'
     expect(profile.parseResult(final(output))).toMatchObject({ bundle_resource_id: 'repaired', replacements: output.replacements })
@@ -314,9 +315,7 @@ describe('chapter producer results', () => {
     candidate.export = [{ id: 'other-chapter-export', category: 'learning', source: { type: 'element', element_id: 'b-body' } }]
     output.replacements[0]!.chapters[0]!.ownership.export_ids = ['other-chapter-export']
     const profile = createChapterProfile(update, owner(update), [], mappingChecker(() => candidate))
-    expect(() => profile.parseResult(final(output))).toThrowError(expect.objectContaining({ code: 'INVALID_WORKER_RESULT' }))
-    expect(profile.resultCorrection).toContain('CHAPTER_OWNERSHIP_INVALID')
-    expect(profile.resultCorrection).toContain('Export ownership escapes the chapter')
+    expect(() => profile.parseResult(final(output))).toThrowError(candidateDiagnostic('CHAPTER_OWNERSHIP_INVALID', /authorized replacement group/))
   })
 
   it('makes escaping local CSS ownership correctable without accepting it', () => {
@@ -324,8 +323,7 @@ describe('chapter producer results', () => {
     output.replacements[0]!.chapters[0]!.ownership.css_selectors = ['#b-body']
     candidate.css = '#b-body { color: red; }'
     const profile = createChapterProfile(update, owner(update), [], mappingChecker(() => candidate))
-    expect(() => profile.parseResult(final(output))).toThrowError(expect.objectContaining({ code: 'INVALID_WORKER_RESULT' }))
-    expect(profile.resultCorrection).toContain('CHAPTER_STYLE_SCOPE')
+    expect(() => profile.parseResult(final(output))).toThrowError(candidateDiagnostic('CHAPTER_STYLE_SCOPE', /restrict changed selectors/))
   })
 
   it.each([
@@ -348,8 +346,7 @@ describe('chapter producer results', () => {
       assembled = assembleChapterUpdate({ latest, baseline: update.base_manifest, candidate: candidates[proposal.bundle_resource_id]!, replacements: proposal.replacements, dependencies: proposal.dependencies })
     })
     output.bundle_resource_id = 'broken'
-    expect(() => profile.parseResult(final(output))).toThrowError(expect.objectContaining({ code: 'INVALID_WORKER_RESULT' }))
-    expect(profile.resultCorrection).toContain(`Candidate check: ${code}`)
+    expect(() => profile.parseResult(final(output))).toThrowError(candidateDiagnostic(code))
     expect(assembled).toBeUndefined()
     output.bundle_resource_id = 'repaired'
     output.replacements[0]!.chapters[0]!.revision = 2

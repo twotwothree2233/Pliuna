@@ -49,5 +49,8 @@ process.parentPort.on('message', async ({ data }: { data: { id: string; request:
     }
     process.parentPort!.postMessage({ id: data.id, response: { ok: true, data: await store!.handle(data.request) } })
   }
-  catch (error) { process.parentPort!.postMessage({ id: data.id, response: { ok: false, error: { code: error instanceof ContractError || error instanceof ModelError ? error.code : 'RUNTIME_ERROR', message: error instanceof ContractError ? error.message : 'Runtime operation failed; no automatic retry' } } }) }
+  catch (error) {
+    const diagnostic = error instanceof ContractError ? error.diagnostic : error instanceof ModelError ? error.formatDiagnostic : undefined
+    process.parentPort!.postMessage({ id: data.id, response: { ok: false, error: { code: error instanceof ContractError || error instanceof ModelError ? error.code : 'RUNTIME_ERROR', message: error instanceof ContractError ? error.message : 'Runtime operation failed; no automatic retry', ...(diagnostic ? { diagnostic } : {}) } } })
+  }
 })

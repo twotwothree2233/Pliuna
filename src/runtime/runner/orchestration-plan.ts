@@ -1,8 +1,10 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { ContentPlan, LogicalWork, RouteWork, RouteWorkRunnerInstalledInput, RouteWorkRunnerOutputBinding } from '../../shared/contracts.generated'
 import { assignmentInputKey } from '../../shared/runner-validation'
-import { ContractError } from '../../shared/validation'
-import type { DispatchWork } from './orchestration-tool'
+import { issue } from '../../shared/input-diagnostic'
+import { ContractError, structuredError } from '../../shared/validation'
+import { capabilityFormat } from '../model/capability-input'
+import { ROUTE_WORK, type DispatchWork } from './orchestration-tool'
 
 type ProductionWork = Extract<LogicalWork, { purpose: 'production' }>
 type PlanSource = Pick<ProductionWork, 'task_id' | 'run_id' | 'request_id' | 'intent_revision' | 'dependencies' | 'message_id'>
@@ -28,24 +30,37 @@ function publishesArtifact(outputs: NonNullable<ProductionWork['assignment']>['o
   return outputs.some(output => output.kind === 'artifact' && output.exposure === 'publish')
 }
 
+function coverageConflict(path: string, expected: string, message: string): never {
+  throw structuredError('RUNNER_PLAN_CONFLICT', capabilityFormat(ROUTE_WORK), [issue('RUNNER_PLAN_CONFLICT', path, expected, message)], message)
+}
+
 export function checkAssignmentRequirements(decision: DispatchWork, needs: ContentPlan['requirements'], existing: readonly ProductionWork[] = []) {
   const final = decision.assignments.find(item => item.assignment_key === decision.final_answer)
-  if (final && (!final.required || existing.some(work => work.assignment?.final_answer))) throw new ContractError('RUNNER_PLAN_CONFLICT', 'The designated final answer must be required and unique')
+  if (final && (!final.required || existing.some(work => work.assignment?.final_answer))) coverageConflict('/final_answer', 'One required final answer', 'Set required:true on the designated final answer, or omit final_answer if one is already installed')
   const answer = needs.find(need => need.kind === 'answer')
   const requirements = (item: DispatchWork['assignments'][number]) => item === final && answer && !item.requirement_ids.includes(answer.requirement_id) ? [...item.requirement_ids, answer.requirement_id] : item.requirement_ids
-  if (answer && decision.assignments.some(item => item !== final && item.requirement_ids.includes(answer.requirement_id))) throw new ContractError('RUNNER_PLAN_CONFLICT', 'Only the designated final source may cover the answer requirement')
-  if (decision.assignments.some(item => requirements(item).some(requirement => !needs.some(need => need.requirement_id === requirement)))) throw new ContractError('RUNNER_PLAN_CONFLICT', 'Assignments may only claim requirements in the request')
-  for (const item of decision.assignments) {
+  const misplacedAnswer = decision.assignments.findIndex(item => answer && item !== final && item.requirement_ids.includes(answer.requirement_id))
+  if (misplacedAnswer !== -1) coverageConflict(`/assignments/${misplacedAnswer}/requirement_ids`, 'Answer coverage only on the final assignment', 'Remove the answer requirement from this assignment. Only the designated final source may cover it')
+  const unknownClaim = decision.assignments.findIndex(item => requirements(item).some(requirement => !needs.some(need => need.requirement_id === requirement)))
+  if (unknownClaim !== -1) {
+    const allowed = needs.length > 8 ? 'only requirement IDs from the request' : needs.map(need => JSON.stringify(need.requirement_id)).join(', ') || 'no requirement IDs'
+    coverageConflict(`/assignments/${unknownClaim}/requirement_ids`, 'Requirement IDs declared by the current request', `/assignments/${unknownClaim}/requirement_ids contains an undeclared requirement. Use ${allowed}; use [] for internal handoffs`)
+  }
+  for (const [index, item] of decision.assignments.entries()) {
     const artifactRequirements = needs.filter(need => need.kind === 'artifact' && item.requirement_ids.includes(need.requirement_id)).map(need => need.requirement_id)
     if (artifactRequirements.length && !publishesArtifact(item.outputs)) {
-      throw new ContractError('RUNNER_PLAN_CONFLICT', `Assignment ${JSON.stringify(item.assignment_key)} claims final artifact requirements ${JSON.stringify(artifactRequirements)} in requirement_ids but has no artifact output with exposure:"publish". Remove those IDs if the assignment is internal, or declare a publishing output if it delivers them`)
+      coverageConflict(`/assignments/${index}/requirement_ids`, 'Final artifact coverage only on publishing assignments', `Assignment ${index + 1} claims final artifact requirements but has no artifact output with exposure:"publish". Remove those requirement IDs if the assignment is internal, or declare a publishing output if it delivers them`)
     }
   }
-  if (needs.every(need => need.kind === 'answer') && decision.assignments.some(item => item.outputs.some(output => output.kind !== 'answer'))) throw new ContractError('RUNNER_PLAN_CONFLICT', 'Answer-only work cannot publish artifacts')
+  if (needs.every(need => need.kind === 'answer')) for (const [index, item] of decision.assignments.entries()) {
+    const output = item.outputs.findIndex(output => output.kind !== 'answer')
+    if (output !== -1) coverageConflict(`/assignments/${index}/outputs/${output}/kind`, 'An answer output', 'Answer-only work cannot publish artifacts. Use kind:"answer" or remove this output')
+  }
   for (const need of needs) if (need.required && !existing.some(work => work.required && work.requirement_ids.includes(need.requirement_id)
     && (need.kind !== 'artifact' || !work.assignment || publishesArtifact(work.assignment.outputs))) && !decision.assignments.some(item => item.required && requirements(item).includes(need.requirement_id)
     && (need.kind !== 'answer' || item === final && item.outputs.some(output => output.kind === 'answer')))) {
-    throw new ContractError('RUNNER_PLAN_CONFLICT', need.kind === 'artifact' && need.requirement_id === 'content' ? 'A required assignment with a publishing artifact output must include "content" in requirement_ids' : 'The draft must preserve each required user outcome')
+    const expected = `A required assignment that covers ${JSON.stringify(need.requirement_id)}`
+    coverageConflict('/assignments', expected, need.kind === 'artifact' && need.requirement_id === 'content' ? 'A required assignment with a publishing artifact output must include "content" in requirement_ids' : 'The draft must preserve each required user outcome')
   }
   return { final, requirements }
 }

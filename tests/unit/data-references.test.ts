@@ -34,7 +34,12 @@ it('stores exact-version data references with registry protection, without recur
   expect(db.prepare('SELECT version FROM schema_version').get()).toEqual({ version: 2 })
   await create([], target.data.id); expect(rows()).toHaveLength(1)
 })
-it.each(['missing revision', 'wrong revision', 'missing target', 'cross task', 'duplicate name', 'unsupported type'] as const)('rejects invalid references before action registration: %s', async fault => {
+it.each([
+  ['missing revision', 'INVALID_REFERENCES', '/0/target/expected_revision'], ['wrong revision', 'VERSION_CONFLICT', undefined],
+  ['missing target', 'REFERENCE_UNAVAILABLE', undefined], ['cross task', 'REFERENCE_UNAVAILABLE', undefined],
+  ['duplicate name', 'INVALID_REFERENCES', '/1/name'], ['unsupported type', 'UNSUPPORTED_REFERENCES', '/0/target/kind'],
+  ['immutable revision', 'INVALID_REFERENCES', '/0/target/expected_revision']
+] as const)('rejects invalid references before action registration: %s', async (fault, code, path) => {
   const target = await create(), before = db.prepare('SELECT count(*) n FROM actions').get()
   let references: unknown[] = [reference(target.data.id)]
   if (fault === 'missing revision') references = [{ name: 'x', target: { kind: 'task_data', id: target.data.id } }]
@@ -43,8 +48,14 @@ it.each(['missing revision', 'wrong revision', 'missing target', 'cross task', '
   if (fault === 'cross task') { const otherRun = store.start(other.task.id, 'other', 'fixture', []); const item: any = await store.agentTool(other.task.id, otherRun, { type: 'write', input: { type: 'task_data.create', data: { schema, value: 'other', references: [] } } }, new AbortController().signal); references = [reference(item.data.id)] }
   if (fault === 'duplicate name') references = [reference(target.data.id), reference(target.data.id)]
   if (fault === 'unsupported type') references = [{ name: 'x', target: { kind: 'view', id: 'any', expected_revision: 1 } }]
+  if (fault === 'immutable revision') references = [{ name: 'x', target: { kind: 'resource', id: 'any', expected_revision: 1 } }]
   const count = db.prepare('SELECT count(*) n FROM actions').get()
-  await expect(create(references)).rejects.toThrow()
+  const diagnosticAt = (base: string, layer: string) => ({ code, diagnostic: { layer, issues: [{ path: `${base}${path}`, fix: expect.any(String) }] } })
+  await expect(create(references)).rejects.toMatchObject(path ? diagnosticAt('/data/references', 'operation_input') : { code, diagnostic: undefined })
+  if (path) {
+    await expect(replace(target.data.id, 1, references)).rejects.toMatchObject(diagnosticAt('/references', 'operation_input'))
+    await expect(store.agentTool(task.task.id, run, { type: 'call', input: { capability: 'plugin:fixture', arguments: {}, references } }, new AbortController().signal)).rejects.toMatchObject(diagnosticAt('/references', 'tool_arguments'))
+  }
   expect(db.prepare('SELECT count(*) n FROM actions').get()).toEqual(fault === 'cross task' ? count : before)
   expect(rows()).toEqual([])
 })
