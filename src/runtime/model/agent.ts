@@ -18,6 +18,9 @@ import { RUNNER_LIMITS } from '../runner/limits'
 import { DISCOVER_INPUTS, READ_BOUND_INPUT, READ_WORK_OUTPUT, WORK_OUTPUT_REPEAT_NOTICE } from '../runner/orchestration-tool'
 import { CONTENT_OPERATIONS } from '../runner/content-tree-host'
 import { correctionFeedback } from './result-input'
+import { normalizeToolInputJson } from './json-normalization'
+
+const unknownOperationNotice = 'Do not repeat this operation. Query only the original operation ID if the capability provides a status query; otherwise keep the outcome unknown.'
 export interface AgentHost {
   context?(messages: ChatMessage[], recovery?: ContextRecovery): Promise<ChatMessage[]>
   valid(): void
@@ -287,7 +290,7 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
       let normalization: ModelInputNormalization | undefined
       let queryResultId: number | undefined
       let queryPattern: typeof READ_WORK_OUTPUT | undefined
-      let remember: { cache: OperationResults; key: string } | undefined
+      let remember: { key: string; unknown?: UnknownOperationReceipt } | undefined
       let wasDelivered = false
       let target: ToolTarget = { name: call.function.name }
       let toolCorrection: InputDiagnostic | undefined
@@ -304,6 +307,7 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
           if (trackQueryEvidence && call.function.name === 'call' && raw && typeof raw === 'object' && 'capability' in raw && raw.capability === READ_WORK_OUTPUT) queryPattern = READ_WORK_OUTPUT
           const request = modelToolRequest(call.function.name, raw, observed => { normalization = observed })
           profile?.authorize(request)
+          if (request.type === 'write') target.write = writeTarget(request.input.type, request.input)
           if (request.type === 'write' && request.input.type === 'resource.create' && request.input.content.type === 'json') {
             const value = request.input.content.value
             if (value && typeof value === 'object' && !Array.isArray(value) && value.profile === 'managed-v1') target.action = 'managed-v1'
@@ -316,6 +320,7 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
           rejectedInput = undefined
           const operation = operationKey(request)
           const original = operation === undefined ? undefined : unknownOperations.get(operation) ?? (correcting ? successfulOperations.get(operation) : undefined)
+          if (operation && original === undefined) unknownOperations.requireReceiptCapacity(operation)
           const delivered = original ?? await host.tool(request, signal)
           const pluginRead = (delivered as { [readOnlyToolResult]?: boolean } | null)?.[readOnlyToolResult] === true
           let query: ReturnType<QueryResults['identify']>
@@ -327,11 +332,11 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
           if (trackQueryEvidence && (queryPattern || request.type === 'list' || request.type === 'read')) queryResultId = query?.id
           result = modelToolResult(call.function.name, raw, delivered)
           if (queryPattern && query?.repeated) result = { ...result as object, notice: WORK_OUTPUT_REPEAT_NOTICE }
-          const outcome = result as { execution?: string; delivery?: string; error?: { diagnostic?: InputDiagnostic } } | null
+          const outcome = result as { execution?: string; operation_id?: unknown; delivery?: string; error?: { diagnostic?: InputDiagnostic } } | null
           if ((outcome?.execution && outcome.execution !== 'success') || outcome?.delivery === 'failed') failed = true
           if (outcome?.execution === 'not_executed') toolCorrection = outcome.error?.diagnostic
           if (outcome?.execution === 'success' && !original) {
-            if (operation && !pluginRead) remember = { cache: successfulOperations, key: operation }
+            if (operation && !pluginRead) remember = { key: operation }
             wasDelivered = outcome.delivery === 'delivered'
             if (wasDelivered && !query?.repeated && requestedCorrection) {
               if (resultCorrection?.requiredTool && sameToolTarget(resultCorrection.requiredTool, target)) {
@@ -344,8 +349,8 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
           }
           if (outcome?.execution === 'success' && original) replayedSuccesses++
           if (outcome?.execution === 'unknown') {
-            result = { ...result as object, recovery: 'Do not repeat this operation. Query only the original operation ID if the capability provides a status query; otherwise keep the outcome unknown.' }
-            if (operation && !original) remember = { cache: unknownOperations, key: operation }
+            result = { ...result as object, recovery: unknownOperationNotice }
+            if (operation && !original) remember = { key: operation, unknown: unknownOperationReceipt(request.type, outcome) }
           }
           yielded = host.yieldAfterTools?.() === true
         } catch (caught) {
@@ -354,7 +359,10 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
           const name = call.function.name
           const e = caught instanceof ContractError && (name === 'list' || name === 'read') ? queryInputError(name, caught) : caught
           failed = true
-          if (e instanceof ContractError && e.diagnostic) toolCorrection = e.diagnostic
+          if (e instanceof ContractError && e.diagnostic) {
+            toolCorrection = e.diagnostic
+            if (validating && name === 'write' && !target.write) target.write = rejectedWriteTarget(target.branch, raw)
+          }
           else if (validating && (e instanceof SyntaxError || e instanceof ContractError && e.code === 'INVALID_REQUEST')) {
             // A fresh call ID cannot make unchanged, rejected input executable.
             const signature = JSON.stringify([call.function.name, call.function.arguments])
@@ -370,8 +378,8 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
       }
       const content = JSON.stringify(result)
       if (Buffer.byteLength(content) > (call.function.name === 'read' ? accountingResultLimit(result) : defaults.read.text_bytes)) throw new ModelError('TOOL_RESULT_LIMIT')
-      if (remember?.cache === successfulOperations) batchSuccesses.set(remember.key, { content, delivered: wasDelivered })
-      else remember?.cache.remember(remember.key, content)
+      if (remember?.unknown) unknownOperations.remember(remember.key, content, remember.unknown)
+      else if (remember) batchSuccesses.set(remember.key, { content, delivered: wasDelivered })
       const message: ChatMessage = { role: 'tool', tool_call_id: call.id, content }
       if (toolCorrection && !toolRejection) toolRejection = { diagnostic: toolCorrection, target, message }
       host.record('model.tool_result', { message, ...association, ...(queryPattern ? { query_pattern: queryPattern } : {}), ...(queryResultId === undefined ? {} : { query_result_id: queryResultId }) }); messages.push(message)
@@ -395,7 +403,7 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
       const retryTarget = target.name === 'read' ? { ...target,
         ...(invalidField('/kind') ? { branch: undefined } : {}), ...(invalidField('/id') ? { readId: undefined } : {}),
         ...(invalidField('/selection/revision') ? { readRevision: undefined } : {}) }
-        : invalidField(discriminator) ? { name: target.name } : target
+        : invalidField(discriminator) ? { name: target.name } : relaxWriteTarget(target, diagnostic)
       pendingCorrection = { diagnostic, targets: [retryTarget], message }
     } else if (repeatedRejection) throw new ModelError('MODEL_TOOL_NO_PROGRESS')
     else if (correctedCall && !failed) {
@@ -409,7 +417,54 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
   }
 }
 
-type ToolTarget = { name: string; branch?: string; action?: string; readId?: string; readRevision?: number }
+type WriteTarget = { id?: string; revision?: number; views?: (string | undefined)[] }
+type ToolTarget = { name: string; branch?: string; action?: string; readId?: string; readRevision?: number; write?: WriteTarget }
+
+function recordInput(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+}
+
+function writeTargetId(branch?: string): string | undefined {
+  return branch === 'resource.create' ? 'display_name' : branch === 'surface.update' ? 'surface_id'
+    : branch === 'task_data.replace' || branch === 'task_data.remove' ? 'id' : undefined
+}
+
+function writeTarget(branch: string | undefined, value: unknown): WriteTarget | undefined {
+  const input = recordInput(value), key = writeTargetId(branch)
+  if (!key || !input) return
+  const id = input[key], revision = input.expected_revision
+  const views = branch === 'surface.update' && Array.isArray(input.operations) ? input.operations.map(value => {
+    const operation = recordInput(value)
+    if (operation?.type === 'layout.set') return 'layout'
+    if ((operation?.type === 'view.replace' || operation?.type === 'view.remove') && typeof operation.view_id === 'string') return `view:${operation.view_id}`
+    if (operation?.type === 'view.create' && typeof operation.client_ref === 'string') return `create:${operation.client_ref}`
+    return undefined
+  }) : undefined
+  return { ...(typeof id === 'string' && id.length > 0 && id.length <= 400 ? { id } : {}),
+    ...(key !== 'display_name' && typeof revision === 'number' && Number.isSafeInteger(revision) && revision > 0 ? { revision } : {}),
+    ...(views?.length ? { views } : {}) }
+}
+
+function rejectedWriteTarget(branch: string | undefined, raw: unknown): WriteTarget | undefined {
+  const input = recordInput(raw)
+  if (!input || Object.hasOwn(input, 'input_json') && Object.hasOwn(input, 'input')) return
+  const encoded = input.input_json ?? input.input
+  if (typeof encoded !== 'string') return writeTarget(branch, encoded)
+  const decoded = normalizeToolInputJson(encoded, branch === 'resource.create')
+  return decoded.kind === 'parsed' ? writeTarget(branch, decoded.value) : undefined
+}
+
+function relaxWriteTarget(target: ToolTarget, diagnostic: InputDiagnostic): ToolTarget {
+  if (!target.write || diagnostic.layer !== 'operation_input') return target
+  const paths = diagnostic.issues.map(issue => issue.path)
+  return { ...target, write: { ...target.write,
+    ...(paths.includes(`/${writeTargetId(target.branch)}`) ? { id: undefined } : {}),
+    ...(paths.includes('/expected_revision') ? { revision: undefined } : {}),
+    views: paths.includes('/operations') ? undefined : target.write.views?.map((view, index) => {
+      const operation = `/operations/${index}`
+      return paths.some(path => path === operation || path === `${operation}/type` || path === `${operation}/client_ref` || path === `${operation}/view_id`) ? undefined : view
+    }) } }
+}
 
 function toolTarget(name: string, raw: unknown): ToolTarget {
   const field = name === 'write' ? 'operation' : name === 'call' ? 'capability' : 'kind'
@@ -419,13 +474,17 @@ function toolTarget(name: string, raw: unknown): ToolTarget {
   const selection = name === 'read' ? input?.selection : undefined
   const revision = selection && typeof selection === 'object' && 'revision' in selection ? selection.revision : undefined
   const readRevision = typeof revision === 'number' && Number.isSafeInteger(revision) && revision > 0 ? revision : undefined
-  return { name, ...(typeof value === 'string' && value.length <= 200 ? { branch: value } : {}), ...(readId === undefined ? {} : { readId }), ...(readRevision === undefined ? {} : { readRevision }) }
+  const branch = typeof value === 'string' && value.length <= 200 ? value : undefined
+  return { name, branch, readId, readRevision }
 }
 
 function sameToolTarget(expected: ToolTarget, actual: ToolTarget): boolean {
   return expected.name === actual.name && (expected.branch === undefined || expected.branch === actual.branch)
     && (expected.readId === undefined || expected.readId === actual.readId)
     && (expected.readRevision === undefined || expected.readRevision === actual.readRevision)
+    && (expected.write?.id === undefined || expected.write.id === actual.write?.id)
+    && (expected.write?.revision === undefined || expected.write.revision === actual.write?.revision)
+    && (expected.write?.views === undefined || expected.write.views.every(view => view === undefined || actual.write?.views?.includes(view)))
     && (expected.action === undefined ? actual.action !== 'query' : expected.action === actual.action)
 }
 
@@ -438,9 +497,17 @@ function operationKey(request: ModelRequest): string | undefined {
   return createHash('sha256').update(resultSignature(JSON.stringify(request))).digest('hex')
 }
 
+type UnknownOperationReceipt = { request_type: ModelRequest['type']; execution: 'unknown'; delivery: 'delivered' | 'failed' | 'pending' | 'not_applicable'; truncated: true; operation_id?: string; recovery: string }
+
+function unknownOperationReceipt(type: ModelRequest['type'], outcome: { operation_id?: unknown; delivery?: string }): UnknownOperationReceipt {
+  const { operation_id: id, delivery } = outcome
+  return { request_type: type, execution: 'unknown', delivery: delivery === 'failed' || delivery === 'pending' || delivery === 'not_applicable' ? delivery : 'delivered',
+    truncated: true, ...(typeof id === 'string' && id.length > 0 && id.length <= 400 ? { operation_id: id } : {}), recovery: unknownOperationNotice }
+}
+
 class OperationResults {
   private readonly entries = new Map<string, { content: string; bytes: number }>()
-  private readonly fingerprints = new Map<string, boolean>()
+  private readonly fingerprints = new Map<string, boolean | UnknownOperationReceipt>()
   private bytes = 0
   private incomplete = false
 
@@ -449,16 +516,21 @@ class OperationResults {
   get(key: string): unknown {
     const result = this.entries.get(key)
     if (result) return JSON.parse(result.content)
-    const delivered = this.fingerprints.get(key)
-    if (delivered !== undefined && this.keepRecent) return {
-      execution: 'success', delivery: delivered ? 'delivered' : 'failed', truncated: true,
+    const receipt = this.fingerprints.get(key)
+    if (receipt && typeof receipt !== 'boolean') return receipt
+    if (receipt !== undefined) return {
+      execution: 'success', delivery: receipt ? 'delivered' : 'failed', truncated: true,
       notice: 'This operation already succeeded. Its full result is no longer cached. Use the original result or read the object; do not execute it again.'
     }
-    if (this.incomplete || delivered !== undefined) throw new ModelError('MODEL_TOOL_REPLAY_LIMIT')
+    if (this.incomplete) throw new ModelError('MODEL_TOOL_REPLAY_LIMIT')
   }
 
-  remember(key: string, content: string, delivered = false): void {
-    if (this.fingerprints.has(key) || this.fingerprints.size < operationReplayLimits.fingerprints) this.fingerprints.set(key, delivered)
+  requireReceiptCapacity(key: string): void {
+    if (!this.fingerprints.has(key) && this.fingerprints.size >= operationReplayLimits.fingerprints) throw new ModelError('MODEL_TOOL_REPLAY_LIMIT')
+  }
+
+  remember(key: string, content: string, receipt: boolean | UnknownOperationReceipt): void {
+    if (this.fingerprints.has(key) || this.fingerprints.size < operationReplayLimits.fingerprints) this.fingerprints.set(key, receipt)
     else this.incomplete = true
     const bytes = Buffer.byteLength(key) + Buffer.byteLength(content)
     const previous = this.entries.get(key)

@@ -147,6 +147,23 @@ function checkSurfaceDuplicates(operations: readonly SurfaceOperation[]): void {
   }
 }
 
+function approvalOperation(policy: string, input: unknown, effective?: unknown): unknown {
+  if (policy === 'plugin-invoke-v1') {
+    const { call_id: _callId, ...operation } = input as Row
+    return operation
+  }
+  if (policy !== 'surface-replace-v1') return input
+  const { operations, snapshot_sources = [], ...surface } = (effective ?? input) as SurfaceWrite['input']
+  const created = operations.filter(op => op.type === 'view.create')
+  const aliases = new Map(created.map((op, index) => [op.client_ref, String(index)]))
+  const changes = operations.filter(op => op.type === 'view.replace' || op.type === 'view.remove')
+  const layouts = operations.filter(op => op.type === 'layout.set').map(op => ({ ...op, layout: { slots: op.layout.slots.map(slot => ({ ...slot, groups: slot.groups.map(group => ({
+    ...group, views: group.views.map(locator => locator.type === 'created' ? { ...locator, client_ref: aliases.get(locator.client_ref) } : locator)
+  })) })) } }))
+  return { ...surface, operations: [...created.map(op => ({ ...op, client_ref: aliases.get(op.client_ref) })), ...changes.sort((left, right) => left.view_id < right.view_id ? -1 : 1), ...layouts],
+    snapshot_sources: snapshot_sources.slice().sort((left, right) => left.id < right.id ? -1 : 1) }
+}
+
 export class RuntimeStore {
   private summaryPager = new RepresentationPager()
   private readCursors = new ReadCursors()
@@ -4353,18 +4370,13 @@ export class RuntimeStore {
     this.db.transaction(() => {
       this.sourceValid(taskId, runId, context)
       if (mode === 'assisted') {
-        const request = (value: unknown) => {
-          if (policy !== 'plugin-invoke-v1') return value
-          const { call_id: _callId, ...operation } = value as Row
-          return operation
-        }
-        const signature = canonical({ operation: request(input), resolved, owner: context?.owner })
+        const signature = canonical({ operation: approvalOperation(policy, input, resolved?.effective_request), owner: context?.owner })
         const previous = this.db.prepare(`SELECT p.binding_json FROM approvals p JOIN actions a ON a.id=p.action_id
           WHERE a.task_id=? AND a.run_id IS ? AND json_extract(p.evaluation_json,'$.code')=?
           AND json_extract(p.binding_json,'$.policy')=? AND json_extract(p.binding_json,'$.runtime_epoch')=?`).all(taskId, runId, approvalFormatFailure, policy, this.epoch) as Row[]
         if (previous.some(row => {
           const binding = JSON.parse(row.binding_json)
-          return canonical({ operation: request(JSON.parse(binding.request)), resolved: binding.resolved, owner: binding.owner }) === signature
+          return canonical({ operation: approvalOperation(policy, JSON.parse(binding.request), binding.resolved?.effective_request), owner: binding.owner }) === signature
         })) fail(approvalFormatFailure, 'An equivalent approval already ended with invalid format. This operation was not executed.')
       }
       this.db.prepare("UPDATE actions SET state='waiting',wait_reason='approval' WHERE id=?").run(actionId)

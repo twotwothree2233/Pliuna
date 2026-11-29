@@ -12,8 +12,7 @@ const approvalFormatBytes = 16 * 1024
 const diagnosticFor = (problems: InputDiagnostic['issues'], locked?: ApprovalDecision) => inputDiagnostic({ ...format, next_action: { ...format.next_action, ...(locked ? { locked_decision: locked } : {}) } }, problems)
 const sizeDiagnostic = (problems: InputDiagnostic['issues'], locked?: ApprovalDecision) => inputDiagnostic({ ...format, next_action: { kind: 'stop', ...(locked ? { locked_decision: locked } : {}) } }, [issue('SIZE_LIMIT', '', `Approval JSON within ${approvalFormatBytes} bytes`, 'Keep only decision and a short reason.'), ...problems])
 export function approvalToolsDiagnostic(text: string, locked?: ApprovalDecision): InputDiagnostic {
-  const envelope = approvalEnvelope(text)
-  return envelope.tooLarge ? sizeDiagnostic([noToolsIssue()], locked) : diagnosticFor([noToolsIssue()], locked ?? envelope.decision)
+  return Buffer.byteLength(text) > approvalFormatBytes ? sizeDiagnostic([noToolsIssue()], locked) : diagnosticFor([noToolsIssue()], locked ?? approvalEnvelope(text, false).decision)
 }
 const whitespaceEnd = (text: string, start: number): number => {
   while (start < text.length && /[ \t\r\n]/.test(text[start]!)) start++
@@ -87,32 +86,32 @@ function approvalFields(text: string): { keys: string[]; decision?: ApprovalDeci
     }
     cursor = text[end] === ',' ? whitespaceEnd(text, end + 1) : end
   }
-  if (!/^[ \t\r\n]*(?:[}\],][ \t\r\n]*)?$/.test(text.slice(cursor + 1))) return { keys }
-  return { keys, decision: decision() }
+  return incomplete(cursor + 1)
 }
 
-function approvalEnvelope(raw: string) {
+function approvalEnvelope(raw: string, oversized: boolean) {
+  const parsedBare = jsonValue(raw)
+  if (parsedBare !== undefined) return { tooLarge: false as const, parsed: parsedBare, wrapped: null, ...approvalFields(raw.trim()) }
+  if (oversized) return { tooLarge: true as const, decision: undefined }
   const text = raw.trim()
   const wrapped = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(text)
-  const source = wrapped?.[1] ?? raw
-  const parsed = jsonValue(source)
-  const inner = source.trim()
-  if (parsed === undefined && Buffer.byteLength(inner) > approvalFormatBytes && (inner === source || jsonValue(inner) === undefined)) {
-    return { tooLarge: true as const, decision: undefined }
-  }
-  return { tooLarge: false as const, parsed, wrapped, ...approvalFields(inner) }
+  return { tooLarge: false as const, parsed: wrapped ? jsonValue(wrapped[1]!) : undefined, wrapped, ...approvalFields((wrapped?.[1] ?? text).trim()) }
 }
 
 export function approvalInput(response: Completion, locked?: ApprovalDecision): ApprovalEvaluation | InputDiagnostic {
   if (response.calls.length) return approvalToolsDiagnostic(response.text, locked)
-  const envelope = approvalEnvelope(response.text)
+  const oversized = Buffer.byteLength(response.text) > approvalFormatBytes
+  const envelope = approvalEnvelope(response.text, oversized)
   if (envelope.tooLarge) return sizeDiagnostic([], locked)
   const { keys, decision, parsed, wrapped } = envelope
   if (parsed === undefined) return diagnosticFor([jsonIssue(response.text, '', 'One bare approval JSON object')], locked ?? decision)
-  if (locked && locked !== decision) return diagnosticFor([issue('DECISION_CHANGED', '/decision', locked, 'Keep the original decision unchanged and correct only the format.')], locked)
-  if (keys.length !== new Set(keys).size) return diagnosticFor([issue('DUPLICATE_FIELDS', '', 'Unique top-level fields', 'Return decision and reason exactly once each.')], decision)
+  const reject = (problems: InputDiagnostic['issues']) => oversized ? sizeDiagnostic(problems, locked ?? decision) : diagnosticFor(problems, locked ?? decision)
+  if (locked && locked !== decision) return reject([issue('DECISION_CHANGED', '/decision', locked, 'Keep the original decision unchanged and correct only the format.')])
+  if (keys.length !== new Set(keys).size) {
+    return reject([issue('DUPLICATE_FIELDS', '', 'Unique top-level fields', 'Return decision and reason exactly once each.')])
+  }
   try { assertContract<ApprovalEvaluation>('approval_decision', parsed, format) } catch (error) {
-    if (error instanceof ContractError && error.diagnostic) return diagnosticFor(error.diagnostic.issues, decision)
+    if (error instanceof ContractError && error.diagnostic) return reject(error.diagnostic.issues)
     throw error
   }
   return wrapped ? diagnosticFor([issue('MARKDOWN_WRAPPER', '', 'Bare JSON without a code fence', 'Remove the Markdown fence and keep the JSON object.')], decision) : parsed

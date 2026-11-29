@@ -91,6 +91,7 @@ jobs:
           pnpm exec vitest run --maxWorkers=1
           tests/unit/agent-approval.test.ts tests/unit/agent-rejection.test.ts
           tests/unit/runner-conversation-runtime.test.ts tests/unit/tool-interface-runtime.test.ts
+          tests/unit/runner-composition-runtime.test.ts
       # Independent checks keep running after a filesystem failure. No failure
       # is ignored: any unsuccessful step still fails the matrix job.
       - name: Filesystem behavior (synthetic integrity, Node ABI)

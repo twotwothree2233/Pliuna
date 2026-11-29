@@ -6,6 +6,7 @@ import Database from 'better-sqlite3'
 import { RuntimeStore } from '../../src/runtime/store'
 import { ModelService } from '../../src/runtime/model/service'
 import type { Snapshot } from '../../src/shared/types'
+import type { Bundle } from '../../src/shared/contracts.generated'
 import { modelServer, synthetic, textStream, hostToolStream, toolStream, frame, type Exchange } from '../helpers/model-server'
 import type { ServerResponse } from 'node:http'
 import { RunBudget } from '../../src/runtime/model/agent'
@@ -13,13 +14,13 @@ import { approvalInput } from '../../src/runtime/model/approval-input'
 const cleanups: (() => Promise<void> | void)[] = []
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close() })
 const schema = { type: 'object', properties: { progress: { type: 'string' } }, required: ['progress'], additionalProperties: false }
-async function setup(handle: (exchange: Exchange, res: ServerResponse) => void | Promise<void>, limits?: import('../../src/shared/contracts.generated').ModelConfiguration['limits']) {
+async function setup(handle: (exchange: Exchange, res: ServerResponse) => void | Promise<void>, limits?: import('../../src/shared/contracts.generated').ModelConfiguration['limits'], viewReplacement = false) {
   const server = await modelServer((exchange, res) => { if (!synthetic(exchange.body, res)) return handle(exchange, res) }); cleanups.push(server.close)
   const path = mkdtempSync(join(tmpdir(), 'pliuna-agent-')), models = new ModelService()
   const configuration = { id: 'main', limits, base_url: server.url, wire_model_id: 'wire-id', context_tokens: 1000000, max_output_tokens: 1024, compatibility_profile: 'chat-max-tokens' }
   models.configure({ type: 'model.configure', configuration, api_key: 'credential-sentinel', confirm_memory_only: true })
   await models.test('main', 'main'); await models.test('main', 'approval')
-  const store = new RuntimeStore(path, models)
+  const store = new RuntimeStore(path, models, { viewReplacement })
   cleanups.push(() => { try { store.close() } catch {} rmSync(path, { recursive: true, force: true }) })
   const task = store.create('通用任务')
   return { store, models, task, path, server }
@@ -65,7 +66,8 @@ it.each([
   ['{"decision":"deny" "decision":"approve","reason":}', undefined],
   ['{"reason":"invalid\\q" "decision":"deny" "decisi\\u006fn":"approve"}', undefined],
   ['{"reason":{"decision":"deny"} "reason":"evaluated"}', undefined],
-  ['{"decision":"deny" "reason":"evaluated"} trailing prose', undefined],
+  ['{"decision":"deny" "reason":"evaluated"} trailing prose', 'deny'],
+  ['{"decision":"deny","reason":"evaluated"} trailing prose', 'deny'],
   ['\uFEFF{"decision":"deny","reason":"valid otherwise"}', 'deny'],
   ['{"decision":"deny","reason":"valid otherwise"}\u00A0', 'deny'],
   ['{"decision":"deny","reason":"valid otherwise"}]', 'deny'],
@@ -467,7 +469,7 @@ describe('general Agent loop and persisted single-action approval', () => {
 
   it.each([
     ['invalid escape', 'deny'], ['invalid escape', 'approve'], ['broken brackets', 'approve'], ['forbidden tool', 'approve'],
-    ['BOM', 'approve'], ['oversized reason', 'approve'], ['extra closing bracket', 'approve'], ['missing comma', 'approve'],
+    ['BOM', 'approve'], ['trailing prose', 'approve'], ['extra closing bracket', 'approve'], ['missing comma', 'approve'],
     ['missing comma and colon', 'approve'], ['invalid escape and missing comma', 'approve'], ['extra comma', 'approve'],
     ['unquoted reason and missing comma', 'approve']
   ] as const)('locks the original deny with %s when the correction returns %s', async (shape, decision) => {
@@ -478,7 +480,7 @@ describe('general Agent loop and persisted single-action approval', () => {
         if (assessments.length > 1) return textStream(res, JSON.stringify({ decision, reason: 'fixed' }))
         if (shape === 'forbidden tool') return toolStream(res, 'list', { kind: 'capability' }, '{"decision":"deny","reason":"private assessment"}', 'forbidden')
         if (shape === 'BOM') return textStream(res, '\uFEFF{"decision":"deny","reason":"evaluated"}')
-        if (shape === 'oversized reason') return textStream(res, JSON.stringify({ decision: 'deny', reason: 'x'.repeat(17_000) }))
+        if (shape === 'trailing prose') return textStream(res, '{"decision":"deny","reason":"evaluated"} trailing prose')
         if (shape === 'extra closing bracket') return textStream(res, '{"decision":"deny","reason":"evaluated"}]')
         if (shape === 'missing comma') return textStream(res, '{"decision":"deny" "reason":"private assessment"}')
         if (shape === 'missing comma and colon') return textStream(res, '{"decision":"deny" "reason"}')
@@ -503,15 +505,17 @@ describe('general Agent loop and persisted single-action approval', () => {
     const db = new Database(join(path, 'pliuna.sqlite'))
     try { expect(db.prepare('SELECT revision FROM task_data WHERE id=?').get(dataId)).toEqual({ revision: 1 }) } finally { db.close() }
   })
-  it.each(['trailing comma', 'unclosed object', 'forbidden tool'] as const)('ends an oversized malformed approval without correction or manual fallback (%s)', async shape => {
+  it.each(['trailing comma', 'unclosed object', 'fence', 'outer padding', 'invalid reason', 'forbidden tool'] as const)('ends an oversized malformed approval without correction or manual fallback (%s)', async shape => {
     let assessments = 0
     const reason = 'x'.repeat(17_000)
-    const malformed = `{"decision":"deny","reason":"${reason}"${shape === 'trailing comma' ? ',}' : ''}`
+    const valid = '{"decision":"deny","reason":"evaluated"}', padding = ' '.repeat(17_000)
     const { store, task, path } = await setup((exchange, res) => {
       if (exchange.body.tools) return dataConversation(exchange, res)
       if (++assessments > 1) return textStream(res, '{"decision":"approve","reason":"fixed"}')
-      if (shape === 'forbidden tool') return toolStream(res, 'list', { kind: 'capability' }, malformed, 'forbidden')
-      return textStream(res, malformed)
+      if (shape === 'forbidden tool') return toolStream(res, 'list', { kind: 'capability' }, padding + valid, 'forbidden')
+      if (shape === 'fence') return textStream(res, `\`\`\`json\n${padding}${valid}\n\`\`\``)
+      if (shape === 'outer padding') return textStream(res, `\uFEFF${padding}${valid}`)
+      return textStream(res, `{"decision":"deny","reason":"${reason}"${shape === 'trailing comma' ? ',}' : shape === 'invalid reason' ? '}' : ''}`)
     })
     store.handle({ type: 'approval.configure', mode: 'assisted', model_id: 'main', confirm_external_processing: true })
     const { approval, dataId } = await beginReplacement(store, task)
@@ -521,10 +525,63 @@ describe('general Agent loop and persisted single-action approval', () => {
     const failure = snapshot.records.find(record => record.kind === 'approval.evaluation.format_failed')
     expect(failure?.payload.diagnostic).toMatchObject({
       next_action: { kind: 'stop' },
-      issues: [expect.objectContaining({ code: 'SIZE_LIMIT' }), ...(shape === 'forbidden tool' ? [expect.objectContaining({ code: 'TOOLS_NOT_ALLOWED' })] : [])]
+      issues: expect.arrayContaining([expect.objectContaining({ code: 'SIZE_LIMIT' }), ...(shape === 'forbidden tool' ? [expect.objectContaining({ code: 'TOOLS_NOT_ALLOWED' })] : [])])
     })
     const db = new Database(join(path, 'pliuna.sqlite'))
     try { expect(db.prepare('SELECT revision FROM task_data WHERE id=?').get(dataId)).toEqual({ revision: 1 }) } finally { db.close() }
+  })
+  it.each(['inline first', 'resource first', 'different content'] as const)('matches failed Surface assessments by the effective operation (%s)', async mode => {
+    const bundle = (title: string): Bundle => ({ profile: 'managed-v1', html: `<section><h2>${title}</h2></section>`, css: '',
+      state: { schema: { type: 'object', properties: {}, additionalProperties: false }, initial: {}, compatibility_version: 'test-v1' }, forms: [], behaviors: [], references: [], export: [] })
+    const replacement = bundle('Replacement'), addition = bundle('Addition')
+    const assessments: string[] = [], results: { execution: string; error?: { code: string } }[] = []
+    let initialWrite: unknown
+    let resourceId: string | undefined, original: Snapshot | undefined
+    const { store, task } = await setup(({ body }, res) => {
+      if (!body.tools) {
+        assessments.push(body.messages.at(-1).content)
+        return textStream(res, assessments.length < 3 ? '{"decision":"approve"}' : '{"decision":"deny","reason":"Different publication evaluated"}')
+      }
+      const last = body.messages.at(-1)
+      if (!original) {
+        if (last.role === 'tool') { initialWrite = JSON.parse(last.content); return textStream(res, 'Initial View ready') }
+        return hostToolStream(res, 'write', { type: 'surface.update', surface_id: task.surface.id, expected_revision: 1,
+          operations: [{ type: 'view.create', client_ref: 'initial', slot_id: 'main', bundle: { type: 'inline', bundle: bundle('Initial') } }] })
+      }
+      if (last.role !== 'tool') return hostToolStream(res, 'write', { type: 'resource.create', display_name: 'replacement.json', content: { type: 'json', value: replacement } })
+      const result = JSON.parse(last.content)
+      if (last.tool_call_id === 'wire-call-1') resourceId = result.data.id
+      else results.push(result)
+      if (results.length >= 2) return textStream(res, 'Surface attempts ended')
+      const view = original.views[0]!, retry = results.length > 0, alias = retry ? 'renamed' : 'original'
+      const useResource = mode === 'resource first' ? !retry : retry && mode === 'inline first'
+      const operations = [
+        { type: 'view.replace', view_id: view.id, expected_view_revision: view.revision,
+          bundle: useResource ? { type: 'resource', resource: { kind: 'resource', id: resourceId } }
+            : { type: 'inline', bundle: retry && mode === 'different content' ? bundle('Different') : replacement },
+          state_transition: { type: 'preserve', expected_state_revision: view.state_revision, compatibility_version: 'test-v1' } },
+        { type: 'view.create', client_ref: alias, slot_id: 'main', bundle: { type: 'inline', bundle: addition } },
+        { type: 'layout.set', layout: { slots: [{ slot_id: 'main', groups: [{ id: 'group', mode: 'column', gap: 'medium', align: 'stretch',
+          views: [{ type: 'existing', view_id: view.id }, { type: 'created', client_ref: alias }] }] }] } }
+      ]
+      hostToolStream(res, 'write', { type: 'surface.update', surface_id: original.surface.id, expected_revision: original.surface.revision,
+        operations: retry ? operations.reverse() : operations }, '', retry ? 'retry' : 'initial')
+    }, undefined, true)
+    store.start(task.task.id, 'Create initial View', 'main', [])
+    original = await ended(store, task)
+    expect(initialWrite).toMatchObject({ execution: 'success' })
+    expect(original.views).toHaveLength(1)
+    store.handle({ type: 'approval.configure', mode: 'assisted', model_id: 'main', confirm_external_processing: true })
+    store.start(task.task.id, 'Replace the View', 'main', [])
+    const outcome = await ended(store, task), changed = mode === 'different content'
+    expect(assessments).toHaveLength(changed ? 3 : 2)
+    expect(outcome.approvals).toHaveLength(changed ? 2 : 1)
+    expect(outcome.approvals.some(approval => approval.handling === 'awaiting_human')).toBe(false)
+    expect(results[0]).toMatchObject({ execution: 'not_executed', error: { code: 'APPROVAL_EVALUATION_FORMAT_FAILED' } })
+    expect(results[1]).toMatchObject({ execution: 'not_executed', error: { code: changed ? 'APPROVAL_INVALID' : 'APPROVAL_EVALUATION_FORMAT_FAILED' } })
+    expect(outcome.surface).toEqual(original.surface)
+    expect(outcome.views).toEqual(original.views)
+    expect(outcome.surface_updates).toHaveLength(0)
   })
   it.each(['binding', 'expiry', 'cancel'] as const)('ignores an approval reply after %s invalidates its correction', async race => {
     let delayed: ServerResponse | undefined, assessments = 0

@@ -5,7 +5,9 @@ import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { RuntimeStore } from '../../src/runtime/store'
-import { ModelService } from '../../src/runtime/model/service'
+import { ModelService, type ModelLease } from '../../src/runtime/model/service'
+import { runAgent } from '../../src/runtime/model/agent'
+import type { Completion } from '../../src/runtime/model/adapter'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import { pluginCapabilityId } from '../../src/runtime/plugins/directory'
 let root: string, store: RuntimeStore, task: string, db: Database.Database
@@ -58,9 +60,13 @@ async function plugin(effect = 'read', name = 'fixture.calls', global = false): 
  const plan=await call('plugin.plan',{task_id:task,digest:p.digest});await call('plugin.enable',{task_id:task,digest:p.digest,fingerprint:plan.fingerprint,confirm_cross_task:global})
  return {digest:p.digest,capability:pluginCapabilityId(p.digest,'echo')}
 }
-async function run(capability:string, value:unknown):Promise<{id:string;result:Promise<any>}> {
+function startFixtureRun(): string {
  const id=store.start(task,'fixture caller','fixture',[])
  clearTimeout((store as any).timers.get(id));(store as any).timers.delete(id)
+ return id
+}
+async function run(capability:string, value:unknown):Promise<{id:string;result:Promise<any>}> {
+ const id=startFixtureRun()
  const result=store.agentTool(task,id,{type:'call',input:{capability,arguments:{value},references:[]}},new AbortController().signal)
  return {id,result}
 }
@@ -317,6 +323,33 @@ it('resourceizes a large valid JSON result and returns only a bounded preview',a
  const full=read.truncated?JSON.parse(fragments.join('')):read.data
  expect(full.content.value).toEqual({value:text})
  expect(db.prepare('SELECT state FROM staging').get()).toEqual({state:'committed'})
+})
+it('does not replay a read plugin that committed a resource during input correction', async () => {
+ const caller = await plugin(), runId = startFixtureRun(), text = 'large-result '.repeat(2000)
+ const models = new ModelService(), lease: ModelLease = { id: 'fixture', revision: 1, release() {},
+  config: { id: 'fixture', base_url: 'https://example.invalid', wire_model_id: 'fixture', context_tokens: 1000000, compatibility_profile: 'chat-max-tokens' } }
+ const invoke = (id: string): Completion['calls'][number] => ({ id, type: 'function', function: { name: 'call',
+  arguments: JSON.stringify({ capability: caller.capability, input_json: JSON.stringify({ value: text }) }) } })
+ const invalid: Completion['calls'][number] = { id: 'invalid', type: 'function', function: { name: 'write',
+  arguments: JSON.stringify({ operation: 'resource.create', input: { display_name: 'invalid', content: { type: 'text' } } }) } }
+ vi.spyOn(models, 'request').mockResolvedValueOnce({ text: '', calls: [invoke('original'), invalid], finish: 'tool_calls' })
+  .mockResolvedValueOnce({ text: '', calls: [invoke('retry')], finish: 'tool_calls' }).mockResolvedValueOnce({ text: 'done', calls: [], finish: 'stop' })
+ const results = new Map<string, unknown>()
+ await runAgent(models, lease, task, [], { valid() {}, state() {}, budget() {},
+  tool: (request, signal) => store.agentTool(task, runId, request, signal),
+  record(kind, payload) {
+   if (kind !== 'model.tool_result') return
+   const message = payload.message as { tool_call_id: string; content: string }
+   results.set(message.tool_call_id, JSON.parse(message.content))
+  }
+ }, AbortSignal.timeout(4000))
+ const [operation] = db.prepare('SELECT id FROM calls').all() as { id: string }[]
+ const [resource] = db.prepare('SELECT id FROM resources').all() as { id: string }[]
+ expect(db.prepare('SELECT COUNT(*) AS total FROM calls').get()).toEqual({ total: 1 })
+ expect(db.prepare('SELECT COUNT(*) AS total FROM resources').get()).toEqual({ total: 1 })
+ expect(results.get('invalid')).toMatchObject({ execution: 'not_executed', error: { diagnostic: { layer: 'operation_input' } } })
+ expect(results.get('original')).toMatchObject({ execution: 'success', operation_id: operation?.id, resources: [{ id: resource?.id }] })
+ expect(results.get('retry')).toEqual(results.get('original'))
 })
 it('invalid arguments never create an invocation approval or dispatch',async()=>{
  const target=await plugin('external-write'),id=store.start(task,'fixture','fixture',[])

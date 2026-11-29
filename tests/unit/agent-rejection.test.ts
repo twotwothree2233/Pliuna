@@ -17,8 +17,8 @@ const lease: ModelLease = {
   release() {}
 }
 const done: Completion = { text: 'done', calls: [], finish: 'stop' }
-function write(id: string, input: string): Completion {
-  return { text: '', finish: 'tool_calls', calls: [{ id, type: 'function', function: { name: 'write', arguments: JSON.stringify({ operation: 'resource.create', input_json: input }) } }] }
+function write(id: string, input: string, operation = 'resource.create'): Completion {
+  return { text: '', finish: 'tool_calls', calls: [{ id, type: 'function', function: { name: 'write', arguments: JSON.stringify({ operation, input_json: input }) } }] }
 }
 function resourceInput(text: string): string {
   return JSON.stringify({ display_name: text, content: { type: 'text', text } })
@@ -189,6 +189,42 @@ it('protects earlier writes across a lookup but dispatches independent same-batc
     .map(message => JSON.parse(message.content!).data.id)).toEqual([1, 2, 3, 4])
 })
 
+it('keeps replay protection after an unrelated write of the same operation type', async () => {
+  const service = new ModelService(), dispatched: string[] = []
+  const recorded = host(async raw => {
+    const request = raw as ModelRequest
+    if (request.type === 'write' && request.input.type === 'resource.create') dispatched.push(request.input.display_name)
+    return { execution: 'success', delivery: 'delivered', operation_id: `operation-${dispatched.length}` }
+  })
+  const original = write('original', resourceInput('already saved')), retry = write('retry', resourceInput('already saved'))
+  vi.spyOn(service, 'request')
+    .mockResolvedValueOnce({ ...original, calls: [...original.calls, ...write('rejected', '{"display_name":"needs correction","content":{"type":"text"}}').calls] })
+    .mockResolvedValueOnce(write('unrelated', resourceInput('unrelated')))
+    .mockResolvedValueOnce({ ...retry, calls: [...retry.calls, ...write('corrected', resourceInput('needs correction')).calls] })
+    .mockResolvedValueOnce(done)
+  await runAgent(service, lease, 'task', [], recorded.value, AbortSignal.timeout(1000))
+  expect(dispatched).toEqual(['already saved', 'unrelated', 'needs correction'])
+  expect(JSON.parse((recorded.results as ChatMessage[]).find(message => message.tool_call_id === 'retry')!.content!)).toMatchObject({ execution: 'success', operation_id: 'operation-1' })
+})
+
+it('does not count an update of another View on the same Surface as the correction', async () => {
+  const service = new ModelService(), tool = vi.fn<AgentHost['tool']>(async () => ({ execution: 'success', delivery: 'delivered' })), recorded = host(tool)
+  const surface = (callId: string, viewId: string, stateRevision?: number) => write(callId, JSON.stringify({ surface_id: 'surface', expected_revision: 1,
+    operations: [{ type: 'view.remove', view_id: viewId, expected_view_revision: 1, expected_state_revision: stateRevision }] }), 'surface.update')
+  const original = write('original', resourceInput('already saved')), retry = write('retry', resourceInput('already saved'))
+  vi.spyOn(service, 'request')
+    .mockResolvedValueOnce({ ...original, calls: [...original.calls, ...surface('invalid', 'needs correction').calls] })
+    .mockResolvedValueOnce(surface('unrelated', 'other View', 1))
+    .mockResolvedValueOnce({ ...retry, calls: [...retry.calls, ...surface('corrected', 'needs correction', 1).calls] })
+    .mockResolvedValueOnce(done)
+  await runAgent(service, lease, 'task', [], recorded.value, AbortSignal.timeout(1000))
+  expect(tool.mock.calls.map(([request]) => request)).toMatchObject([
+    { input: { type: 'resource.create' } },
+    { input: { type: 'surface.update', operations: [{ view_id: 'other View' }] } },
+    { input: { type: 'surface.update', operations: [{ view_id: 'needs correction' }] } }
+  ])
+})
+
 it.each([true, false])('reuses only a side-effecting plugin success during format correction: read=%s', async readOnly => {
   const service = new ModelService(), capability = `plugin:${'a'.repeat(64)}:${'b'.repeat(32)}`
   let dispatches = 0
@@ -320,15 +356,17 @@ it('keeps evicted success fingerprints without blocking an unrelated corrected w
   expect(tool.mock.lastCall?.[0]).toMatchObject({ input: { display_name: 'new' } })
 })
 
-it('stops before risking replay of an evicted unknown result', async () => {
-  const service = new ModelService(), tool = vi.fn<AgentHost['tool']>(async () => ({ execution: 'unknown', delivery: 'delivered' })), recorded = host(tool)
+it('returns the original unknown operation ID after its full result no longer fits', async () => {
+  let dispatched = 0
+  const service = new ModelService(), tool = vi.fn<AgentHost['tool']>(async () => ({ execution: 'unknown', delivery: 'failed', operation_id: `unknown-${++dispatched}` })), recorded = host(tool)
   const responses = vi.spyOn(service, 'request')
   const capacity = operationReplayLimits.entries
   for (let index = 0; index <= capacity; index++) responses.mockResolvedValueOnce(write(`operation-${index}`, resourceInput(String(index))))
-  responses.mockResolvedValueOnce(write('replay', resourceInput(String(capacity))))
-  await expect(runAgent(service, lease, 'task', [], recorded.value, AbortSignal.timeout(2000))).rejects.toMatchObject({ code: 'MODEL_TOOL_REPLAY_LIMIT' })
+  responses.mockResolvedValueOnce(write('replay', resourceInput(String(capacity)))).mockResolvedValueOnce(done)
+  await runAgent(service, lease, 'task', [], recorded.value, AbortSignal.timeout(2000))
   expect(tool).toHaveBeenCalledTimes(capacity + 1)
-  expect(JSON.parse((recorded.results.at(-1) as ChatMessage).content!)).toMatchObject({ execution: 'not_executed', error: { code: 'MODEL_TOOL_REPLAY_LIMIT' } })
+  expect(JSON.parse((recorded.results.at(-1) as ChatMessage).content!)).toMatchObject({ execution: 'unknown', delivery: 'failed', truncated: true,
+    operation_id: `unknown-${capacity + 1}`, recovery: expect.stringContaining('Query only the original operation ID') })
 })
 
 it('permits repeated successful tools and rejects only unchanged invalid input', async () => {
