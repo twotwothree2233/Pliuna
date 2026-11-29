@@ -10,7 +10,11 @@ export type ApprovalEvaluation = { decision: ApprovalDecision; reason: string }
 const approvalFormatBytes = 16 * 1024
 
 const diagnosticFor = (problems: InputDiagnostic['issues'], locked?: ApprovalDecision) => inputDiagnostic({ ...format, next_action: { ...format.next_action, ...(locked ? { locked_decision: locked } : {}) } }, problems)
-export const approvalToolsDiagnostic = (text: string, locked?: ApprovalDecision) => diagnosticFor([noToolsIssue()], locked ?? approvalEnvelope(text).decision)
+const sizeDiagnostic = (problems: InputDiagnostic['issues'], locked?: ApprovalDecision) => inputDiagnostic({ ...format, next_action: { kind: 'stop', ...(locked ? { locked_decision: locked } : {}) } }, [issue('SIZE_LIMIT', '', `Approval JSON within ${approvalFormatBytes} bytes`, 'Keep only decision and a short reason.'), ...problems])
+export function approvalToolsDiagnostic(text: string, locked?: ApprovalDecision): InputDiagnostic {
+  const envelope = approvalEnvelope(text)
+  return envelope.tooLarge ? sizeDiagnostic([noToolsIssue()], locked) : diagnosticFor([noToolsIssue()], locked ?? envelope.decision)
+}
 const whitespaceEnd = (text: string, start: number): number => {
   while (start < text.length && /[ \t\r\n]/.test(text[start]!)) start++
   return start
@@ -35,7 +39,13 @@ function memberEnd(text: string, start: number): number | undefined {
   for (let index = valueStart; index < text.length; index++) {
     const char = text[index]
     if (char === '"') {
-      if (!delimiters.length && index > valueStart && (index === boundary || boundary === undefined && jsonValue(text.slice(valueStart, index)) !== undefined)) return index
+      if (!delimiters.length && index > valueStart) {
+        if (index === boundary) return index
+        if (boundary === undefined) {
+          const token = text.slice(valueStart, index)
+          if (jsonValue(token) !== undefined || /^[A-Za-z][A-Za-z0-9_]*[ \t\r\n]+$/.test(token)) return index
+        }
+      }
       const end = stringEnd(text, index)
       if (index === valueStart && end < text.length) boundary = whitespaceEnd(text, end + 1)
       index = end
@@ -62,6 +72,7 @@ function approvalFields(text: string): { keys: string[]; decision?: ApprovalDeci
   }
   let cursor = whitespaceEnd(text, 1)
   while (cursor < text.length && text[cursor] !== '}') {
+    if (text[cursor] === ',') { cursor = whitespaceEnd(text, cursor + 1); continue }
     if (text[cursor] !== '"') return incomplete(cursor)
     const keyEnd = stringEnd(text, cursor) + 1
     const key = jsonValue(text.slice(cursor, keyEnd)), colon = whitespaceEnd(text, keyEnd)
@@ -95,7 +106,7 @@ function approvalEnvelope(raw: string) {
 export function approvalInput(response: Completion, locked?: ApprovalDecision): ApprovalEvaluation | InputDiagnostic {
   if (response.calls.length) return approvalToolsDiagnostic(response.text, locked)
   const envelope = approvalEnvelope(response.text)
-  if (envelope.tooLarge) return diagnosticFor([issue('SIZE_LIMIT', '', `Approval JSON within ${approvalFormatBytes} bytes`, 'Keep only decision and a short reason.')], locked)
+  if (envelope.tooLarge) return sizeDiagnostic([], locked)
   const { keys, decision, parsed, wrapped } = envelope
   if (parsed === undefined) return diagnosticFor([jsonIssue(response.text, '', 'One bare approval JSON object')], locked ?? decision)
   if (locked && locked !== decision) return diagnosticFor([issue('DECISION_CHANGED', '/decision', locked, 'Keep the original decision unchanged and correct only the format.')], locked)

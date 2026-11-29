@@ -4497,7 +4497,7 @@ export class RuntimeStore {
       }
       if ('issues' in evaluation) {
         this.record(task, 'model.format.rejected', { code: 'INVALID_APPROVAL_RESPONSE', approval_id: approvalId, diagnostic: evaluation, phase: phase ? 'correction' : 'initial', ...(link ? { request_link: link } : {}) })
-        if (correction) { endFormatFailure(evaluation); return }
+        if (correction || evaluation.next_action.kind === 'stop') { endFormatFailure(evaluation); return }
         correction = evaluation
         continue
       }

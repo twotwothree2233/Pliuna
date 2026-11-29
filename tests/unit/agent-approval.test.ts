@@ -59,6 +59,9 @@ it.each([
   ['{"reason":"evaluated" "decisi\\u006fn":"deny"}', 'deny'],
   ['{"reason":"invalid\\q" "decisi\\u006fn":"deny"}', 'deny'],
   ['{"reason":{"value":} "decision":"deny"}', 'deny'],
+  ['{"reason":oops "decision":"deny"}', 'deny'],
+  ['{"reason":"evaluated",,"decision":"deny"}', 'deny'],
+  ['{,"decision":"deny",, "decisi\\u006fn":"approve"}', undefined],
   ['{"decision":"deny" "decision":"approve","reason":}', undefined],
   ['{"reason":"invalid\\q" "decision":"deny" "decisi\\u006fn":"approve"}', undefined],
   ['{"reason":{"decision":"deny"} "reason":"evaluated"}', undefined],
@@ -465,7 +468,8 @@ describe('general Agent loop and persisted single-action approval', () => {
   it.each([
     ['invalid escape', 'deny'], ['invalid escape', 'approve'], ['broken brackets', 'approve'], ['forbidden tool', 'approve'],
     ['BOM', 'approve'], ['oversized reason', 'approve'], ['extra closing bracket', 'approve'], ['missing comma', 'approve'],
-    ['missing comma and colon', 'approve'], ['invalid escape and missing comma', 'approve']
+    ['missing comma and colon', 'approve'], ['invalid escape and missing comma', 'approve'], ['extra comma', 'approve'],
+    ['unquoted reason and missing comma', 'approve']
   ] as const)('locks the original deny with %s when the correction returns %s', async (shape, decision) => {
     const assessments: any[] = []
     const { store, task, path } = await setup((exchange, res) => {
@@ -479,6 +483,8 @@ describe('general Agent loop and persisted single-action approval', () => {
         if (shape === 'missing comma') return textStream(res, '{"decision":"deny" "reason":"private assessment"}')
         if (shape === 'missing comma and colon') return textStream(res, '{"decision":"deny" "reason"}')
         if (shape === 'invalid escape and missing comma') return textStream(res, '{"reason":"bad\\q" "decision":"deny"}')
+        if (shape === 'extra comma') return textStream(res, '{"reason":"private assessment",,"decision":"deny"}')
+        if (shape === 'unquoted reason and missing comma') return textStream(res, '{"reason":oops "decision":"deny"}')
         return textStream(res, shape === 'broken brackets' ? '{"decision":"deny","reason":[}' : '{"decision":"deny","reason":"bad\\q"}')
       }
       dataConversation(exchange, res)
@@ -494,6 +500,29 @@ describe('general Agent loop and persisted single-action approval', () => {
     expect(snapshot.approvals[0]).toMatchObject({ id: approval.id, result: 'not_executed', ...(decision === 'deny' ? { decision } : {
       decision: 'pending', validity: 'revoked', evaluation: { code: 'APPROVAL_EVALUATION_FORMAT_FAILED' }
     }) })
+    const db = new Database(join(path, 'pliuna.sqlite'))
+    try { expect(db.prepare('SELECT revision FROM task_data WHERE id=?').get(dataId)).toEqual({ revision: 1 }) } finally { db.close() }
+  })
+  it.each(['trailing comma', 'unclosed object', 'forbidden tool'] as const)('ends an oversized malformed approval without correction or manual fallback (%s)', async shape => {
+    let assessments = 0
+    const reason = 'x'.repeat(17_000)
+    const malformed = `{"decision":"deny","reason":"${reason}"${shape === 'trailing comma' ? ',}' : ''}`
+    const { store, task, path } = await setup((exchange, res) => {
+      if (exchange.body.tools) return dataConversation(exchange, res)
+      if (++assessments > 1) return textStream(res, '{"decision":"approve","reason":"fixed"}')
+      if (shape === 'forbidden tool') return toolStream(res, 'list', { kind: 'capability' }, malformed, 'forbidden')
+      return textStream(res, malformed)
+    })
+    store.handle({ type: 'approval.configure', mode: 'assisted', model_id: 'main', confirm_external_processing: true })
+    const { approval, dataId } = await beginReplacement(store, task)
+    const snapshot = await ended(store, task)
+    expect(assessments).toBe(1)
+    expect(snapshot.approvals).toMatchObject([{ id: approval.id, decision: 'pending', validity: 'revoked', handling: 'resolved', result: 'not_executed', evaluation: { code: 'APPROVAL_EVALUATION_FORMAT_FAILED' } }])
+    const failure = snapshot.records.find(record => record.kind === 'approval.evaluation.format_failed')
+    expect(failure?.payload.diagnostic).toMatchObject({
+      next_action: { kind: 'stop' },
+      issues: [expect.objectContaining({ code: 'SIZE_LIMIT' }), ...(shape === 'forbidden tool' ? [expect.objectContaining({ code: 'TOOLS_NOT_ALLOWED' })] : [])]
+    })
     const db = new Database(join(path, 'pliuna.sqlite'))
     try { expect(db.prepare('SELECT revision FROM task_data WHERE id=?').get(dataId)).toEqual({ revision: 1 }) } finally { db.close() }
   })
