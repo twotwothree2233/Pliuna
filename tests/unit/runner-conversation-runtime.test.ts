@@ -205,6 +205,66 @@ it('ends an uncorrectable route without a confirmation task or a rejected model 
   expect(JSON.stringify(s.records('worker.result.rejected'))).not.toMatch(/PRIVATE_ROUTE/)
 })
 
+it.each(['reply', 'progress', 'depends', 'remove_pending', 'correct_pending', 'clarify', 'supply_input'])('lets the Router correct an unavailable %s reference before it takes effect', async kind => {
+  const s = setup({ conversationRouting: true })
+  const status = (request: Row) => s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id }) as Row
+  s.complete.mockResolvedValueOnce(answer('{"kind":"reply","text":"The first reply."}'))
+  const original = s.submit('Start the conversation.')
+  await vi.waitFor(() => expect(status(original)).toMatchObject({ state: 'started', run_state: 'completed' }))
+  const priorMessage = s.records('message.user')[0]!.id
+  const field = kind === 'reply' ? 'references' : 'message_id', unavailable = 'PRIVATE_UNAVAILABLE_REFERENCE'
+  const invalid = { kind, [field]: unavailable, ...(kind === 'reply' ? { text: 'Private rejected reply.' } : {}),
+    ...(kind === 'clarify' ? { update: { kind: 'update', view_id: 'current-view' } } : {}) }
+  if (kind === 'clarify') {
+    vi.spyOn(s.store as unknown as { publishedChapterManifests: () => unknown[] }, 'publishedChapterManifests').mockReturnValue([{ view_id: 'current-view', chapters: [] }])
+  }
+  let rejectedId = unavailable
+  s.complete.mockImplementationOnce(async () => {
+    if (kind === 'reply') {
+      const other = s.store.create('Another conversation').task.id
+      rejectedId = s.internal.record(other, 'message.user', { text: 'Outside this Task.' })
+    } else if (kind === 'depends') rejectedId = s.record('message.user', { text: 'Saved after acceptance.', request_id: original.request_id })
+    else if (kind === 'progress') rejectedId = s.records('conversation.reply')[0]!.id
+    return answer(JSON.stringify({ ...invalid, [field]: rejectedId }))
+  }).mockImplementationOnce(async (_config, _key, messages) => {
+    expect(messages.at(-1)?.content).toContain(`"path":"/${field}"`)
+    expect(messages.at(-1)?.content).toContain('CONVERSATION_REFERENCE_INVALID')
+    expect(messages.at(-1)?.content).not.toContain(rejectedId)
+    expect(body(messages)).not.toContain('Private rejected reply.')
+    expect(s.records('chapter.route.resolved')).toHaveLength(1)
+    return answer(JSON.stringify(kind === 'progress' ? { kind, message_id: priorMessage } : { kind: 'reply', text: 'The corrected reply.', references: priorMessage }))
+  })
+  const request = s.submit('Follow up on the earlier message.')
+  await vi.waitFor(() => expect(status(request)).toMatchObject({ state: 'started', run_state: 'completed' }))
+  expect(s.complete).toHaveBeenCalledTimes(3)
+  expect(s.records('conversation.reply').at(-1)?.payload).toMatchObject({ reference_message_id: priorMessage })
+  expect(s.records('worker.result.rejected').map(({ payload }) => payload)).toMatchObject([{ path: `/${field}`, code: 'CONVERSATION_REFERENCE_INVALID' }])
+  expect(s.records('runner.plan.installed')).toEqual([])
+  expect(s.store.snapshot(s.task).approvals).toEqual([])
+})
+
+it.each(['remove_pending', 'correct_pending'])('lets the Router fix %s when its reference is an ordinary conversation', async kind => {
+  const s = setup({ conversationRouting: true })
+  const status = (request: Row) => s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id }) as Row
+  s.complete.mockResolvedValueOnce(answer('{"kind":"reply","text":"No content delivery was requested."}'))
+  const original = s.submit('Ask a quick question.')
+  await vi.waitFor(() => expect(status(original).run_state).toBe('completed'))
+  const priorMessage = s.records('message.user')[0]!.id
+  s.complete.mockResolvedValueOnce(answer(JSON.stringify({ kind, message_id: priorMessage }))).mockImplementationOnce(async (_config, _key, messages) => {
+    expect(messages.at(-1)?.content).toContain('"path":"/message_id"')
+    expect(messages.at(-1)?.content).toContain('CONVERSATION_REFERENCE_INVALID')
+    expect(messages.at(-1)?.content).not.toContain(priorMessage)
+    return answer(JSON.stringify({ kind: 'reply', text: 'There is no result to amend.', references: priorMessage }))
+  })
+  const followUp = s.submit('Actually, ignore that previous request.')
+  await vi.waitFor(() => expect(status(followUp)).toMatchObject({ state: 'started', run_state: 'completed' }))
+  expect(s.complete).toHaveBeenCalledTimes(3)
+  expect(s.records('worker.result.rejected').map(({ payload }) => payload)).toMatchObject([{ path: '/message_id', code: 'CONVERSATION_REFERENCE_INVALID' }])
+  expect(s.records('conversation.reply').at(-1)?.payload).toMatchObject({ reference_message_id: priorMessage })
+  expect(s.records('content.requirement.removed')).toEqual([])
+  expect(s.records('runner.plan.revised')).toEqual([])
+})
+
 it('returns a stale content binding to the Router before installing a draft', async () => {
   const runtime = setup({ conversationRouting: true })
   const material = importText(runtime.store, runtime.task, 'Active notes', 'Original notes.')
@@ -1348,14 +1408,27 @@ it('resumes the waiting assignment only for an exact user reply under its confir
     const checkpoint = input.work_table.find((entry: Row) => entry.work_id === originalWait.payload.work_id)?.checkpoints[0]?.checkpoint_id
     return answer(JSON.stringify({ kind: 'supply_input', message_id: clarification.id, ...(checkpoint ? { checkpoint_id: checkpoint } : {}) }))
   }
+  const withInvalidCheckpoint = (result: Completion) => answer(JSON.stringify({ ...JSON.parse(result.text), checkpoint_id: 'PRIVATE_UNAVAILABLE_CHECKPOINT' }))
   const material = importText(s.store, s.task, 'Rates by year', '2024: 7%')
-  s.complete.mockImplementationOnce(supply)
+  s.complete.mockImplementationOnce(async (config, key, messages) => withInvalidCheckpoint(await supply(config, key, messages)))
   const reply = s.submit('Use 2024 and the attached rate table.', [material.id], second.id)
   await vi.waitFor(() => expect(status(reply)).toMatchObject({ state: 'confirmation_required', code: 'REQUEST_CONFIGURATION_CHANGED' }))
+  expect(s.complete).toHaveBeenCalledTimes(6)
+  expect(s.records('worker.result.rejected')).toHaveLength(0)
   expect(s.records('runner.input.bound')).toHaveLength(0)
   expect(status(request).run_state).toBe('waiting')
 
-  s.complete.mockImplementationOnce(supply).mockImplementationOnce(async (_config, _key, messages) => {
+  let correctedSupply: Completion
+  s.complete.mockImplementationOnce(async (config, key, messages) => {
+    correctedSupply = await supply(config, key, messages)
+    return withInvalidCheckpoint(correctedSupply)
+  }).mockImplementationOnce(async (_config, _key, messages) => {
+    expect(messages.at(-1)?.content).toContain('"path":"/checkpoint_id"')
+    expect(messages.at(-1)?.content).toContain('RUNNER_CHECKPOINT_UNAVAILABLE')
+    expect(body(messages)).not.toContain('PRIVATE_UNAVAILABLE_CHECKPOINT')
+    expect(s.records('runner.input.bound')).toHaveLength(0)
+    return correctedSupply
+  }).mockImplementationOnce(async (_config, _key, messages) => {
     const input = JSON.parse(messages.at(-1)!.content!) as Row
     expect(input.bound.supplemental_inputs).toEqual([expect.objectContaining({ clarification_id: clarification.id, text: 'Use 2024 and the attached rate table.', resource_ids: [material.id] })])
     expect(input.request_materials).toContainEqual({ kind: 'resource', task_id: s.task, resource_id: material.id })

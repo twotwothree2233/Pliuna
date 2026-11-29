@@ -7,9 +7,9 @@ import { modelToolRequest, modelToolResult } from '../../src/runtime/model/tool-
 import { assertContract } from '../../src/shared/validation'
 import { attachEvidence, requestEvidence } from '../../src/runtime/model/request-evidence'
 import { montyContract } from '../../src/runtime/monty/contract'
-import { contractRepresentation } from '../../src/runtime/model/operation-contracts'
+import { contractRepresentation, operationContract } from '../../src/runtime/model/operation-contracts'
 let store: RuntimeStore, task: string, other: string, run: string
-beforeEach(() => { vi.useFakeTimers(); store = new RuntimeStore(mkdtempSync(join(tmpdir(), 'pliuna-interface-query-'))); task = store.create('Interface regression').task.id; other = store.create('Other').task.id; run = store.start(task, 'synthetic', 'fixture', []) })
+beforeEach(() => { vi.useFakeTimers(); store = new RuntimeStore(mkdtempSync(join(tmpdir(), 'pliuna-interface-query-')), undefined, { viewReplacement: true }); task = store.create('Interface regression').task.id; other = store.create('Other').task.id; run = store.start(task, 'synthetic', 'fixture', []) })
 afterEach(() => { store.close(); vi.useRealTimers() })
 async function read(raw: any, owner = task, source = run): Promise<any> {
   return modelToolResult('read', raw, await store.agentTool(owner, source, modelToolRequest('read', raw), new AbortController().signal))
@@ -35,6 +35,37 @@ it('rejects each malformed write and Surface sub-operation without committing', 
   await expect(write('task_data.remove', '{\n  "id": }')).rejects.toMatchObject({ diagnostic: { layer: 'operation_input', issues: [{ code: 'INVALID_JSON', path: '', location: { line: 2, column: 9 } }] } })
   await expect(write('task_data.remove', '{"type":"private"}')).rejects.toMatchObject({ diagnostic: { layer: 'operation_input', issues: [{ code: 'HOST_FIELD', path: '/type' }] } })
   expect(count()).toEqual(before)
+})
+
+it.each(['client_ref', 'view_id'])('rejects duplicate Surface %s at its original operation index before staging', async field => {
+  const db = (store as any).db
+  const count = () => ['actions', 'staging', 'resources', 'views', 'view_history', 'approvals'].map(table => db.prepare(`SELECT count(*) AS rows FROM ${table}`).get().rows)
+  const write = async (operations: unknown[]) => {
+    const surface = store.snapshot(task).surface
+    const input_json = JSON.stringify({ surface_id: surface.id, expected_revision: surface.revision, operations })
+    return store.agentTool(task, run, modelToolRequest('write', { operation: 'surface.update', input_json }), new AbortController().signal)
+  }
+  const example = operationContract('surface.update')!.example as { input_json: string }
+  const create = JSON.parse(example.input_json).operations[0]
+  let operations = [create, create]
+  let index = 1
+  const message = field === 'client_ref' ? 'Duplicate client_ref' : 'A View may appear only once in a change set'
+  if (field === 'view_id') {
+    await write([create])
+    const view = store.snapshot(task).views[0]!
+    const remove = { type: 'view.remove', view_id: view.id, expected_view_revision: view.revision, expected_state_revision: view.state_revision }
+    const layout = { type: 'layout.set', layout: { slots: [{ slot_id: 'main', groups: [{ id: 'group', mode: 'column', gap: 'medium', align: 'stretch', views: [{ type: 'existing', view_id: view.id }] }] }] } }
+    operations = [layout, remove, remove]
+    index = 2
+  }
+  const before = count(), revision = store.snapshot(task).surface.revision
+  await expect(write(operations)).rejects.toMatchObject({ code: 'INVALID_REQUEST', message, diagnostic: {
+    contract: 'write.surface.update', next_action: { kind: 'resubmit_tool_call' },
+    issues: [{ code: 'DUPLICATE_ENTRY', path: `/operations/${index}/${field}`, fix: expect.any(String) }]
+  } })
+  expect(count()).toEqual(before)
+  expect(store.snapshot(task).surface.revision).toBe(revision)
+  if (field === 'client_ref') await expect(write([create, { ...create, client_ref: 'second' }])).resolves.toMatchObject({ execution: 'success', data: { revision: revision + 1 } })
 })
 
 it('continues actual object pages, keeps structured small objects, validates evidence without changing its format', async () => {

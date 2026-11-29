@@ -50,7 +50,19 @@ it.each([
   ['{"reason":"invalid\\q","decisi\\u006fn":"deny"}', 'deny'],
   ['{"reason":{"decision":"approve"},"decision":"deny",}', 'deny'],
   ['{"decision":"deny","decisi\\u006fn":"approve","reason":}', undefined],
+  ['{"decision":"deny" "reason":"evaluated"}', 'deny'],
+  ['{"decision":"deny" "reason"}', 'deny'],
+  ['{"reason" "evaluated","decision":"deny"}', 'deny'],
+  ['{"reason" "decision":"approve"}', undefined],
+  ['{"decision":"deny","reason" {"decision":"approve"}}', 'deny'],
+  ['{"decision":"deny","reason" "evaluated" "decision":"approve"}', undefined],
+  ['{"reason":"evaluated" "decisi\\u006fn":"deny"}', 'deny'],
+  ['{"reason":"invalid\\q" "decisi\\u006fn":"deny"}', 'deny'],
+  ['{"reason":{"value":} "decision":"deny"}', 'deny'],
   ['{"decision":"deny" "decision":"approve","reason":}', undefined],
+  ['{"reason":"invalid\\q" "decision":"deny" "decisi\\u006fn":"approve"}', undefined],
+  ['{"reason":{"decision":"deny"} "reason":"evaluated"}', undefined],
+  ['{"decision":"deny" "reason":"evaluated"} trailing prose', undefined],
   ['\uFEFF{"decision":"deny","reason":"valid otherwise"}', 'deny'],
   ['{"decision":"deny","reason":"valid otherwise"}\u00A0', 'deny'],
   ['{"decision":"deny","reason":"valid otherwise"}]', 'deny'],
@@ -452,10 +464,11 @@ describe('general Agent loop and persisted single-action approval', () => {
 
   it.each([
     ['invalid escape', 'deny'], ['invalid escape', 'approve'], ['broken brackets', 'approve'], ['forbidden tool', 'approve'],
-    ['BOM', 'approve'], ['oversized reason', 'approve'], ['extra closing bracket', 'approve']
+    ['BOM', 'approve'], ['oversized reason', 'approve'], ['extra closing bracket', 'approve'], ['missing comma', 'approve'],
+    ['missing comma and colon', 'approve'], ['invalid escape and missing comma', 'approve']
   ] as const)('locks the original deny with %s when the correction returns %s', async (shape, decision) => {
     const assessments: any[] = []
-    const { store, task } = await setup((exchange, res) => {
+    const { store, task, path } = await setup((exchange, res) => {
       if (!exchange.body.tools) {
         assessments.push(exchange.body)
         if (assessments.length > 1) return textStream(res, JSON.stringify({ decision, reason: 'fixed' }))
@@ -463,12 +476,15 @@ describe('general Agent loop and persisted single-action approval', () => {
         if (shape === 'BOM') return textStream(res, '\uFEFF{"decision":"deny","reason":"evaluated"}')
         if (shape === 'oversized reason') return textStream(res, JSON.stringify({ decision: 'deny', reason: 'x'.repeat(17_000) }))
         if (shape === 'extra closing bracket') return textStream(res, '{"decision":"deny","reason":"evaluated"}]')
+        if (shape === 'missing comma') return textStream(res, '{"decision":"deny" "reason":"private assessment"}')
+        if (shape === 'missing comma and colon') return textStream(res, '{"decision":"deny" "reason"}')
+        if (shape === 'invalid escape and missing comma') return textStream(res, '{"reason":"bad\\q" "decision":"deny"}')
         return textStream(res, shape === 'broken brackets' ? '{"decision":"deny","reason":[}' : '{"decision":"deny","reason":"bad\\q"}')
       }
       dataConversation(exchange, res)
     })
     store.handle({ type: 'approval.configure', mode: 'assisted', model_id: 'main', confirm_external_processing: true })
-    const { approval } = await beginReplacement(store, task)
+    const { approval, dataId } = await beginReplacement(store, task)
     const snapshot = await ended(store, task)
     expect(assessments).toHaveLength(2)
     expect(assessments[1].tools).toBeUndefined()
@@ -478,6 +494,8 @@ describe('general Agent loop and persisted single-action approval', () => {
     expect(snapshot.approvals[0]).toMatchObject({ id: approval.id, result: 'not_executed', ...(decision === 'deny' ? { decision } : {
       decision: 'pending', validity: 'revoked', evaluation: { code: 'APPROVAL_EVALUATION_FORMAT_FAILED' }
     }) })
+    const db = new Database(join(path, 'pliuna.sqlite'))
+    try { expect(db.prepare('SELECT revision FROM task_data WHERE id=?').get(dataId)).toEqual({ revision: 1 }) } finally { db.close() }
   })
   it.each(['binding', 'expiry', 'cancel'] as const)('ignores an approval reply after %s invalidates its correction', async race => {
     let delayed: ServerResponse | undefined, assessments = 0

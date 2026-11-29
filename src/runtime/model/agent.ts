@@ -391,7 +391,11 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
       host.record('model.format.rejected', { code: 'INVALID_TOOL_INPUT', diagnostic, phase: correcting ? 'correction' : 'initial', ...association })
       if (!corrections.admit(diagnostic)) throw new ModelError('MODEL_TOOL_NO_PROGRESS', false, false, undefined, undefined, diagnostic)
       const discriminator = target.name === 'write' ? '/operation' : target.name === 'call' ? '/capability' : '/kind'
-      const retryTarget = diagnostic.layer === 'tool_arguments' && diagnostic.issues.some(issue => issue.path === discriminator) ? { name: target.name } : target
+      const invalidField = (path: string) => diagnostic.layer === 'tool_arguments' && diagnostic.issues.some(issue => issue.path === path)
+      const retryTarget = target.name === 'read' ? { ...target,
+        ...(invalidField('/kind') ? { branch: undefined } : {}), ...(invalidField('/id') ? { readId: undefined } : {}),
+        ...(invalidField('/selection/revision') ? { readRevision: undefined } : {}) }
+        : invalidField(discriminator) ? { name: target.name } : target
       pendingCorrection = { diagnostic, targets: [retryTarget], message }
     } else if (repeatedRejection) throw new ModelError('MODEL_TOOL_NO_PROGRESS')
     else if (correctedCall && !failed) {
@@ -405,16 +409,23 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
   }
 }
 
-type ToolTarget = { name: string; branch?: string; action?: string }
+type ToolTarget = { name: string; branch?: string; action?: string; readId?: string; readRevision?: number }
 
 function toolTarget(name: string, raw: unknown): ToolTarget {
   const field = name === 'write' ? 'operation' : name === 'call' ? 'capability' : 'kind'
-  const value = raw && typeof raw === 'object' ? (raw as Record<string, unknown>)[field] : undefined
-  return { name, ...(typeof value === 'string' && value.length <= 200 ? { branch: value } : {}) }
+  const input = raw && typeof raw === 'object' ? raw as Record<string, unknown> : undefined
+  const value = input?.[field], id = name === 'read' ? input?.id : undefined
+  const readId = typeof id === 'string' && id.length > 0 && id.length <= 400 && [...id].length <= 200 ? id : undefined
+  const selection = name === 'read' ? input?.selection : undefined
+  const revision = selection && typeof selection === 'object' && 'revision' in selection ? selection.revision : undefined
+  const readRevision = typeof revision === 'number' && Number.isSafeInteger(revision) && revision > 0 ? revision : undefined
+  return { name, ...(typeof value === 'string' && value.length <= 200 ? { branch: value } : {}), ...(readId === undefined ? {} : { readId }), ...(readRevision === undefined ? {} : { readRevision }) }
 }
 
 function sameToolTarget(expected: ToolTarget, actual: ToolTarget): boolean {
   return expected.name === actual.name && (expected.branch === undefined || expected.branch === actual.branch)
+    && (expected.readId === undefined || expected.readId === actual.readId)
+    && (expected.readRevision === undefined || expected.readRevision === actual.readRevision)
     && (expected.action === undefined ? actual.action !== 'query' : expected.action === actual.action)
 }
 

@@ -1,5 +1,6 @@
 import type { Bundle, ChapterManifest, ChapterRegion, ChapterUpdate, ContentOperation, ContentOperationPlan, ContentTree } from '../../shared/contracts.generated'
-import { ContractError, structuredError } from '../../shared/validation'
+import { diagnosticMessage, inputDiagnostic } from '../../shared/input-diagnostic'
+import { ContractError } from '../../shared/validation'
 import { validateRunnerContract } from '../../shared/runner-validation'
 import { applyContentOperations, contentNode, contentOperationScope, contentScopeOverlaps, type ContentOperationScope } from './content-tree'
 import { capabilityFormat, capabilityInputError } from '../model/capability-input'
@@ -32,7 +33,11 @@ export function parseContentRequest(raw: unknown): ContentOperationRequest {
     if (action === 'register' && !!operation && typeof operation === 'object' && 'html' in operation) return invalid(`${path}/html`, 'No HTML during registration', 'Omit html; provide it only when submitting the content.')
     try { return validateRunnerContract(definition, operation, format) } catch (error) {
       if (!(error instanceof ContractError) || error.code !== 'INVALID_RUNNER_CONTRACT') throw error
-      if (error.diagnostic) throw structuredError('CONTENT_OPERATION_INVALID', format, error.diagnostic.issues.map(problem => ({ ...problem, path: `${path}${problem.path}` })))
+      if (error.diagnostic) {
+        const diagnostic = inputDiagnostic(format, error.diagnostic.issues.map(problem => ({ ...problem, path: `${path}${problem.path}` })))
+        if (error.diagnostic.issues_truncated) diagnostic.issues_truncated = true
+        throw new ContractError('CONTENT_OPERATION_INVALID', diagnosticMessage(diagnostic), undefined, diagnostic)
+      }
       return invalid(path, 'A valid operation in the selected phase', 'Correct the operation to match the selected action and operation type.')
     }
   }

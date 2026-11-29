@@ -237,6 +237,63 @@ it.each([false, true])('counts unrelated lookups and new diagnostics toward the 
   expect(tool).toHaveBeenCalledTimes(newDiagnostic ? 1 : 2)
 })
 
+it.each([false, true])('counts only a corrected read of the same target as progress (corrected: %s)', async corrected => {
+  const service = new ModelService(), tool = vi.fn<AgentHost['tool']>(async () => ({ execution: 'success', delivery: 'delivered', data: {} })), recorded = host(tool)
+  const read = (callId: string, id: string, selection: unknown): Completion => ({ text: '', finish: 'tool_calls', calls: [
+    { id: callId, type: 'function', function: { name: 'read', arguments: JSON.stringify({ kind: 'resource', id, selection }) } }
+  ] })
+  const invalid = read('invalid', 'intended', { lines: [1, 1], find: 'text' })
+  const unrelated = read('unrelated', 'other', { lines: [1, 1] })
+  const next = corrected ? read('corrected', 'intended', { lines: [1, 1] }) : read('unrelated-again', 'another', { lines: [1, 1] })
+  const request = vi.spyOn(service, 'request').mockResolvedValueOnce(invalid).mockResolvedValueOnce(unrelated)
+    .mockResolvedValueOnce(next).mockResolvedValueOnce(done)
+  const execution = runAgent(service, lease, 'task', [], recorded.value, AbortSignal.timeout(1000))
+  if (corrected) {
+    await execution
+    expect(request).toHaveBeenCalledTimes(4)
+    expect(tool).toHaveBeenLastCalledWith(expect.objectContaining({ input: { target: { kind: 'resource', id: 'intended' } } }), expect.anything())
+  } else {
+    await expect(execution).rejects.toMatchObject({ code: 'MODEL_TOOL_NO_PROGRESS', formatDiagnostic: { contract: 'tool.read' } })
+    expect(request).toHaveBeenCalledTimes(3)
+  }
+  expect(tool).toHaveBeenCalledTimes(2)
+})
+
+it.each([1, 2, undefined])('counts a read as correction progress only for the pinned revision (read revision: %s)', async revision => {
+  const service = new ModelService(), tool = vi.fn<AgentHost['tool']>(async () => ({ execution: 'success', delivery: 'delivered', data: {} })), recorded = host(tool)
+  const read = (callId: string, selection: unknown): Completion => ({ text: '', finish: 'tool_calls', calls: [
+    { id: callId, type: 'function', function: { name: 'read', arguments: JSON.stringify({ kind: 'task_data', id: 'intended', selection }) } }
+  ] })
+  const invalid = { revision: 1, lines: [1, 1], find: 'text' }
+  const request = vi.spyOn(service, 'request').mockResolvedValueOnce(read('invalid', invalid))
+    .mockResolvedValueOnce(read('retry', { revision, lines: [1, 1] }))
+    .mockResolvedValueOnce(read('same-error', invalid)).mockResolvedValueOnce(done)
+  const execution = runAgent(service, lease, 'task', [], recorded.value, AbortSignal.timeout(1000))
+  if (revision === 1) {
+    await execution
+    expect(request).toHaveBeenCalledTimes(4)
+  } else {
+    await expect(execution).rejects.toMatchObject({ code: 'MODEL_TOOL_NO_PROGRESS' })
+    expect(request).toHaveBeenCalledTimes(3)
+  }
+  expect(tool).toHaveBeenCalledOnce()
+})
+
+it('counts omitting a disallowed read revision as progress when the diagnostic requests it', async () => {
+  const service = new ModelService(), tool = vi.fn<AgentHost['tool']>(async () => ({ execution: 'success', delivery: 'delivered', data: {} })), recorded = host(tool)
+  const read = (callId: string, revision?: number): Completion => ({ text: '', finish: 'tool_calls', calls: [
+    { id: callId, type: 'function', function: { name: 'read', arguments: JSON.stringify({ kind: 'resource', id: 'intended', selection: { view: 'text', revision } }) } }
+  ] })
+  const request = vi.spyOn(service, 'request').mockResolvedValueOnce(read('invalid', 1)).mockResolvedValueOnce(read('fixed'))
+    .mockResolvedValueOnce(read('another-request', 1)).mockResolvedValueOnce(done)
+  await runAgent(service, lease, 'task', [], recorded.value, AbortSignal.timeout(1000))
+  expect(request).toHaveBeenCalledTimes(4)
+  expect(tool).toHaveBeenCalledOnce()
+  expect(recorded.events.filter(event => event.kind === 'model.format.rejected').map(event => event.payload.diagnostic)).toMatchObject([
+    { issues: [{ path: '/selection/revision' }] }, { issues: [{ path: '/selection/revision' }] }
+  ])
+})
+
 it('does not replay an operation with an unknown outcome when its call ID changes', async () => {
   const service = new ModelService(), tool = vi.fn<AgentHost['tool']>(async () => ({ execution: 'unknown', operation_id: 'original', delivery: 'delivered' })), recorded = host(tool)
   const input = JSON.stringify({ display_name: 'A', content: { type: 'text', text: 'A' } })

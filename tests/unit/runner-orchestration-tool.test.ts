@@ -48,6 +48,13 @@ describe('orchestration capability dispatch', () => {
     expect(host.route).not.toHaveBeenCalled()
     expect(host.report).not.toHaveBeenCalled()
   })
+  it('keeps truncation evidence when a nested content operation diagnostic is rebased', () => {
+    const operations = [{ type: 'replace', node_ids: ['valid'] }, { type: 'replace', node_ids: Array.from({ length: 9 }, () => 0) }]
+    expect(() => parseContentRequest({ action: 'register', operations })).toThrow(expect.objectContaining({ code: 'CONTENT_OPERATION_INVALID', diagnostic: expect.objectContaining({
+      issues_truncated: true,
+      issues: Array.from({ length: 8 }, (_, index) => expect.objectContaining({ path: `/operations/1/node_ids/${index}` }))
+    }) }))
+  })
   it('offers metadata discovery to both Router roles without requiring it for dispatch', () => {
     const host = { ...fixture(), catalog: vi.fn(() => ({ items: [], next_cursor: null })) }
     const discovery = call(DISCOVER_INPUTS, { kind: 'material' }), read = call(READ_BOUND_INPUT, { input_ref: 'attempt:0' })

@@ -131,6 +131,22 @@ type PendingWorkerInput = Omit<AssignmentSupplement, 'clarification_id' | 'sourc
 type SurfaceWrite = Extract<ModelRequest, { type: 'write' }> & { input: Extract<Extract<ModelRequest, { type: 'write' }>['input'], { type: 'surface.update' }> }
 type SurfaceOperation = SurfaceWrite['input']['operations'][number]
 type PreparedView = { op: Extract<SurfaceOperation, { type: 'view.create' | 'view.replace' | 'view.remove' }>; viewId: string; resourceId: string; stageId: string; hash: string; body: Buffer; bundle: Bundle; draft: Record<string, unknown>; hasLocalInput: boolean; answers: number; direct: import('./export-control').ExportResource[]; source?: BundleSource }
+
+function checkSurfaceDuplicates(operations: readonly SurfaceOperation[]): void {
+  const targets = new Set<string>(), clients = new Set<string>()
+  const format = diagnosticContext('write.surface.update', 'operation_input', 'resubmit_tool_call')
+  for (const [index, operation] of operations.entries()) {
+    if (operation.type === 'layout.set') continue
+    if (operation.type === 'view.create') {
+      if (clients.has(operation.client_ref)) throw structuredError('INVALID_REQUEST', format, [issue('DUPLICATE_ENTRY', `/operations/${index}/client_ref`, 'A client_ref unique within the change set', 'Give this creation an unused client_ref and update any layout reference to it, or remove the duplicate operation.')], 'Duplicate client_ref')
+      clients.add(operation.client_ref)
+    } else {
+      if (targets.has(operation.view_id)) throw structuredError('INVALID_REQUEST', format, [issue('DUPLICATE_ENTRY', `/operations/${index}/view_id`, 'One operation per existing View', 'Keep only one replace or remove operation for this View.')], 'A View may appear only once in a change set')
+      targets.add(operation.view_id)
+    }
+  }
+}
+
 export class RuntimeStore {
   private summaryPager = new RepresentationPager()
   private readCursors = new ReadCursors()
@@ -646,6 +662,48 @@ export class RuntimeStore {
       const draft = new InitialWorkDraft(savedRoute ? input.admission_dispatch?.plan : undefined, checkpoint => {
         WorkerContext.checkpoint(this.db, task, checkpoint, { model_config_id: lease.id, model_config_revision: lease.revision })
       }, (binding, assignment) => content.checkNew(contentScope, binding, assignment), checkOutput)
+      const findReference = (refId: string) => conversationReference(this.db, task, refId, input.conversation.through_sequence)
+      const reference = (refId: string) => findReference(refId) ?? fail('CONVERSATION_REFERENCE_INVALID', 'Reference must identify a saved message within the accepted history')
+      const checkRouteReferences = (route: ConversationRoute): WorkerResultIssue | null => {
+        const reject = (path: string, expected: string, fix: string, code = 'CONVERSATION_REFERENCE_INVALID'): WorkerResultIssue =>
+          ({ code, path, value: null, message: fix, issues: [issue(code, path, expected, fix)] })
+        if (route.kind === 'reply') {
+          return route.references && !findReference(route.references)
+            ? reject('/references', 'A saved message in the accepted conversation', 'Copy the exact ID from the conversation history or omit references if the reply does not need a citation.') : null
+        }
+        if (route.kind === 'supply_input') {
+          const target = pendingWorkerInputs.find(item => item.id === route.message_id)
+          if (!target || !this.pendingWorkerInputs(task, input.conversation.through_sequence).some(item => isDeepStrictEqual(item, target)))
+            return reject('/message_id', 'A currently pending Worker clarification shown at acceptance', 'Use the exact ID from pending_worker_inputs if the latest user message answers that question; otherwise choose a route that matches the message.')
+          if (route.checkpoint_id) {
+            const { attempt } = this.qualifyAssignmentReply(task, row, input, target)
+            try { WorkerContext.checkpoint(this.db, task, route.checkpoint_id, attempt) }
+            catch (error) {
+              if (!(error instanceof ContractError) || error.code !== 'RUNNER_CHECKPOINT_UNAVAILABLE') throw error
+              return reject('/checkpoint_id', 'An authorized checkpoint for the target Worker configuration', 'Use an eligible checkpoint from the work table or omit checkpoint_id.', error.code)
+            }
+          }
+          return null
+        }
+        if (!('message_id' in route) || route.message_id === undefined) return null
+        if (route.kind === 'depends' && input.conversation_dependency)
+          return reject('/kind', 'A route that uses the already bound preceding result', 'Use the existing preceding_result; do not bind another dependency for this request.')
+        const target = findReference(route.message_id)
+        if (route.kind === 'clarify') {
+          const pending = target?.kind === 'chapter.route.clarification' && target.request_id && this.db.prepare(`SELECT 1 FROM requests WHERE task_id=? AND id=?
+            AND state='confirmation_required' AND json_extract(input_json,'$.binding_version')=1 AND json_extract(input_json,'$.code')='CHAPTER_SCOPE_REQUIRED'`).get(task, target.request_id)
+          return pending ? null : reject('/message_id', 'A pending scope clarification from the accepted history', 'Copy the exact pending clarification ID if the latest user message answers it; otherwise choose the matching route.')
+        }
+        if (route.kind === 'remove_pending' || route.kind === 'correct_pending') {
+          const content = target?.kind === 'message.user' && target.request_id && (conversationContentPlan(this.db, task, target.id)
+            || this.queuedContentAdmission(task, target.request_id, target.id))
+          return content ? null : reject('/message_id', 'An original user message tied to a content request', 'Use the exact user message ID for the undelivered content. If there is no such work, choose the matching route instead.')
+        }
+        if (target?.kind === 'message.user' && target.request_id && (route.kind !== 'depends' || target.request_id !== requestId && this.db.prepare('SELECT 1 FROM requests WHERE task_id=? AND id=?').get(task, target.request_id))) return null
+        return reject('/message_id', 'An original user request in the accepted conversation', route.kind === 'progress'
+          ? 'Copy the exact original user message ID, or omit message_id for Task-wide progress.'
+          : 'Copy the exact earlier user message ID for the work referenced by the latest message. Do not use reply, request or run IDs.')
+      }
       if (input.admission_dispatch && !isDeepStrictEqual(input.admission_dispatch.materials, materials)) fail('REQUEST_MATERIAL_UNAVAILABLE', 'Draft materials changed before production admission')
       if (dialogue && !savedRoute) {
         this.db.prepare("INSERT INTO runs(id,task_id,request_id,state,runtime_epoch,limits_json,budget_json,created_at) VALUES (?,?,?,'running',?,?,?,?)")
@@ -701,7 +759,8 @@ export class RuntimeStore {
       if (!savedRoute) this.record(task, 'chapter.route.started', { request_id: requestId, operation_id: operation })
       let replacementRevision: number | undefined
       const raw = savedRoute ?? await runPhase(profile, false, `chapter-route:${operation}`, undefined, route => {
-        if (!dialogue || route.kind !== 'new' && route.kind !== 'delegate') return null
+        if (!dialogue) return null
+        if (route.kind !== 'new' && route.kind !== 'delegate') return checkRouteReferences(route)
         const decision = draft.decision()
         try {
           if (decision) {
@@ -729,7 +788,6 @@ export class RuntimeStore {
       const dispatch = route.kind === 'new' || route.kind === 'delegate' ? draft.decision() : undefined
       if (route.kind === 'delegate' && !dispatch) fail('RUNNER_PLAN_CONFLICT', 'Delegated answers require a work draft')
       if (!savedRoute) this.record(task, 'chapter.route.resolved', { request_id: requestId, operation_id: operation, route: route.kind === 'reply' ? { kind: route.kind } : route })
-      const reference = (refId: string) => conversationReference(this.db, task, refId, input.conversation.through_sequence) ?? fail('CONVERSATION_REFERENCE_INVALID', 'Reference must identify a saved message within the accepted history')
       if (routingRun && route.kind === 'supply_input') {
         const target = pendingWorkerInputs.find(item => item.id === route.message_id)
         if (!target) fail('CONVERSATION_REFERENCE_INVALID', 'Reply must identify one pending Worker clarification from the accepted history')
@@ -1854,8 +1912,7 @@ export class RuntimeStore {
       AND NOT EXISTS (SELECT 1 FROM records b WHERE b.task_id=q.task_id AND b.kind='runner.input.bound' AND json_extract(b.payload_json,'$.clarification_id')=q.id)
       ORDER BY q.sequence DESC LIMIT 16`).all(this.epoch, task, through) as PendingWorkerInput[]
   }
-  private bindAssignmentReply(task: string, row: Row, input: Row, target: PendingWorkerInput, checkpointId: string | undefined, materials: Row[]): void {
-    if (!this.pendingWorkerInputs(task, input.conversation.through_sequence).some(item => isDeepStrictEqual(item, target))) fail('CONVERSATION_REFERENCE_INVALID', 'Worker clarification is no longer pending')
+  private qualifyAssignmentReply(task: string, row: Row, input: Row, target: PendingWorkerInput) {
     const state = new RunnerWorkState(this.db, this.epoch), work = state.work(target.work_id), attempt = state.attempt(target.attempt_id)
     if (work.purpose !== 'production' || !work.assignment || work.update_id || work.task_id !== task || target.request_id === row.id) fail('RUNNER_OWNERSHIP_INVALID', 'Reply does not target an eligible assignment')
     this.qualify(task, target.run_id)
@@ -1863,6 +1920,11 @@ export class RuntimeStore {
     const original = this.one('SELECT config_selection_json FROM requests WHERE task_id=? AND id=?', task, target.request_id)
     if (attempt.model_config_id !== selection.id || attempt.model_config_revision !== selection.revision || row.config_selection_json !== original.config_selection_json) fail('REQUEST_CONFIGURATION_CHANGED', 'Confirm the original Worker configuration before supplying new input')
     if (!this.db.prepare("SELECT 1 FROM records WHERE task_id=? AND id=? AND kind='message.user' AND json_extract(payload_json,'$.request_id')=?").get(task, input.user_record_id, row.id)) fail('CONVERSATION_REFERENCE_INVALID', 'Supplement must use the saved user reply')
+    return { state, work, attempt, assignment: work.assignment }
+  }
+  private bindAssignmentReply(task: string, row: Row, input: Row, target: PendingWorkerInput, checkpointId: string | undefined, materials: Row[]): void {
+    if (!this.pendingWorkerInputs(task, input.conversation.through_sequence).some(item => isDeepStrictEqual(item, target))) fail('CONVERSATION_REFERENCE_INVALID', 'Worker clarification is no longer pending')
+    const { state, work, attempt, assignment } = this.qualifyAssignmentReply(task, row, input, target)
     if (checkpointId) WorkerContext.checkpoint(this.db, task, checkpointId, attempt)
     const { id: clarification_id, question: _question, ...origin } = target
     const resource_ids = materials.map(material => material.id as string)
@@ -1872,7 +1934,7 @@ export class RuntimeStore {
     const dependencies = [...work.dependencies]
     for (const resource_id of resource_ids) if (!dependencies.some(input => input.kind === 'resource' && input.resource_id === resource_id)) dependencies.push({ kind: 'resource', task_id: task, resource_id })
     const revised = { ...source, state: 'planned' as const, dependencies, plan_revision: work.plan_revision + 1,
-      assignment: { ...work.assignment, ...(checkpointId ? { checkpoint_id: checkpointId } : {}), supplement_ids: [...work.assignment.supplement_ids ?? [], supplementId] } }
+      assignment: { ...assignment, ...(checkpointId ? { checkpoint_id: checkpointId } : {}), supplement_ids: [...assignment.supplement_ids ?? [], supplementId] } }
     const works = state.taskWorks(task).filter((work): work is AssignedWork => work.purpose === 'production' && work.run_id === target.run_id && !!work.assignment)
     const installed = state.installAssignmentRevisions(propagateAssignmentRevisions([revised], works), supplementId)
     this.record(task, 'runner.plan.revised', { run_id: work.run_id, request_id: work.request_id, revision: this.routingRevision(task, work.run_id) + 1, supplement_id: supplementId, works: installed.map(item => ({ work_id: item.work_id, plan_revision: item.plan_revision })) })
@@ -3538,12 +3600,16 @@ export class RuntimeStore {
     const trigger = current.targets.find(item => item.contribution_inventory)?.request_id
     if (trigger) queueMicrotask(() => { if (!this.closed && this.db === db) this.scheduleRunnerComposition(task, trigger) })
   }
+  private queuedContentAdmission(task: string, request: string, message: string): Row | undefined {
+    const saved = this.db.prepare(`SELECT input_json FROM requests WHERE task_id=? AND id=? AND state='queued'
+      AND json_extract(input_json,'$.admission_route.kind')='new' AND json_extract(input_json,'$.user_record_id')=?`).get(task, request, message) as { input_json: string } | undefined
+    return saved && JSON.parse(saved.input_json)
+  }
   private pendingCorrectionTarget(task: string, request: string, message: string): ContentPlan {
     const work = new RunnerWorkState(this.db, this.epoch)
     const named = conversationContentPlan(this.db, task, message)
     if (!named) {
-      const saved = this.one('SELECT state,input_json FROM requests WHERE task_id=? AND id=?', task, request), input = JSON.parse(saved.input_json)
-      if (saved.state !== 'queued' || input.admission_route?.kind !== 'new' || input.user_record_id !== message) fail('CONTENT_REQUIREMENT_UNAVAILABLE', 'The original message does not identify an undelivered content request')
+      const input = this.queuedContentAdmission(task, request, message) ?? fail('CONTENT_REQUIREMENT_UNAVAILABLE', 'The original message does not identify an undelivered content request')
       const inspected = this.requests.handle({ type: 'request.status', task_id: task, request_id: request }).materials as Row[]
       if (inspected.some(item => item.state !== 'success')) fail('REQUEST_MATERIALS_INCOMPLETE', 'Resolve the original request materials before correction')
       delete input.admission_route
@@ -4445,17 +4511,10 @@ export class RuntimeStore {
     this.sourceValid(taskId, runId, context)
     const surface = this.one('SELECT * FROM surfaces WHERE id=? AND task_id=?', input.surface_id, taskId)
     if (surface.revision !== input.expected_revision) fail('VERSION_CONFLICT', 'Surface version changed; read again and submit a new action')
-    const targets = new Set<string>(), clients = new Set<string>()
+    checkSurfaceDuplicates(input.operations)
     const prepared = input.operations.filter(op => op.type !== 'layout.set').map(op => {
       if (op.type === 'view.create' && op.slot_id !== 'main') fail('UNSUPPORTED_OPERATION', 'Only main slot is enabled')
       const viewId = op.type === 'view.create' ? id() : op.view_id
-      if (op.type === 'view.create') {
-        if (clients.has(op.client_ref)) fail('INVALID_REQUEST', 'Duplicate client_ref')
-        clients.add(op.client_ref)
-      } else {
-        if (targets.has(viewId)) fail('INVALID_REQUEST', 'A View may appear only once in a change set')
-        targets.add(viewId)
-      }
       const loaded = op.type === 'view.remove' ? { bundle: this.bundle(this.view(taskId, viewId, op.expected_view_revision, op.expected_state_revision).bundle_resource_id) } : loadBundleSource(this.db, this.root, taskId, op.bundle, r => this.journal.assertResource(r))
       if (op.type !== 'view.remove') checkPersonalBindings(this.db, taskId, loaded.bundle, true)
       const checked = this.checkedBundle(taskId, loaded.bundle, 'v-' + viewId), bundle = checked.bundle
@@ -4674,15 +4733,14 @@ export class RuntimeStore {
   private publish(taskId: string, runId: string | null, request: Extract<ModelRequest, { type: 'write' }>, context?: ExecutionActionContext): unknown {
     const input = request.input
     if (input.type !== 'surface.update') fail('UNSUPPORTED_OPERATION', 'Unsupported write')
+    if (!context) checkSurfaceDuplicates(input.operations)
     const evidence = captureEvidence(this.db, this.root, taskId, input.snapshot_sources)
     const actionId = context?.id ?? id()
     if (!context) this.db.prepare("INSERT INTO actions (id,task_id,run_id,kind,state,source_json,request_json,commit_valid,created_at) VALUES (?,?,?,'mutation','registered',?,?,1,?)").run(actionId, taskId, runId, json({ type: 'run', id: runId }), json(request), now())
     try {
-      const clientRefs = new Set<string>()
+      if (context) checkSurfaceDuplicates(input.operations)
       const prepared = input.operations.map(op => {
         if (op.type !== 'view.create' || op.slot_id !== 'main') fail('UNSUPPORTED_OPERATION', 'Only create in main is enabled')
-        if (clientRefs.has(op.client_ref)) fail('INVALID_REQUEST', 'Duplicate client_ref')
-        clientRefs.add(op.client_ref)
         const viewId = id(), resourceId = id(), stageId = id()
         const loaded = loadBundleSource(this.db, this.root, taskId, op.bundle, r => this.journal.assertResource(r))
         checkPersonalBindings(this.db, taskId, loaded.bundle, true)

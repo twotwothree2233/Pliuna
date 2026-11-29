@@ -29,14 +29,22 @@ function jsonValue(text: string): unknown {
 }
 
 function memberEnd(text: string, start: number): number | undefined {
+  const valueStart = whitespaceEnd(text, start)
   const delimiters: string[] = []
-  for (let index = start; index < text.length; index++) {
+  let boundary: number | undefined
+  for (let index = valueStart; index < text.length; index++) {
     const char = text[index]
-    if (char === '"') index = stringEnd(text, index)
+    if (char === '"') {
+      if (!delimiters.length && index > valueStart && (index === boundary || boundary === undefined && jsonValue(text.slice(valueStart, index)) !== undefined)) return index
+      const end = stringEnd(text, index)
+      if (index === valueStart && end < text.length) boundary = whitespaceEnd(text, end + 1)
+      index = end
+    }
     else if (char === '{' || char === '[') delimiters.push(char === '{' ? '}' : ']')
     else if (!delimiters.length && (char === ',' || char === '}')) return index
     else if (char === '}' || char === ']') {
       if (delimiters.pop() !== char) return
+      if (!delimiters.length && boundary === undefined && (text[valueStart] === '{' || text[valueStart] === '[')) boundary = whitespaceEnd(text, index + 1)
     } else if (char === ':' && !delimiters.length) return
   }
   return delimiters.length ? undefined : text.length
@@ -57,8 +65,9 @@ function approvalFields(text: string): { keys: string[]; decision?: ApprovalDeci
     if (text[cursor] !== '"') return incomplete(cursor)
     const keyEnd = stringEnd(text, cursor) + 1
     const key = jsonValue(text.slice(cursor, keyEnd)), colon = whitespaceEnd(text, keyEnd)
-    if (typeof key !== 'string' || text[colon] !== ':') return incomplete(cursor)
-    const end = memberEnd(text, colon + 1)
+    const hasColon = text[colon] === ':'
+    if (typeof key !== 'string' || key === 'decision' && !hasColon) return incomplete(cursor)
+    const end = memberEnd(text, hasColon ? colon + 1 : colon)
     if (end === undefined) return incomplete(cursor)
     keys.push(key)
     if (key === 'decision') {
