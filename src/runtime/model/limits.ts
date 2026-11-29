@@ -1,4 +1,5 @@
 export const modelRequestDeadline = Symbol('model request deadline')
+export const operationReplayLimits = { entries: 64, bytes: 1048576, fingerprints: 16384 } as const
 
 // Long configured deadlines must not overflow Node's signed 32-bit timer delay.
 export function deadline(ms: number | undefined, expire: () => void): () => void {

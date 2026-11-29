@@ -4,6 +4,7 @@ import defaults from '../../shared/contracts/development-defaults.json'
 import { ContractError, validateModel } from '../../shared/validation'
 import type { ExecutionScope, ModelRequest } from '../../shared/contracts.generated'
 import { captureExecutionScope } from '../model/request-evidence'
+import { readOnlyToolResult } from '../model/tool-input'
 import type { ToolAccountingPhase } from '../runner/budget-accounting'
 import type { PluginControl } from './control'
 import type { PluginDirectory } from './directory'
@@ -90,7 +91,8 @@ export class PluginCalls {
         await this.saveOutput(task, id, entry.instance, resolved.digest, copy.manifest.access_level === 'global', Buffer.from(encoded))
       }
       await this.derivations?.prepare(id, valid)
-      const result = { request_type: 'call', operation_id: id, execution: 'success', delivery: 'delivered', truncated, data: truncated ? { preview: encoded.slice(0, 1000), notice: 'Preview only. Read the immutable result resource for complete JSON; no path is read automatically.' } : output }
+      const result = { request_type: 'call', operation_id: id, execution: 'success', delivery: 'delivered', truncated, data: truncated ? { preview: encoded.slice(0, 1000), notice: 'Preview only. Read the immutable result resource for complete JSON; no path is read automatically.' } : output,
+        [readOnlyToolResult]: resolved.capability.effect === 'read' }
       this.db.transaction(() => {
         valid()
         const resources = this.commitUploads(id)

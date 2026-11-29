@@ -1,6 +1,8 @@
 import type { ArtifactIndex, CollatorFeedback, CollatorIssue, CompositionBatch, ModelRequest, Outline, PresentationPlan } from '../../shared/contracts.generated'
 import { validatePresentationPlan, validateRunnerContract } from '../../shared/runner-validation'
-import { ContractError } from '../../shared/validation'
+import { parseResultJson, resultField, resultFormat } from '../model/result-input'
+import { diagnosticContext, issue } from '../../shared/input-diagnostic'
+import { ContractError, structuredError } from '../../shared/validation'
 import type { ContextRecovery } from '../model/agent'
 import type { ChatMessage } from '../model/adapter'
 import { assertRunnerId, RUNNER_LIMITS } from './limits'
@@ -54,7 +56,6 @@ The host loads content and publishes the result after its own current-source che
 
 function invalid(): never { throw new ContractError('INVALID_COLLATOR_CONTEXT', 'Collator requires a bounded exact batch of accepted metadata') }
 function denied(): never { throw new ContractError('WORKER_CAPABILITY_DENIED', 'Collator can read only its frozen runner metadata') }
-function planInvalid(): never { throw new ContractError('INVALID_PRESENTATION_PLAN', 'Presentation plan must contain only exact accepted references and supported layout intents') }
 function feedbackInvalid(): never { throw new ContractError('INVALID_COLLATOR_FEEDBACK', 'Feedback must reference frozen structural evidence and an eligible recipient') }
 function object(value: unknown, allowed: readonly string[]): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(key => allowed.includes(key))
@@ -123,29 +124,45 @@ export function createCollator(input: CollatorInput): Collator {
   const snapshot = { batch, outline, indexes, current_layout: currentLayout, ...(issues.length ? { structural_issues: issues } : {}) }
   bounded(snapshot)
 
+  const contract = 'collator-indexed-v1'
+  const format = resultFormat(contract)
+  const resultInvalid = (code: string, path: string, expected: string, fix: string): never => { throw resultField(contract, code, path, expected, fix) }
   const validatePlan = (value: unknown): PresentationPlan => {
-    try { return copy(validatePresentationPlan(value, { batch, indexes, sections })) } catch { return planInvalid() }
+    try { return copy(validatePresentationPlan(value, { batch, indexes, sections }, format)) } catch (error) {
+      if (error instanceof ContractError && error.diagnostic) throw new ContractError('INVALID_PRESENTATION_PLAN', error.message, undefined, error.diagnostic)
+      if (value && typeof value === 'object') {
+        for (const field of ['task_id', 'run_id', 'batch_id', 'composition_version'] as const) {
+          if ((value as Record<string, unknown>)[field] !== batch[field]) return resultInvalid('INVALID_PRESENTATION_PLAN', `/${field}`, 'Exact frozen batch field', 'Copy this field from the frozen batch snapshot.')
+        }
+      }
+      return resultInvalid('INVALID_PRESENTATION_PLAN', '/intents', 'Distinct artifacts and positions in the frozen snapshot', 'Copy the exact artifact revisions, section positions, order keys and width constraints.')
+    }
   }
   const validateFeedback = (value: unknown) => {
     let result: CollatorFeedback
-    try { result = copy(validateRunnerContract('runner_collator_feedback', value)) } catch { return feedbackInvalid() }
-    if (result.task_id !== batch.task_id || result.run_id !== batch.run_id || result.batch_id !== batch.batch_id || result.composition_version !== batch.composition_version || !distinct(result.reports.map(item => item.evidence_id))) feedbackInvalid()
-    const matched = result.reports.map(item => {
+    try { result = copy(validateRunnerContract('runner_collator_feedback', value, format)) } catch (error) {
+      if (error instanceof ContractError && error.diagnostic) throw new ContractError('INVALID_COLLATOR_FEEDBACK', error.message, undefined, error.diagnostic)
+      return feedbackInvalid()
+    }
+    for (const field of ['task_id', 'run_id', 'batch_id', 'composition_version'] as const) if (result[field] !== batch[field]) return resultInvalid('INVALID_COLLATOR_FEEDBACK', `/${field}`, 'Exact frozen batch field', 'Copy this field from the frozen batch snapshot.')
+    if (!distinct(result.reports.map(item => item.evidence_id))) return resultInvalid('INVALID_COLLATOR_FEEDBACK', '/reports', 'One report per evidence item', 'Remove duplicate evidence references.')
+    const matched = result.reports.map((item, index) => {
       const entry = evidence.get(item.evidence_id)
-      if (!entry || item.recipient.kind === 'worker' && item.recipient.work_id !== entry.work_id) return feedbackInvalid()
+      if (!entry) return resultInvalid('INVALID_COLLATOR_FEEDBACK', `/reports/${index}/evidence_id`, 'An evidence ID in the frozen snapshot', 'Use one of the listed structural evidence IDs.')
+      if (item.recipient.kind === 'worker' && item.recipient.work_id !== entry.work_id) return resultInvalid('INVALID_COLLATOR_FEEDBACK', `/reports/${index}/recipient`, 'A recipient eligible for this evidence', 'Use the source Worker of this evidence or the allowed Router recipient.')
       return copy(entry.issue)
     })
     return { result, issues: matched }
   }
   const base = createWorkerProfile({
-    id: 'collator-indexed-v1', role: 'collator', system,
+    id: contract, role: 'collator', system,
     grants: [
       ...['runner_batch', 'runner_outline', 'runner_layout'].map(kind => ({ type: 'read' as const, kind, ids: [batch.batch_id] })),
       { type: 'read', kind: 'runner_artifact_index', ids: indexes.map(index => index.artifact_id) }
     ],
     parseResult(response) {
-      let value: unknown
-      try { bounded(response.text); value = JSON.parse(response.text) } catch { return planInvalid() }
+      try { bounded(response.text) } catch { return resultInvalid('INVALID_PRESENTATION_PLAN', '', 'A bounded structured result', 'Reduce the result to the frozen plan or feedback fields.') }
+      const value = parseResultJson(response.text, contract, 'INVALID_PRESENTATION_PLAN')
       return value && typeof value === 'object' && 'kind' in value && value.kind === 'feedback' ? validateFeedback(value).result : validatePlan(value)
     }
   })
@@ -154,14 +171,18 @@ export function createCollator(input: CollatorInput): Collator {
     try {
       base.authorize(raw)
       const request = raw as ModelRequest
-      if (request.type !== 'read' || Object.keys(request.input).some(key => key !== 'target')) return denied()
+      if (request.type !== 'read') return denied()
+      const readError = (path: string, expected: string, fix: string): never => { throw structuredError('WORKER_CAPABILITY_DENIED', diagnosticContext('tool.read', 'tool_arguments', 'resubmit_tool_call'), [issue('INVALID_FIELD', path, expected, fix)]) }
+      if (Object.keys(request.input).some(key => key !== 'target' && key !== 'cursor')) return denied()
       const target = request.input.target
+      if (request.input.cursor !== undefined || 'cursor' in target) return readError('/cursor', 'No cursor for a frozen metadata read', 'Omit cursor and read the exact frozen target.')
       const revision = target.kind === 'runner_artifact_index' ? indexes.find(index => index.artifact_id === target.id)?.artifact_revision
         : target.kind === 'runner_outline' ? outline.outline_revision
           : target.kind === 'runner_layout' ? currentLayout?.layout_revision : batch.composition_version
-      if (target.kind === 'runner_artifact_index' ? target.expected_revision !== revision : target.expected_revision !== undefined && target.expected_revision !== revision) return denied()
+      if (target.kind === 'runner_artifact_index' && target.expected_revision === undefined) return readError('/selection/revision', 'The exact frozen artifact revision', 'Copy the artifact_revision from the frozen index.')
+      if (target.expected_revision !== undefined && target.expected_revision !== revision) return denied()
       return request as ModelRequest & { type: 'read' }
-    } catch { feedback = 'denied'; return denied() }
+    } catch (error) { feedback = 'denied'; if (error instanceof ContractError && error.diagnostic) throw error; return denied() }
   }
   const profile: WorkerProfile<CollatorResult> = Object.freeze({ ...base, authorize })
   let compact = false

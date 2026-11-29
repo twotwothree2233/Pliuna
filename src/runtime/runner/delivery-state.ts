@@ -4,7 +4,22 @@ export type RequestDelivery = {
   request_id: string
   intent_revision: number
   input_event_id: string
-} & ({ state: 'open' } | { state: 'complete' | 'incomplete'; missing_requirement_ids: string[] })
+} & ({ state: 'open' } | { state: 'complete' | 'incomplete'; missing_requirement_ids: string[]; format_blocked?: true })
+
+export function deliveryFormatBlocked(db: Database.Database, task: string, request: string, revision: number): boolean {
+  return !!db.prepare(`SELECT 1 FROM records r WHERE r.task_id=@task AND (
+    (r.kind='worker.ended' AND json_extract(r.payload_json,'$.format_failure')=1 AND EXISTS (
+      SELECT 1 FROM runner_work w WHERE w.task_id=r.task_id AND w.work_id=json_extract(r.payload_json,'$.owner.work_id') AND w.state='failed'
+      AND json_extract(w.payload_json,'$.current_attempt_id')=json_extract(r.payload_json,'$.owner.attempt_id')
+      AND json_extract(w.payload_json,'$.required')=1 AND json_extract(w.payload_json,'$.request_id')=@request AND json_extract(w.payload_json,'$.intent_revision')=@revision))
+    OR ((r.kind='approval.evaluation.format_failed' OR r.kind='worker.ended' AND json_extract(r.payload_json,'$.format_failure')=1)
+      AND EXISTS (SELECT 1 FROM runner_batches b, json_each(b.payload_json,'$.targets') t WHERE b.task_id=r.task_id
+        AND json_extract(b.payload_json,'$.state')='failed' AND json_extract(b.payload_json,'$.run_id')=json_extract(r.payload_json,'$.run_id')
+        AND json_extract(t.value,'$.request_id')=@request AND json_extract(t.value,'$.intent_revision')=@revision))
+    OR (r.kind='approval.evaluation.format_failed' AND EXISTS (
+      SELECT 1 FROM runner_runs n WHERE n.task_id=r.task_id AND n.run_id=json_extract(r.payload_json,'$.run_id')
+      AND n.request_id=@request AND n.intent_revision=@revision AND json_extract(n.payload_json,'$.update_id') IS NOT NULL))) LIMIT 1`).get({ task, request, revision })
+}
 
 export function requestDelivery(db: Database.Database, task: string, request: string, revision?: number): RequestDelivery | null {
   const row = db.prepare(`SELECT r.payload_json FROM records r WHERE r.task_id=? AND r.kind IN ('runner.delivery.opened','runner.delivery.settled')

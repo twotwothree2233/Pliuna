@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import type { HostResponse } from '../shared/types'
 import defaults from '../shared/contracts/development-defaults.json'
 import { validateIpc, assertContract } from '../shared/validation'
+import { diagnosticContext, inputDiagnostic, issue, type InputIssue } from '../shared/input-diagnostic'
 import { StorageInspections } from './storage-inspections'
 import { MaterialSources } from './material-sources'
 import { ModelDirectory } from './model-directory'
@@ -125,13 +126,17 @@ app.whenReady().then(() => {
       }
     }
     if ((request as any)?.type === 'host.directory.clear') {
-      if (Object.keys(request as object).length !== 1) return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Unexpected directory fields' } }
+      if (Object.keys(request as object).length !== 1) return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Unexpected directory fields', diagnostic: inputDiagnostic(diagnosticContext('host.directory.clear', 'host_input', 'stop'), [issue('UNKNOWN_FIELDS', '', 'Only the type field', 'Remove the other fields.')]) } }
       try { directory.clear(); return { ok: true, data: { cleared: true } } } catch { return { ok: false, error: { code: 'DIRECTORY_CLEAR_FAILED', message: 'Public cache clear failed' } } }
     }
     if ((request as any)?.type === 'host.directory.lookup') {
       const r = request as any
-      if (Object.keys(r).sort().join(',') !== 'base_url,provider_id,refresh,type,wire_model_id' || typeof r.refresh !== 'boolean' || [r.base_url, r.provider_id, r.wire_model_id].some(x => typeof x !== 'string' || x.length > 2048)) return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid directory query' } }
-      return directory.lookup(r.base_url, r.provider_id, r.wire_model_id, r.refresh).then(data => ({ ok: true as const, data })).catch(() => ({ ok: false as const, error: { code: 'DIRECTORY_UNAVAILABLE', message: 'Public directory unavailable; saved configuration retained' } }))
+      const fields = ['base_url', 'provider_id', 'wire_model_id'], problems: InputIssue[] = []
+      if (Object.keys(r).some(key => !['type', 'refresh', ...fields].includes(key))) problems.push(issue('UNKNOWN_FIELDS', '', 'Only declared directory fields', 'Remove fields outside the directory lookup contract.'))
+      if (typeof r.refresh !== 'boolean') problems.push(issue('INVALID_TYPE', '/refresh', 'A boolean', 'Supply true or false.'))
+      for (const field of fields) if (typeof r[field] !== 'string' || r[field].length > 2048) problems.push(issue('INVALID_FIELD', `/${field}`, 'A string of at most 2048 characters', 'Supply a string within the length limit.'))
+      if (problems.length) return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid directory query', diagnostic: inputDiagnostic(diagnosticContext('host.directory.lookup', 'host_input', 'stop'), problems) } }
+      return directory.lookup(r.base_url, r.provider_id, r.wire_model_id, r.refresh).then(data => ({ ok: true as const, data })).catch(error => ({ ok: false as const, error: { code: 'DIRECTORY_UNAVAILABLE', message: 'Public directory unavailable; saved configuration retained', ...(error instanceof Error && ['DIRECTORY_RESPONSE_INVALID', 'DIRECTORY_LIMIT'].includes(error.message) ? { diagnostic: inputDiagnostic(diagnosticContext('host.directory.lookup', 'host_response', 'stop'), [issue('INVALID_DIRECTORY_RESPONSE', '', 'A bounded JSON directory object', 'Keep the saved configuration and discard this directory response.')]) } : {}) } }))
     }
     if ((request as any)?.type === 'host.cache.clear') {
       if (Object.keys(request as object).length !== 1) return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Unexpected cache request fields' } }

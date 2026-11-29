@@ -23,6 +23,7 @@
     "typecheck": "tsc --noEmit",
     "test": "pnpm test:unit && pnpm test:native",
     "test:unit": "pnpm rebuild:node && node scripts/build-process-native.mjs && vitest run",
+    "test:remote": "vitest run --config vitest.remote.config.ts",
     "test:portable": "node scripts/check-test-environment.mjs && pnpm rebuild:node && vitest run --config vitest.portable.config.ts",
     "test:files": "node scripts/check-test-environment.mjs && pnpm rebuild:node && node scripts/build-process-native.mjs && vitest run --config vitest.files.config.ts",
     "test:process": "node scripts/check-test-environment.mjs && pnpm rebuild:node && node scripts/build-process-native.mjs && vitest run --config vitest.process.config.ts",

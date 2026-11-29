@@ -25,7 +25,7 @@ export function rejectedContext(config: ModelConfiguration, messages: ChatMessag
 }
 
 export class ContextRejectedError extends ModelError {
-  constructor(code: string, readonly diagnostic: { model_id: string; stage: RejectionStage; code: string; measurement: 'serialized-utf8-estimate'; context_tokens: number; input_bytes: number; estimated_input: number; available_input: number; output_reserve: number | null; safety_reserve: number; estimation_overhead: number; components: Record<'rules' | 'tools' | 'history' | 'summary' | 'current' | 'tool_results' | 'envelope', number> }) { super(code) }
+  constructor(code: string, readonly diagnostic: { model_id: string; stage: RejectionStage; code: string; measurement: 'serialized-utf8-estimate'; context_tokens: number; input_bytes: number; estimated_input: number; available_input: number; output_reserve: number | null; safety_reserve: number; estimation_overhead: number; components: Record<'rules' | 'tools' | 'history' | 'summary' | 'current' | 'tool_results' | 'envelope', number> }, formatDiagnostic?: import('../../shared/input-diagnostic').InputDiagnostic) { super(code, false, false, undefined, undefined, formatDiagnostic) }
 }
 
 export function inputCapacity(config: ModelConfiguration): number {

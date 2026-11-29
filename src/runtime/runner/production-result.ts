@@ -1,3 +1,5 @@
+import { jsonIssue } from '../model/json-diagnostic'
+
 const keys = new Map(['version', 'complete', 'answer', 'artifacts', 'requirement_ids', 'unresolved'].map((key, index) => [key, 1 << index]))
 const resultHeader = keys.get('version')! | keys.get('complete')!
 type ObjectFrame = { kind: 'object'; start: number; depth: number; fields: number; key: boolean }
@@ -63,10 +65,12 @@ export function containsProducerResult(text: string): boolean {
   return envelopes(text).length > 0
 }
 
-export class ProducerResultSyntaxError extends Error {}
+export class ProducerResultSyntaxError extends Error {
+  constructor(message: string, readonly issue?: ReturnType<typeof jsonIssue>) { super(message) }
+}
 
 export function parseProducerJson(text: string): unknown {
-  try { return JSON.parse(text) } catch { throw new ProducerResultSyntaxError('The result is not valid JSON. Return one valid JSON object.') }
+  try { return JSON.parse(text) } catch { throw new ProducerResultSyntaxError('The result is not valid JSON. Return one valid JSON object.', jsonIssue(text, '')) }
 }
 
 /** Descriptive prose and a code fence may wrap one complete JSON result. */
@@ -77,5 +81,11 @@ export function decodeProducerResult(text: string): unknown | undefined {
   if (found.length !== 1) throw new ProducerResultSyntaxError('Multiple result objects were found. Return exactly one result.')
   if (envelope.depth !== 0) throw new ProducerResultSyntaxError('The result is nested inside another JSON value. Return it as the top-level object.')
   if (envelope.end === undefined) throw new ProducerResultSyntaxError('The result object was left open. Return the complete JSON object.')
-  return parseProducerJson(text.slice(envelope.start, envelope.end))
+  try { return parseProducerJson(text.slice(envelope.start, envelope.end)) } catch (error) {
+    if (error instanceof ProducerResultSyntaxError && error.issue?.location) {
+      const preceding = text.slice(0, envelope.start).split('\n'), location = error.issue.location
+      throw new ProducerResultSyntaxError(error.message, { ...error.issue, location: { line: location.line + preceding.length - 1, column: location.column + (location.line === 1 ? preceding.at(-1)!.length : 0) } })
+    }
+    throw error
+  }
 }

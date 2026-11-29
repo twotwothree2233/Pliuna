@@ -4,6 +4,7 @@ import type {
   PresentationPlan, PublicationEntry, PublicationManifest, ReportMissingInput, RouteWork, RunnerRun, WorkDependency, WorkOutputDeclaration
 } from './contracts.generated'
 import { assertContract, ContractError } from './validation'
+import type { DiagnosticContext } from './input-diagnostic'
 import { assertIndexBytes, assertIndexTitle, assertRunnerId } from '../runtime/runner/limits'
 import type { ContentAuthorization, ContentScopeRevision, ContentLineage, ContentNode, ContentOperation, ContentOperationPlan, ContentTree } from './contracts.generated'
 
@@ -123,9 +124,12 @@ export function assignmentInputKey(input: AssignmentInput): string {
   return JSON.stringify(input.kind === 'material' ? ['material', input.resource_id] : ['published', input.view_id, input.node_id])
 }
 
-export function validateRunnerContract<K extends keyof RunnerContractTypes>(definition: K, value: unknown): RunnerContractTypes[K] {
+export function validateRunnerContract<K extends keyof RunnerContractTypes>(definition: K, value: unknown, format?: DiagnosticContext): RunnerContractTypes[K] {
   // The generic Ajv error can include caller-controlled field names. Runner errors expose no content.
-  try { assertContract<RunnerContractTypes[K]>(definition, value) } catch { invalid(`Invalid ${definition} structure`) }
+  try { assertContract<RunnerContractTypes[K]>(definition, value, format) } catch (error) {
+    if (error instanceof ContractError && error.diagnostic) throw new ContractError('INVALID_RUNNER_CONTRACT', error.message, undefined, error.diagnostic)
+    invalid(`Invalid ${definition} structure`)
+  }
   const record = value as RunnerContractTypes[K]
   const object = record && typeof record === 'object' ? record as Record<string, any> : undefined
   fields(record, '', object?.task_id)
@@ -347,8 +351,8 @@ export function validateArtifactCandidate(value: unknown, context: ArtifactAccep
   return candidate
 }
 
-export function validatePresentationPlan(value: unknown, context: { batch: CompositionBatch; indexes: ArtifactIndex[]; sections: OutlineSection[] }): PresentationPlan {
-  const plan = validateRunnerContract('runner_presentation_plan', value)
+export function validatePresentationPlan(value: unknown, context: { batch: CompositionBatch; indexes: ArtifactIndex[]; sections: OutlineSection[] }, format?: DiagnosticContext): PresentationPlan {
+  const plan = validateRunnerContract('runner_presentation_plan', value, format)
   const batch = validateRunnerContract('runner_composition_batch', context.batch)
   if (plan.task_id !== batch.task_id || plan.run_id !== batch.run_id || plan.batch_id !== batch.batch_id || plan.composition_version !== batch.composition_version) ownership()
   unique(plan.intents.map(intent => intent.artifact.artifact_id), 'presentation artifacts')

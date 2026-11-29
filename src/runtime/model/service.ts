@@ -1,4 +1,8 @@
 import { ContractError, assertContract } from '../../shared/validation'
+import { diagnosticContext, inputDiagnostic, issue, type InputIssue } from '../../shared/input-diagnostic'
+import { approvalInput } from './approval-input'
+import { jsonIssue } from './json-diagnostic'
+import { correctionFeedback, noToolsIssue, rejectedTools } from './result-input'
 import { randomUUID } from 'node:crypto'
 import type { ExecutionScope, HostModelRequest, ModelConfiguration } from '../../shared/contracts.generated'
 import { modelTools } from './tools'
@@ -311,7 +315,7 @@ export class ModelService {
     } finally { this.operations.delete(id) }
   }
   async probe(input: unknown): Promise<unknown> {
-    assertContract<HostModelRequest>('host_model_request', input)
+    assertContract<HostModelRequest>('host_model_request', input, diagnosticContext('model.probe', 'host_input', 'stop'))
     if (input.type !== 'model.probe') throw new ContractError('INVALID_REQUEST', 'Expected model.probe')
     endpoint(input.base_url, 'models'); this.checkKey(input.api_key)
     // This connection-only request creates no model configuration or enabled role.
@@ -423,22 +427,46 @@ export class ModelService {
       entry.roles = unverified
       invalidated = true
       await this.operation(operationId, async testSignal => {
-      if (!capacityPlan(entry.config, messages, tools).fits) throw new ModelError('CONTEXT_BUDGET_EXCEEDED')
-      const result = await this.send(entry, 'configuration:' + id, testSignal, signal => this.adapter.complete(entry.config, entry.key, messages, tools, signal, undefined, outputLimit))
+      let corrected = false
+      const sample = async (stage: string, initial: ChatMessage[], offered: ToolDefinition[] | undefined, instruction: string, validate: (result: Completion) => InputIssue[]): Promise<Completion> => {
+        let input = initial
+        for (;;) {
+          if (testSignal.aborted) throw new ModelError('MODEL_CANCELLED')
+          if (!capacityPlan(entry.config, input, offered).fits) throw new ModelError('CONTEXT_BUDGET_EXCEEDED')
+          let problems: InputIssue[]
+          try {
+            const result = await this.send(entry, 'configuration:' + id, testSignal, signal => this.adapter.complete(entry.config, entry.key, input, offered, signal, undefined, outputLimit))
+            problems = validate(result)
+            if (!problems.length) return result
+          } catch (error) {
+            if (!(error instanceof ModelError) || !error.formatDiagnostic || !(rejectedTools(error) || error.formatDiagnostic.layer === 'tool_batch')) throw error
+            problems = offered ? error.formatDiagnostic.issues : [noToolsIssue()]
+          }
+          const diagnostic = inputDiagnostic(diagnosticContext(`sample.${role}.${stage}`, 'model_result', 'resubmit_sample_stage'), problems)
+          if (corrected) throw new ModelError(role === 'main' ? 'MAIN_CAPABILITY_TEST_FAILED' : 'ROLE_FORMAT_TEST_FAILED', false, false, undefined, undefined, diagnostic)
+          corrected = true
+          input = [...initial, correctionFeedback(diagnostic, instruction)]
+        }
+      }
       if (role === 'main') {
-        const call = result.calls[0]
-        if (result.calls.length !== 1 || call?.function.name !== 'list') throw new ModelError('MAIN_CAPABILITY_TEST_FAILED')
-        const args = JSON.parse(call.function.arguments)
-        assertContract<{ kind: string }>('list', args)
-        if (args.kind !== 'capability' || Object.keys(args).length !== 1) throw new ModelError('MAIN_CAPABILITY_TEST_FAILED')
-      } else if (role === 'approval') { const value: unknown = JSON.parse(result.text); assertContract<{ decision: string }>('approval_decision', value); if (value.decision !== 'escalate' || result.calls.length) throw new ModelError('ROLE_FORMAT_TEST_FAILED') } else if (result.calls.length || !result.text.trim()) throw new ModelError('ROLE_FORMAT_TEST_FAILED')
-      if (role === 'main') {
+        const result = await sample('list', messages, tools, 'Call list exactly once with {"kind":"capability"} and no other arguments.', completion => {
+          const call = completion.calls[0]
+          if (completion.calls.length !== 1 || call?.function.name !== 'list') return [issue('EXPECTED_TOOL', '/tool_calls', 'Exactly one list call', 'Call list once with {"kind":"capability"}.')]
+          let args: unknown
+          try { args = JSON.parse(call.function.arguments) } catch { return [jsonIssue(call.function.arguments, '/tool_calls/0/function/arguments', 'A JSON object encoded as a string')] }
+          return args && typeof args === 'object' && 'kind' in args && args.kind === 'capability' && Object.keys(args).length === 1 ? [] : [issue('INVALID_ARGUMENTS', '/tool_calls/0/function/arguments', '{"kind":"capability"}', 'Set kind to capability and omit every other field.')]
+        })
         const call = result.calls[0]!
         const followup: ChatMessage[] = [...messages, { role: 'assistant', content: result.text || null, tool_calls: result.calls }, { role: 'tool', tool_call_id: call.id, content: '{"synthetic":true,"items":[]}' }]
-        if (!capacityPlan(entry.config, followup, tools).fits) throw new ModelError('CONTEXT_BUDGET_EXCEEDED')
-        const terminal = await this.send(entry, 'configuration:' + id, testSignal, signal => this.adapter.complete(entry.config, entry.key, followup, tools, signal, undefined, outputLimit))
-        if (terminal.calls.length || !terminal.text.trim()) throw new ModelError('MAIN_CAPABILITY_TEST_FAILED')
-      }
+        await sample('final', followup, undefined, 'Reply PLIUNA_OK without calling any tool.', completion => completion.calls.length ? [noToolsIssue()] : completion.text.trim() ? [] : [issue('EMPTY_RESULT', '', 'A nonempty final reply', 'Reply PLIUNA_OK without calling a tool.')])
+      } else await sample('result', messages, undefined, role === 'approval'
+        ? 'Return exactly {"decision":"escalate","reason":"synthetic test"} as bare JSON, without tools or other text.'
+        : 'Return only a nonempty plain-text summary of the synthetic goal, without tools.', completion => {
+        if (completion.calls.length) return [noToolsIssue()]
+        if (role === 'compaction') return completion.text.trim() ? [] : [issue('EMPTY_RESULT', '', 'A nonempty synthetic summary', 'Summarize the synthetic goal in plain text.')]
+        const evaluation = approvalInput(completion)
+        return 'issues' in evaluation ? evaluation.issues : evaluation.decision === 'escalate' ? [] : [issue('INVALID_DECISION', '/decision', 'escalate', 'Use the exact synthetic decision escalate.')]
+      })
       if (testSignal.aborted) throw new ModelError('MODEL_CANCELLED')
       })
       const roles = new Set(entry.roles); roles.add(role)

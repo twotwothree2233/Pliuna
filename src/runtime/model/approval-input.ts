@@ -1,0 +1,99 @@
+import { diagnosticContext, inputDiagnostic, issue, type ApprovalDecision, type InputDiagnostic } from '../../shared/input-diagnostic'
+import { assertContract, ContractError } from '../../shared/validation'
+import type { Completion } from './adapter'
+import { jsonIssue } from './json-diagnostic'
+import { noToolsIssue } from './result-input'
+
+export const approvalFormatFailure = 'APPROVAL_EVALUATION_FORMAT_FAILED'
+const format = diagnosticContext('approval_decision', 'model_result', 'reassess_bound_action')
+export type ApprovalEvaluation = { decision: ApprovalDecision; reason: string }
+const approvalFormatBytes = 16 * 1024
+
+const diagnosticFor = (problems: InputDiagnostic['issues'], locked?: ApprovalDecision) => inputDiagnostic({ ...format, next_action: { ...format.next_action, ...(locked ? { locked_decision: locked } : {}) } }, problems)
+export const approvalToolsDiagnostic = (text: string, locked?: ApprovalDecision) => diagnosticFor([noToolsIssue()], locked ?? approvalEnvelope(text).decision)
+const whitespaceEnd = (text: string, start: number): number => {
+  while (start < text.length && /[ \t\r\n]/.test(text[start]!)) start++
+  return start
+}
+
+function stringEnd(text: string, start: number): number {
+  for (let index = start + 1; index < text.length; index++) {
+    if (text[index] === '\\') index++
+    else if (text[index] === '"') return index
+  }
+  return text.length
+}
+
+function jsonValue(text: string): unknown {
+  try { return JSON.parse(text) } catch { return undefined }
+}
+
+function memberEnd(text: string, start: number): number | undefined {
+  const delimiters: string[] = []
+  for (let index = start; index < text.length; index++) {
+    const char = text[index]
+    if (char === '"') index = stringEnd(text, index)
+    else if (char === '{' || char === '[') delimiters.push(char === '{' ? '}' : ']')
+    else if (!delimiters.length && (char === ',' || char === '}')) return index
+    else if (char === '}' || char === ']') {
+      if (delimiters.pop() !== char) return
+    } else if (char === ':' && !delimiters.length) return
+  }
+  return delimiters.length ? undefined : text.length
+}
+
+function approvalFields(text: string): { keys: string[]; decision?: ApprovalDecision } {
+  const keys: string[] = []
+  if (!text.startsWith('{')) return { keys }
+  const decisions = new Set<ApprovalDecision>()
+  const decision = () => decisions.size === 1 ? decisions.values().next().value : undefined
+  const incomplete = (start: number) => {
+    const possibleKeys = text.slice(start).matchAll(/(?=("(?:[^"\\\r\n]|\\.){1,48}")[ \t\r\n]*:)/g)
+    for (const match of possibleKeys) if (jsonValue(match[1]!) === 'decision') return { keys }
+    return { keys, decision: decision() }
+  }
+  let cursor = whitespaceEnd(text, 1)
+  while (cursor < text.length && text[cursor] !== '}') {
+    if (text[cursor] !== '"') return incomplete(cursor)
+    const keyEnd = stringEnd(text, cursor) + 1
+    const key = jsonValue(text.slice(cursor, keyEnd)), colon = whitespaceEnd(text, keyEnd)
+    if (typeof key !== 'string' || text[colon] !== ':') return incomplete(cursor)
+    const end = memberEnd(text, colon + 1)
+    if (end === undefined) return incomplete(cursor)
+    keys.push(key)
+    if (key === 'decision') {
+      const value = jsonValue(text.slice(colon + 1, end))
+      if (value === 'approve' || value === 'deny' || value === 'escalate') decisions.add(value)
+    }
+    cursor = text[end] === ',' ? whitespaceEnd(text, end + 1) : end
+  }
+  if (!/^[ \t\r\n]*(?:[}\],][ \t\r\n]*)?$/.test(text.slice(cursor + 1))) return { keys }
+  return { keys, decision: decision() }
+}
+
+function approvalEnvelope(raw: string) {
+  const text = raw.trim()
+  const wrapped = /^```(?:json)?[ \t]*\r?\n([\s\S]*?)\r?\n```$/i.exec(text)
+  const source = wrapped?.[1] ?? raw
+  const parsed = jsonValue(source)
+  const inner = source.trim()
+  if (parsed === undefined && Buffer.byteLength(inner) > approvalFormatBytes && (inner === source || jsonValue(inner) === undefined)) {
+    return { tooLarge: true as const, decision: undefined }
+  }
+  return { tooLarge: false as const, parsed, wrapped, ...approvalFields(inner) }
+}
+
+export function approvalInput(response: Completion, locked?: ApprovalDecision): ApprovalEvaluation | InputDiagnostic {
+  if (response.calls.length) return approvalToolsDiagnostic(response.text, locked)
+  const envelope = approvalEnvelope(response.text)
+  if (envelope.tooLarge) return diagnosticFor([issue('SIZE_LIMIT', '', `Approval JSON within ${approvalFormatBytes} bytes`, 'Keep only decision and a short reason.')], locked)
+  const { keys, decision, parsed, wrapped } = envelope
+  if (parsed === undefined) return diagnosticFor([jsonIssue(response.text, '', 'One bare approval JSON object')], locked ?? decision)
+  if (locked && locked !== decision) return diagnosticFor([issue('DECISION_CHANGED', '/decision', locked, 'Keep the original decision unchanged and correct only the format.')], locked)
+  if (keys.length !== new Set(keys).size) return diagnosticFor([issue('DUPLICATE_FIELDS', '', 'Unique top-level fields', 'Return decision and reason exactly once each.')], decision)
+  try { assertContract<ApprovalEvaluation>('approval_decision', parsed, format) } catch (error) {
+    if (error instanceof ContractError && error.diagnostic) return diagnosticFor(error.diagnostic.issues, decision)
+    throw error
+  }
+  return wrapped ? diagnosticFor([issue('MARKDOWN_WRAPPER', '', 'Bare JSON without a code fence', 'Remove the Markdown fence and keep the JSON object.')], decision) : parsed
+}

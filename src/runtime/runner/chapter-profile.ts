@@ -6,6 +6,7 @@ import { ContractError, validateModel } from '../../shared/validation'
 import { createWorkerProfile, type WorkerGrant, type WorkerProfile } from './worker-profile'
 import { validateProducerBundle } from './production-profile'
 import { CONTENT_OPERATIONS } from './content-tree-host'
+import { parseResultJson, resultField, resultFormat } from '../model/result-input'
 
 export function createContentProfile(update: ChapterUpdate, owner: ExecutionScope, grants: readonly WorkerGrant[], published: () => ChapterProposal | null): WorkerProfile<ChapterProposal> {
   if (!update.base_manifest.content_tree || owner.purpose !== 'production' || owner.update_id !== update.update_id || owner.role !== 'producer' || !isDeepStrictEqual(owner, update.source)) throw new ContractError('RUNNER_OWNERSHIP_INVALID', 'Content producer requires its exact tree authority')
@@ -20,7 +21,7 @@ Bound scope: ${JSON.stringify({ view_id: update.view_id, authorized_node_ids: up
     parseResult(response) {
       if (response.finish !== 'stop' || response.calls.length) throw new ContractError('INVALID_WORKER_RESULT', 'Complete content publication first')
       const proposal = published()
-      if (!proposal) throw new ContractError('INVALID_WORKER_RESULT', 'No content proposal was published successfully')
+      if (!proposal) throw resultField('chapter-producer-v1', 'INVALID_WORKER_RESULT', '', 'A host-confirmed published content operation', 'Do not claim publication from text. Query the original operation if its outcome is unknown; otherwise correct only work not executed.')
       return proposal
     }
   })
@@ -34,7 +35,6 @@ export function createChapterProfile(rawUpdate: ChapterUpdate, rawOwner: Executi
   const chapters = update.base_manifest.chapters.filter(chapter => update.region_ids.includes(chapter.region_id)).map(({ region_id, revision, title, dependencies, ownership }) => ({ region_id, revision, title, dependencies, ownership }))
   const replacements = templateChapters && structuredClone(templateChapters).map(chapter => ({ previous_region_ids: [chapter.region_id], chapters: [validateRunnerContract('runner_chapter_region', chapter)] }))
   if (replacements && (replacements.length !== update.region_ids.length || new Set(replacements.map(group => group.previous_region_ids[0])).size !== update.region_ids.length || replacements.some(group => !update.region_ids.includes(group.previous_region_ids[0]!) || group.chapters[0]!.revision !== update.base_manifest.chapters.find(chapter => chapter.region_id === group.previous_region_ids[0])!.revision + 1 || !sameDependencies(group.chapters[0]!.dependencies, update.dependencies)))) throw new ContractError('INVALID_WORKER_PROFILE', 'Chapter template must match its exact authorized replacement group')
-  let candidateError: string | undefined
   const base = createWorkerProfile<ChapterProposal>({
     id: 'chapter-producer-v1', role: 'producer',
     system: `Continue the Task conversation and fulfill the latest requested chapter update.
@@ -45,31 +45,34 @@ Bound data: ${JSON.stringify({ ...binding, ...(replacements ? { replacements } :
     grants: [{ type: 'list', kind: 'object_type' }, { type: 'read', kind: 'object_type' }, { type: 'write', operation: 'resource.create' }, ...grants],
     resultCorrection: 'Return the exact chapter result JSON with a real created bundle and the complete authorized replacement group. Check its declared boundaries and ownership. Reuse valid resources; create corrected content when a candidate is invalid.',
     parseResult(response) {
-      candidateError = undefined
       let proposal: ChapterProposal
       try {
         if (response.finish !== 'stop' || response.calls.length || !response.text.trim()) throw Error()
-        const raw = JSON.parse(response.text)
-        if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(key => !['bundle_resource_id', 'replacements'].includes(key))) throw Error()
-        proposal = validateRunnerContract('runner_chapter_proposal', { ...(replacements ? { replacements: structuredClone(replacements) } : {}), ...raw, ...structuredClone(binding), proposal_id: randomUUID() })
+        const raw = parseResultJson(response.text, 'chapter-producer-v1', 'INVALID_WORKER_RESULT')
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw) || Object.keys(raw).some(key => !['bundle_resource_id', 'replacements'].includes(key))) throw resultField('chapter-producer-v1', 'INVALID_WORKER_RESULT', '', 'Only bundle_resource_id and optional bound replacements', 'Remove host-owned or undeclared fields.')
+        proposal = validateRunnerContract('runner_chapter_proposal', { ...(replacements ? { replacements: structuredClone(replacements) } : {}), ...raw, ...structuredClone(binding), proposal_id: randomUUID() }, resultFormat('chapter-producer-v1'))
         const replaced = proposal.replacements.flatMap(group => group.previous_region_ids)
-        if (replaced.length !== update.region_ids.length || update.region_ids.some(id => !replaced.includes(id)) || proposal.replacements.some(group => group.chapters.some(chapter => !sameDependencies(chapter.dependencies, update.dependencies)))) throw Error()
-      } catch { throw new ContractError('INVALID_WORKER_RESULT', 'Chapter result must cover its exact authorized replacement group') }
+        if (replaced.length !== update.region_ids.length || update.region_ids.some(id => !replaced.includes(id)) || proposal.replacements.some(group => group.chapters.some(chapter => !sameDependencies(chapter.dependencies, update.dependencies)))) throw resultField('chapter-producer-v1', 'INVALID_WORKER_RESULT', '/replacements', 'The exact authorized group and bound dependencies', 'Copy the authorized regions and dependencies without additions or omissions.')
+      } catch (error) {
+        if (error instanceof ContractError && error.diagnostic) throw new ContractError('INVALID_WORKER_RESULT', error.message, undefined, error.diagnostic)
+        throw new ContractError('INVALID_WORKER_RESULT', 'Chapter result must cover its exact authorized replacement group')
+      }
       // Check the exact immutable candidate before ending production. Only
       // candidate errors are correctable; provenance and current authority fail.
       if (checkCandidate) {
         try { checkCandidate(proposal) }
         catch (error) {
           if (!(error instanceof ContractError) || !['CHAPTER_MAPPING_INVALID', 'CHAPTER_OWNERSHIP_INVALID', 'CHAPTER_STYLE_INVALID', 'CHAPTER_STYLE_SCOPE', 'CHAPTER_SHARED_CONFLICT', 'CHAPTER_REPLACEMENT_INVALID', 'BUNDLE_SIZE_LIMIT'].includes(error.code)) throw error
-          candidateError = `${error.code}: ${error.message}`
-          throw new ContractError('INVALID_WORKER_RESULT', 'The created chapter candidate does not satisfy its authorized replacement contract')
+          const fix = error.code === 'CHAPTER_MAPPING_INVALID' ? 'Use unique letter-starting IDs and one div, section, article or main after each selected heading.'
+            : error.code === 'CHAPTER_STYLE_SCOPE' || error.code === 'CHAPTER_STYLE_INVALID' ? 'Keep shared CSS unchanged and restrict changed selectors to the owned chapter.'
+            : 'Correct the candidate’s authorized replacement group without changing shared state or unrelated content.'
+          throw resultField('chapter-producer-v1', 'INVALID_WORKER_RESULT', '/bundle_resource_id', `${error.code}: an accepted bundle for this replacement group`, `${fix} Reference the corrected resource.`)
         }
       }
-      candidateError = undefined
       return proposal
     }
   })
-  return Object.freeze({ ...base, get resultCorrection() { return base.resultCorrection + (candidateError ? `\nCandidate check: ${candidateError}` : '') }, authorize(raw: unknown): void {
+  return Object.freeze({ ...base, authorize(raw: unknown): void {
     base.authorize(raw)
     const request = validateModel(raw)
     if (request.type === 'write' && request.input.type === 'resource.create' && request.input.content.type === 'json') {

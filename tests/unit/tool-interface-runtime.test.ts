@@ -16,6 +16,27 @@ async function read(raw: any, owner = task, source = run): Promise<any> {
 }
 function insert(id: string, text: string) { (store as any).db.prepare('INSERT INTO task_data (id,task_id,revision,schema_json,value_json,references_json) VALUES (?,?,1,?,?,?)').run(id, task, '{"type":"string"}', JSON.stringify(text), '[]') }
 
+it('rejects each malformed write and Surface sub-operation without committing', async () => {
+  const db = (store as any).db
+  const count = () => ['actions', 'resources', 'task_data', 'views'].map(table => db.prepare(`SELECT count(*) AS rows FROM ${table}`).get().rows)
+  const before = count()
+  const write = async (operation: string, input_json: string) => store.agentTool(task, run, modelToolRequest('write', { operation, input_json }), new AbortController().signal)
+  const cases = [
+    ['resource.create', { display_name: 'Output', content: { type: 'text', text: 5 } }, '/content/text'],
+    ['task_data.create', { data: { schema: { type: 'string' }, value: 5, references: [] } }, '/data/value'],
+    ['task_data.replace', { id: 'absent', value: {}, references: [] }, '/expected_revision'],
+    ['task_data.remove', { id: 'absent', expected_revision: 0 }, '/expected_revision'],
+    ...[['view.create', 'client_ref'], ['view.replace', 'expected_view_revision'], ['view.remove', 'expected_state_revision'], ['layout.set', 'layout']].map(([type, field]) =>
+      ['surface.update', { surface_id: 'surface', expected_revision: 1, operations: [{ type }] }, `/operations/0/${field}`])
+  ] as const
+  for (const [operation, input, path] of cases) {
+    await expect(write(operation as string, JSON.stringify(input))).rejects.toMatchObject({ diagnostic: { contract: `write.${operation}`, layer: 'operation_input', issues: expect.arrayContaining([expect.objectContaining({ path })]) } })
+  }
+  await expect(write('task_data.remove', '{\n  "id": }')).rejects.toMatchObject({ diagnostic: { layer: 'operation_input', issues: [{ code: 'INVALID_JSON', path: '', location: { line: 2, column: 9 } }] } })
+  await expect(write('task_data.remove', '{"type":"private"}')).rejects.toMatchObject({ diagnostic: { layer: 'operation_input', issues: [{ code: 'HOST_FIELD', path: '/type' }] } })
+  expect(count()).toEqual(before)
+})
+
 it('continues actual object pages, keeps structured small objects, validates evidence without changing its format', async () => {
   insert('long', '中😀'.repeat(7000))
   const raw = { kind: 'task_data', id: 'long', max_chars: 311, selection: { revision: 1 } }, first = await read(raw)

@@ -89,12 +89,11 @@ it.each(['cancelled', 'revoked'] as const)('does not install a result when final
   expect(fixture.records.map(record => record.kind)).toEqual(['model.response'])
 })
 
-it('retains invalid raw response evidence without final answer delivery or a success callback', async () => {
+it('keeps an invalid raw result out of history and does not deliver it', async () => {
   const text = JSON.stringify({ purpose: 'wrong', text: 'PRIVATE BODY' }), fixture = setup([{ text, finish: 'stop', calls: [] }])
   await expect(execute(fixture)).rejects.toMatchObject({ code: 'INVALID_WORKER_RESULT', message: 'Worker result does not satisfy its required contract' })
   expect(fixture.onResult).not.toHaveBeenCalled()
-  expect(fixture.records.map(record => record.kind)).toEqual(['model.response'])
-  expect((fixture.records[0]!.payload.message as ChatMessage).content).toBe(text)
+  expect(fixture.records).toEqual([])
 })
 
 it('accepts only an optional nonempty trusted result correction instruction', () => {
@@ -114,8 +113,7 @@ it('does not correct or expose an unexpected parser exception even when correcti
   await expect(execute(fixture, selected)).rejects.toMatchObject({ code: 'INVALID_WORKER_RESULT', message: 'Worker result does not satisfy its required contract' })
   expect(fixture.request).toHaveBeenCalledOnce()
   expect(fixture.onResult).not.toHaveBeenCalled()
-  expect(fixture.records.map(record => record.kind)).toEqual(['model.response'])
-  expect(JSON.stringify(fixture.records)).not.toContain('PRIVATE PARSER BODY')
+  expect(fixture.records).toEqual([])
 })
 
 it.each(['resolved', 'rejected'] as const)('does not correct a %s asynchronous parser even when correction is enabled', async state => {
@@ -128,8 +126,7 @@ it.each(['resolved', 'rejected'] as const)('does not correct a %s asynchronous p
   await expect(runAgent(fixture.service, fixture.lease, 'real-task', [], fixture.host, fixture.controller.signal, fixture.budget, { profile: selected, onResult })).rejects.toMatchObject({ code: 'INVALID_WORKER_RESULT', message: 'Worker result does not satisfy its required contract' })
   expect(fixture.request).toHaveBeenCalledOnce()
   expect(onResult).not.toHaveBeenCalled()
-  expect(fixture.records.map(record => record.kind)).toEqual(['model.response'])
-  expect(JSON.stringify(fixture.records)).not.toContain('PRIVATE ASYNC BODY')
+  expect(fixture.records).toEqual([])
 })
 
 it('does not correct a thenable parser result even when correction is enabled', async () => {
@@ -141,7 +138,7 @@ it('does not correct a thenable parser result even when correction is enabled', 
   await expect(execute(fixture, selected)).rejects.toMatchObject({ code: 'INVALID_WORKER_RESULT', message: 'Worker result does not satisfy its required contract' })
   expect(fixture.request).toHaveBeenCalledOnce()
   expect(fixture.onResult).not.toHaveBeenCalled()
-  expect(fixture.records.map(record => record.kind)).toEqual(['model.response'])
+  expect(fixture.records).toEqual([])
 })
 
 it('honors cancellation after adding a correction to the same conversation', async () => {
@@ -150,14 +147,15 @@ it('honors cancellation after adding a correction to the same conversation', asy
     id: 'correcting-cancel', role: 'lightweight', system: 'rules', grants: [], resultCorrection: correction,
     parseResult(): Answer { throw new ContractError('INVALID_WORKER_RESULT', 'PRIVATE REJECTION BODY') }
   })
-  fixture.host.context = vi.fn(async messages => {
-    if (messages[0]?.role === 'system' && messages[0].content?.includes(correction)) fixture.controller.abort()
-    return messages
-  })
+  const record = fixture.host.record
+  fixture.host.record = (kind, payload) => {
+    record(kind, payload)
+    if (kind === 'worker.result.rejected') fixture.controller.abort()
+  }
   await expect(execute(fixture, selected)).rejects.toMatchObject({ code: 'MODEL_CANCELLED' })
   expect(fixture.request).toHaveBeenCalledOnce()
   expect(fixture.onResult).not.toHaveBeenCalled()
-  expect(fixture.records.map(record => record.kind)).toEqual(['model.response', 'worker.result.rejected'])
+  expect(fixture.records.map(record => record.kind)).toEqual(['worker.result.rejected'])
   expect(JSON.stringify(fixture.records)).not.toContain('PRIVATE REJECTION BODY')
 })
 
@@ -182,7 +180,7 @@ it.each(['resolved', 'rejected'] as const)('rejects a %s asynchronous result par
   const fixture = setup(), selected = createWorkerProfile({ id: 'async', role: 'lightweight', system: 'rules', grants: [], async parseResult() { if (state === 'rejected') throw Error('PRIVATE BODY'); return answer } })
   const onResult = vi.fn()
   await expect(runAgent(fixture.service, fixture.lease, 'real-task', [], fixture.host, fixture.controller.signal, fixture.budget, { profile: selected, onResult })).rejects.toMatchObject({ code: 'INVALID_WORKER_RESULT' })
-  expect(onResult).not.toHaveBeenCalled(); expect(fixture.records.map(record => record.kind)).toEqual(['model.response'])
+  expect(onResult).not.toHaveBeenCalled(); expect(fixture.records).toEqual([])
 })
 
 it('refuses a custom public tool definition even if a supplied profile includes it', async () => {

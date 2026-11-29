@@ -1,12 +1,89 @@
-import { expect, it } from 'vitest'
-import { decodeModelInput, modelReadOptions, modelToolRequest, modelToolResult } from '../../src/runtime/model/tool-input'
+import { expect, it, vi } from 'vitest'
+import { decodeModelInput, modelReadOptions, modelToolRequest, modelToolResult, queryInputError } from '../../src/runtime/model/tool-input'
+import { ContractError } from '../../src/shared/validation'
 import { operationContract } from '../../src/runtime/model/operation-contracts'
 import { montyContract } from '../../src/runtime/monty/contract'
+import { toolInputJsonDepth } from '../../src/runtime/model/json-normalization'
+import defaults from '../../src/shared/contracts/development-defaults.json'
+
+it('limits repair to tool input strings and preserves the original diagnostic layer', () => {
+  const input = { display_name: '讲义', content: { type: 'text', text: '```json\n{,}\n```' } }
+  const observe = vi.fn()
+  const standard = modelToolRequest('write', { operation: 'resource.create', input }, observe)
+  expect(observe).not.toHaveBeenCalled()
+  expect(modelToolRequest('write', { operation: 'resource.create', input: JSON.stringify(input) + '}' }, observe)).toEqual(standard)
+  expect(observe).toHaveBeenLastCalledWith({ layer: 'operation_input', field: 'input', rules: [{ rule: 'extra_closing_delimiter', offsets: [JSON.stringify(input).length] }] })
+  expect(modelToolRequest('write', { operation: 'resource.create', input_json: '\uFEFF' + JSON.stringify(input) }, observe)).toEqual(standard)
+  expect(observe).toHaveBeenLastCalledWith({ layer: 'operation_input', field: 'input_json', rules: [{ rule: 'leading_bom', offsets: [0] }] })
+  expect(modelToolRequest('call', { capability: 'x', input_json: '[1,]' }, observe).input).toMatchObject({ arguments: [1] })
+  expect(observe).toHaveBeenLastCalledWith({ layer: 'capability_input', field: 'input_json', rules: [{ rule: 'trailing_comma', offsets: [2] }] })
+  expect(() => decodeModelInput('[1,]')).toThrow('invalid JSON')
+  expect(() => modelToolRequest('write', { operation: 'task_data.remove', input: '{"id":"x","expected_revision":1,}' }, observe)).toThrow()
+  expect(observe).toHaveBeenCalledTimes(3)
+})
+
+it('preserves literal backslashes in resource content while repairing a redundant root close', () => {
+  const html = String.raw`<p>中😀 $\arg\max$</p>` + '\n<p>Keep the newline and "quotes".</p>'
+  const input = { display_name: 'Fixture', content: { type: 'json', value: { profile: 'managed-v1', html, css: '' } } }
+  const encoded = JSON.stringify(input).replace('\\\\arg', '\\arg').replace('\\\\max', '\\max') + '}'
+  const observe = vi.fn()
+  expect(modelToolRequest('write', { operation: 'resource.create', input: encoded }, observe)).toEqual(modelToolRequest('write', { operation: 'resource.create', input }))
+  expect(observe).toHaveBeenCalledExactlyOnceWith({ layer: 'operation_input', field: 'input', rules: [
+    { rule: 'extra_closing_delimiter', offsets: [encoded.length - 1] },
+    { rule: 'invalid_escape', offsets: [encoded.indexOf('\\arg'), encoded.indexOf('\\max')] }
+  ] })
+  const text = String.raw`{"display_name":"Fixture","content":{"type":"text","text":"C:\Docs"}}`
+  expect(modelToolRequest('write', { operation: 'resource.create', input_json: text }).input).toMatchObject({ content: { text: String.raw`C:\Docs` } })
+})
+
+it('does not repair invalid escapes in keys, identifiers, arbitrary JSON or capabilities', () => {
+  const observe = vi.fn()
+  const invalid = [
+    String.raw`{"display_name":"\doc","content":{"type":"text","text":"Test"}}`,
+    String.raw`{"display_name":"Fixture","content":{"type":"text","\key":"Test"}}`,
+    String.raw`{"display_name":"Fixture","content":{"type":"json","value":{"html":"\arg"}}}`,
+    String.raw`{"display_name":"Fixture","content":{"type":"text","text":"\ufoo"}}`,
+    String.raw`{"display_name":"Fixture","content":{"type":"text","text":"\arg",}}`,
+    `{"display_name":"Fixture","content":{"type":"text","text":"${'\\arg'.repeat(9)}"}}`
+  ]
+  for (const input of invalid) expect(() => modelToolRequest('write', { operation: 'resource.create', input }, observe)).toThrow('invalid JSON')
+  expect(() => modelToolRequest('call', { capability: 'fixture', input_json: String.raw`{"content":{"type":"text","text":"\arg"}}` }, observe)).toThrow('invalid JSON')
+  expect(() => modelToolRequest('write', { operation: 'resource.create', input: String.raw`{"display_name":"Fixture","content":{"type":"text","text":"\arg","text":"other"}}` }, observe)).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ code: 'DUPLICATE_KEY' })] }) }))
+  expect(observe).not.toHaveBeenCalled()
+})
+
+it('gives exact steps for a missing write payload and a misplaced read cursor', () => {
+  expect(() => modelToolRequest('write', { operation: 'resource.create' })).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ code: 'REQUIRED_FIELD', path: '/input', fix: expect.stringContaining('{display_name,content}') })] }) }))
+  expect(() => modelToolRequest('write', { operation: 'task_data.remove' })).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ code: 'REQUIRED_FIELD', path: '/input_json' })] }) }))
+  const contract = { kind: 'object_type', id: 'resource.create' }
+  expect(() => modelToolRequest('read', { ...contract, selection: { view: 'schema', cursor: 'private-cursor' } })).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ issues: expect.arrayContaining([expect.objectContaining({ path: '/selection/cursor', fix: expect.stringContaining('data.next_call') })]) }) }))
+  expect(() => modelToolRequest('read', { ...contract, selection: { view: 'schema', find: 'text' } })).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ fix: expect.stringContaining('Remove lines, pages and find.') })] }) }))
+  expect(() => modelToolRequest('read', { kind: 'resource', id: 'text', selection: { lines: [1, 2], find: 'text' } })).toThrow(expect.objectContaining({
+    code: 'INVALID_REQUEST', message: 'Choose only one of lines, pages or find', diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ code: 'FIELD_COMBINATION', path: '/selection' })] })
+  }))
+})
+
+it('returns actionable diagnostics for duplicates, size limits and excess nesting without echoing data', () => {
+  const cases = [
+    [String.raw`{"PRIVATE":"SENSITIVE","PRIVAT\u0045":2}`, 'DUPLICATE_KEY', 'capability_input', { line: 1, column: 24 }],
+    ['['.repeat(toolInputJsonDepth + 1) + ']'.repeat(toolInputJsonDepth + 1), 'DEPTH_LIMIT', 'capability_input', { line: 1, column: toolInputJsonDepth + 1 }],
+    ['SENSITIVE'.repeat(defaults.transport.rpc_message_bytes / 9 + 1), 'SIZE_LIMIT', 'tool_arguments', undefined]
+  ] as const
+  for (const [input_json, code, layer, location] of cases) {
+    expect.assertions(9)
+    try { modelToolRequest('call', { capability: 'fixture', input_json }) } catch (error) {
+      expect(error).toBeInstanceOf(ContractError)
+      const { diagnostic } = error as ContractError
+      expect(diagnostic).toMatchObject({ layer, next_action: { kind: 'resubmit_tool_call' }, issues: [{ code, path: '', fix: expect.any(String), ...(location ? { location } : {}) }] })
+      expect(JSON.stringify(diagnostic)).not.toMatch(/PRIVATE|SENSITIVE/)
+    }
+  }
+})
 
 it('reports only relevant input fields and unambiguous read-unit rules', () => {
   expect(() => modelToolRequest('list', { kind: 'contract_target' })).toThrow('object_type')
-  expect(() => modelToolRequest('call', { capability: 'x', input_json: '{}', unexpected: true })).toThrow('unexpected')
-  expect(() => modelToolRequest('read', { kind: 'resource', id: 'r', selection: { view: 'text', unit: 'lines', start: 1, end: 2 } })).toThrow('unit')
+  expect(() => modelToolRequest('call', { capability: 'x', input_json: '{}', unexpected: true })).toThrow('Only declared fields')
+  expect(() => modelToolRequest('read', { kind: 'resource', id: 'r', selection: { view: 'text', unit: 'lines', start: 1, end: 2 } })).toThrow('/selection Only declared fields')
   expect(() => modelToolRequest('write', { operation: 'task_data.remove', input_json: '{"id":"d","expected_revision":0}' })).toThrow('expected_revision')
   expect(() => modelToolRequest('write', { operation: 'resource.create', input_json: '{"display_name":"x","content":{"type":"text","text":3}}' })).toThrow('/content/text must be string')
   try { modelToolRequest('list', { kind: 'contract_target' }) } catch (error) {
@@ -17,6 +94,24 @@ it('reports only relevant input fields and unambiguous read-unit rules', () => {
   expect(rules).toContain('search scan is not body delivery')
   expect(rules).toContain('saved page index')
   expect(montyContract.description).toContain('references do not bind variables or load resource content')
+})
+
+it('locates tool arguments in the model wire without reclassifying denied or stale requests', () => {
+  const cases = [
+    ['list', { kind: 'task', filters: { secret_filter: 'secret' } }, '/filters', 'UNKNOWN_FIELDS'],
+    ['list', { kind: 'task', cursor: '' }, '/cursor', 'SIZE_LIMIT'],
+    ['read', { kind: 'resource', id: 'res', selection: { lines: [1, 2], pages: [1, 2] } }, '/selection', 'FIELD_COMBINATION'],
+    ['write', { operation: 'resource.create', input: {}, input_json: '{}' }, '', 'FIELD_COMBINATION'],
+    ['call', { capability: 'opaque', input_json: '{}', references: [{ name: 'source', target: { kind: 'resource' } }] }, '/references/0/target/id', 'REQUIRED_FIELD']
+  ] as const
+  for (const [name, raw, path, code] of cases) {
+    expect(() => modelToolRequest(name, raw)).toThrow(expect.objectContaining({ code: 'INVALID_REQUEST', diagnostic: expect.objectContaining({ layer: 'tool_arguments', issues: expect.arrayContaining([expect.objectContaining({ code, path })]) }) }))
+  }
+  for (const code of ['WORKER_CAPABILITY_DENIED', 'VERSION_CONFLICT']) {
+    const original = new ContractError(code, 'unchanged')
+    expect(queryInputError('read', original)).toBe(original)
+  }
+  expect(queryInputError('read', new ContractError('INVALID_CURSOR', 'expired')).diagnostic?.issues[0]).toMatchObject({ path: '/cursor' })
 })
 
 it('maps minimal wire into unchanged strict execution contracts', () => {
@@ -82,7 +177,6 @@ it('rejects invalid encoding, overrides and selections before dispatch', () => {
     ['call', { capability: 'x', arguments: {} }],
     ['call', { capability: 'x', input_json: '{}', references: null }],
     ['call', { capability: 'x', input_json: '{}', extra: true }],
-    ['call', { capability: 'x', input_json: '```json\n{}\n```' }],
     ['read', { kind: 'resource', id: 'r', selection: { max_chars: 4 } }],
     ['read', { kind: 'resource', id: 'r', max_chars: 32001 }],
     ['read', { kind: 'resource', id: 'r', max_chars: 0 }],
@@ -97,6 +191,7 @@ it('rejects invalid encoding, overrides and selections before dispatch', () => {
     ['list', { kind: 'resource', filters: { sql: 'anything' } }],
     ['future', {}]
   ]) expect(() => modelToolRequest(name as string, raw)).toThrow()
+  expect(modelToolRequest('call', { capability: 'x', input_json: '```json\n{}\n```' })).toEqual({ type: 'call', input: { capability: 'x', arguments: {}, references: [] } })
 })
 
 it('returns exact continuation calls only for successfully delivered pages', () => {

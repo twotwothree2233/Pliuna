@@ -1,7 +1,8 @@
 import type { Bundle, ChapterManifest, ChapterRegion, ChapterUpdate, ContentOperation, ContentOperationPlan, ContentTree } from '../../shared/contracts.generated'
-import { ContractError } from '../../shared/validation'
+import { ContractError, structuredError } from '../../shared/validation'
 import { validateRunnerContract } from '../../shared/runner-validation'
 import { applyContentOperations, contentNode, contentOperationScope, contentScopeOverlaps, type ContentOperationScope } from './content-tree'
+import { capabilityFormat, capabilityInputError } from '../model/capability-input'
 
 export const CONTENT_OPERATIONS = 'builtin:content-operations:v1'
 
@@ -12,25 +13,32 @@ export type ContentOperationRequest =
 
 /** Model arguments contain references, never execution identities or versions. */
 export function parseContentRequest(raw: unknown): ContentOperationRequest {
-  const invalid = (): never => { throw new ContractError('CONTENT_OPERATION_INVALID', 'Use operations and optional read_refs, action:register, or action:query with operation_id') }
-  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return invalid()
+  const invalid = (path: string, expected: string, fix: string, code?: string): never => { throw capabilityInputError(CONTENT_OPERATIONS, 'CONTENT_OPERATION_INVALID', path, expected, fix, code) }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return invalid('', 'A JSON object', 'Use action submit, register, or query with its declared fields.')
   const input = raw as Record<string, unknown>, action = input.action ?? 'submit'
   if (action === 'query') {
-    if (Object.keys(input).some(key => !['action', 'operation_id'].includes(key)) || typeof input.operation_id !== 'string' || !input.operation_id) return invalid()
+    if (Object.keys(input).some(key => !['action', 'operation_id'].includes(key))) return invalid('', 'Only action and operation_id for query', 'Omit all other fields.', 'UNKNOWN_FIELDS')
+    if (typeof input.operation_id !== 'string' || !input.operation_id) return invalid('/operation_id', 'The original operation ID', 'Set operation_id to the ID returned by the original submission.')
     return { action, operation_id: input.operation_id }
   }
-  if (!['submit', 'register'].includes(String(action)) || Object.keys(input).some(key => !['action', 'operations', 'read_refs'].includes(key)) || !Array.isArray(input.operations) || !input.operations.length) return invalid()
-  if (input.read_refs !== undefined && (!Array.isArray(input.read_refs) || input.read_refs.some(ref => typeof ref !== 'string' || !ref) || new Set(input.read_refs).size !== input.read_refs.length)) return invalid()
+  if (action !== 'submit' && action !== 'register') return invalid('/action', 'submit, register, or query', 'Choose the operation phase explicitly.', 'INVALID_BRANCH')
+  if (Object.keys(input).some(key => !['action', 'operations', 'read_refs'].includes(key))) return invalid('', 'Only action, operations and read_refs', 'Remove fields not declared by this branch.', 'UNKNOWN_FIELDS')
+  if (!Array.isArray(input.operations) || !input.operations.length) return invalid('/operations', 'A nonempty array of content operations', 'Provide one or more operations from the selected contract.')
+  if (input.read_refs !== undefined && (!Array.isArray(input.read_refs) || input.read_refs.some(ref => typeof ref !== 'string' || !ref) || new Set(input.read_refs).size !== input.read_refs.length)) return invalid('/read_refs', 'Unique nonempty read references', 'Use only distinct read references returned for this update.')
   const read_refs = input.read_refs === undefined ? {} : { read_refs: input.read_refs as string[] }
-  if (action === 'register' && input.operations.some(operation => !!operation && typeof operation === 'object' && 'html' in operation)) return invalid()
-  try {
-    return action === 'register'
-      ? { action, operations: input.operations.map(operation => validateRunnerContract('runner_content_operation_plan', operation)), ...read_refs }
-      : { action: 'submit', operations: input.operations.map(operation => validateRunnerContract('runner_content_operation', operation)), ...read_refs }
-  } catch (error) {
-    if (error instanceof ContractError && error.code === 'INVALID_RUNNER_CONTRACT') return invalid()
-    throw error
+  const format = capabilityFormat(CONTENT_OPERATIONS)
+  const check = <Definition extends 'runner_content_operation_plan' | 'runner_content_operation'>(definition: Definition, operation: unknown, index: number) => {
+    const path = `/operations/${index}`
+    if (action === 'register' && !!operation && typeof operation === 'object' && 'html' in operation) return invalid(`${path}/html`, 'No HTML during registration', 'Omit html; provide it only when submitting the content.')
+    try { return validateRunnerContract(definition, operation, format) } catch (error) {
+      if (!(error instanceof ContractError) || error.code !== 'INVALID_RUNNER_CONTRACT') throw error
+      if (error.diagnostic) throw structuredError('CONTENT_OPERATION_INVALID', format, error.diagnostic.issues.map(problem => ({ ...problem, path: `${path}${problem.path}` })))
+      return invalid(path, 'A valid operation in the selected phase', 'Correct the operation to match the selected action and operation type.')
+    }
   }
+  return action === 'register'
+    ? { action, operations: input.operations.map((operation, index) => check('runner_content_operation_plan', operation, index)), ...read_refs }
+    : { action, operations: input.operations.map((operation, index) => check('runner_content_operation', operation, index)), ...read_refs }
 }
 
 export function updateContentScope(update: ChapterUpdate): ContentOperationScope {

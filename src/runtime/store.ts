@@ -20,7 +20,10 @@ import { modelTools } from './model/tools'
 import { assertReadDispatch } from './model/read-policy'
 import { messageEvidence, type RequestEvidence } from './model/request-evidence'
 import type { RequestAccounting } from './model/accounting'
-import { RunBudget, runAgent, type WorkerExecution, type WorkerResultIssue } from './model/agent'
+import { correctionMessage, RunBudget, runAgent, type WorkerExecution, type WorkerResultIssue } from './model/agent'
+import { approvalFormatFailure, approvalInput, approvalToolsDiagnostic, type ApprovalEvaluation } from './model/approval-input'
+import { rejectedTools } from './model/result-input'
+import type { RequestLink } from './model/request-evidence'
 import { ContextRejectedError } from './model/capacity'
 import { modelReadOptions } from './model/tool-input'
 import { RepresentationPager } from './model/representation'
@@ -29,7 +32,8 @@ import { ModelError, type ChatMessage } from './model/adapter'
 import defaults from '../shared/contracts/development-defaults.json'
 import type { Bundle, IpcRequest, ModelRequest } from '../shared/contracts.generated'
 import type { Snapshot, Task, RunnerProjection } from '../shared/types'
-import { ContractError, assertContract, validateIpc, validateModel } from '../shared/validation'
+import { ContractError, assertContract, structuredError, validateIpc, validateModel } from '../shared/validation'
+import { diagnosticContext, issue, schemaIssues, type DiagnosticContext, type InputDiagnostic } from '../shared/input-diagnostic'
 import { answerValues, checkBundle, checkDraft, fieldSchema, getField, setField, schemaCheck } from './managed'
 import { canonical, replacementDraft } from './surface-transition'
 import { ObjectQueries } from './queries'
@@ -68,9 +72,10 @@ import { captureConversation, fitConversation, loadConversation, precedingDelive
 import { liveRunnerFlow } from './runner/live-flow'
 import { approvalMessages, conversationContentPlan, conversationDependencyResult, conversationDependencyRunning, conversationPublicationRun, conversationReference, runMessage, type BoundConversationDependency } from './runner/conversation-query'
 import type { WorkerGrant, WorkerProfile } from './runner/worker-profile'
-import { dispatchOrchestrationTool, DISCOVER_INPUTS, InitialWorkDraft, orchestrationCapability, READ_BOUND_INPUT, READ_WORK_OUTPUT, REPORT_MISSING_INPUT, WORK_OUTPUT_REPEAT_NOTICE, type DispatchWork, type OrchestrationInstallation } from './runner/orchestration-tool'
+import { dispatchOrchestrationTool, DISCOVER_INPUTS, InitialWorkDraft, orchestrationCapability, READ_BOUND_INPUT, READ_WORK_OUTPUT, REPORT_MISSING_INPUT, ROUTE_WORK, validateWorkOutputInput, WORK_OUTPUT_REPEAT_NOTICE, type DispatchWork, type OrchestrationInstallation } from './runner/orchestration-tool'
+import { capabilityInputError } from './model/capability-input'
 import { assignmentRevisions, bindOutput, checkAssignmentRequirements, initialDeliveryRequirements, installableAssignments, propagateAssignmentRevisions } from './runner/orchestration-plan'
-import { AssignmentContent, BoundContentReader, boundContentInputs } from './runner/assignment-content'
+import { AssignmentContent, BoundContentError, BoundContentReader, boundContentInputs } from './runner/assignment-content'
 import { RoutingInputCatalog, type CatalogOutput } from './runner/routing-input-catalog'
 import { captureExecutionScope } from './model/request-evidence'
 import type { ExecutionScope, ExecutionAttempt, InputEvent, ContentPlan, ReportMissingInput, RouteWork } from '../shared/contracts.generated'
@@ -87,7 +92,7 @@ import { createProducerProfile, ruleRouterOutline, validateProducerBundle, type 
 import { RunnerHostProduction } from './runner/host-production'
 import { RunnerHostRecovery } from './runner/host-recovery'
 import { RunnerHostProgress } from './runner/host-progress'
-import { deliveryHasUnsettledExecution, requestDelivery } from './runner/delivery-state'
+import { deliveryFormatBlocked, deliveryHasUnsettledExecution, requestDelivery } from './runner/delivery-state'
 import { artifactRepair, installedRepairDispatch, repairRequestId, repairRoutingWork, RunnerRepairState, unresolvedDeliveryRequirements, type ArtifactRepair, type PendingRepair } from './runner/repair-state'
 import { createRunnerDiagnostic, type RunnerDiagnostic } from './runner/diagnostic'
 import type { ProgressDiagnosis } from './runner/progress-observer'
@@ -712,7 +717,11 @@ export class RuntimeStore {
         } catch (error) {
           if (!(error instanceof ContractError)) throw error
           if (decision) replacementRevision = draft.discard()
-          return { code: error.code, path: 'dispatch', value: { route: route.kind, conflict: error.message }, message: `${error.message}. No assignments were installed. Submit a corrected draft with base_revision: ${replacementRevision ?? 0} before returning this route.` }
+          const guidance = error.code === 'RUNNER_PLAN_CONFLICT' ? error.message : error instanceof BoundContentError
+            ? `A bound source was ${error.reason}. Remove its binding or select an available source.` : 'Use only currently authorized material and work output references.'
+          const resubmit = `No assignments were installed. Submit a corrected draft with base_revision: ${replacementRevision ?? 0} before returning this route.`
+          const issues = error.code === 'RUNNER_PLAN_CONFLICT' ? error.diagnostic?.issues.map(problem => ({ ...problem, fix: `${problem.fix}. ${resubmit}` })) : undefined
+          return { code: error.code, path: issues?.[0]?.path ?? 'dispatch', value: null, message: `${guidance}. ${resubmit}`, issues, requiredTool: { name: 'call', branch: ROUTE_WORK } }
         }
       })
       valid()
@@ -849,6 +858,9 @@ export class RuntimeStore {
       return this.start(task, text, config, attachments, requestId, { input, route, draft: dispatch, chapterQuery })
     } catch (error) {
       if (routingRun && !this.closed && this.db.open) this.finish(task, routingRun, controller.signal.aborted ? 'cancelled' : 'failed', error instanceof ModelError || error instanceof ContractError ? error.code : 'REQUEST_START_FAILED')
+      if (!this.closed && !controller.signal.aborted && (error instanceof ContractError && error.diagnostic || error instanceof ModelError && error.formatDiagnostic)) {
+        this.db.prepare("UPDATE requests SET state='rejected',input_json=json_set(input_json,'$.code','MODEL_FORMAT_UNRESOLVED') WHERE id=? AND task_id=? AND state='queued'").run(requestId, task)
+      }
       throw error
     } finally { this.chapterRoutes.delete(requestId); lease.release() }
   }
@@ -1285,7 +1297,11 @@ export class RuntimeStore {
     }
   }
   private messageRequests(task: string): NonNullable<Snapshot['message_requests']> {
-    return this.db.prepare("SELECT id,state,json_extract(input_json,'$.code') AS code FROM requests WHERE task_id=? ORDER BY rowid DESC LIMIT 50").all(task) as NonNullable<Snapshot['message_requests']>
+    const requests = this.db.prepare("SELECT id,state,json_extract(input_json,'$.code') AS code FROM requests WHERE task_id=? ORDER BY rowid DESC LIMIT 50").all(task) as NonNullable<Snapshot['message_requests']>
+    return requests.map(request => {
+      const delivery = requestDelivery(this.db, task, request.id)
+      return delivery?.state === 'incomplete' && delivery.format_blocked ? { ...request, format_blocked: true, missing_requirement_ids: delivery.missing_requirement_ids } : request
+    })
   }
   private taskArchived(task: string): boolean {
     return !!this.db.prepare('SELECT 1 FROM task_organization WHERE task_id=? AND archived=1').get(task)
@@ -2050,7 +2066,8 @@ export class RuntimeStore {
         const answer = this.db.prepare(`SELECT 1 FROM records WHERE task_id=? AND kind='runner.answer' AND json_extract(payload_json,'$.request_id')=?
           AND json_extract(payload_json,'$.intent_revision')=? AND json_extract(payload_json,'$.input_event_id')=?`).get(task, request_id, intent_revision, input_event_id)
         if (!answer) for (const requirement of goal.requirements.filter(item => item.required && item.kind === 'answer')) missing.add(requirement.requirement_id)
-        this.record(task, 'runner.delivery.settled', { request_id, intent_revision, input_event_id, state: missing.size ? 'incomplete' : 'complete', missing_requirement_ids: [...missing] })
+        this.record(task, 'runner.delivery.settled', { request_id, intent_revision, input_event_id, state: missing.size ? 'incomplete' : 'complete', missing_requirement_ids: [...missing],
+          ...(missing.size && deliveryFormatBlocked(this.db, task, request_id, intent_revision) ? { format_blocked: true } : {}) })
       }
     }).immediate()
     if (continuation && !this.runnerCompositionMerges.has(task) && !this.runnerCompositionWaiting.has(task)) this.scheduleRunnerComposition(task, continuation)
@@ -2242,9 +2259,11 @@ export class RuntimeStore {
     }, (result, owner) => this.record(task, 'runner.repair.response', { request_record_id, problem_key, request_id, intent_revision, run_id: runId, owner, kind: result.kind }), undefined, undefined, result => {
       const installed = installedPlan()
       if (result.kind === (installed ? 'updated' : 'blocked')) return null
+      const message = installed ? 'A repair plan was installed. Return updated without dispatching again.' : 'No repair plan was installed. Install a scoped repair before returning updated, or return blocked.'
       return {
         code: 'RUNNER_PLAN_CONFLICT', path: 'kind', value: result.kind,
-        message: installed ? 'A repair plan was installed. Return updated without dispatching again.' : 'No repair plan was installed. Install a scoped repair before returning updated, or return blocked.'
+        ...(!installed ? { requiredTool: { name: 'call', branch: ROUTE_WORK } } : {}),
+        message, issues: [{ code: 'RUNNER_PLAN_CONFLICT', path: '/kind', expected: installed ? 'updated for the installed repair plan' : 'blocked unless a repair plan is installed', fix: message }]
       }
     })
   }
@@ -2277,7 +2296,7 @@ export class RuntimeStore {
           if (!(error instanceof ContractError)) throw error
           // Other failures retain their existing acceptance outcome.
           if (error.code !== 'PERSONAL_BINDING_REQUIRED' && error.code !== 'PERSONAL_BINDING_INVALID') continue
-          return { code: error.code, path: `artifacts[${index}].bundle_resource_id`, value: candidate.bundle_resource_id, message: `${error.message} Create a corrected bundle resource and return its new ID.` }
+          return { code: error.code, path: `artifacts[${index}].bundle_resource_id`, value: candidate.bundle_resource_id, message: `${error.message} Create a corrected bundle resource and return its new ID.`, requiredTool: { name: 'write', branch: 'resource.create', action: 'managed-v1' } }
         }
       }
       return null
@@ -2596,6 +2615,8 @@ export class RuntimeStore {
       })()
       await runAgent(this.models, worker.main, taskId, [], {
         context: (messages, recovery) => this.prepareWorkerContext(worker, messages, recovery),
+        withResultEvidence: validate => this.db.transaction(validate).immediate(),
+        ...(diagnostic ? { allowFormatCorrection: () => diagnostic.allowCorrection() } : {}),
         valid: () => { this.qualifyWorker(attemptId) },
         state: (value, reason) => this.workerState(worker, value, reason),
         budget: value => { this.qualifyWorker(attemptId); this.db.prepare('UPDATE runs SET budget_json=? WHERE id=?').run(json(value), runId) },
@@ -2655,7 +2676,8 @@ export class RuntimeStore {
           if (update?.state === 'failed' && update.reason) code = update.reason
         }
         if (['dispatched', 'running', 'waiting'].includes(current.state)) state.updateAttempt({ ...current, state: controller.signal.aborted ? 'cancelled' : 'failed' })
-        this.record(taskId, 'worker.ended', { state: state.attempt(attemptId).state, code, run_id: runId, owner })
+        const formatFailure = !controller.signal.aborted && (error instanceof ContractError && error.diagnostic || error instanceof ModelError && error.formatDiagnostic)
+        this.record(taskId, 'worker.ended', { state: state.attempt(attemptId).state, code, run_id: runId, owner, ...(formatFailure ? { format_failure: true } : {}) })
       })()
       throw error
     } finally {
@@ -2698,6 +2720,7 @@ export class RuntimeStore {
       valid: () => { this.qualifyWorker(owner.attempt_id) },
       state: reason => this.workerState(worker, 'waiting', reason),
       budget: () => { this.db.prepare('UPDATE runs SET budget_json=? WHERE id=?').run(json(worker.budget.state), owner.run_id) },
+      rejected: payload => { this.record(owner.task_id, 'model.format.rejected', { ...payload, run_id: owner.run_id, owner }) },
       install: value => {
         this.qualifyWorker(owner.attempt_id)
         context.installSummary(value)
@@ -2925,7 +2948,7 @@ export class RuntimeStore {
       if (current.scope_revision !== undefined) chapters.releaseScope(task, current.update_id, code)
       else chapters.stage(task, current.update_id, 'generating', { reason: code })
       this.record(task, 'content.operations.rejected', { update_id: current.update_id, scope_revision: current.scope_revision, operation_id: current.publication_operation_id, code, correctable: true })
-      return { execution: 'not_executed', delivery: 'delivered', error: { code, message: error.message, correctable: true }, data: { update_id: current.update_id, scope_revision: current.scope_revision, proposal_id: current.proposal_id, operation_id: current.publication_operation_id, state: 'correction_required', read: { kind: 'content_tree', id: current.view_id } } }
+      return { execution: 'not_executed', delivery: 'delivered', error: { code, message: error.message, ...(error.diagnostic ? { diagnostic: error.diagnostic } : {}), correctable: true }, data: { update_id: current.update_id, scope_revision: current.scope_revision, proposal_id: current.proposal_id, operation_id: current.publication_operation_id, state: 'correction_required', read: { kind: 'content_tree', id: current.view_id } } }
     }
   }
   private contentPublicationResult(task: string, updateId: string, operationId: string): unknown {
@@ -3474,16 +3497,7 @@ export class RuntimeStore {
       const request = this.one('SELECT input_json FROM requests WHERE id=? AND task_id=?', run.purpose === 'composition' ? run.trigger_request_id : run.request_id, taskId)
       const chapter = run.purpose === 'production' && run.update_id ? this.chapters().state.update(taskId, run.update_id) : null
       const messages: ChatMessage[] = [{ role: 'system', content: approvalTemplate }, { role: 'user', content: json({ source: owner, action: input, permission: 'Only this exact compiled Surface action. Input discard requires separate explicit human confirmation.', user_request: chapter?.text ?? request.input_json }) }]
-      const reservation = budget.reserve(messages, undefined, lease.config, 'approval-input')
-      const response = await this.models.request(lease, taskId, messages, undefined, signal, undefined, lease.config.max_output_tokens, undefined, 'approval')
-      context.valid(); budget.settle(reservation, response)
-      const evaluation: unknown = JSON.parse(response.text)
-      assertContract<{ decision: 'approve' | 'deny' | 'escalate'; reason: string }>('approval_decision', evaluation)
-      const approval = this.one('SELECT validity,decision FROM approvals WHERE id=?', approvalId)
-      if (approval.validity !== 'valid' || approval.decision !== 'pending') return
-      this.db.prepare('UPDATE approvals SET evaluation_json=? WHERE id=?').run(json({ ...evaluation, model_id: lease.id, model_revision: lease.revision, template: 'approval-v0.1' }), approvalId)
-      if (evaluation.decision === 'escalate') this.db.prepare("UPDATE approvals SET handling='awaiting_human' WHERE id=?").run(approvalId)
-      else this.decide(taskId, approvalId, evaluation.decision, 'model', evaluation.reason)
+      await this.evaluateApproval(taskId, approvalId, lease, budget, messages, signal, context.valid)
     } catch (error) {
       if (!this.closed && !signal.aborted) this.db.prepare("UPDATE approvals SET handling='awaiting_human',evaluation_json=? WHERE id=? AND decision='pending' AND validity='valid'").run(json({ code: error instanceof ModelError || error instanceof ContractError ? error.code : 'INVALID_APPROVAL_RESPONSE', template: 'approval-v0.1' }), approvalId)
     } finally {
@@ -3774,13 +3788,12 @@ export class RuntimeStore {
       }
       if (request.input.capability === READ_WORK_OUTPUT) {
         if (qualified.work.purpose !== 'production' || request.input.references.length) fail('WORKER_CAPABILITY_DENIED', 'Only exact assigned work outputs can be read')
-        const args = request.input.arguments as Row | null
-        if (!args || typeof args !== 'object' || Array.isArray(args) || Object.keys(args).some(key => !['work_id', 'plan_revision', 'result_revision', 'output_key', 'offset'].includes(key))) fail('INVALID_RUNNER_CONTRACT', 'Use input_json with work_id, plan_revision, result_revision, output_key and optional offset. Pass the returned next_offset value as offset; omit next_offset and kind.')
+        const args = validateWorkOutputInput(request.input.arguments)
         const output = this.boundAssignmentOutputs(new RunnerWorkState(this.db, this.epoch), qualified.work).find(output => output.kind === 'answer' && output.work_id === args.work_id && output.plan_revision === args.plan_revision && output.result_revision === args.result_revision && output.output_key === args.output_key)
         if (!output || output.kind !== 'answer') fail('WORKER_CAPABILITY_DENIED', 'Use the exact work_id, output_key and revisions from work_outputs')
         const { text } = this.one("SELECT json_extract(payload_json,'$.value.answer') AS text FROM records WHERE task_id=? AND id=?", owner.task_id, output.record_id) as { text: string }
         const offset = args.offset === undefined ? 0 : args.offset
-        if (!Number.isSafeInteger(offset) || offset < 0 || offset > text.length || /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(Math.max(0, offset - 1), offset + 1))) fail('INVALID_RUNNER_CONTRACT', 'Use the exact next_offset returned for this answer, or omit offset to start')
+        if (offset > text.length || /[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(text.slice(Math.max(0, offset - 1), offset + 1))) throw capabilityInputError(READ_WORK_OUTPUT, 'INVALID_RUNNER_CONTRACT', '/offset', 'The next offset for this answer', 'Use the exact returned next_offset as offset, or omit offset to start.')
         const { work_id, output_key, plan_revision, result_revision } = output
         const page = (chunk: string, nextOffset: number | null) => ({
           request_type: 'call', execution: 'success', delivery: 'delivered', truncated: nextOffset !== null,
@@ -3984,6 +3997,7 @@ export class RuntimeStore {
       valid: () => { this.qualify(taskId, runId) },
       state: reason => { this.qualify(taskId, runId); this.db.prepare("UPDATE runs SET state='waiting',wait_reason=? WHERE id=?").run(reason, runId) },
       budget: () => { this.db.prepare('UPDATE runs SET budget_json=? WHERE id=?').run(json(agent.budget.state), runId) },
+      rejected: payload => { this.record(taskId, 'model.format.rejected', { ...payload, run_id: runId }) },
       install: value => this.db.transaction(() => {
         this.qualify(taskId, runId)
         if (this.db.prepare("SELECT 1 FROM records WHERE task_id=? AND sequence>? AND (kind LIKE 'message.%' OR kind='answer.submitted') LIMIT 1").get(taskId, snapshotSequence)) fail('SUMMARY_SNAPSHOT_CHANGED', 'New task input arrived during organization; previous summary retained')
@@ -4021,8 +4035,7 @@ export class RuntimeStore {
     void this.agent(taskId, runId, '')
     return { run_id: runId, scheduled: false }
   }
-  private modelConfiguration(raw: unknown): unknown {
-    assertContract<import('../shared/contracts.generated').HostModelRequest>('host_model_request', raw)
+  private modelConfiguration(raw: import('../shared/contracts.generated').HostModelRequest): unknown {
     switch (raw.type) {
       case 'model.configure': return this.models.configureConnection(raw)
       case 'model.channel.configure': return this.models.configureChannel(raw)
@@ -4102,20 +4115,21 @@ export class RuntimeStore {
     }
     return this.queries.query(taskId, source, request, this.agents.get(source)?.controller.signal)
   }
-  private validateDataReferences(taskId: string, references: { name: string; target: { kind: string; id: string; expected_revision?: number } }[]): void {
+  private validateDataReferences(taskId: string, references: { name: string; target: { kind: string; id: string; expected_revision?: number } }[], format = diagnosticContext('tool.call', 'tool_arguments', 'resubmit_tool_call'), base = '/references'): void {
     const names = new Set<string>()
-    for (const reference of references) {
-      if (names.has(reference.name)) fail('INVALID_REFERENCES', 'Reference names must be locally unique')
+    for (const [index, reference] of references.entries()) {
+      if (names.has(reference.name)) throw structuredError('INVALID_REFERENCES', format, [issue('DUPLICATE_REFERENCE_NAME', `${base}/${index}/name`, 'A name unique within references', 'Give this reference an unused name or remove the duplicate.')], 'Reference names must be locally unique')
       names.add(reference.name)
+      const targetPath = `${base}/${index}/target`
       if (reference.target.kind === 'task_data') {
-        if (reference.target.expected_revision === undefined) fail('INVALID_REFERENCES', 'Task data references require an exact expected_revision')
+        if (reference.target.expected_revision === undefined) throw structuredError('INVALID_REFERENCES', format, [issue('REQUIRED_FIELD', `${targetPath}/expected_revision`, 'The exact revision of the referenced task_data', 'Read the authorized task_data and set expected_revision to its current revision.')], 'Task data references require an exact expected_revision')
         const target = this.db.prepare('SELECT revision FROM task_data WHERE id=? AND task_id=?').get(reference.target.id, taskId) as Row | undefined
         if (!target) fail('REFERENCE_UNAVAILABLE', 'Referenced data is unavailable within this task')
         if (target.revision !== reference.target.expected_revision) fail('VERSION_CONFLICT', 'Referenced data revision changed; read the current target and explicitly update the reference')
         continue
       }
-      if (reference.target.kind !== 'resource') fail('UNSUPPORTED_REFERENCES', 'Only same-task resource and task_data references are enabled')
-      if (reference.target.expected_revision !== undefined) fail('INVALID_REFERENCES', 'Immutable resources use exact resource IDs, not mutable revision numbers')
+      if (reference.target.kind !== 'resource') throw structuredError('UNSUPPORTED_REFERENCES', format, [issue('INVALID_VALUE', `${targetPath}/kind`, 'resource or task_data', 'Use an authorized same-task resource or task_data reference.')], 'Only same-task resource and task_data references are enabled')
+      if (reference.target.expected_revision !== undefined) throw structuredError('INVALID_REFERENCES', format, [issue('FIELD_COMBINATION', `${targetPath}/expected_revision`, 'No revision on a resource reference', 'Remove expected_revision and keep the exact immutable resource ID.')], 'Immutable resources use exact resource IDs, not mutable revision numbers')
       const resource = this.db.prepare('SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE r.id=? AND t.task_id=?').get(reference.target.id, taskId) as Row | undefined
       if (!resource) fail('REFERENCE_UNAVAILABLE', 'Referenced resource is unavailable within this task')
       this.journal.assertResource(resource)
@@ -4129,8 +4143,9 @@ export class RuntimeStore {
   private resourceCreate(taskId: string, runId: string | null, input: Extract<Extract<ModelRequest, { type: 'write' }>['input'], { type: 'resource.create' }>, context?: ExecutionActionContext): unknown {
     const serialized = input.content.type === 'text' ? input.content.text : json(input.content.value)
     const body = Buffer.from(serialized)
-    if (input.content.type === 'text' && body.toString('utf8') !== serialized) fail('INVALID_DATA', 'Text must contain valid Unicode scalar values')
-    if (body.length > defaults.resource.inline_bytes || Buffer.byteLength(json(input)) > defaults.transport.rpc_message_bytes) fail('RESOURCE_LIMIT', 'Inline resource exceeds the bounded text/JSON limit')
+    const format = diagnosticContext('write.resource.create', 'operation_input', 'resubmit_tool_call')
+    if (input.content.type === 'text' && body.toString('utf8') !== serialized) throw structuredError('INVALID_DATA', format, [issue('INVALID_TEXT', '/content/text', 'Valid Unicode scalar values', 'Replace unpaired surrogate code units.')])
+    if (body.length > defaults.resource.inline_bytes || Buffer.byteLength(json(input)) > defaults.transport.rpc_message_bytes) throw structuredError('RESOURCE_LIMIT', format, [issue('SIZE_LIMIT', '/content', `Inline resource within ${defaults.resource.inline_bytes} bytes and the transport limit`, 'Reduce the size of the text or JSON.')])
     const actionId = context?.id ?? id(), resourceId = id(), stageId = id(), sha256 = digest(body)
     if (!context) this.db.prepare("INSERT INTO actions (id,task_id,run_id,kind,state,source_json,request_json,commit_valid,created_at) VALUES (?,?,?,'mutation','registered',?,?,1,?)").run(actionId, taskId, runId, json({ type: 'run', id: runId, level: 'task' }), json(input), now())
     try {
@@ -4186,6 +4201,8 @@ export class RuntimeStore {
   private dataWrite(taskId: string, runId: string | null, input: Extract<ModelRequest, { type: 'write' }>['input'] & { type: 'task_data.create' | 'task_data.replace' | 'task_data.remove' }, signal: AbortSignal, context?: ExecutionActionContext): Promise<unknown> {
     const isNew = input.type === 'task_data.create'
     const removing = input.type === 'task_data.remove'
+    const format: DiagnosticContext = diagnosticContext(`write.${input.type}`, 'operation_input', 'resubmit_tool_call')
+    const base = isNew ? '/data' : ''
     const policy = removing ? 'task-data-remove-v1' : 'task-data-v1'
     const prior = isNew ? undefined : this.one('SELECT * FROM task_data WHERE id=? AND task_id=?', input.id, taskId)
     if (!isNew && prior!.revision !== input.expected_revision) fail('VERSION_CONFLICT', 'Data revision changed')
@@ -4194,16 +4211,22 @@ export class RuntimeStore {
     if (!removing) {
       const schema = isNew ? input.data.schema : JSON.parse(prior!.schema_json)
       const value = isNew ? input.data.value : input.value, references = isNew ? input.data.references : input.references
-      this.validateDataReferences(taskId, references)
-      if (Buffer.byteLength(json({ schema, value, references })) > defaults.data.object_bytes || Buffer.byteLength(json(schema)) > defaults.data.local_schema_bytes) fail('DATA_LIMIT', 'Data/schema exceeds limit')
-      schemaCheck(schema)
+      this.validateDataReferences(taskId, references, format, `${base}/references`)
+      if (Buffer.byteLength(json({ schema, value, references })) > defaults.data.object_bytes || Buffer.byteLength(json(schema)) > defaults.data.local_schema_bytes) throw structuredError('DATA_LIMIT', format, [issue('SIZE_LIMIT', base, `Data within ${defaults.data.object_bytes} bytes and schema within ${defaults.data.local_schema_bytes} bytes`, 'Reduce the value, references or schema size.')])
+      try { schemaCheck(schema) } catch (error) {
+        if (!isNew || !(error instanceof ContractError) || error.code !== 'UNSUPPORTED_BUNDLE') throw error
+        throw structuredError(error.code, format, [issue('INVALID_SCHEMA', '/data/schema', error.message, 'Correct the submitted local schema and make data.value match it.')])
+      }
       const validator = new Ajv2020({ allErrors: true, strict: false })
       if (!validator.validate(schema, value)) {
         const actual = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value
         const rootTypeError = validator.errors?.find(error => error.keyword === 'type' && error.instancePath === '')
         const detail = rootTypeError ? `value: expected ${rootTypeError.params.type}, received ${actual}. ` : ''
         const hint = actual === 'string' && ['object', 'array'].includes(schema.type) ? 'Do not JSON.stringify value or wrap JSON in quotes; supply the actual JSON object/array matching the fixed schema. ' : ''
-        fail('INVALID_DATA', `${detail}${hint}${validator.errorsText(validator.errors)}. Validation rejected before action/approval registration; no data was changed. Read the fixed schema and correct the value type before submitting a new operation.`)
+        const problems = schemaIssues(validator.errors, { schema, input: value, path: path => `${base}/value${isNew ? '' : path}` })
+          .map(problem => problem.code === 'INVALID_VALUE' ? { ...problem, expected: 'One of the values in the data schema' } : problem)
+        throw structuredError('INVALID_DATA', format, hint ? [issue('INVALID_TYPE', `${base}/value`, `Actual JSON ${schema.type}`, hint.trim()), ...problems] : problems,
+          `${detail}${hint}No data was changed. ${isNew ? 'Make the value match the submitted schema.' : 'Read the fixed schema and correct the value before resubmitting.'}`)
       }
     }
     const actionId = context?.id ?? id(), dataId = isNew ? id() : input.id
@@ -4224,7 +4247,7 @@ export class RuntimeStore {
         this.db.prepare('DELETE FROM task_data WHERE id=? AND task_id=?').run(dataId, taskId)
       } else {
         const references = isNew ? input.data.references : input.references
-        this.validateDataReferences(taskId, references)
+        this.validateDataReferences(taskId, references, format, `${base}/references`)
         if (isNew) this.db.prepare('INSERT INTO task_data VALUES (?,?,1,?,?,?,?,1)').run(dataId, taskId, json(input.data.schema), json(input.data.value), json(references), runId)
         else this.db.prepare('UPDATE task_data SET revision=revision+1,value_json=?,references_json=? WHERE id=? AND task_id=?').run(json(input.value), json(references), dataId, taskId)
       }
@@ -4248,6 +4271,9 @@ export class RuntimeStore {
   }
   private checkApproval(actionId: string, input: unknown, taskId: string, runId: string | null, policy = 'task-data-v1', resolved?: unknown): void {
     const approval = this.one('SELECT * FROM approvals WHERE action_id=?', actionId)
+    const terminal = JSON.parse(approval.evaluation_json ?? 'null')?.code
+    if (terminal === approvalFormatFailure) fail(approvalFormatFailure, 'The approval model could not produce a valid assessment; the operation was not executed.')
+    if (terminal === 'APPROVAL_BINDING_CHANGED') fail(terminal, 'Original approval binding changed; the operation was not executed.')
     const binding = JSON.parse(approval.binding_json)
     if (resolved !== undefined ? binding.version !== 2 || json(binding.resolved) !== json(resolved) : binding.version !== undefined || binding.resolved !== undefined) fail('APPROVAL_BINDING_CHANGED', 'Resolved bundle approval changed')
     if (approval.decision !== 'approve' || approval.validity !== 'valid' || Date.parse(approval.expires_at) <= Date.now()) fail('APPROVAL_INVALID', 'Approval denied, expired or revoked')
@@ -4260,6 +4286,21 @@ export class RuntimeStore {
     const agent = context?.hostPublication && runId ? this.agents.get(runId) : context?.owner ? this.workers.get(context.owner.attempt_id) : runId ? this.agents.get(runId) : undefined, mode = policy === 'task-data-remove-v1' ? 'manual' : agent?.mode ?? 'manual', approvalId = id(), expiry = new Date(Date.now() + defaults.approval.ttl_ms).toISOString()
     this.db.transaction(() => {
       this.sourceValid(taskId, runId, context)
+      if (mode === 'assisted') {
+        const request = (value: unknown) => {
+          if (policy !== 'plugin-invoke-v1') return value
+          const { call_id: _callId, ...operation } = value as Row
+          return operation
+        }
+        const signature = canonical({ operation: request(input), resolved, owner: context?.owner })
+        const previous = this.db.prepare(`SELECT p.binding_json FROM approvals p JOIN actions a ON a.id=p.action_id
+          WHERE a.task_id=? AND a.run_id IS ? AND json_extract(p.evaluation_json,'$.code')=?
+          AND json_extract(p.binding_json,'$.policy')=? AND json_extract(p.binding_json,'$.runtime_epoch')=?`).all(taskId, runId, approvalFormatFailure, policy, this.epoch) as Row[]
+        if (previous.some(row => {
+          const binding = JSON.parse(row.binding_json)
+          return canonical({ operation: request(JSON.parse(binding.request)), resolved: binding.resolved, owner: binding.owner }) === signature
+        })) fail(approvalFormatFailure, 'An equivalent approval already ended with invalid format. This operation was not executed.')
+      }
       this.db.prepare("UPDATE actions SET state='waiting',wait_reason='approval' WHERE id=?").run(actionId)
       this.db.prepare('INSERT INTO approvals VALUES (?,?,\'pending\',\'valid\',?,?,?,NULL,?)').run(approvalId, actionId, mode, mode === 'assisted' ? 'evaluating' : 'awaiting_human', expiry, json({ action_id: actionId, task_id: taskId, run_id: runId, runtime_epoch: this.epoch, request: json(input), policy, created_at: now(), ...(context?.owner ? { owner: context.owner } : {}), ...(resolved ? { version: 2, resolved } : {}) }))
       this.actionState(runId, 'waiting', 'approval', context)
@@ -4274,7 +4315,8 @@ export class RuntimeStore {
     const assessmentController = new AbortController()
     const stopAssessment = () => assessmentController.abort()
     signal.addEventListener('abort', stopAssessment, { once: true })
-    const assessment = mode === 'assisted' && agent?.approval && runId ? context?.hostPublication ? this.assessRunnerComposition(taskId, runId, approvalId, resolved?.effective_request ?? input, context, assessmentController.signal) : this.assess(taskId, runId, approvalId, resolved?.effective_request ?? input, agent, assessmentController.signal) : Promise.resolve()
+    const assessmentSignal = AbortSignal.any([signal, assessmentController.signal])
+    const assessment = mode === 'assisted' && agent?.approval && runId ? context?.hostPublication ? this.assessRunnerComposition(taskId, runId, approvalId, resolved?.effective_request ?? input, context, assessmentSignal) : this.assess(taskId, runId, approvalId, resolved?.effective_request ?? input, agent, assessmentSignal, () => this.sourceValid(taskId, runId, context)) : Promise.resolve()
     try {
       await waiting
       assessmentController.abort(); await assessment
@@ -4317,28 +4359,87 @@ export class RuntimeStore {
       return { decision, validity: 'valid', action_id: p.action_id }
     })()
   }
-  private async assess(taskId: string, runId: string, approvalId: string, input: unknown, agent: { approval?: ModelLease; controller: AbortController; budget: RunBudget; owner?: ExecutionScope }, signal: AbortSignal): Promise<void> {
+  private async assess(taskId: string, runId: string, approvalId: string, input: unknown, agent: { approval?: ModelLease; controller: AbortController; budget: RunBudget; owner?: ExecutionScope }, signal: AbortSignal, valid: () => void): Promise<void> {
     const lease = agent.approval!
     const surface = (input as { type?: string }).type === 'surface.update'
     const messages: ChatMessage[] = [{ role: 'system', content: approvalTemplate }, { role: 'user', content: json({ source: { type: 'run', id: runId, task_id: taskId, level: 'task' }, action: input, permission: surface ? 'This exact Surface View replacement only. Input discard requires separate human confirmation; your approval cannot supply it. No trust, deletion, new capability or cross-task permission.' : 'This exact existing task_data replacement only. No trust, deletion, input discard, new capability or cross-task permission.', user_request: this.one('SELECT q.input_json FROM requests q JOIN runs r ON r.request_id=q.id WHERE r.id=?', runId).input_json }) }]
     try {
-      const reservation = agent.budget.reserve(messages, undefined, lease.config, 'approval-input')
-      this.db.prepare('UPDATE runs SET budget_json=? WHERE id=?').run(json(agent.budget.state), runId)
-      const response = await this.models.request(lease, taskId, messages, undefined, signal, undefined, lease.config.max_output_tokens, undefined, 'approval')
-      this.qualify(taskId, runId); if (agent.owner) this.qualifyWorker(agent.owner.attempt_id); agent.budget.settle(reservation, response)
-      const evaluation: unknown = JSON.parse(response.text)
-      assertContract<{ decision: 'approve' | 'deny' | 'escalate'; reason: string }>('approval_decision', evaluation)
-      const approval = this.one('SELECT * FROM approvals WHERE id=?', approvalId)
-      if (approval.validity !== 'valid' || approval.decision !== 'pending') return
-      this.db.prepare('UPDATE approvals SET evaluation_json=? WHERE id=?').run(json({ ...evaluation, model_id: lease.id, model_revision: lease.revision, template: 'approval-v0.1' }), approvalId)
-      if (evaluation.decision === 'escalate') this.db.prepare("UPDATE approvals SET handling='awaiting_human' WHERE id=?").run(approvalId)
-      else this.decide(taskId, approvalId, evaluation.decision, 'model', evaluation.reason)
+      await this.evaluateApproval(taskId, approvalId, lease, agent.budget, messages, signal, valid)
     } catch (e) {
       if (this.closed || signal.aborted) return
       if (!agent.owner && e instanceof ContextRejectedError) { this.finish(taskId, runId, 'failed', this.recordContextRejection(taskId, runId, e, lease)); return }
       if (!agent.owner && e instanceof ModelError && (e.code.includes('BUDGET') || e.code === 'RUN_WALL_LIMIT')) { this.finish(taskId, runId, 'failed', e.code); return }
       this.db.prepare("UPDATE approvals SET handling='awaiting_human',evaluation_json=? WHERE id=? AND decision='pending' AND validity='valid'").run(json({ error: e instanceof ModelError ? e.code : 'INVALID_APPROVAL_RESPONSE', template: 'approval-v0.1' }), approvalId)
     } finally { if (!this.closed) this.db.prepare('UPDATE runs SET budget_json=? WHERE id=?').run(json(agent.budget.state), runId) }
+  }
+  private async evaluateApproval(task: string, approvalId: string, lease: ModelLease, budget: RunBudget, original: ChatMessage[], signal: AbortSignal, qualify: () => void): Promise<void> {
+    const read = () => this.one(`SELECT p.*,a.task_id,a.run_id,a.request_json,a.source_json,a.state AS action_state,a.commit_valid
+      FROM approvals p JOIN actions a ON a.id=p.action_id WHERE p.id=? AND a.task_id=?`, approvalId, task)
+    const binding = read()
+    const live = () => {
+      if (this.closed || signal.aborted) fail('SOURCE_INVALID', 'Approval evaluation was cancelled')
+      qualify()
+      const current = read()
+      if (Date.parse(current.expires_at) <= Date.now()) { this.expireApproval(approvalId); fail('APPROVAL_EXPIRED', 'Approval expired') }
+      if (current.validity !== 'valid' || current.decision !== 'pending' || current.handling !== 'evaluating' || current.action_state !== 'waiting' || !current.commit_valid) fail('APPROVAL_INVALID', 'Approval is not pending')
+      if (['binding_json', 'expires_at', 'request_json', 'source_json', 'action_id', 'run_id'].some(key => current[key] !== binding[key])) {
+        this.db.transaction(() => {
+          this.db.prepare("UPDATE approvals SET validity='revoked',handling='resolved',evaluation_json=? WHERE id=?").run(json({ code: 'APPROVAL_BINDING_CHANGED' }), approvalId)
+          this.db.prepare("UPDATE actions SET state='ended',wait_reason=NULL,result='not_executed',result_json=?,commit_valid=0,ended_at=? WHERE id=?").run(json({ code: 'APPROVAL_BINDING_CHANGED' }), now(), binding.action_id)
+        })()
+        this.wakeApproval(approvalId)
+        fail('APPROVAL_BINDING_CHANGED', 'Original approval binding changed')
+      }
+      return current
+    }
+    const endFormatFailure = (diagnostic: InputDiagnostic, cause?: string) => {
+      try { live() } catch { return }
+      const ended = this.db.transaction(() => {
+        const current = read()
+        if (current.validity !== 'valid' || current.decision !== 'pending' || current.handling !== 'evaluating') return false
+        this.db.prepare("UPDATE approvals SET validity='revoked',handling='resolved',evaluation_json=? WHERE id=?").run(json({ code: approvalFormatFailure, model_id: lease.id, model_revision: lease.revision, template: 'approval-v0.1', ...(cause ? { correction_error: cause } : {}) }), approvalId)
+        this.db.prepare("UPDATE actions SET state='ended',wait_reason=NULL,result='not_executed',result_json=?,commit_valid=0,ended_at=? WHERE id=?").run(json({ code: approvalFormatFailure }), now(), current.action_id)
+        this.record(task, 'approval.evaluation.format_failed', { approval_id: approvalId, action_id: current.action_id, run_id: current.run_id, code: approvalFormatFailure, diagnostic })
+        return true
+      })()
+      if (ended) this.wakeApproval(approvalId)
+    }
+    let correction: InputDiagnostic | undefined
+    for (let phase = 0; phase < 2; phase++) {
+      let evaluation: ApprovalEvaluation | InputDiagnostic
+      let link: RequestLink | undefined
+      try {
+        live()
+        const messages = correction ? [...original, correctionMessage(correction)] : original
+        const reservation = budget.reserve(messages, undefined, lease.config, 'approval-input')
+        this.db.prepare('UPDATE runs SET budget_json=? WHERE id=?').run(json(budget.state), binding.run_id)
+        let assessmentText = ''
+        try {
+          const response = await this.models.request(lease, task, messages, undefined, signal, text => { assessmentText = text }, lease.config.max_output_tokens, live, 'approval', value => { link = value })
+          budget.settle(reservation, response)
+          evaluation = approvalInput(response, correction?.next_action.locked_decision)
+        } catch (error) {
+          if (!rejectedTools(error)) { budget.abandon(reservation); throw error }
+          budget.settle(reservation, { text: '', calls: [], finish: 'stop', usage: (error as ModelError).usage })
+          evaluation = approvalToolsDiagnostic(assessmentText, correction?.next_action.locked_decision)
+        }
+        live()
+      } catch (error) {
+        if (correction) { endFormatFailure(correction, error instanceof ModelError || error instanceof ContractError ? error.code : 'APPROVAL_REQUEST_FAILED'); return }
+        if (error instanceof ContractError && ['APPROVAL_BINDING_CHANGED', 'APPROVAL_EXPIRED', 'APPROVAL_INVALID', 'SOURCE_INVALID'].includes(error.code)) return
+        throw error
+      }
+      if ('issues' in evaluation) {
+        this.record(task, 'model.format.rejected', { code: 'INVALID_APPROVAL_RESPONSE', approval_id: approvalId, diagnostic: evaluation, phase: phase ? 'correction' : 'initial', ...(link ? { request_link: link } : {}) })
+        if (correction) { endFormatFailure(evaluation); return }
+        correction = evaluation
+        continue
+      }
+      this.db.prepare('UPDATE approvals SET evaluation_json=? WHERE id=?').run(json({ ...evaluation, model_id: lease.id, model_revision: lease.revision, template: 'approval-v0.1' }), approvalId)
+      if (evaluation.decision === 'escalate') this.db.prepare("UPDATE approvals SET handling='awaiting_human' WHERE id=?").run(approvalId)
+      else this.decide(task, approvalId, evaluation.decision, 'model', evaluation.reason)
+      return
+    }
   }
   private inspectReplacement(taskId: string, runId: string | null, input: SurfaceWrite['input'], context?: ExecutionActionContext): PreparedView[] {
     this.sourceValid(taskId, runId, context)
@@ -4790,7 +4891,11 @@ export class RuntimeStore {
     }
     if (raw && typeof raw === 'object' && typeof (raw as Row).type === 'string' && (raw as Row).type.startsWith('export.')) return this.exportRequest(raw as Row)
     if (raw && typeof raw === 'object' && Object.keys(raw).length === 1 && (raw as Row).type === 'host.tasks') return this.tasks()
-    if (raw && typeof raw === 'object' && typeof (raw as Row).type === 'string' && ((raw as Row).type.startsWith('model.') || (raw as Row).type === 'approval.configure')) { assertContract<import('../shared/contracts.generated').HostModelRequest>('host_model_request', raw); if ((raw as Row).type !== 'model.list') { this.recovery.assertWrite(); if (!['model.discover', 'model.probe', 'model.test', 'model.cancel', 'model.remember'].includes((raw as Row).type)) this.requests.invalidateConfiguration() }; return this.modelConfiguration(raw) }
+    if (raw && typeof raw === 'object' && typeof (raw as Row).type === 'string' && ((raw as Row).type.startsWith('model.') || (raw as Row).type === 'approval.configure')) {
+      assertContract<import('../shared/contracts.generated').HostModelRequest>('host_model_request', raw, diagnosticContext('host_model_request', 'host_input', 'stop'))
+      if ((raw as Row).type !== 'model.list') { this.recovery.assertWrite(); if (!['model.discover', 'model.probe', 'model.test', 'model.cancel', 'model.remember'].includes((raw as Row).type)) this.requests.invalidateConfiguration() }
+      return this.modelConfiguration(raw)
+    }
     if (raw && typeof raw === 'object' && typeof (raw as Row).type === 'string' && (raw as Row).type.startsWith('plugin.')) return this.pluginConfiguration(raw)
     const r = validateIpc(raw)
     const reads = ['storage.status', 'task.query', 'host.tasks.page', 'task.snapshot', 'task.data.read', 'operation.list', 'material.list', 'material.status', 'material.read', 'request.list', 'request.status', 'chapter.status']

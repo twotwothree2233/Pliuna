@@ -659,13 +659,17 @@ test.each(['boundaries', 'body container', 'shared CSS'])('a legacy candidate wi
     return answer(proposal(result.data.id))
   })
   s.complete.mockImplementationOnce(async (_config, _key, messages) => {
-    expect(messages[0]!.content).toContain(reason === 'shared CSS' ? 'CHAPTER_STYLE_SCOPE' : 'CHAPTER_MAPPING_INVALID')
+    expect(messages.at(-1)?.content).toContain(reason === 'shared CSS' ? 'CHAPTER_STYLE_SCOPE' : 'CHAPTER_MAPPING_INVALID')
     expect(s.status('correct-mapping').state).toBe('generating')
     expect(s.records('chapter.proposal.accepted')).toEqual([])
     expect(s.snapshot().views[0]!.bundle.html).toBe(bundle().html)
     return create(candidate)
   })
-  s.complete.mockImplementationOnce(async (_config, _key, messages) => answer(proposal(JSON.parse(messages.at(-1)!.content!).data.id)))
+  s.complete.mockImplementationOnce(async (_config, _key, messages) => {
+    expect(messages.at(-1)?.content).toContain('/bundle_resource_id')
+    const result = JSON.parse(messages.filter(message => message.role === 'tool').at(-1)!.content!)
+    return answer(proposal(result.data.id))
+  })
   const update = start(s, mapped, 'Alpha', 'correct-mapping')
   await vi.waitFor(() => expect(s.status(update.update_id).action_id).toBeDefined())
   expect(s.records('worker.result.rejected')).toHaveLength(1)
@@ -673,6 +677,7 @@ test.each(['boundaries', 'body container', 'shared CSS'])('a legacy candidate wi
   expect(s.records('worker.result').filter(record => record.owner.update_id === update.update_id).every(record => !rejected.includes(record.value.bundle_resource_id))).toBe(true)
   await publish(s, s.status(update.update_id).action_id)
   await vi.waitFor(() => expect(s.status(update.update_id).state).toBe('succeeded'))
+  expect(s.records('chapter.update.ended').filter(record => record.update_id === update.update_id && record.state === 'succeeded')).toHaveLength(1)
   expect(s.snapshot().views[0]!.bundle.html).toBe(candidate.html)
 })
 

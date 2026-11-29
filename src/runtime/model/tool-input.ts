@@ -1,11 +1,12 @@
 import Ajv2020 from 'ajv/dist/2020.js'
-import { ContractError, validateModel } from '../../shared/validation'
+import { ContractError, structuredError, validateModel } from '../../shared/validation'
+import { diagnosticContext, issue, schemaIssues, type DiagnosticContext } from '../../shared/input-diagnostic'
 import type { ModelRequest } from '../../shared/contracts.generated'
 import defaults from '../../shared/contracts/development-defaults.json'
 import { modelTools } from './tools'
 import core from '../../shared/contracts/core.schema.json'
-import { inputDiagnostic } from './input-diagnostics'
-import { jsonDiagnostic } from './json-diagnostic'
+import { jsonDiagnostic, jsonIssue, jsonLocation } from './json-diagnostic'
+import { normalizeToolInputJson, type JsonRepair } from './json-normalization'
 
 export interface ReadSelection {
   view?: 'object' | 'text' | 'guide' | 'schema' | 'example' | 'metadata' | 'export_check'
@@ -17,72 +18,139 @@ export interface ReadSelection {
 }
 export interface ModelReadOptions { max_chars: number; selection: ReadSelection; explicit?: { max_chars?: number; selection?: ReadSelection } }
 const reads = new WeakMap<object, ModelReadOptions>()
+export const readOnlyToolResult = Symbol('host-confirmed read-only tool result')
 export const setModelReadOptions = (request: object, options: ModelReadOptions): void => { reads.set(request, options) }
 export const modelReadOptions = (request: object): ModelReadOptions | undefined => reads.get(request)
-const ajv = new Ajv2020({ strict: false })
+const ajv = new Ajv2020({ strict: false, allErrors: true })
 const validators = new Map(modelTools.map(tool => [tool.function.name, ajv.compile(tool.function.parameters as object)]))
 const diagnosticAjv = new Ajv2020({ strict: false, allErrors: true })
 diagnosticAjv.addSchema(core)
-const executionValidators = new Map(['list', 'read', 'call'].map(name => [name, diagnosticAjv.getSchema(`${core.$id}#/$defs/${name}`)!]))
+const executionValidators = new Map(['list', 'model_read', 'call'].map(name => [name === 'model_read' ? 'read' : name, diagnosticAjv.getSchema(`${core.$id}#/$defs/${name}`)!]))
 for (const [index, branch] of core.$defs.write.oneOf.entries()) executionValidators.set(branch.properties.type.const, diagnosticAjv.getSchema(`${core.$id}#/$defs/write/oneOf/${index}`)!)
 const fail = (message: string): never => { throw new ContractError('INVALID_REQUEST', message) }
 const object = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)
+export interface ModelInputNormalization {
+  rules: JsonRepair[]
+  layer: 'operation_input' | 'capability_input'
+  field: 'input' | 'input_json'
+}
 
-export function decodeModelInput(text: string, layer = 'input_json'): unknown {
-  try { return JSON.parse(text) } catch { return fail(jsonDiagnostic(text, layer)) }
+function rejectJson(text: string, layer: string, context?: DiagnosticContext): never {
+  const message = jsonDiagnostic(text, layer)
+  if (context) {
+    const problem = jsonIssue(text, '')
+    if (context.contract === 'write.resource.create') problem.fix = 'Resubmit using a structured input object rather than a JSON string. Preserve the original resource content; keep backslashes literal in that content.'
+    throw structuredError('INVALID_REQUEST', context, [problem], message)
+  }
+  return fail(message)
+}
+
+export function decodeModelInput(text: string, layer = 'input_json', context?: DiagnosticContext): unknown {
+  try { return JSON.parse(text) } catch { return rejectJson(text, layer, context) }
+}
+
+function decodeToolInput(text: string, field: ModelInputNormalization['field'], context: DiagnosticContext & { layer: ModelInputNormalization['layer'] }, onNormalized?: (value: ModelInputNormalization) => void): unknown {
+  const normalized = normalizeToolInputJson(text, context.contract === 'write.resource.create')
+  if (normalized.kind === 'parsed') {
+    if (normalized.repairs.length) onNormalized?.({ rules: normalized.repairs, layer: context.layer, field })
+    return normalized.value
+  }
+  if (normalized.kind === 'size_limit') {
+    throw structuredError('INVALID_REQUEST', context, [issue('SIZE_LIMIT', '', 'Input within the transport limit', 'Reduce the JSON input size and resubmit.')])
+  }
+  if (normalized.kind === 'depth_limit' || normalized.kind === 'duplicate_key') {
+    const { line, column } = jsonLocation(text, normalized.offset)
+    const problem = normalized.kind === 'depth_limit'
+      ? issue('DEPTH_LIMIT', '', 'JSON nesting within the supported depth', 'Flatten deeply nested values and resubmit.')
+      : issue('DUPLICATE_KEY', '', 'Each object key appears once', 'Remove duplicate object keys and resubmit.')
+    throw structuredError('INVALID_REQUEST', context, [{ ...problem, location: { line, column } }])
+  }
+  return rejectJson(text, field, context)
 }
 
 // Presentation options are ephemeral; the validated execution contract stays unchanged.
-export function modelToolRequest(name: string, raw: unknown): ModelRequest {
-  if (Buffer.byteLength(JSON.stringify(raw) ?? '') > defaults.transport.rpc_message_bytes) fail('Model wire exceeds transport limit')
+export function modelToolRequest(name: string, raw: unknown, onNormalized?: (value: ModelInputNormalization) => void): ModelRequest {
+  const context = diagnosticContext(`tool.${['list', 'read', 'write', 'call'].includes(name) ? name : 'unknown'}`, 'tool_arguments', 'resubmit_tool_call')
+  const reject = (path: string, expected: string, fix: string, code = 'INVALID_FIELD', message?: string): never => { throw structuredError('INVALID_REQUEST', context, [issue(code, path, expected, fix)], message) }
+  if (Buffer.byteLength(JSON.stringify(raw) ?? '') > defaults.transport.rpc_message_bytes) reject('', 'Input within the transport limit', 'Reduce the size of the arguments.', 'SIZE_LIMIT', 'Model wire exceeds transport limit')
   // Some providers serialize the resource's structured input as JSON text.
   // Route exactly that representation through the existing encoded-input validator.
+  let inputField: ModelInputNormalization['field'] = 'input_json'
   if (name === 'write' && object(raw) && raw.operation === 'resource.create' && typeof raw.input === 'string' && !Object.hasOwn(raw, 'input_json')) {
     const { input, ...rest } = raw
     raw = { ...rest, input_json: input }
+    inputField = 'input'
   }
   const check = validators.get(name)
-  if (!check || !check(raw)) fail(check ? inputDiagnostic(check.errors, raw, check.schema) : 'Unknown tool')
+  if (!check) return reject('', 'A declared tool', 'Choose list, read, write or call.', 'UNKNOWN_TOOL', 'Unknown tool')
+  if (name === 'write' && object(raw)) {
+    const hasInput = Object.hasOwn(raw, 'input'), hasJson = Object.hasOwn(raw, 'input_json')
+    const payloadMessage = 'write requires exactly one of input or input_json'
+    if (hasInput && hasJson) reject('', 'Exactly one of input and input_json', 'Keep only input for resource.create, or only input_json for other operations.', 'FIELD_COMBINATION', payloadMessage)
+    if (!hasInput && !hasJson && raw.operation === 'resource.create') reject('/input', 'Resource content as a structured object', 'Add input: {display_name,content}. Set content to {type:"text",text} for plain text or {type:"json",value} for JSON. Do not omit both payload fields.', 'REQUIRED_FIELD', payloadMessage)
+    if (!hasInput && !hasJson && typeof raw.operation === 'string' && executionValidators.has(raw.operation)) reject('/input_json', 'A JSON string containing the operation payload', 'Add input_json with the complete operation object encoded once.', 'REQUIRED_FIELD', payloadMessage)
+  }
+  const misplacedCursor = name === 'read' && object(raw) && object(raw.selection) && Object.hasOwn(raw.selection, 'cursor')
+  if (!check(raw)) {
+    const issues = schemaIssues(check.errors, { schema: check.schema, input: raw })
+    if (misplacedCursor) {
+      issues.unshift(issue('CURSOR_LOCATION', '/selection/cursor', 'A top-level cursor', 'Remove selection.cursor. Use cursor from data.next_call at the top level of arguments for the same query.'))
+    }
+    throw structuredError('INVALID_REQUEST', context, issues)
+  }
   const value = raw as Record<string, any>
   let input: Record<string, unknown> = value, options: ModelReadOptions | undefined
   if (name === 'read') {
     const selection: ReadSelection = value.selection ?? {}
     const contract = ['object_type', 'capability'].includes(value.kind)
     const view = selection.view ?? (contract ? 'guide' : value.kind === 'resource' ? undefined : 'object')
-    if (['guide', 'schema', 'example'].includes(view ?? '') && !contract) fail('Contract views require object_type or capability')
-    if (view === 'metadata' && value.kind !== 'resource') fail('metadata requires a resource')
-    if (view === 'export_check' && (!['view', 'view_history'].includes(value.kind) || selection.lines || selection.pages || selection.find !== undefined || selection.section !== undefined)) fail('export_check requires a View or view_history without text selections or contract sections')
-    if (selection.section !== undefined && (!contract || !['guide', 'schema', 'example'].includes(view ?? ''))) fail('section requires a contract view')
-    if ([selection.lines, selection.pages, selection.find].filter(item => item !== undefined).length > 1) fail('Choose only one of lines, pages or find')
-    for (const range of [selection.lines, selection.pages]) if (range && (!range.every(Number.isSafeInteger) || range[0] > range[1])) fail('Selection start must not exceed end')
+    const selectorError = (path: string, message: string, fix: string, code = 'INVALID_FIELD'): never => reject(`/selection${path}`, message, fix, code, message)
+    if (['guide', 'schema', 'example'].includes(view ?? '') && !contract) selectorError('/view', 'Contract views require object_type or capability', 'Use a contract kind or remove the contract view.')
+    if (view === 'metadata' && value.kind !== 'resource') selectorError('/view', 'metadata requires a resource', 'Use resource or remove the metadata view.')
+    if (view === 'export_check' && (!['view', 'view_history'].includes(value.kind) || selection.lines || selection.pages || selection.find !== undefined || selection.section !== undefined)) selectorError('', 'export_check requires a View or view_history without text selections or contract sections', 'Use a view target and omit lines, pages, find and section.')
+    if (selection.section !== undefined && (!contract || !['guide', 'schema', 'example'].includes(view ?? ''))) selectorError('/section', 'section requires a contract view', 'Use an authorized contract view or remove section.')
+    if ([selection.lines, selection.pages, selection.find].filter(item => item !== undefined).length > 1) selectorError('', 'Choose only one of lines, pages or find', 'Keep only one selector.', 'FIELD_COMBINATION')
+    for (const field of ['lines', 'pages'] as const) {
+      const range = selection[field]
+      if (range && (!range.every(Number.isSafeInteger) || range[0] > range[1])) selectorError(`/${field}`, 'Selection start must not exceed end', 'Use safe integers and set the first position no higher than the last.')
+    }
     const locating = selection.lines || selection.pages || selection.find !== undefined
-    if (locating && !(value.kind === 'resource' && (view === undefined || view === 'text') || value.kind === 'content_tree' && selection.find !== undefined || selection.lines && view === 'object')) fail('lines require text or object; pages/find require a text resource or content structure')
-    if (selection.find !== undefined && Buffer.from(selection.find).toString() !== selection.find) fail('find must contain valid Unicode text')
-    if (selection.revision !== undefined && (!Number.isSafeInteger(selection.revision) || selection.revision < 1)) fail('Invalid revision')
-    if (view === 'text' && (value.kind !== 'resource' || selection.revision !== undefined)) fail('Text requires an immutable resource without revision')
+    if (locating && !(value.kind === 'resource' && (view === undefined || view === 'text') || value.kind === 'content_tree' && selection.find !== undefined || selection.lines && view === 'object')) selectorError('', 'lines require text or object; pages/find require a text resource or content structure', contract ? 'For a contract, keep view and optional section. Remove lines, pages and find. Continue only with the returned data.next_call, which supplies cursor at the top level.' : 'Use lines for text or object, pages for an indexed text resource, or find for text or content_tree.')
+    if (selection.find !== undefined && Buffer.from(selection.find).toString() !== selection.find) selectorError('/find', 'find must contain valid Unicode text', 'Replace unpaired surrogate code units.')
+    if (selection.revision !== undefined && (!Number.isSafeInteger(selection.revision) || selection.revision < 1)) selectorError('/revision', 'Invalid revision', 'Use the exact authorized revision as a positive safe integer.')
+    if (view === 'text' && (value.kind !== 'resource' || selection.revision !== undefined)) selectorError('', 'Text requires an immutable resource without revision', 'Use a resource and omit selection.revision for text.')
     options = { max_chars: value.max_chars ?? defaults.read.content_default_chars, selection: { ...selection, ...(view ? { view } : {}) }, explicit: { ...(value.max_chars !== undefined ? { max_chars: value.max_chars } : {}), ...(value.selection !== undefined ? { selection: value.selection } : {}) } }
     input = { target: { kind: value.kind, id: value.id, ...(selection.revision !== undefined ? { expected_revision: selection.revision } : {}) }, ...(value.cursor !== undefined ? { cursor: value.cursor } : {}) }
   } else if (name === 'write') {
     const structured = Object.hasOwn(value, 'input'), encoded = Object.hasOwn(value, 'input_json')
-    if (structured === encoded) fail('write requires exactly one of input or input_json')
-    if (structured && value.operation !== 'resource.create') fail('Structured input is supported only for resource.create')
-    const decoded = structured ? value.input : decodeModelInput(value.input_json)
-    if (!object(decoded)) return fail('write input must be an object or input_json must decode to an object')
-    if (Object.hasOwn(decoded, 'type')) fail('write input type cannot override operation')
+    if (structured && value.operation !== 'resource.create') reject('/input', 'Structured input is supported only for resource.create', 'Encode the object once in input_json and omit input.', 'INVALID_FIELD', 'Structured input is supported only for resource.create')
+    const operation = { ...diagnosticContext(`write.${value.operation}`, 'operation_input', 'resubmit_tool_call'), layer: 'operation_input' as const }
+    const decoded = structured ? value.input : decodeToolInput(value.input_json, inputField, operation, onNormalized)
+    if (!object(decoded)) throw structuredError('INVALID_REQUEST', operation, [issue('INVALID_TYPE', '', 'A JSON object', 'Submit an object, not an array, scalar or double-encoded string.')], 'write input must be an object or input_json must decode to an object')
+    if (Object.hasOwn(decoded, 'type')) throw structuredError('INVALID_REQUEST', operation, [issue('HOST_FIELD', '/type', 'Operation type supplied by the host', 'Remove type from the inner object and select the operation in the outer arguments.')], 'write input type cannot override operation')
     input = { type: value.operation, ...decoded }
-  } else if (name === 'call') input = { capability: value.capability, arguments: decodeModelInput(value.input_json), references: value.references ?? [] }
+  } else if (name === 'call') input = { capability: value.capability, arguments: decodeToolInput(value.input_json, 'input_json', { ...diagnosticContext('tool.call', 'capability_input', 'resubmit_tool_call'), layer: 'capability_input' }, onNormalized), references: value.references ?? [] }
   let request: ModelRequest
   try { request = validateModel({ type: name, input }) }
   catch (error) {
     if (!(error instanceof ContractError)) throw error
-    if (name === 'list' && !(core.$defs.list.properties.kind.enum as string[]).includes(value.kind)) fail('kind must be one of: ' + core.$defs.list.properties.kind.enum.join(', ') + '. Contract discovery uses object_type, not contract_target')
     const selected = executionValidators.get(name === 'write' ? value.operation : name)
     if (!selected) fail('Unknown operation; list object_type for supported operation contracts')
     selected!(input)
-    return fail(inputDiagnostic(selected!.errors, input, selected!.schema))
+    const paths = (path: string) => name === 'read' ? path.replace(/^\/target\/(kind|id)(?=\/|$)/, '/$1').replace(/^\/target\/expected_revision$/, '/selection/revision') : path
+    const issues = schemaIssues(selected!.errors, { schema: selected!.schema, root: core, input, path: paths })
+    throw structuredError('INVALID_REQUEST', name === 'write' ? diagnosticContext(`write.${value.operation}`, 'operation_input', 'resubmit_tool_call') : context, issues)
   }
   if (options) reads.set(request, options)
   return request
+}
+
+export function queryInputError(name: 'list' | 'read', error: ContractError): ContractError {
+  if (error.diagnostic) return error
+  const issues = error.code === 'INVALID_CURSOR' ? [issue('INVALID_CURSOR', '/cursor', 'The cursor from the same query and representation', 'Use the latest next_cursor from that query, or omit cursor to restart.')]
+    : error.code === 'UNSUPPORTED_FILTER' ? [issue('UNSUPPORTED_FILTER', '/filters', 'Filters supported by the selected directory', 'Omit the filters object and restart the query.')]
+    : []
+  return issues.length ? structuredError(error.code, diagnosticContext(`tool.${name}`, 'tool_arguments', 'resubmit_tool_call'), issues, error.message) : error
 }
 
 export function modelToolResult(name: string, raw: unknown, result: unknown): unknown {

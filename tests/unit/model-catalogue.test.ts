@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
 import { ChatAdapter } from '../../src/runtime/model/adapter'
+import { ModelService } from '../../src/runtime/model/service'
 
 const catalogue = (rows: unknown[]) => {
   const adapter = new ChatAdapter(async () => new Response(JSON.stringify({ data: rows }), { headers: { 'content-type': 'application/json' } }))
@@ -30,4 +31,20 @@ it('rejects conflicting aliases, duplicate-row conflicts, nonnumeric values and 
 it('retains compatible ID-only discovery and exact IDs', async () => {
   const adapter = new ChatAdapter(async () => new Response(JSON.stringify({ data: [{ id: 'vendor/exact' }, { id: 'vendor/exact' }] })))
   expect(await adapter.discover({ base_url: 'https://example.test/v1' }, '', new AbortController().signal)).toEqual(['vendor/exact'])
+})
+
+it('returns safe discovery and connection errors without a corrective model request', async () => {
+  const fetches: string[] = []
+  const adapter = new ChatAdapter(async url => {
+    fetches.push(String(url))
+    return new Response(String(url).endsWith('/models') ? '{"data":[{"id":false,"private":"sentinel"}]}' : '{"private":"sentinel",}')
+  })
+  const service = new ModelService(adapter)
+  try {
+    const probe = { type: 'model.probe', operation_id: 'probe', base_url: 'https://example.test/v1', api_key: '', confirm_memory_only: true }
+    await expect(service.probe({ ...probe, 'private-field': 'sentinel' })).rejects.toMatchObject({ code: 'INVALID_REQUEST', diagnostic: { layer: 'host_input', issues: [{ code: 'UNKNOWN_FIELDS', path: '' }] } })
+    await expect(service.probe(probe)).rejects.toMatchObject({ code: 'INCOMPATIBLE_RESPONSE', formatDiagnostic: { layer: 'host_response', issues: [{ path: '/data/0/id' }] } })
+    await expect(adapter.testConnection({ id: 'fixture', base_url: 'https://example.test/v1', wire_model_id: 'model', context_tokens: 10000, compatibility_profile: 'chat-max-tokens' }, '', AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'INCOMPATIBLE_RESPONSE', formatDiagnostic: { layer: 'host_response', issues: [{ code: 'INVALID_JSON', location: { line: 1 } }] } })
+    expect(fetches).toEqual(['https://example.test/v1/models', 'https://example.test/v1/chat/completions'])
+  } finally { service.close() }
 })

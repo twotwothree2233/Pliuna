@@ -4,6 +4,7 @@ import defaults from '../../shared/contracts/development-defaults.json'
 import { sameDependencies, validateRunnerContract } from '../../shared/runner-validation'
 import { assertContract, ContractError, validateBundle, validateModel } from '../../shared/validation'
 import type { Completion } from '../model/adapter'
+import { parseResultJson, resultError, resultField } from '../model/result-input'
 import { checkExportFragments } from '../export-fragments'
 import { assertIndexTitle, assertRunnerId } from './limits'
 import { createWorkerProfile, WorkerResultRejection, type WorkerGrant, type WorkerProfile } from './worker-profile'
@@ -104,13 +105,23 @@ function binding(raw: ProductionResultBinding, roles: readonly LogicalWork['role
   return { owner, work, goal, sections, repair: raw.repair }
 }
 function requirements(ids: unknown, unresolved: unknown, source: ProductionResultBinding, prefix = ''): { requirement_ids: string[]; unresolved: RequirementRef[] } {
+  const allowed = source.work.requirement_ids
+  if (!allowed.length) {
+    const path = !Array.isArray(ids) || ids.length ? 'requirement_ids' : !Array.isArray(unresolved) || unresolved.length ? 'unresolved' : undefined
+    if (path) return reject(`${prefix}${path}`, 'This work has no assigned requirements. Set requirement_ids and unresolved to [] both at the result root and in every artifact. Keep the assigned outputs and reuse saved bundles.')
+    return { requirement_ids: [], unresolved: [] }
+  }
   if (!Array.isArray(ids)) return reject(`${prefix}requirement_ids`, 'Use an array of covered requirement IDs.')
   if (!Array.isArray(unresolved)) return reject(`${prefix}unresolved`, 'Use an array of unresolved requirement references, or [] if there are none.')
-  const covered = new Set<string>(), missing = new Map<string, RequirementRef>(), assigned = new Set(source.work.requirement_ids)
+  const covered = new Set<string>(), missing = new Map<string, RequirementRef>(), assigned = new Set(allowed)
+  const idsText = JSON.stringify(allowed)
+  const outsideScope = Buffer.byteLength(idsText) <= 1000
+    ? `Use only the requirement IDs assigned to this work item: ${idsText}. Remove an out-of-scope claim; do not rename it to claim a different requirement.`
+    : 'Use only the exact IDs in Bound data.requirement_ids. Remove an out-of-scope claim; do not rename it to claim a different requirement.'
   for (const [index, id] of ids.entries()) {
     const path = `${prefix}requirement_ids[${index}]`
     resultId(id, path)
-    if (!assigned.has(id)) return reject(path, 'Use only the requirement IDs assigned to this work item.')
+    if (!assigned.has(id)) return reject(path, outsideScope)
     if (covered.has(id)) return reject(path, 'This requirement ID is already listed.')
     covered.add(id)
   }
@@ -120,7 +131,7 @@ function requirements(ids: unknown, unresolved: unknown, source: ProductionResul
     if (!sameGoal(item, source.goal)) return reject(path, 'Copy task_id, request_id and intent_revision from the bound goal.')
     const id = item.requirement_id
     resultId(id, `${path}.requirement_id`)
-    if (!assigned.has(id)) return reject(`${path}.requirement_id`, 'Use only the requirement IDs assigned to this work item.')
+    if (!assigned.has(id)) return reject(`${path}.requirement_id`, outsideScope)
     if (covered.has(id) || missing.has(id)) return reject(`${path}.requirement_id`, 'List each requirement only once, as covered or unresolved.')
     missing.set(id, { ...item })
   }
@@ -264,6 +275,7 @@ function profile<Result>(input: { id: string; role: LogicalWork['role']; system:
 
 export function createProducerProfile(input: ProducerProfileInput): WorkerProfile<ProducerResult> {
   const source = binding(input, ['producer', 'lightweight', 'integrator'])
+  const contract = `${source.work.role}-output-v1`
   const positions = source.sections.filter(section => section.request_id === source.goal.request_id && section.intent_revision === source.goal.intent_revision).map(section => ({ section_id: section.section_id, section_position_revision: section.position_revision, order_key: section.order_key }))
   let attemptedBundle = false
   const assignment = source.work.purpose === 'production' ? source.work.assignment : undefined
@@ -280,7 +292,7 @@ export function createProducerProfile(input: ProducerProfileInput): WorkerProfil
     ? 'For a result without artifacts, plain text covers assigned answer requirements without required provenance; other requirements remain unresolved.'
     : 'Return the assigned text directly as plain text. Do not create or propose a View. The host binds the text to the declared answer output; do not supply an output key or claim the overall request is complete.')
     : 'This assignment does not deliver text. Set answer to null.'
-  const coverage = `Use only this work item's assigned requirement_ids ${JSON.stringify(source.work.requirement_ids)} for structured results. Every assigned requirement must be covered or unresolved. An output key is not a requirement ID.`
+  const coverage = `Use only this work item's assigned requirement_ids ${JSON.stringify(source.work.requirement_ids)} for structured results. ${source.work.requirement_ids.length ? 'Every assigned requirement must be covered or unresolved. An output key is not a requirement ID.' : 'Set requirement_ids:[] and unresolved:[] on the result and on every artifact. This work still delivers its assigned outputs, not the overall request.'}`
   const artifactDirections = `${artifactIdentity}
 For a static card you can call write directly with this minimal valid resource.create example; no schema lookup is needed. Replace the display name and HTML with your own content; add CSS or interaction only when useful:
 {"operation":"resource.create","input":{"display_name":"Card","content":{"type":"json","value":{"profile":"managed-v1","html":"<article><h1>Title</h1><p>Content</p></article>","css":"","state":{"schema":{"type":"object","properties":{},"additionalProperties":false},"initial":{},"compatibility_version":"static"},"forms":[],"behaviors":[],"references":[],"export":[]}}}}
@@ -314,7 +326,7 @@ Earlier user and assistant messages are the ongoing conversation for this Task. 
 Historical replies and checkpoint messages are context, not new tool results or permission to repeat completed operations. Only the final bound request and current grants describe this attempt. Exact event references let you read older conversation originals when needed.
 ${textDirections}
 ${coverage}${acceptsArtifacts ? `\n${artifactDirections}` : ''}
-Bound data: ${snapshot(source)}`
+Bound data: ${snapshot({ ...source, goal: { ...source.goal, requirements: source.goal.requirements.filter(requirement => source.work.requirement_ids.includes(requirement.requirement_id)) } })}`
   const grants: WorkerGrant[] = [
     { type: 'list', kind: 'object_type' },
     { type: 'read', kind: 'object_type' },
@@ -323,7 +335,7 @@ Bound data: ${snapshot(source)}`
     ...(input.grants ?? [])
   ]
   return profile({
-    id: `${source.work.role}-output-v1`, role: source.work.role, system, grants, onBundleAttempt: () => { attemptedBundle = true },
+    id: contract, role: source.work.role, system, grants, onBundleAttempt: () => { attemptedBundle = true },
     resultCorrection: `The host rejected the final result: INVALID_WORKER_RESULT. Return a corrected result, not tool protocol markup. ${textDirections} ${coverage}${acceptsArtifacts ? ` With artifacts, correct the complete draft JSON. ${artifactIdentity} Do not supply candidate IDs or execution metadata. Choose section_id from ${JSON.stringify(positions.map(position => position.section_id))}.` : ''} Reuse successful tool results; do not repeat successful operations.`,
     parseResult(response) {
       if (response.finish === 'stop' && !response.calls.length && !response.text?.trim()) return reject('$', 'The final result is empty. Return the declared output or report the unresolved requirements.')
@@ -333,7 +345,11 @@ Bound data: ${snapshot(source)}`
       try {
         decoded = decodeProducerResult(text)
         if (decoded === undefined && (trimmed.startsWith('{') || trimmed.startsWith('[') || /^```(?:json)?\s/.test(trimmed))) decoded = parseProducerJson(trimmed)
-      } catch (error) { if (error instanceof ProducerResultSyntaxError) return reject('$', error.message); throw error }
+      } catch (error) {
+        if (!(error instanceof ProducerResultSyntaxError)) throw error
+        if (error.issue) throw resultError(contract, 'INVALID_WORKER_RESULT', error.issue)
+        return reject('$', error.message)
+      }
       const normalize = (value: unknown): ProducerResult => {
         const draft = validateProducerDraft(value, source)
         if (input.normalize) return validateProducerResult(input.normalize(draft, response), source)
@@ -403,8 +419,10 @@ The host owns work planning, inventory-source designation and sealing. Do not cr
 Bound data: ${snapshot(source)}
 Current outline: ${JSON.stringify(outline)}`,
     parseResult(response) {
-      let value: unknown
-      try { value = JSON.parse(completion(response)) } catch { return invalid() }
+      const contract = 'router-outline-v1', code = 'INVALID_WORKER_RESULT'
+      const value = parseResultJson(completion(response), contract, code)
+      if (!object(value, ['version', 'outline'])) throw resultField(contract, code, '', 'An object with version and outline', 'Return only the declared fields.')
+      if (value.version !== 1) throw resultField(contract, code, '/version', '1', 'Set version to 1.')
       return routerResult(value, source, outline)
     }
   })

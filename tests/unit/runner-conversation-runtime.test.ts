@@ -15,6 +15,7 @@ import { RuntimeStore } from '../../src/runtime/store'
 import type { ModelConfiguration } from '../../src/shared/contracts.generated'
 import defaults from '../../src/shared/contracts/development-defaults.json'
 import type { LiveFlowSnapshot, TaskMessagePage } from '../../src/shared/types'
+import { formatDeliveryNotice } from '../../src/renderer/src/model-errors'
 
 type Row = Record<string, any>
 const stores: RuntimeStore[] = []
@@ -144,16 +145,64 @@ it('asks the Router to correct a trailing status report without repeating a save
     expect(messages[0]?.content).toContain('no prose, Markdown or status report')
     return answer('{"kind":"delegate"}\n\nThe assignment has started.')
   }).mockImplementationOnce(async (_config, _key, messages) => {
-    expect(messages[0]?.content).toContain('keep that draft and return only its route')
+    expect(messages.at(-1)?.content).toContain('keep that draft and return only its route')
     expect(JSON.parse(messages.find(message => message.role === 'tool')!.content!)).toMatchObject({ execution: 'success', data: { revision: 1 } })
     expect(s.records('runner.plan.installed')).toHaveLength(0)
     return answer('{"kind":"delegate"}')
   }).mockResolvedValueOnce(answer('The actual reply.'))
   const request = s.submit('Assign a Worker to reply.')
   await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ delivery_state: 'complete' }))
-  expect(s.records('worker.result.rejected')).toHaveLength(1)
+  expect(s.complete).toHaveBeenCalledTimes(4)
+  const rejected = s.records('worker.result.rejected').map(record => record.payload)
+  expect(rejected).toMatchObject([{ phase: 'initial', request_link: { request_id: expect.any(String) }, diagnostic: { contract: 'conversation-router-v1', issues: [expect.objectContaining({ code: 'INVALID_JSON', path: '' })] } }])
+  const budgetRecords = s.records('model.request.accounting').map(record => record.payload)
+  expect(budgetRecords.filter(record => record.phase === 'completed')).toHaveLength(4)
+  expect(budgetRecords.filter(record => record.request_id === rejected[0].request_link.request_id).map(record => record.phase)).toEqual(['reserved', 'dispatched', 'completed'])
   expect(s.records('runner.plan.installed')).toHaveLength(1)
   expect(s.records('runner.answer').map(({ payload }) => payload.text)).toEqual(['The actual reply.'])
+})
+
+it('asks the Router to correct an inline final answer before installing any assignments', async () => {
+  const s = setup({ conversationRouting: true })
+  const reply = { instructions: 'Write the final reply', required: true, requirement_ids: ['answer'], outputs: [{ kind: 'answer', output_key: 'text' }] }
+  const draft = { action: 'dispatch', base_revision: 0, assignments: [
+    { ...reply, assignment_key: 'prepare', instructions: 'Prepare a draft', requirement_ids: [] }
+  ] }
+  s.complete.mockResolvedValueOnce(invoke(ROUTE_WORK, { ...draft, final_answer: reply }))
+    .mockImplementationOnce(async (_config, _key, messages) => {
+      expect(JSON.parse(messages.at(-1)?.content ?? '{}')).toMatchObject({ execution: 'not_executed', error: { code: 'INVALID_RUNNER_CONTRACT', diagnostic: {
+        issues: expect.arrayContaining([expect.objectContaining({ path: '/final_answer', fix: expect.stringContaining('assignments') })])
+      } } })
+      expect(s.records('runner.plan.installed')).toHaveLength(0)
+      return invoke(ROUTE_WORK, { ...draft, final_answer: 'reply', assignments: [...draft.assignments, { ...reply, assignment_key: 'reply' }] })
+    })
+    .mockResolvedValueOnce(answer('{"kind":"delegate"}'))
+    .mockImplementation(async (_config, _key, messages) => answer(messages[0]?.content?.includes(reply.instructions) ? 'The actual reply.' : 'The draft.'))
+  const request = s.submit('Delegate the preparation and reply.')
+  await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ delivery_state: 'complete' }))
+  expect(s.records('model.format.rejected')).toHaveLength(1)
+  expect(s.records('runner.route.normalized')).toHaveLength(0)
+  expect(s.records('runner.plan.installed')).toHaveLength(2)
+  expect(s.records('runner.answer').map(({ payload }) => payload.text)).toEqual(['The actual reply.'])
+})
+
+it('ends an uncorrectable route without a confirmation task or a rejected model body', async () => {
+  const s = setup({ conversationRouting: true })
+  s.complete.mockResolvedValueOnce(answer('{"kind":"PRIVATE_ROUTE_ONE"}'))
+    .mockImplementationOnce(async (_config, _key, messages) => {
+      expect(messages.at(-1)?.content).toContain('"path":"/kind"')
+      expect(body(messages)).not.toContain('PRIVATE_ROUTE_ONE')
+      return answer('{"kind":"PRIVATE_ROUTE_TWO"}')
+    })
+  const request = s.submit('Write a short reply.')
+  const status = () => s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id }) as Row
+  await vi.waitFor(() => expect(status()).toMatchObject({ state: 'rejected', code: 'MODEL_FORMAT_UNRESOLVED' }))
+  expect(formatDeliveryNotice(status())).toContain('无需处理')
+  expect(s.complete).toHaveBeenCalledTimes(2)
+  expect(s.records('runner.plan.installed')).toEqual([])
+  expect(s.records('runner.answer')).toEqual([])
+  expect(s.store.snapshot(s.task).approvals).toEqual([])
+  expect(JSON.stringify(s.records('worker.result.rejected'))).not.toMatch(/PRIVATE_ROUTE/)
 })
 
 it('returns a stale content binding to the Router before installing a draft', async () => {
@@ -168,8 +217,8 @@ it('returns a stale content binding to the Router before installing a draft', as
       runtime.record('material.removed', { resource_id: material.id })
       return answer('{"kind":"delegate"}')
     }).mockImplementationOnce(async (_config, _key, messages) => {
-      expect(messages[0]?.content).toContain('removed from active materials')
-      expect(messages[0]?.content).toContain(material.id)
+      expect(messages.at(-1)?.content).toContain('removed from active materials')
+      expect(messages.at(-1)?.content).not.toContain(material.id)
       expect(runtime.records('runner.plan.installed')).toHaveLength(0)
       return dispatch(2, [])
     }).mockResolvedValueOnce(answer('{"kind":"delegate"}')).mockResolvedValueOnce(answer('Reply without the removed material.'))
@@ -274,7 +323,7 @@ it.each([
     .mockResolvedValueOnce(answer('{"kind":"delegate"}'))
     .mockImplementation(async (_config, _key, messages) => {
       const system = messages[0]?.content ?? ''
-      if (system.includes('Gather the exact source')) return system.includes('The host rejected the final result: INVALID_WORKER_RESULT') ? source.promise : answer('\n</｜DSML｜ calls>')
+      if (system.includes('Gather the exact source')) return messages.at(-1)?.content?.includes('Harness diagnostic:') ? source.promise : answer('\n</｜DSML｜ calls>')
       if (system.includes('Run the independent check')) return independent.promise
       expect(system).toContain('Write the designated reply')
       expect(system).toContain('Use data.next_call if you need the next page')
@@ -902,7 +951,7 @@ it('discovers and delivers existing materials with a pinned chapter and an in-fl
   expect(s.store.snapshot(s.task).views.find(view => view.id !== viewId)!.bundle.html).toContain(`${oldText} ${chapterText} ${statisticsText}`)
 })
 
-it('returns conflicting handoff coverage to the Router before any Workers run', async () => {
+it('corrects conflicting coverage at both routing and handoff result boundaries', async () => {
   const runtime = setup({ conversationRouting: true })
   const dispatch = (base_revision: number, draftClaims: string[], publishClaims = ['content']) => invoke(ROUTE_WORK, { action: 'dispatch', base_revision, assignments: [
     { assignment_key: 'collect', instructions: 'Collect the inventory', required: true, requirement_ids: draftClaims, outputs: [{ output_key: 'draft', kind: 'artifact', exposure: 'handoff' }] },
@@ -912,14 +961,16 @@ it('returns conflicting handoff coverage to the Router before any Workers run', 
     .mockImplementationOnce(async (_config, _key, messages) => {
       expect(runtime.records('runner.plan.installed')).toHaveLength(0)
       expect(runtime.records('worker.state')).toHaveLength(0)
-      expect(messages[0]?.content).toContain('Assignment \\"collect\\" claims final artifact requirements [\\"content\\"]')
-      expect(messages[0]?.content).toContain('base_revision: 2')
+      expect(messages.at(-1)?.content).toContain('Assignment 1 claims final artifact requirements')
+      expect(messages.at(-1)?.content).toContain('"path":"/assignments/0/requirement_ids"')
+      expect(messages.at(-1)?.content).toContain('base_revision: 2')
       return dispatch(2, [], [])
     }).mockResolvedValueOnce(answer('{"kind":"new"}'))
     .mockImplementationOnce(async (_config, _key, messages) => {
       expect(runtime.records('runner.plan.installed')).toHaveLength(0)
-      expect(messages[0]?.content).toContain('a publishing artifact output must include')
-      expect(messages[0]?.content).toContain('base_revision: 4')
+      expect(messages.at(-1)?.content).toMatch(/a publishing artifact output must include/i)
+      expect(messages.at(-1)?.content).toContain('"path":"/assignments"')
+      expect(messages.at(-1)?.content).toContain('base_revision: 4')
       return dispatch(4, [])
     }).mockResolvedValueOnce(answer('{"kind":"new"}'))
     .mockImplementation(async (_config, _key, messages) => {
@@ -933,9 +984,15 @@ it('returns conflicting handoff coverage to the Router before any Workers run', 
         profile: 'managed-v1', html: `<article><p>${isDraft ? 'Internal inventory draft' : 'Published inventory summary'}</p></article>`, css: '', state: { schema: { type: 'object', properties: {}, additionalProperties: false }, initial: {}, compatibility_version: 'static' }, forms: [], behaviors: [], references: [], export: []
       } } } }) } }] }
       const result = JSON.parse(receipt.content!) as Row
-      return answer(JSON.stringify({ version: 1, complete: true, answer: null, requirement_ids: binding.requirement_ids, unresolved: [], artifacts: [{
+      const correction = messages.at(-1)?.role === 'system' ? messages.at(-1)?.content : undefined
+      if (isDraft && correction) {
+        expect(correction).toContain('Set requirement_ids and unresolved to [] both at the result root and in every artifact.')
+        expect(correction).toContain('reuse saved bundles')
+      }
+      const requirement_ids = isDraft && !correction ? ['content'] : binding.requirement_ids
+      return answer(JSON.stringify({ version: 1, complete: true, answer: null, requirement_ids, unresolved: [], artifacts: [{
         output_key: output.output_key, section_id: binding.sections[0].section_id, bundle_resource_id: result.data.id, provenance_ref: result.provenance_ref,
-        presentation_kind: 'managed-v1', width_constraint: 'full', interaction_kind: 'none', requirement_ids: binding.requirement_ids, unresolved: []
+        presentation_kind: 'managed-v1', width_constraint: 'full', interaction_kind: 'none', requirement_ids, unresolved: []
       }] }))
     })
   const request = runtime.submit('Prepare an internal inventory draft, then publish the inventory summary.')
@@ -947,8 +1004,9 @@ it('returns conflicting handoff coverage to the Router before any Workers run', 
   await runtime.store.handle({ type: 'surface.respond', task_id: runtime.task, action_id: approval.action_id, proceed: true, confirm_discard: false })
   await vi.waitFor(() => expect(runtime.store.handle({ type: 'request.status', task_id: runtime.task, request_id: request.request_id })).toMatchObject({ delivery_state: 'complete' }))
   const rejections = runtime.records('worker.result.rejected').map(({ payload }) => payload)
-  expect(rejections.map(payload => payload.code)).toEqual(['RUNNER_PLAN_CONFLICT', 'RUNNER_PLAN_CONFLICT'])
+  expect(rejections.map(payload => payload.code)).toEqual(['RUNNER_PLAN_CONFLICT', 'RUNNER_PLAN_CONFLICT', 'INVALID_WORKER_RESULT'])
   expect(rejections.every(payload => !payload.no_progress)).toBe(true)
+  expect(runtime.records('resource.created')).toHaveLength(2)
   expect(runtime.records('runner.output.handoff').map(({ payload }) => payload.output_key)).toEqual(['draft'])
   const published = runtime.store.snapshot(runtime.task).views.map(view => view.bundle.html)
   expect(published).toEqual([expect.stringContaining('Published inventory summary')])
@@ -971,8 +1029,8 @@ it.each(['early', 'late', 'missing'] as const)('hands off migration evidence and
     .mockResolvedValueOnce(answer('{"kind":"new"}'))
     .mockImplementationOnce(async (_config, _key, messages) => {
       expect(s.records('runner.plan.installed')).toHaveLength(0)
-      expect(messages[0]?.content).toContain('a publishing artifact output must include')
-      expect(messages[0]?.content).toContain('base_revision: 2')
+      expect(messages.at(-1)?.content).toContain('a publishing artifact output must include')
+      expect(messages.at(-1)?.content).toContain('base_revision: 2')
       return dispatch(2)
     })
   else s.complete.mockResolvedValueOnce(dispatch(0))
@@ -1329,7 +1387,7 @@ it('rejects a clarification when the waiting assignment has exhausted its attemp
     .mockResolvedValueOnce(invoke(REPORT_MISSING_INPUT, { missing: 'Region', impact: 'Rate also depends on region', wait: true }))
     .mockResolvedValueOnce(answer('{"kind":"clarification","question":"Which region should I use?"}'))
     .mockImplementationOnce(async (_config, _key, messages) => {
-      expect(messages[0]?.content).toContain('RUNNER_ATTEMPTS_EXHAUSTED')
+      expect(messages.at(-1)?.content).toContain('RUNNER_ATTEMPTS_EXHAUSTED')
       return answer('{"kind":"blocked"}')
     })
   s.submit('Use the year 2024.')

@@ -2,7 +2,8 @@ import type Database from 'better-sqlite3'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import defaults from '../shared/contracts/development-defaults.json'
 import type { ModelRequest } from '../shared/contracts.generated'
-import { ContractError } from '../shared/validation'
+import { ContractError, structuredError } from '../shared/validation'
+import { diagnosticContext, issue } from '../shared/input-diagnostic'
 import { readPluginResource, readResourceContent } from './plugins/resource-reader'
 import { accountingPage, readRequestAccounting, usagePosition, usageSummary } from './model/accounting-query'
 import type { RunUsageSummary, TaskListItem, TaskUsageSummary } from '../shared/types'
@@ -148,7 +149,10 @@ export class ObjectQueries {
         if (key === 'status' && descriptor?.status) { where += ` AND ${descriptor.status}=?`; args.push(value) }
         else if (key === 'name_query' && descriptor?.name) { where += ` AND instr(lower(${descriptor.name}),lower(?))>0`; args.push(value) }
         else if (['since', 'until'].includes(key) && descriptor?.time && typeof value === 'string' && Number.isFinite(Date.parse(value))) { where += ` AND ${descriptor.time}${key === 'since' ? '>=' : '<='}?`; args.push(new Date(value).toISOString()) }
-        else fail('UNSUPPORTED_FILTER', 'Filter is not defined for this directory or timestamp is invalid')
+        else {
+          const supported = [descriptor?.name && 'name_query', descriptor?.status && 'status', ...(descriptor?.time ? ['since', 'until'] : [])].filter(Boolean)
+          throw structuredError('UNSUPPORTED_FILTER', diagnosticContext('tool.list', 'tool_arguments', 'resubmit_tool_call'), [issue('UNSUPPORTED_FILTER', ['name_query', 'status', 'since', 'until'].includes(key) ? `/filters/${key}` : '/filters', supported.length ? `Only supported filters: ${supported.join(', ')}; use valid timestamps` : 'No filters on this directory', 'Remove the unsupported filter or provide a valid ISO timestamp if supported.')], 'Filter is not defined for this directory or timestamp is invalid')
+        }
       }
       const limit = request.input.limit ?? defaults.list.default_items
       const previous = request.input.cursor ? this.position(request.input.cursor, binding) : undefined

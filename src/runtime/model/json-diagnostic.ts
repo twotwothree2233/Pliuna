@@ -48,6 +48,16 @@ export function jsonFailureOffset(text: string): number {
 }
 
 export function jsonDiagnostic(text: string, layer: string): string {
-  const offset = jsonFailureOffset(text), lines = text.slice(0, offset).split('\n')
-  return `${layer}: invalid JSON at offset ${offset} (zero-based UTF-16 code units), line ${lines.length}, column ${lines.at(-1)!.length + 1} (one-based); no input was executed`
+  const { offset, line, column } = jsonLocation(text)
+  return `${layer}: invalid JSON at offset ${offset} (zero-based UTF-16 code units), line ${line}, column ${column} (one-based); no input was executed`
+}
+
+export function jsonLocation(text: string, offset = jsonFailureOffset(text)): { offset: number; line: number; column: number } {
+  const lines = text.slice(0, offset).split('\n')
+  return { offset, line: lines.length, column: lines.at(-1)!.length + 1 }
+}
+
+export function jsonIssue(text: string, path: string, expected = 'Valid JSON'): import('../../shared/input-diagnostic').InputIssue {
+  const { line, column } = jsonLocation(text)
+  return { code: 'INVALID_JSON', path, expected, fix: 'Correct the JSON syntax at the reported line and column. Do not wrap it in prose or Markdown.', location: { line, column } }
 }

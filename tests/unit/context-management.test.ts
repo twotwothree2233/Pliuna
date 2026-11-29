@@ -2,6 +2,8 @@ import { expect, it } from 'vitest'
 import template from '../../src/runtime/model/prompts/summary-v0.1.txt?raw'
 import { interactions, retainedContext, restoreMessages } from '../../src/runtime/model/context'
 import { requestEvidence } from '../../src/runtime/model/request-evidence'
+import { ModelError } from '../../src/runtime/model/adapter'
+import { capacityPlan } from '../../src/runtime/model/capacity'
 import { setup, context, toolRound, user, answer, lease } from '../helpers/compaction'
 
 it('sends exact current context plus one instruction, without envelopes, previews or old source loading', async () => {
@@ -16,6 +18,34 @@ it('sends exact current context plus one instruction, without envelopes, preview
   expect(s.install.mock.calls[0]![0]).toMatchObject({ version: 2, text: 'Current goal; result read; continue.', through_sequence: 6, latest_user_id: 'user', retained_interactions: [['recent'], ['last-response','last-result-a','last-result-b']] })
   expect(next.filter(message => message.role === 'tool').map(message => message.content)).toEqual(s.messages.filter(message => message.role === 'tool').map(message => message.content))
   expect(requestEvidence(sent, 'request', 'summary').originals).toHaveLength(6)
+})
+
+it.each([true, false])('corrects a summary once without sending its illegal tool call (valid correction: %s)', async succeeds => {
+  const s = setup(), source = JSON.stringify(s.messages)
+  s.request.mockResolvedValueOnce({ text: 'REJECTED SUMMARY', calls: [{ id: 'not-authorized', type: 'function', function: { name: 'write', arguments: '{"private":"SENTINEL"}' } }], finish: 'tool_calls' })
+    .mockResolvedValueOnce({ text: succeeds ? 'Corrected summary' : '', calls: [], finish: 'stop' })
+  if (succeeds) await expect(s.run()).resolves.toEqual(expect.arrayContaining([expect.objectContaining({ content: expect.stringContaining('Corrected summary') })]))
+  else await expect(s.run()).rejects.toMatchObject({ code: 'SUMMARY_INVALID_FORMAT' })
+  expect(s.request).toHaveBeenCalledTimes(2)
+  const [first, correction] = s.request.mock.calls
+  expect(correction![2].slice(0, -1)).toEqual(first![2])
+  expect(correction![2].at(-1)?.content).toContain('"path":"/tool_calls"')
+  expect(correction![3]).toBeUndefined()
+  expect(JSON.stringify(correction![2])).not.toMatch(/REJECTED SUMMARY|not-authorized|SENTINEL/)
+  expect(JSON.stringify(s.messages)).toBe(source)
+  expect(s.install).toHaveBeenCalledTimes(succeeds ? 1 : 0)
+  expect(s.budget.state.model_requests).toBe(2)
+})
+
+it('keeps original history when a summary correction cannot fit', async () => {
+  const messages = context(), initial = [...messages, { role: 'system' as const, content: template }]
+  const config = { ...lease.config, context_tokens: capacityPlan(lease.config, initial, undefined).estimated_input }
+  const s = setup(messages, config), original = JSON.stringify(messages)
+  s.request.mockResolvedValueOnce({ text: '', calls: [], finish: 'stop' })
+  await expect(s.run()).rejects.toBeInstanceOf(ModelError)
+  expect(s.request).toHaveBeenCalledOnce()
+  expect(s.install).not.toHaveBeenCalled()
+  expect(JSON.stringify(messages)).toBe(original)
 })
 it.each([0, 1, 2])('retains all available interactions when only %i exist', async count => {
   const messages = [context()[0]!, user(), ...Array.from({ length: count }, (_, n) => answer('a' + n, n + 2))]

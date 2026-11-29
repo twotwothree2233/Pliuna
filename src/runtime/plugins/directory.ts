@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto'
-import { ContractError } from '../../shared/validation'
+import { ContractError, structuredError } from '../../shared/validation'
 import type { PluginControl } from './control'
 import { readPluginEntry } from './package'
 import { pluginCapabilities, type PluginCapability } from './process'
+import { schemaIssues } from '../../shared/input-diagnostic'
+import { capabilityFormat } from '../model/capability-input'
 
 export function pluginCapabilityId(digest: string, contribution: string): string {
   return 'plugin:' + digest + ':' + createHash('sha256').update(contribution).digest('hex').slice(0, 32)
@@ -101,8 +103,8 @@ export class PluginDirectory {
     const descriptor = (await pluginCapabilities(this.root,copy)).find(d => d.capability.id === resolved.capability.id)
     if (!descriptor) return fail('PLUGIN_ARGUMENTS_INVALID')
     if (!descriptor.input(value)) {
-      const issues = (descriptor.input.errors ?? []).slice(0, 4).map(error => ({ path: error.instancePath.slice(0, 200), rule: error.keyword, message: error.message?.slice(0, 200) }))
-      throw new ContractError('PLUGIN_ARGUMENTS_INVALID', 'arguments does not match the read capability input_schema. Supply the actual JSON value, not a JSON-encoded string or the whole call envelope. Rejected before Call/approval registration and dispatch. ' + JSON.stringify(issues))
+      const problems = schemaIssues(descriptor.input.errors, { schema: descriptor.capability.input_schema, input: value })
+      throw structuredError('PLUGIN_ARGUMENTS_INVALID', capabilityFormat(id), problems, 'Supply the actual JSON value matching the capability input_schema, not a JSON-encoded string or the whole call envelope. No plugin was started.')
     }
   }
 }

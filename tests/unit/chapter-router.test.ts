@@ -69,10 +69,10 @@ describe('chapter semantic route boundary', () => {
   })
 
   test.each([
-    ['undeclared operation', { type: 'merge', node_ids: ['node-a', 'node-b'], parent_id: 'document' }],
-    ['undeclared fields', { type: 'replace', node_ids: ['node-a', 'node-b'], parent_id: 'document' }],
-    ['missing operation fields', { type: 'insert', parent_id: 'document' }]
-  ])('corrects %s in the same conversation before installing a route', async (_label, operation) => {
+    ['undeclared operation', { type: 'merge', node_ids: ['node-a', 'node-b'], parent_id: 'document' }, '/tree_operations/0/type'],
+    ['undeclared fields', { type: 'replace', node_ids: ['node-a', 'node-b'], parent_id: 'document' }, '/tree_operations/0'],
+    ['missing operation fields', { type: 'insert', parent_id: 'document' }, '/tree_operations/0/position']
+  ])('corrects %s in the same conversation before installing a route', async (_label, operation, path) => {
     const manifest = { ...directory()[0]!, content_tree: contentTree() }
     const route = { kind: 'update', view_id: manifest.view_id, region_ids: ['node-a', 'node-b'], tree_operations: [{ type: 'replace', node_ids: ['node-a', 'node-b'] }] }
     const rejected = { ...route, tree_operations: [operation] }
@@ -82,9 +82,9 @@ describe('chapter semantic route boundary', () => {
 
     expect(s.installRoute).toHaveBeenCalledExactlyOnceWith(route)
     expect(s.sent).toHaveLength(2)
-    expect(s.sent[1]!.slice(1)).toEqual([...s.initial, { role: 'assistant', content: JSON.stringify(rejected) }])
-    expect(s.sent[1]![0]!.content).toBe(s.profile.system + '\n\n' + s.profile.resultCorrection)
-    expect(s.record).toHaveBeenCalledWith('worker.result.rejected', { code: 'INVALID_WORKER_RESULT' })
+    expect(s.sent[1]!.slice(0, -1)).toEqual([{ role: 'system', content: s.profile.system }, ...s.initial])
+    expect(s.sent[1]!.at(-1)).toMatchObject({ role: 'system', content: expect.stringContaining(path) })
+    expect(s.record).toHaveBeenCalledWith('worker.result.rejected', expect.objectContaining({ code: 'INVALID_WORKER_RESULT', diagnostic: { version: 1, contract: s.profile.id, layer: 'model_result', next_action: { kind: 'resubmit_result' }, issues: [expect.objectContaining({ path })] } }))
     expect(s.tool).not.toHaveBeenCalled()
   })
 
@@ -99,7 +99,7 @@ describe('chapter semantic route boundary', () => {
 
     expect(s.request).toHaveBeenCalledTimes(2)
     expect(s.installRoute).not.toHaveBeenCalled()
-    expect(s.record.mock.calls.filter(([kind]) => kind === 'worker.result.rejected')).toHaveLength(1)
+    expect(s.record.mock.calls.filter(([kind]) => kind === 'worker.result.rejected').map(([, payload]) => payload)).toMatchObject([{}, { no_progress: true }])
     expect(s.tool).not.toHaveBeenCalled()
   })
 

@@ -27,8 +27,9 @@ export class ModelDirectory {
       const reader = response.body.getReader(), chunks: Uint8Array[] = []; let size = 0
       try { while (true) { const part = await reader.read(); if (part.done) break; size += part.value.length; if (size > maximum - 1024) throw Error('DIRECTORY_LIMIT'); chunks.push(part.value) } }
       finally { await reader.cancel() }
-      const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw Error('DIRECTORY_INVALID')
+      let payload: unknown
+      try { payload = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { throw Error('DIRECTORY_RESPONSE_INVALID') }
+      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) throw Error('DIRECTORY_RESPONSE_INVALID')
       cache = { fetched_at: new Date().toISOString(), sha256: createHash('sha256').update(JSON.stringify(payload)).digest('hex'), payload }
       const body = JSON.stringify(cache); if (Buffer.byteLength(body) > maximum) throw Error('DIRECTORY_LIMIT')
       mkdirSync(join(this.root, 'cache'), { recursive: true, mode: 0o700 })

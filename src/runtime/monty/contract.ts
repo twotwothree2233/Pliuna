@@ -1,4 +1,4 @@
-import { ContractError } from '../../shared/validation'
+import { capabilityInputError, capabilityValidator } from '../model/capability-input'
 
 export const MONTY_ID = 'builtin:monty:v1'
 export const montyLimits = Object.freeze({ source_input_bytes: 1048576, memory_bytes: 134217728, execution_ms: 120000, wall_ms: 180000, print_bytes: 1048576, result_bytes: 268435456, feedback_bytes: 32768, recursion: 1000, suspensions: 1000, sleep_seconds: 0, active_app: 4 })
@@ -13,9 +13,10 @@ export const montyContract = {
   nondeterminism: 'Runtime system clock and random entropy remain available. No extra host callbacks. Real sleep is rejected. Allocator limit is not process RSS.',
   example: { code: 'result = sum(values)', inputs: { values: [2, 3, 5] } }
 }
+const validateShape = capabilityValidator<MontyInput>(MONTY_ID, 'MONTY_INPUT_INVALID', montyContract.input_schema)
 export function validateMontyInput(value: unknown): MontyInput {
-  const input = value as MontyInput
-  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).sort().join(',') !== 'code,inputs' || typeof input.code !== 'string' || !input.code.trim() || !input.inputs || typeof input.inputs !== 'object' || Array.isArray(input.inputs)) throw new ContractError('MONTY_INPUT_INVALID', 'Expected actual JSON {code,inputs}; assign the calculation output to result')
-  if (Buffer.byteLength(JSON.stringify(input)) > montyLimits.source_input_bytes) throw new ContractError('MONTY_INPUT_LIMIT', 'Code and explicit inputs exceed the published calculation input limit')
+  const input = validateShape(value)
+  if (!input.code.trim()) throw capabilityInputError(MONTY_ID, 'MONTY_INPUT_INVALID', '/code', 'A nonblank code string', 'Supply calculation code and assign the output to result.')
+  if (Buffer.byteLength(JSON.stringify(input)) > montyLimits.source_input_bytes) throw capabilityInputError(MONTY_ID, 'MONTY_INPUT_LIMIT', '', `At most ${montyLimits.source_input_bytes} bytes`, 'Reduce code and explicit inputs.', 'SIZE_LIMIT')
   return input
 }

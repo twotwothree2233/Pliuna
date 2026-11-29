@@ -78,11 +78,43 @@ it('corrects a rejected source in the same conversation without repeating a succ
   expect(originalToolResult).toMatchObject({ tool_call_id: 'create-bundle' })
   expect(JSON.parse(originalToolResult?.content ?? '{}')).toMatchObject({ execution: 'success', data: { id: 'bundle-resource' } })
   expect(run.messages[2]).toContainEqual(originalToolResult)
-  expect(run.messages[2]).toContainEqual({ role: 'assistant', content: JSON.stringify(rejected) })
+  expect(run.messages[2]).not.toContainEqual({ role: 'assistant', content: JSON.stringify(rejected) })
   const feedback = run.messages[2]?.filter(message => message.role !== 'assistant' && message.role !== 'tool').map(message => message.content ?? '').join('\n') ?? ''
-  for (const value of [issue.code, issue.path, issue.message, missingSource.id, source.id]) expect(feedback).toContain(value)
-  expect(run.records.filter(record => record.kind === 'worker.result.rejected')).toEqual([{ kind: 'worker.result.rejected', payload: expect.objectContaining(issue) }])
+  for (const value of [issue.code, '/artifacts/0/provenance_ref', issue.message, source.id]) expect(feedback).toContain(value)
+  expect(feedback).not.toContain(JSON.stringify(missingSource))
+  expect(run.records.filter(record => record.kind === 'worker.result.rejected')).toEqual([{ kind: 'worker.result.rejected', payload: expect.objectContaining({ code: issue.code, phase: 'initial', diagnostic: expect.any(Object) }) }])
+  expect(run.records.find(record => record.kind === 'worker.result.rejected')!.payload).not.toHaveProperty('value')
   expect(run.records.filter(record => record.kind === 'message.assistant').map(record => record.payload.text)).toEqual([JSON.stringify(corrected)])
+})
+
+it('restores the result diagnosis after correcting an intervening tool call', async () => {
+  const rejected = result('first', missingSource), corrected = result('corrected')
+  const read = (id: string, input: object): Completion => ({ text: '', finish: 'tool_calls', calls: [
+    { id, type: 'function', function: { name: 'read', arguments: JSON.stringify(input) } }
+  ] })
+  const run = setup([createBundle(), final(rejected), read('invalid-read', { kind: 'object_type' }), read('fixed-read', { kind: 'object_type', id: 'tool.read' }), final(corrected)])
+  const validateResult: WorkerExecution<ProducerResult>['validateResult'] = value => value.artifacts[0]?.provenance_ref.id === missingSource.id ? issue : null
+
+  await run.execute(validateResult)
+
+  expect(run.tool.mock.calls.map(([request]) => request)).toMatchObject([{ type: 'write' }, { type: 'read' }])
+  expect(run.messages[3]?.at(-1)?.content).toContain('"kind":"resubmit_tool_call"')
+  expect(run.messages[4]?.at(-1)?.content).toContain('"path":"/artifacts/0/provenance_ref"')
+  expect(run.messages[4]?.at(-1)?.content).toContain(source.id)
+  expect(run.onResult).toHaveBeenCalledExactlyOnceWith(corrected)
+})
+
+it('does not extend result correction for unrelated valid reads', async () => {
+  const read = (id: string): Completion => ({ text: '', finish: 'tool_calls', calls: [
+    { id, type: 'function', function: { name: 'read', arguments: JSON.stringify({ kind: 'object_type', id }) } }
+  ] })
+  const run = setup([final(result('first', missingSource)), read('tool.read'), read('tool.write'), final(result('corrected'))])
+  await expect(run.execute(() => issue)).rejects.toMatchObject({
+    code: 'MODEL_TOOL_NO_PROGRESS', formatDiagnostic: { next_action: { kind: 'resubmit_result' } }
+  })
+  expect(run.request).toHaveBeenCalledTimes(3)
+  expect(run.tool).toHaveBeenCalledTimes(2)
+  expect(run.onResult).not.toHaveBeenCalled()
 })
 
 it('stops the same source error when only the candidate id and feedback wording change', async () => {
