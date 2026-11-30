@@ -17,7 +17,7 @@ import type { ModelConfiguration } from '../../src/shared/contracts.generated'
 import defaults from '../../src/shared/contracts/development-defaults.json'
 import type { LiveFlowSnapshot, TaskMessagePage } from '../../src/shared/types'
 import { formatDeliveryNotice } from '../../src/renderer/src/model-errors'
-import { ContractError } from '../../src/shared/validation'
+import { assertContract, ContractError } from '../../src/shared/validation'
 
 type Row = Record<string, any>
 const stores: RuntimeStore[] = []
@@ -280,6 +280,61 @@ it.each(['RUNNER_OUTPUT_UNAVAILABLE', 'RUNNER_DEPENDENCY_INVALID'])('keeps %s wh
       next_action: { router_action: 'discover_input', base_revision: 0, query: { capability: DISCOVER_INPUTS, arguments: { kind: 'output' } } }
     } } })
   })
+})
+
+it.each(['together', 'separately', 'after a skipped call'] as const)('repairs stale material and output bindings after querying %s', async order => {
+  const s = setup({ conversationRouting: true })
+  const stale = importText(s.store, s.task, 'Retired notes', 'Old notes'), current = importText(s.store, s.task, 'Current notes', 'Verified notes')
+  s.complete.mockResolvedValueOnce(answerDraft()).mockResolvedValueOnce(answer('{"kind":"delegate"}')).mockResolvedValueOnce(answer('Prior accepted result'))
+  const prior = s.submit('Delegate a reply.')
+  const status = (request: Row) => s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })
+  await vi.waitFor(() => expect(status(prior)).toMatchObject({ delivery_state: 'complete' }))
+  const source = new RunnerWorkState(s.db, s.store.epoch).taskWorks(s.task).find(work => work.purpose === 'production' && work.assignment)!
+  s.record('material.removed', { resource_id: stale.id })
+  const bad = answerDraft([{ kind: 'material', resource_id: stale.id }, { work_id: source.work_id, plan_revision: source.plan_revision, output_key: 'text', result_revision: source.result_revision! + 1 }])
+  const material = invoke(DISCOVER_INPUTS, { kind: 'material' }), output = invoke(DISCOVER_INPUTS, { kind: 'output' })
+  output.calls[0]!.id = 'output-catalog'
+  const query = (kind: string) => ({ capability: DISCOVER_INPUTS, arguments: { kind } })
+  const receipts = (messages: ChatMessage[]) => messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content!))
+  if (order === 'separately') s.complete.mockResolvedValueOnce(material)
+  s.complete.mockResolvedValueOnce(bad).mockImplementationOnce(async (_config, _key, messages) => {
+    const receipt = receipts(messages).at(-1)
+    expect(receipt).toMatchObject({ execution: 'not_executed', error: { diagnostic: {
+      issues: [{ code: 'MATERIAL_REMOVED', path: '/assignments/0/inputs/0/resource_id' }, { code: 'OUTPUT_RESULT_STALE', path: '/assignments/0/inputs/1/result_revision' }],
+      next_action: { router_action: 'discover_input', query: query('material'), additional_queries: [query('output')], after_discovery: 'retry_call' }
+    } } })
+    assertContract('input_diagnostic', receipt.error.diagnostic)
+    if (order === 'together') return { ...material, calls: [...material.calls, ...output.calls] }
+    if (order === 'after a skipped call') return { ...material, calls: [...material.calls, ...bad.calls, ...output.calls] }
+    return material
+  })
+  if (order !== 'together') s.complete.mockImplementationOnce(async (_config, _key, messages) => {
+    if (order === 'after a skipped call') {
+      const [premature, skipped] = receipts(messages).slice(-2)
+      expect(premature).toMatchObject({ execution: 'not_executed', error: { diagnostic: { next_action: { router_action: 'discover_input', query: query('output') }, issues: [{ code: 'CATALOG_REPAIR_ORDER' }, { code: 'MATERIAL_REMOVED' }, { code: 'OUTPUT_RESULT_STALE' }] } } })
+      expect(skipped).toMatchObject({ execution: 'not_executed', error: { code: 'PREVIOUS_TOOL_FAILED' } })
+    } else {
+      const { next_action } = JSON.parse(messages.at(-1)!.content!.split('\n')[1]!)
+      expect(next_action).toMatchObject({ router_action: 'discover_input', query: query('output') })
+      expect(next_action).not.toHaveProperty('additional_queries')
+    }
+    return output
+  })
+  s.complete.mockImplementationOnce(async (_config, _key, messages) => {
+    const { next_action } = JSON.parse(messages.at(-1)!.content!.split('\n')[1]!)
+    expect(next_action).toMatchObject({ router_action: 'retry_call', base_revision: 0 })
+    expect(next_action).not.toHaveProperty('query')
+    const items = receipts(messages).flatMap(receipt => receipt.data?.items ?? [])
+    const materialRef = items.find(item => item.kind === 'material' && item.reference.resource_id === current.id)?.reference
+    const outputRef = items.find(item => item.kind === 'output' && item.reference.work_id === source.work_id)?.reference
+    expect(materialRef).toEqual({ kind: 'material', resource_id: current.id })
+    expect(outputRef).toMatchObject({ work_id: source.work_id, result_revision: source.result_revision })
+    return answerDraft([materialRef, outputRef])
+  }).mockResolvedValueOnce(answer('{"kind":"delegate"}')).mockResolvedValueOnce(answer('The corrected plan delivered.'))
+  const request = s.submit('Delegate an answer using the notes and prior result.')
+  await vi.waitFor(() => expect(status(request)).toMatchObject({ delivery_state: 'complete' }))
+  expect(s.records('runner.plan.installed').filter(({ payload }) => payload.request_id === request.request_id)).toHaveLength(1)
+  expect(s.records('runner.answer').at(-1)?.payload.text).toBe('The corrected plan delivered.')
 })
 
 it('requires a replacement baseline when existing output declarations do not fit the selected delivery', async () => {

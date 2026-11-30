@@ -114,6 +114,14 @@ it('isolates interleaved same-Run work and equal call IDs in real requests and p
   const sourceOwners = new Map(['worker.input', 'model.response', 'model.tool_result'].flatMap(kind => s.records(kind)).map(record => [record.id, record.payload.owner]))
   const evidence = s.records('model.request.evidence')
   expect(evidence).toHaveLength(4)
+  const receipts = s.records('model.tool_result')
+  expect(receipts).toHaveLength(2)
+  for (const receipt of receipts) {
+    const { owner, request_link } = receipt.payload
+    const next = evidence.find(({ payload }) => payload.owner.work_id === owner.work_id && payload.request_id !== request_link.request_id)!
+    expect(next.payload.entries).toContainEqual(expect.objectContaining({ kind: 'model.tool_result', owner,
+      source: { kind: 'event', id: receipt.id }, recorded_sequence: receipt.sequence, response_request_id: request_link.request_id }))
+  }
   for (const { payload } of evidence) {
     expect(payload.owner).toEqual(s.owner(payload.owner.work_id))
     for (const entry of payload.entries) if (entry.source) {
@@ -258,7 +266,7 @@ it('continues long reads with the original selection and rejects a sibling attem
 })
 
 it('installs an owned summary through real provider recovery while a sibling completes', async () => {
-  const s = setup(), owner = s.owner('alpha'), siblingOwner = s.owner('beta')
+  const s = setup(), owner = s.owner('alpha'), siblingOwner = s.owner('beta'), resource = s.resource('Live tool result retained through recovery')
   for (let index = 0; index < 4; index++) {
     s.internal.record(s.task, 'model.response', { owner, run_id: s.run, message: { role: 'assistant', content: `alpha history ${index}: ` + 'old detail '.repeat(2000), tool_calls: [call('historical-resource')] } })
     s.internal.record(s.task, 'model.response', { owner: siblingOwner, run_id: s.run, message: { role: 'assistant', content: `BETA PRIVATE HISTORY ${index}` } })
@@ -272,19 +280,21 @@ it('installs an owned summary through real provider recovery while a sibling com
     sent.push({ messages: JSON.parse(JSON.stringify(messages)), metadata: messages.map(message => messageEvidence(message)), summary: isSummary })
     if (messages[0]!.content!.endsWith('beta')) return answer('beta done')
     if (isSummary) { compacting.resolve(); return summary.promise }
-    if (++mainRequests === 1) throw new ModelError('MODEL_CONTEXT_LENGTH_EXCEEDED')
+    if (++mainRequests === 1) return toolResponse(call(resource))
+    if (mainRequests === 2) throw new ModelError('MODEL_CONTEXT_LENGTH_EXCEEDED')
     return answer('alpha done')
   })
-  const alpha = s.store.executeWorker('attempt-alpha', profile('alpha'), { text: 'Current alpha goal' })
+  const alpha = s.store.executeWorker('attempt-alpha', profile('alpha', [{ type: 'read', kind: 'resource', ids: [resource] }]), { text: 'Current alpha goal' })
   await compacting.promise
-  const through = s.records('worker.input').find(record => record.payload.owner.work_id === 'alpha')!.sequence
+  const receipt = s.records('model.tool_result').at(-1)!
   await s.store.executeWorker('attempt-beta', profile('beta'), { text: 'Current beta goal' })
   summary.resolve(answer('Alpha owned working summary'))
   await expect(alpha).resolves.toEqual({ answer: 'alpha done' })
 
   const installed = s.records('context.summary.installed')
   expect(installed).toHaveLength(1)
-  expect(installed[0]!.payload).toMatchObject({ owner, through_sequence: through, text: expect.stringContaining('Alpha owned working summary') })
+  expect(installed[0]!.payload).toMatchObject({ owner, text: expect.stringContaining('Alpha owned working summary'), retained_interactions: [expect.any(Array), expect.arrayContaining([receipt.id])] })
+  expect(installed[0]!.payload.through_sequence).toBeGreaterThanOrEqual(receipt.sequence)
   const manifest = s.records('model.request.evidence').map(record => record.payload)
   const summaryRequest = manifest.find(value => value.purpose === 'summary')!
   expect(summaryRequest.owner).toEqual(owner)
@@ -292,6 +302,7 @@ it('installs an owned summary through real provider recovery while a sibling com
   const resumed = manifest.find(value => value.purpose === 'main' && value.entries.some((entry: { kind: string }) => entry.kind === 'summary'))!
   expect(resumed.owner).toEqual(owner)
   expect(resumed.entries.find((entry: { kind: string }) => entry.kind === 'summary')).toMatchObject({ owner, representation: 'summary-only' })
+  expect(resumed.entries).toContainEqual(expect.objectContaining({ kind: 'model.tool_result', owner, source: { kind: 'event', id: receipt.id } }))
   for (const entry of sent.filter(value => value.messages[0]!.content!.endsWith('alpha'))) {
     expect(JSON.stringify(entry.messages)).not.toContain('BETA PRIVATE HISTORY')
     expect(JSON.stringify(entry.messages)).not.toContain('Current beta goal')
@@ -300,8 +311,9 @@ it('installs an owned summary through real provider recovery while a sibling com
   }
   const resumedMessages = sent.find(entry => entry.messages.some(message => message.content?.startsWith('工作摘要：')))!.messages
   expect(resumedMessages.some(message => message.content?.includes('alpha history 0:'))).toBe(false)
-  expect(resumedMessages.some(message => message.content?.includes('alpha history 2:'))).toBe(true)
+  expect(resumedMessages.some(message => message.content?.includes('alpha history 2:'))).toBe(false)
   expect(resumedMessages.some(message => message.content?.includes('alpha original result 3'))).toBe(true)
+  expect(resumedMessages.some(message => message.content?.includes('Live tool result retained through recovery'))).toBe(true)
   expect(s.request.mock.calls.map(args => args[8])).toContain('summary')
 })
 

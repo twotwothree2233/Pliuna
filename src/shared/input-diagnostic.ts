@@ -17,6 +17,7 @@ export interface RouterState {
   missing_delivery?: string[]
   batch?: { index: number; status: 'succeeded' | 'failed' | 'skipped' | 'unknown' }[]
 }
+export type DiagnosticQuery = { capability: string; arguments: { kind: 'material' | 'published' | 'output'; name_query?: string } }
 export interface DiagnosticAction {
   kind: CorrectionKind
   locked_decision?: ApprovalDecision
@@ -26,7 +27,8 @@ export interface DiagnosticAction {
   base_revision?: number
   route?: { kind: DeliveryRoute | 'updated' | 'blocked' }
   target?: InputTarget
-  query?: { capability: string; arguments: { kind: 'material' | 'published' | 'output'; name_query?: string } }
+  query?: DiagnosticQuery
+  additional_queries?: DiagnosticQuery[]
 }
 export interface DiagnosticContext {
   contract: string
@@ -77,10 +79,9 @@ export function inputDiagnostic(context: DiagnosticContext, problems: readonly I
   }
   if (bytes([formatIssue]) > 3200) {
     if (diagnostic.next_action.target) diagnostic.next_action.target = { ...diagnostic.next_action.target, path: boundedPointer(diagnostic.next_action.target.path) }
-    if (diagnostic.next_action.query) {
-      const { capability, arguments: { kind } } = diagnostic.next_action.query
-      diagnostic.next_action.query = { capability: clip(capability, 160), arguments: { kind } }
-    }
+    const boundedQuery = ({ capability, arguments: { kind } }: DiagnosticQuery): DiagnosticQuery => ({ capability: clip(capability, 160), arguments: { kind } })
+    if (diagnostic.next_action.query) diagnostic.next_action.query = boundedQuery(diagnostic.next_action.query)
+    if (diagnostic.next_action.additional_queries) diagnostic.next_action.additional_queries = diagnostic.next_action.additional_queries.map(boundedQuery)
     diagnostic.contract = clip(contract, 256)
     diagnostic.issues_truncated = true
   }

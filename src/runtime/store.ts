@@ -2798,6 +2798,13 @@ export class RuntimeStore {
           this.record(taskId, 'runner.checkpoint.reused', { owner, run_id: runId, request_id: owner.purpose === 'production' ? owner.request_id : undefined, checkpoint_id: input.checkpoint.checkpoint_id })
         }
       })()
+      const recordWorkerEvent = (kind: string, payload: Record<string, unknown>) => {
+        const body = { ...payload, run_id: runId, owner, model_config_id: worker.main.id }
+        this.db.transaction(() => {
+          const recordId = this.record(taskId, kind, body)
+          if (payload.message) recordedMessage({ id: recordId, sequence: this.task(taskId).next_sequence - 1, kind, payload: body })
+        })()
+      }
       await runAgent(this.models, worker.main, taskId, [], {
         context: (messages, recovery) => this.prepareWorkerContext(worker, messages, recovery),
         withResultEvidence: validate => this.db.transaction(validate).immediate(),
@@ -2808,18 +2815,12 @@ export class RuntimeStore {
         budget: value => { this.qualifyWorker(attemptId); this.db.prepare('UPDATE runs SET budget_json=? WHERE id=?').run(json(value), runId) },
         recordToolResult: payload => {
           // Once a call returns, its receipt is evidence even if the attempt lost authority meanwhile.
-          if (!this.closed && this.db.open) this.db.transaction(() => {
-            this.record(taskId, 'model.tool_result', { ...payload, run_id: runId, owner, model_config_id: worker.main.id })
-          })()
+          if (!this.closed && this.db.open) recordWorkerEvent('model.tool_result', payload)
         },
         record: (kind, payload) => {
           this.qualifyWorker(attemptId)
           if (diagnostic && ['message.assistant', 'message.assistant.partial'].includes(kind)) return
-          const body = { ...payload, run_id: runId, owner, model_config_id: worker.main.id }
-          this.db.transaction(() => {
-            const recordId = this.record(taskId, kind, body)
-            if (payload.message) recordedMessage({ id: recordId, sequence: this.task(taskId).next_sequence - 1, kind, payload: body })
-          })()
+          recordWorkerEvent(kind, payload)
         },
         toolsSettled: () => { this.observeRunnerGoal(owner, true); if (worker.orchestration) this.pumpRunnerWorkers(taskId) },
         ...(input?.waitReport ? { yieldAfterTools: () => input.waitReport!() !== undefined } : {}),

@@ -297,9 +297,22 @@ it('reports independent draft issues across validators before saving anything', 
       expect.objectContaining({ code: 'OUTPUT_NOT_ACCEPTED', path: '/assignments/0/inputs/1' }),
       expect.objectContaining({ code: 'RUNNER_CHECKPOINT_UNAVAILABLE', path: '/assignments/0/checkpoint_id' })
     ],
-    next_action: expect.objectContaining({ router_action: 'discover_input', base_revision: 0, after_discovery: 'retry_call', query: { capability: DISCOVER_INPUTS, arguments: { kind: 'material' } } })
+    next_action: expect.objectContaining({ router_action: 'discover_input', base_revision: 0, after_discovery: 'retry_call',
+      query: { capability: DISCOVER_INPUTS, arguments: { kind: 'material' } }, additional_queries: [{ capability: DISCOVER_INPUTS, arguments: { kind: 'output' } }] })
   }) }))
   expect(host.state()).toMatchObject({ revision: 0, draft_retained: false, plan_installed: false })
+})
+
+it('replays the current receipt after a delegate draft is kept for a new publication', () => {
+  const draft = new InitialWorkDraft()
+  const submit = call(ROUTE_WORK, dispatch).input
+  expect(draft.propose(submit)).toMatchObject({ status: 'ready', revision: 1, next_action: { router_action: 'return_route', route: { kind: 'delegate' } } })
+  const append = { router_action: 'append_draft', base_revision: 1, route: { kind: 'new' } }
+  expect(() => draft.checkedRoute('new')).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ next_action: expect.objectContaining(append) }) }))
+  expect(draft.propose(submit)).toMatchObject({ status: 'incomplete', revision: 1, eligible_routes: [], assignment_keys: ['writer'], next_action: append })
+  const publish = { ...assignment, assignment_key: 'publish', requirement_ids: ['content'], outputs: [{ kind: 'artifact', output_key: 'view', exposure: 'publish' }] }
+  expect(draft.propose(call(ROUTE_WORK, { action: 'dispatch', base_revision: 1, assignments: [publish] }).input))
+    .toMatchObject({ status: 'ready', revision: 2, assignment_keys: ['writer', 'publish'], next_action: { router_action: 'return_route', route: { kind: 'new' } } })
 })
 
 it('invalidates an accepted stale binding even when new errors exceed the issue budget', () => {

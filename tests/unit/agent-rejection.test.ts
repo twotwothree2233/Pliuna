@@ -511,3 +511,30 @@ it('records partial Router batches and counts exact draft replays and catalog re
   ] }, next_action: { router_action: 'retry_call', base_revision: 1 } } } })
   expect(tool).toHaveBeenCalledTimes(4)
 })
+
+it.each(['completed kind', 'unrelated kind', 'different filter'] as const)('does not extend Router repair for a catalog lookup of the %s', async lookup => {
+  const service = new ModelService()
+  const draft = new InitialWorkDraft(undefined, undefined, () => { throw new ContractError('RUNNER_DEPENDENCY_INVALID', 'Material unavailable') },
+    () => { throw new ContractError('RUNNER_OUTPUT_UNAVAILABLE', 'Output unavailable') })
+  const tool = vi.fn<AgentHost['tool']>(async raw => {
+    const { input } = raw as Extract<ModelRequest, { type: 'call' }>
+    return { execution: 'success', delivery: 'delivered', data: input.capability === ROUTE_WORK ? draft.propose(input) : { items: [], next_cursor: null } }
+  })
+  const recorded = host(tool)
+  recorded.value.routerState = () => draft.state()
+  const invalid = { action: 'dispatch', base_revision: 0, final_answer: 'answer', assignments: [{ assignment_key: 'answer', required: true,
+    instructions: 'Use both sources', requirement_ids: ['answer'], outputs: [{ output_key: 'answer', kind: 'answer' }], inputs: [
+      { kind: 'material', resource_id: 'stale' }, { work_id: 'source', plan_revision: 1, result_revision: 1, output_key: 'answer' }
+    ] }] }
+  const noProgress = lookup === 'completed kind' ? { kind: 'material' } : lookup === 'unrelated kind' ? { kind: 'published' } : { kind: 'output', name_query: 'unrelated' }
+  const request = vi.spyOn(service, 'request').mockResolvedValueOnce(callCapability('reject', ROUTE_WORK, invalid))
+    .mockResolvedValueOnce(callCapability('material', DISCOVER_INPUTS, { kind: 'material' }))
+    .mockResolvedValueOnce(callCapability('lookup-1', DISCOVER_INPUTS, noProgress))
+    .mockResolvedValueOnce(callCapability('lookup-2', DISCOVER_INPUTS, noProgress))
+    .mockResolvedValueOnce(callCapability('output', DISCOVER_INPUTS, { kind: 'output' }))
+  await expect(runAgent(service, lease, 'task', [], recorded.value, AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'MODEL_TOOL_NO_PROGRESS', formatDiagnostic: { next_action: { router_action: 'discover_input', query: { arguments: { kind: 'output' } } } }
+  })
+  expect(request).toHaveBeenCalledTimes(4)
+  expect(draft.state()).toMatchObject({ draft_retained: false, revision: 0 })
+})
