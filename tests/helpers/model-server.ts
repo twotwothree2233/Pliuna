@@ -1,4 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
+export const ROUTE_WORK = 'builtin:route-work:v1'
 export interface Exchange { body: any; authorization?: string; url?: string }
 export async function modelServer(handle: (exchange: Exchange, response: ServerResponse) => void | Promise<void>) {
   const exchanges: Exchange[] = []

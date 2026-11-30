@@ -3,7 +3,7 @@ import type { ChapterManifest } from '../../src/shared/contracts.generated'
 import type { ChatMessage, Completion } from '../../src/runtime/model/adapter'
 import { runAgent, type AgentHost } from '../../src/runtime/model/agent'
 import { ModelService, type ModelLease } from '../../src/runtime/model/service'
-import { createChapterRouterProfile, validateChapterRoute, type ChapterRoute } from '../../src/runtime/runner/chapter-router'
+import { createChapterRouterProfile, validateChapterRoute, validateConversationRoute, type ChapterRoute } from '../../src/runtime/runner/chapter-router'
 import { contentTree } from '../helpers/content-tree'
 
 afterEach(() => vi.restoreAllMocks())
@@ -70,7 +70,7 @@ describe('chapter semantic route boundary', () => {
 
   test.each([
     ['undeclared operation', { type: 'merge', node_ids: ['node-a', 'node-b'], parent_id: 'document' }, '/tree_operations/0/type'],
-    ['undeclared fields', { type: 'replace', node_ids: ['node-a', 'node-b'], parent_id: 'document' }, '/tree_operations/0'],
+    ['undeclared fields', { type: 'replace', node_ids: ['node-a', 'node-b'], parent_id: 'document' }, '/tree_operations/0/parent_id'],
     ['missing operation fields', { type: 'insert', parent_id: 'document' }, '/tree_operations/0/position']
   ])('corrects %s in the same conversation before installing a route', async (_label, operation, path) => {
     const manifest = { ...directory()[0]!, content_tree: contentTree() }
@@ -84,7 +84,7 @@ describe('chapter semantic route boundary', () => {
     expect(s.sent).toHaveLength(2)
     expect(s.sent[1]!.slice(0, -1)).toEqual([{ role: 'system', content: s.profile.system }, ...s.initial])
     expect(s.sent[1]!.at(-1)).toMatchObject({ role: 'system', content: expect.stringContaining(path) })
-    expect(s.record).toHaveBeenCalledWith('worker.result.rejected', expect.objectContaining({ code: 'INVALID_WORKER_RESULT', diagnostic: { version: 1, contract: s.profile.id, layer: 'model_result', next_action: { kind: 'resubmit_result' }, issues: [expect.objectContaining({ path })] } }))
+    expect(s.record).toHaveBeenCalledWith('worker.result.rejected', expect.objectContaining({ code: 'INVALID_WORKER_RESULT', diagnostic: { version: 1, contract: s.profile.id, layer: 'model_result', next_action: { kind: 'resubmit_result', router_action: 'return_route' }, issues: [expect.objectContaining({ path, document: 'route' })] } }))
     expect(s.tool).not.toHaveBeenCalled()
   })
 
@@ -131,4 +131,16 @@ describe('chapter semantic route boundary', () => {
     expect(() => profile.parseResult({ ...result, calls: [{ id: 'read', type: 'function', function: { name: 'read', arguments: '{}' } }] })).toThrow()
     expect(() => profile.parseResult({ ...result, text: '```json\n{"kind":"update"}\n```' })).toThrow()
   })
+})
+
+
+test('locates branch errors, nested fields, current node IDs and anchors', () => {
+  const manifests = [{ ...directory()[0]!, content_tree: contentTree() }]
+  const cases = [
+    [{ kind: 'delegate', final_answer: 'reply', status: 'ready' }, ['/final_answer', '/status']],
+    [{ kind: 'reply', text: '  ', references: false }, ['/references', '/text']],
+    [{ kind: 'clarify', message_id: 'stale', update: { kind: 'update', view_id: 'view-a', region_ids: ['deleted'] } }, ['/update/region_ids/0']],
+    [{ kind: 'update', view_id: 'view-a', tree_operations: [{ type: 'move', node_ids: ['node-a'], parent_id: 'document', position: 'after', anchor_id: 'node-a' }, { type: 'delete', node_ids: ['deleted'] }] }, ['/tree_operations/0/anchor_id', '/tree_operations/1/node_ids/0']]
+  ] as const
+  for (const [route, paths] of cases) expect(() => validateConversationRoute(route, manifests)).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ issues: paths.map(path => expect.objectContaining({ document: 'route', path })) }) }))
 })

@@ -3,16 +3,56 @@ import type { ErrorObject } from 'ajv'
 export type InputLayer = 'tool_batch' | 'tool_arguments' | 'operation_input' | 'capability_input' | 'model_result' | 'host_input' | 'host_response'
 export type CorrectionKind = 'resubmit_tool_batch' | 'resubmit_tool_call' | 'resubmit_result' | 'resubmit_sample_stage' | 'reassess_bound_action' | 'stop'
 export type ApprovalDecision = 'approve' | 'deny' | 'escalate'
+export type InputDocument = 'tool_batch' | 'tool_arguments' | 'submitted_input' | 'accepted_draft' | 'installed_work' | 'route'
+export type InputTarget = { document: Exclude<InputDocument, 'installed_work'>; path: string }
+  | { document: 'installed_work'; path: string; work_id: string; plan_revision: number }
+export type RouterAction = 'retry_call' | 'append_draft' | 'replace_draft' | 'return_route' | 'discover_input' | 'wait_host' | 'await_user' | 'stop'
+export type DeliveryRoute = 'new' | 'delegate'
+export interface RouterState {
+  status: 'empty' | 'incomplete' | 'ready' | 'installed'
+  revision: number
+  draft_retained: boolean
+  plan_installed: boolean
+  eligible_routes: DeliveryRoute[]
+  missing_delivery?: string[]
+  batch?: { index: number; status: 'succeeded' | 'failed' | 'skipped' | 'unknown' }[]
+}
+export type DiagnosticQuery = { capability: string; arguments: { kind: 'material' | 'published' | 'output'; name_query?: string } }
+export interface DiagnosticAction {
+  kind: CorrectionKind
+  locked_decision?: ApprovalDecision
+  router_action?: RouterAction
+  after_discovery?: 'retry_call' | 'replace_draft'
+  tool_action?: 'revise'
+  base_revision?: number
+  route?: { kind: DeliveryRoute | 'updated' | 'blocked' }
+  target?: InputTarget
+  query?: DiagnosticQuery
+  additional_queries?: DiagnosticQuery[]
+}
 export interface DiagnosticContext {
   contract: string
   layer: InputLayer
-  next_action: { kind: CorrectionKind; locked_decision?: ApprovalDecision }
+  next_action: DiagnosticAction
+  router_state?: RouterState
 }
-export interface InputIssue { code: string; path: string; expected: string; fix: string; location?: { line: number; column: number } }
+export type InputIssue = { code: string; path: string; expected: string; fix: string
+  location?: { line: number; column: number }
+  observed?: string | number | boolean | null
+  assignment_key?: string
+  related_paths?: InputTarget[]
+  repair?: { op: 'remove' } | { op: 'replace'; value: string | number | boolean | null | string[] }
+} & (Omit<Extract<InputTarget, { document: 'installed_work' }>, 'path'> | { document?: Exclude<InputDocument, 'installed_work'> })
+
+export function inputTarget(problem: InputIssue): InputTarget | undefined {
+  const { document, path } = problem
+  if (document === 'installed_work') return { document, path, work_id: problem.work_id, plan_revision: problem.plan_revision }
+  if (document) return { document, path }
+}
 export interface InputDiagnostic extends DiagnosticContext { version: 1; issues: InputIssue[]; issues_truncated?: true }
 
 type Schema = Record<string, any>
-type Subject = { schema: unknown; root?: unknown; input: unknown; path?: (pointer: string) => string }
+type Subject = { schema: unknown; root?: unknown; input: unknown; path?: (pointer: string) => string; exactFields?: boolean; misplacedFields?: Readonly<Record<string, string>> }
 export const diagnosticContext = (contract: string, layer: InputLayer, kind: CorrectionKind): DiagnosticContext => ({ contract, layer, next_action: { kind } })
 export const pointerPart = (key: string): string => key.replaceAll('~', '~0').replaceAll('/', '~1')
 const tokens = (path: string): string[] => path.split('/').slice(1).map(key => key.replaceAll('~1', '/').replaceAll('~0', '~'))
@@ -22,13 +62,45 @@ const formatIssue: InputIssue = { code: 'INVALID_STRUCTURE', path: '', expected:
 export const issue = (code: string, path: string, expected: string, fix: string): InputIssue => ({ code, path, expected, fix })
 
 export function inputDiagnostic(context: DiagnosticContext, problems: readonly InputIssue[]): InputDiagnostic {
-  const diagnostic: InputDiagnostic = { version: 1, ...context, issues: [] }
+  const { contract, layer, next_action, router_state } = context
+  const diagnostic: InputDiagnostic = { version: 1, contract, layer, next_action: { ...next_action }, ...(router_state ? { router_state: { ...router_state } } : {}), issues: [] }
+  if ('issues_truncated' in context && context.issues_truncated) diagnostic.issues_truncated = true
+  const bytes = (issues: InputIssue[]) => Buffer.byteLength(JSON.stringify({ ...diagnostic, issues, issues_truncated: true }))
+  const clip = (text: string, limit: number) => text.length > limit ? text.slice(0, limit - 1) + '…' : text
+  const boundedPointer = (path: string): string => {
+    while (Buffer.byteLength(path) > 512) path = path.slice(0, path.lastIndexOf('/'))
+    return path
+  }
+  const document: InputDocument | undefined = layer === 'capability_input' ? 'submitted_input' : layer === 'model_result' ? 'route'
+    : layer === 'tool_batch' || layer === 'tool_arguments' ? layer : undefined
+  if (bytes([formatIssue]) > 3500 && diagnostic.router_state) {
+    delete diagnostic.router_state.missing_delivery
+    diagnostic.issues_truncated = true
+  }
+  if (bytes([formatIssue]) > 3200) {
+    if (diagnostic.next_action.target) diagnostic.next_action.target = { ...diagnostic.next_action.target, path: boundedPointer(diagnostic.next_action.target.path) }
+    const boundedQuery = ({ capability, arguments: { kind } }: DiagnosticQuery): DiagnosticQuery => ({ capability: clip(capability, 160), arguments: { kind } })
+    if (diagnostic.next_action.query) diagnostic.next_action.query = boundedQuery(diagnostic.next_action.query)
+    if (diagnostic.next_action.additional_queries) diagnostic.next_action.additional_queries = diagnostic.next_action.additional_queries.map(boundedQuery)
+    diagnostic.contract = clip(contract, 256)
+    diagnostic.issues_truncated = true
+  }
   const seen = new Set<string>()
-  for (const problem of problems) {
-    const key = JSON.stringify(problem)
+  for (const original of problems) {
+    let problem = original.document || !next_action.router_action || !document ? original : { ...original, document }
+    const key = JSON.stringify([inputTarget(problem) ?? problem.path, problem.code, problem.location])
     if (seen.has(key)) continue
     seen.add(key)
-    if (diagnostic.issues.length >= 8 || Buffer.byteLength(JSON.stringify({ ...diagnostic, issues: [...diagnostic.issues, problem], issues_truncated: true })) > 4096) {
+    if (!diagnostic.issues.length && bytes([problem]) > 4096) {
+      const { observed: _observed, repair: _repair, related_paths: _related, ...first } = problem
+      problem = { ...first, expected: clip(first.expected, 240), fix: clip(first.fix, 320) }
+      diagnostic.issues_truncated = true
+      if (bytes([problem]) > 4096) {
+        const { assignment_key: _key, ...core } = problem
+        problem = { ...core, path: boundedPointer(problem.path), expected: clip(core.expected, 96), fix: clip(core.fix, 160) }
+      }
+    }
+    if (diagnostic.issues.length >= 8 || bytes([...diagnostic.issues, problem]) > 4096) {
       diagnostic.issues_truncated = true
       continue
     }
@@ -77,6 +149,14 @@ export function schemaIssues(errors: readonly ErrorObject[] | null | undefined, 
         return { field: subfield, values: allowed, selected: selected[match] ?? -1 }
       }
     }
+    if (subject.exactFields && branches.some(properties => own(properties, 'resource_id')?.$ref || own(properties, 'plan_revision')?.type === 'integer') && branches.some(properties => own(properties, 'kind')?.const === 'published')) {
+      const local = own(value, 'assignment_key') !== undefined
+      const installed = own(value, 'work_id') !== undefined || !local && (own(value, 'plan_revision') !== undefined || own(value, 'output_key') !== undefined)
+      const kind = own(value, 'kind')
+      const selected = [local, installed, kind !== undefined].filter(Boolean).length !== 1 ? -1
+        : branches.findIndex(properties => local ? !!own(properties, 'assignment_key') : installed ? !!own(properties, 'work_id') : own(properties, 'kind')?.const === kind)
+      return { field: '', values: [], selected }
+    }
     return undefined
   }
   const schemaAt = (path: string): { node?: Schema; path: string } => {
@@ -113,8 +193,9 @@ export function schemaIssues(errors: readonly ErrorObject[] | null | undefined, 
   const problems: InputIssue[] = []
   for (const { error, match } of unions) {
     if (match.selected !== -1 || excluded(error)) continue
-    const path = schemaAt(error.instancePath).path + '/' + pointerPart(match.field)
-    problems.push(issue('INVALID_BRANCH', subject.path?.(path) ?? path, describeValues(match.values), 'Choose one of the allowed branch values, then use that branch’s fields.'))
+    const path = schemaAt(error.instancePath).path + (match.field ? '/' + pointerPart(match.field) : '')
+    problems.push(match.field ? issue('INVALID_BRANCH', subject.path?.(path) ?? path, describeValues(match.values), 'Choose one of the allowed branch values, then use that branch’s fields.')
+      : issue('INPUT_REFERENCE_SHAPE', subject.path?.(path) ?? path, 'Exactly one declared input-reference shape', 'Use either assignment_key/output_key for a draft output, work_id/output_key/plan_revision for installed output, or copy one exact material or published reference from the input catalog.'))
   }
   for (const error of errors ?? []) {
     if (excluded(error) || ['oneOf', 'anyOf', 'if'].includes(error.keyword)) continue
@@ -136,7 +217,15 @@ export function schemaIssues(errors: readonly ErrorObject[] | null | undefined, 
         break
       }
       case 'additionalProperties':
-      case 'unevaluatedProperties': problems.push(issue('UNKNOWN_FIELDS', path, 'Only declared fields', 'Remove fields not listed for this object in the selected contract.')); break
+      case 'unevaluatedProperties': {
+        const name = params.additionalProperty ?? params.unevaluatedProperty
+        const fieldPart = typeof name === 'string' ? '/' + pointerPart(name) : ''
+        const fix = fieldPart ? subject.misplacedFields?.[safe + fieldPart] : undefined
+        const field = fix || subject.exactFields && typeof name === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(name) ? path + fieldPart : path
+        const problem = issue('UNKNOWN_FIELDS', field, 'Only declared fields', fix ?? (field === path ? 'Remove fields not listed for this object in the selected contract.' : 'Remove this field from the selected branch.'))
+        problems.push(fix ? { ...problem, repair: { op: 'remove' } } : problem)
+        break
+      }
       case 'type': problems.push(issue('INVALID_TYPE', path, `must be ${params.type}`, 'Use this JSON type at the reported path.')); break
       case 'enum':
       case 'const': problems.push(issue('INVALID_VALUE', path, describeValues(params.allowedValues ?? [params.allowedValue]), 'Use one of the declared values.')); break
@@ -147,7 +236,13 @@ export function schemaIssues(errors: readonly ErrorObject[] | null | undefined, 
         problems.push(issue('SIZE_LIMIT', path, `${error.keyword.startsWith('min') ? 'At least' : 'At most'} ${params.limit} ${unit}`, 'Adjust the size to the stated limit.'))
         break
       }
-      case 'uniqueItems': problems.push(issue('DUPLICATE_ITEMS', path, 'Unique items', 'Remove duplicate items from this array.')); break
+      case 'uniqueItems': {
+        const first = Math.min(params.i, params.j), duplicate = Math.max(params.i, params.j)
+        const itemPath = `${safe}/${duplicate}`
+        problems.push(subject.exactFields && Number.isInteger(first) ? { ...issue('DUPLICATE_ITEMS', subject.path?.(itemPath) ?? itemPath, 'Unique items', 'Remove this duplicate item.'), related_paths: [{ document: 'submitted_input', path: `${safe}/${first}` }] }
+          : issue('DUPLICATE_ITEMS', path, 'Unique items', 'Remove duplicate items from this array.'))
+        break
+      }
       case 'pattern': case 'format': problems.push(issue('INVALID_FORMAT', path, 'The field format declared by the contract', 'Use a value matching the format for this field.')); break
       case 'not': problems.push(issue('FIELD_COMBINATION', path, 'An allowed field combination', 'Remove incompatible fields before resubmitting.')); break
     }

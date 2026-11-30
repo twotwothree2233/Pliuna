@@ -7,6 +7,7 @@ import { modelErrorMessage } from '../../src/renderer/src/model-errors'
 import { createWorkerProfile } from '../../src/runtime/runner/worker-profile'
 import { DISCOVER_INPUTS, InitialWorkDraft, READ_BOUND_INPUT, ROUTE_WORK } from '../../src/runtime/runner/orchestration-tool'
 import { operationReplayLimits } from '../../src/runtime/model/limits'
+import { restoreMessages } from '../../src/runtime/model/context'
 import { readOnlyToolResult } from '../../src/runtime/model/tool-input'
 import { frame } from '../helpers/model-server'
 import type { ModelRequest } from '../../src/shared/contracts.generated'
@@ -114,6 +115,33 @@ it('allows two distinct format corrections before successful progress', async ()
   expect(tool.mock.calls[0]?.[0]).toMatchObject({ type: 'write', input: { type: 'resource.create', content: { type: 'text', text: '正文' } } })
 })
 
+it('delivers an HTML quote diagnosis and accepts a structured resource correction exactly once', async () => {
+  const service = new ModelService(), tool = vi.fn<AgentHost['tool']>(async () => ({ execution: 'success', delivery: 'delivered' })), recorded = host(tool)
+  const html = '<div class="private-card">正文😀</div>'
+  const input = { display_name: 'Fixture', content: { type: 'json', value: { profile: 'managed-v1', html, css: '' } } }
+  const submit = (id: string, input: unknown): Completion => ({ text: '', finish: 'tool_calls', calls: [
+    { id, type: 'function', function: { name: 'write', arguments: JSON.stringify({ operation: 'resource.create', input }) } }
+  ] })
+  const request = vi.spyOn(service, 'request')
+    .mockResolvedValueOnce(submit('broken', JSON.stringify(input).replace('\\"private-card\\"', '"private-card"')))
+    .mockImplementationOnce(async (_lease, _task, messages) => {
+      expect(tool).not.toHaveBeenCalled()
+      const receipt = messages.find(message => message.role === 'tool' && message.tool_call_id === 'broken')
+      expect(receipt?.content).not.toContain('private-card')
+      expect(JSON.parse(receipt!.content!)).toMatchObject({ execution: 'not_executed', error: { code: 'INVALID_REQUEST', diagnostic: {
+        layer: 'operation_input', next_action: { kind: 'resubmit_tool_call' }, issues: [{ code: 'INVALID_JSON_UNESCAPED_QUOTE', path: '/content/value/html',
+          fix: expect.stringContaining('Omit input_json.') }]
+      } } })
+      return submit('fixed', input)
+    }).mockResolvedValueOnce(done)
+  await runAgent(service, lease, 'task', [], recorded.value, new AbortController().signal)
+  expect(request).toHaveBeenCalledTimes(3)
+  expect(tool).toHaveBeenCalledExactlyOnceWith({ type: 'write', input: { type: 'resource.create', ...input } }, expect.any(AbortSignal))
+  expect((recorded.results as ChatMessage[]).map(result => [result.tool_call_id, JSON.parse(result.content!).execution])).toEqual([
+    ['broken', 'not_executed'], ['fixed', 'success']
+  ])
+})
+
 it('retains a successful write, rejects the middle call and fills every original call ID', async () => {
   const batches: ChatMessage[][] = []
   const call = (id: string, input: string, index: number) => ({ index, ...write(id, input).calls[0] })
@@ -134,11 +162,35 @@ it('retains a successful write, rejects the middle call and fills every original
   expect(results).toMatchObject([
     { id: 'A', execution: 'success' },
     { id: 'B', execution: 'not_executed', error: { code: 'INVALID_REQUEST', diagnostic: { contract: 'write.resource.create', layer: 'operation_input' } } },
-    { id: 'C', execution: 'not_executed', error: { code: 'PREVIOUS_TOOL_FAILED' } }
+    { id: 'C', execution: 'not_executed', error: { code: 'PREVIOUS_TOOL_FAILED' }, data: { blocked_by: { index: 1, tool_call_id: 'B', code: 'INVALID_REQUEST' } } }
   ])
   expect(tool.mock.calls.map(([request]) => (request as { input: { display_name: string } }).input.display_name)).toEqual(['A', 'B', 'C', 'A'])
   expect((recorded.results as ChatMessage[]).filter(message => ['A', 'repeat-A', 'new-A'].includes(message.tool_call_id!)).map(message => JSON.parse(message.content!).data.id)).toEqual([1, 1, 4])
   expect(recorded.events.filter(event => event.kind === 'model.input.normalized').map(event => event.payload.tool_call_id)).toEqual(['A'])
+})
+
+it.each(['cancelled', 'oversize', 'unknown-oversize'])('preserves Router tool receipts before a later call is %s', async failure => {
+  const service = new ModelService(), controller = new AbortController(), draft = new InitialWorkDraft()
+  const batch = ['first', 'second', 'third'].map(id => callCapability(id, DISCOVER_INPUTS, { name_query: id }).calls[0]!)
+  const requests = vi.spyOn(service, 'request').mockResolvedValueOnce({ text: '', finish: 'tool_calls', calls: batch })
+  const tool = vi.fn<AgentHost['tool']>()
+    .mockResolvedValueOnce({ execution: 'success', delivery: 'delivered', operation_id: 'op-1', data: {} })
+    .mockImplementationOnce(async () => {
+      expect(recorded.results).toHaveLength(1)
+      if (failure === 'cancelled') { controller.abort(); throw new Error('Cancelled') }
+      return { execution: failure === 'oversize' ? 'success' : 'unknown', delivery: 'delivered', operation_id: 'op-2', data: 'x'.repeat(1024 * 1024) }
+    })
+  const recorded = host(tool)
+  recorded.value.routerState = () => draft.state()
+  await expect(runAgent(service, lease, 'task', [], recorded.value, controller.signal)).rejects.toMatchObject({ code: failure === 'cancelled' ? 'MODEL_CANCELLED' : 'TOOL_RESULT_LIMIT' })
+  const results = (recorded.results as ChatMessage[]).map(message => ({ id: message.tool_call_id, ...JSON.parse(message.content!) }))
+  expect(results[0]).toMatchObject({ id: 'first', execution: 'success', operation_id: 'op-1' })
+  if (failure === 'cancelled') expect(results).toHaveLength(1)
+  else expect(results[1]).toMatchObject({ id: 'second', execution: failure === 'oversize' ? 'success' : 'unknown', delivery: 'failed', operation_id: 'op-2', error: { code: 'TOOL_RESULT_LIMIT' } })
+  const history = restoreMessages(recorded.events.map(({ kind, payload }, index) => ({ id: String(index), sequence: index, kind, payload })))
+  expect(history).toEqual([expect.objectContaining({ role: 'user', content: expect.stringContaining('interrupted_history') })])
+  expect(requests).toHaveBeenCalledOnce()
+  expect(tool).toHaveBeenCalledTimes(2)
 })
 
 it.each([[DISCOVER_INPUTS, {}], [READ_BOUND_INPUT, { input_ref: 'source' }]] as const)('runs a fresh %s read during format correction', async (capability, input) => {
@@ -433,4 +485,58 @@ it.each(['corrected lookup', 'unrelated writes', 'same-tool writes'] as const)('
     expect(tool).toHaveBeenCalledTimes(scenario === 'same-tool writes' ? 1 : 2)
   }
   expect(replies).toHaveLength(scenario === 'unrelated writes' ? 1 : 0)
+})
+
+it('records partial Router batches and counts exact draft replays and catalog reads against pending repair', async () => {
+  const service = new ModelService(), draft = new InitialWorkDraft()
+  const data = { action: 'dispatch', base_revision: 0, assignments: [{ assignment_key: 'prep', required: false, instructions: 'Prepare input', requirement_ids: [], outputs: [{ output_key: 'text', kind: 'answer' }] }] }
+  const tool = vi.fn<AgentHost['tool']>(async raw => {
+    const { input } = raw as Extract<ModelRequest, { type: 'call' }>
+    return { execution: 'success', delivery: 'delivered', data: input.capability === ROUTE_WORK ? draft.propose(input) : { items: [] } }
+  })
+  const recorded = host(tool)
+  recorded.value.routerState = () => draft.state()
+  const first = callCapability('accepted', ROUTE_WORK, data)
+  const bad = callCapability('bad', ROUTE_WORK, { ...data, base_revision: 1, final_answer: null })
+  const skipped = callCapability('skipped', ROUTE_WORK, { ...data, base_revision: 1 })
+  const requests = vi.spyOn(service, 'request').mockResolvedValueOnce({ ...first, calls: [...first.calls, ...bad.calls, ...skipped.calls] })
+    .mockResolvedValueOnce(callCapability('lookup', DISCOVER_INPUTS, { kind: 'material' }))
+    .mockResolvedValueOnce(callCapability('replay', ROUTE_WORK, data))
+    .mockResolvedValueOnce(done)
+  await expect(runAgent(service, lease, 'task', [], recorded.value, AbortSignal.timeout(1000))).rejects.toMatchObject({ code: 'MODEL_TOOL_NO_PROGRESS' })
+  expect(requests).toHaveBeenCalledTimes(3)
+  expect(draft.state()).toMatchObject({ revision: 1, draft_retained: true, plan_installed: false })
+  expect(JSON.parse((recorded.results[1] as ChatMessage).content!)).toMatchObject({ error: { diagnostic: { router_state: { batch: [
+    { index: 0, status: 'succeeded' }, { index: 1, status: 'failed' }, { index: 2, status: 'skipped' }
+  ] }, next_action: { router_action: 'retry_call', base_revision: 1 } } } })
+  expect(tool).toHaveBeenCalledTimes(4)
+})
+
+it.each(['completed kind', 'unrelated kind', 'repeated empty name filter'] as const)('bounds Router repair for a catalog lookup with %s', async lookup => {
+  const service = new ModelService()
+  const draft = new InitialWorkDraft(undefined, undefined, () => { throw new ContractError('RUNNER_DEPENDENCY_INVALID', 'Material unavailable') },
+    () => { throw new ContractError('RUNNER_OUTPUT_UNAVAILABLE', 'Output unavailable') })
+  const tool = vi.fn<AgentHost['tool']>(async raw => {
+    const { input } = raw as Extract<ModelRequest, { type: 'call' }>
+    return { execution: 'success', delivery: 'delivered', data: input.capability === ROUTE_WORK ? draft.propose(input) : { items: [], next_cursor: null } }
+  })
+  const recorded = host(tool)
+  recorded.value.routerState = () => draft.state()
+  const invalid = { action: 'dispatch', base_revision: 0, final_answer: 'answer', assignments: [{ assignment_key: 'answer', required: true,
+    instructions: 'Use both sources', requirement_ids: ['answer'], outputs: [{ output_key: 'answer', kind: 'answer' }], inputs: [
+      { kind: 'material', resource_id: 'stale' }, { work_id: 'source', plan_revision: 1, result_revision: 1, output_key: 'answer' }
+    ] }] }
+  const noProgress = lookup === 'completed kind' ? { kind: 'material' } : lookup === 'unrelated kind' ? { kind: 'published' } : { kind: 'output', name_query: 'unrelated' }
+  const request = vi.spyOn(service, 'request').mockResolvedValueOnce(callCapability('reject', ROUTE_WORK, invalid))
+    .mockResolvedValueOnce(callCapability('material', DISCOVER_INPUTS, { kind: 'material' }))
+    .mockResolvedValueOnce(callCapability('lookup-1', DISCOVER_INPUTS, noProgress))
+    .mockResolvedValueOnce(callCapability('lookup-2', DISCOVER_INPUTS, noProgress))
+  const repeatedFilter = lookup === 'repeated empty name filter'
+  if (repeatedFilter) request.mockResolvedValueOnce(callCapability('lookup-3', DISCOVER_INPUTS, noProgress))
+  request.mockResolvedValueOnce(callCapability('output', DISCOVER_INPUTS, { kind: 'output' }))
+  await expect(runAgent(service, lease, 'task', [], recorded.value, AbortSignal.timeout(1000))).rejects.toMatchObject({
+    code: 'MODEL_TOOL_NO_PROGRESS', formatDiagnostic: { next_action: { router_action: 'discover_input', query: { arguments: { kind: 'output' } } } }
+  })
+  expect(request).toHaveBeenCalledTimes(repeatedFilter ? 5 : 4)
+  expect(draft.state()).toMatchObject({ draft_retained: false, revision: 0 })
 })

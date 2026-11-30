@@ -3,9 +3,9 @@ import type {
   ExecutionAttempt, ExecutionScope, ContentPlan, InputEvent, LogicalWork, Outline, OutlineSection, OutcomeRequirement,
   PresentationPlan, PublicationEntry, PublicationManifest, ReportMissingInput, RouteWork, RunnerRun, WorkDependency, WorkOutputDeclaration
 } from './contracts.generated'
-import { assertContract, ContractError } from './validation'
-import type { DiagnosticContext } from './input-diagnostic'
-import { assertIndexBytes, assertIndexTitle, assertRunnerId } from '../runtime/runner/limits'
+import { assertContract, ContractError, structuredError } from './validation'
+import { issue, pointerPart, type DiagnosticContext, type InputIssue } from './input-diagnostic'
+import { assertIndexBytes, assertIndexTitle, assertRunnerId, RUNNER_LIMITS } from '../runtime/runner/limits'
 import type { ContentAuthorization, ContentScopeRevision, ContentLineage, ContentNode, ContentOperation, ContentOperationPlan, ContentTree } from './contracts.generated'
 
 export interface RunnerContractTypes {
@@ -88,14 +88,19 @@ function contributionInventory(inventory: ContributionInventory): void {
   if (inventory.requirement_ids.some(id => !covered.has(id))) invalid('Inventory coverage must reference declared work requirements')
 }
 
-function fields(value: unknown, key = '', task?: string): void {
+function fields(value: unknown, key = '', task?: string, path = '', problems?: InputIssue[]): void {
   if (Array.isArray(value)) {
-    for (const item of value) fields(item, key.endsWith('_ids') ? key.slice(0, -1) : '', task)
+    for (const [index, item] of value.entries()) fields(item, key.endsWith('_ids') ? key.slice(0, -1) : '', task, `${path}/${index}`, problems)
   } else if (value && typeof value === 'object') {
-    for (const [name, item] of Object.entries(value)) fields(item, name, task)
+    for (const [name, item] of Object.entries(value)) fields(item, name, task, `${path}/${pointerPart(name)}`, problems)
   } else {
     if (key === 'parent_id' && value === null) return
-    if (key === 'id' || key.endsWith('_id') || key === 'order_key' || key === 'runtime_epoch') assertRunnerId(value, key)
+    if (key === 'id' || key.endsWith('_id') || key === 'order_key' || key === 'runtime_epoch') {
+      try { assertRunnerId(value, key) } catch (error) {
+        if (!problems || !(error instanceof ContractError) || error.code !== 'RUNNER_LIMIT_EXCEEDED') throw error
+        problems.push(issue(error.code, path, `At most ${RUNNER_LIMITS.index.id_bytes} UTF-8 bytes`, 'Copy a bounded ID from the authorized context. Do not truncate an existing ID.'))
+      }
+    }
     if (key === 'title') assertIndexTitle(value)
     if (key === 'task_id' && task !== undefined && value !== task) ownership()
   }
@@ -132,7 +137,9 @@ export function validateRunnerContract<K extends keyof RunnerContractTypes>(defi
   }
   const record = value as RunnerContractTypes[K]
   const object = record && typeof record === 'object' ? record as Record<string, any> : undefined
-  fields(record, '', object?.task_id)
+  const problems: InputIssue[] | undefined = format?.next_action.router_action ? [] : undefined
+  fields(record, '', object?.task_id, '', problems)
+  if (problems?.length) throw structuredError('RUNNER_LIMIT_EXCEEDED', format!, problems)
   if (!object) return record
   if ('dependencies' in object) unique(object.dependencies.map(dependencyKey), 'work dependencies')
   if ('input_versions' in object) unique(object.input_versions.map(dependencyKey), 'attempt inputs')

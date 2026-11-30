@@ -13,9 +13,10 @@ function describe(item: RunActivity['items'][number]) {
     : item.name === 'call' ? '调用工具' : '工具请求'
   const state = item.type === 'reply' ? item.execution === 'partial' ? '回复未完整' : ''
     : !item.execution ? '已请求，待返回结果'
+    : item.error === 'PREVIOUS_TOOL_FAILED' ? '已跳过：同批前序调用失败'
     : item.execution === 'success' ? item.delivery === 'failed' ? '已执行，结果交付失败' : item.delivery && item.delivery !== 'delivered' ? '已执行，结果待交付' : '已完成'
     : ({ not_executed: '未执行', failure: '执行失败', cancelled: '已取消', partial: '部分执行', unknown: '结果待核对' } as Record<string, string>)[item.execution] ?? '结果待核对'
-  const detail = [state, item.label || item.target_id, item.error].filter(Boolean).join(' · ')
+  const detail = [state, item.label || item.target_id, item.error === 'PREVIOUS_TOOL_FAILED' ? item.blocked_by_error : item.error].filter(Boolean).join(' · ')
   const phase = item.execution === 'success' && (!item.delivery || item.delivery === 'delivered') ? 'done' : item.execution ? 'attention' : 'next'
   return { title, detail, phase }
 }

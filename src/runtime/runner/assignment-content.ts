@@ -1,9 +1,10 @@
 import type Database from 'better-sqlite3'
 import { capabilityValidator } from '../model/capability-input'
-import { READ_BOUND_INPUT } from './orchestration-tool'
+import { READ_BOUND_INPUT, routeWorkError } from './orchestration-tool'
 import { isDeepStrictEqual } from 'node:util'
 import type { Bundle, ChapterManifest, ContentNode, LogicalWork, ModelRequest } from '../../shared/contracts.generated'
 import { ContractError } from '../../shared/validation'
+import { issue } from '../../shared/input-diagnostic'
 import { isMaterialRemoved, materialRemoved } from '../material-removals'
 import type { ContentInput } from './orchestration-plan'
 import { ChapterState } from './chapter-state'
@@ -26,12 +27,14 @@ export function boundContentInputs(work: LogicalWork): ContentInput[] {
 }
 
 export class BoundContentError extends ContractError {
-  constructor(readonly input: ContentInput, readonly reason: string, assignment?: string) {
-    const source = input.kind === 'material' ? `material ${input.resource_id}` : `published ${input.view_id}/${input.node_id}@${input.revision}`
-    super('RUNNER_DEPENDENCY_INVALID', `${assignment ? `Assignment ${assignment}: ` : ''}${source}: ${reason}`)
+  constructor(readonly input: ContentInput, readonly reason: string, assignment?: string, detail?: { code: string; path: string }) {
+    const fallback = input.kind === 'material' ? { code: 'MATERIAL_UNAVAILABLE', path: '/resource_id' } : { code: 'PUBLISHED_SNAPSHOT_UNAVAILABLE', path: '/view_revision' }
+    const { code, path } = detail ?? fallback
+    const discovery = routeWorkError('RUNNER_DEPENDENCY_INVALID', [issue(code, path, `A current authorized ${input.kind} reference`, `This reference is ${reason}. Query the ${input.kind} catalog and copy one equivalent authorized reference. If the input is essential and unavailable, request it from the user.`)])
+    super(discovery.code, `${assignment ? `Assignment ${assignment}: ` : ''}${input.kind}: ${reason}`, undefined, discovery.diagnostic)
   }
 }
-const invalid = (input: ContentInput, reason: string, assignment?: string): never => { throw new BoundContentError(input, reason, assignment) }
+const invalid = (input: ContentInput, reason: string, assignment?: string, code?: string, path = ''): never => { throw new BoundContentError(input, reason, assignment, code ? { code, path } : undefined) }
 
 function branch(nodes: ContentNode[], root: ContentNode): unknown {
   const index = new Map(nodes.map(node => [node.node_id, node])), pending = [root], versions = []
@@ -77,36 +80,45 @@ export class AssignmentContent {
 
   published(task: string, input: PublishedInput, assignment?: string): PublishedSource {
     const history = this.db.prepare('SELECT bundle_resource_id FROM view_history WHERE task_id=? AND view_id=? AND view_revision=?').get(task, input.view_id, input.view_revision) as { bundle_resource_id: string } | undefined
-    if (!history) return invalid(input, 'the published snapshot is unavailable in this Task', assignment)
+    if (!history) return invalid(input, 'unavailable in the current request', assignment)
     const resource = history.bundle_resource_id
     if (!this.db.prepare('SELECT 1 FROM task_resources WHERE task_id=? AND resource_id=?').get(task, resource)) return invalid(input, 'the published snapshot is no longer readable', assignment)
     if (input.tree_revision !== undefined) {
       const snapshot = new ContentTreeState(this.db).snapshot(task, input.view_id, input.tree_revision)
       const node = snapshot?.tree.nodes.find(node => node.node_id === input.node_id && (node.kind === 'document' || node.kind === 'section'))
-      if (!snapshot || snapshot.view_revision !== input.view_revision || snapshot.bundle_resource_id !== resource || node?.revision !== input.revision) return invalid(input, 'the exact published node is unavailable', assignment)
+      if (!snapshot || snapshot.view_revision !== input.view_revision || snapshot.bundle_resource_id !== resource) return invalid(input, 'not a tree version of this published View revision', assignment, 'PUBLISHED_VERSION_STALE', '/tree_revision')
+      if (!node) return invalid(input, 'unavailable in this published tree', assignment, 'PUBLISHED_SNAPSHOT_UNAVAILABLE', '/node_id')
+      if (node.revision !== input.revision) return invalid(input, 'not the published version of this node', assignment, 'PUBLISHED_VERSION_STALE', '/revision')
       return { resource, snapshot, node }
     }
-    if (input.node_id === input.view_id && input.revision === input.view_revision) return { resource }
+    if (input.node_id === input.view_id) {
+      if (input.revision === input.view_revision) return { resource }
+      return invalid(input, 'not the published document version', assignment, 'PUBLISHED_VERSION_STALE', '/revision')
+    }
     const manifestRow = this.db.prepare('SELECT payload_json FROM runner_chapter_manifests WHERE task_id=? AND view_id=? AND view_revision=? AND bundle_resource_id=? ORDER BY manifest_revision DESC LIMIT 1').get(task, input.view_id, input.view_revision, resource) as { payload_json: string } | undefined
     const manifest: ChapterManifest | undefined = manifestRow && JSON.parse(manifestRow.payload_json)
-    const chapter = manifest?.chapters.find(chapter => chapter.region_id === input.node_id && chapter.revision === input.revision)
-    if (!chapter || !manifest || manifest.content_tree) return invalid(input, 'the exact published chapter is unavailable', assignment)
+    const chapter = manifest?.chapters.find(chapter => chapter.region_id === input.node_id)
+    if (!chapter || !manifest || manifest.content_tree) return invalid(input, 'unavailable in this published View', assignment, 'PUBLISHED_SNAPSHOT_UNAVAILABLE', '/node_id')
+    if (chapter.revision !== input.revision) return invalid(input, 'not the published chapter version', assignment, 'PUBLISHED_VERSION_STALE', '/revision')
     return { resource, manifest, chapter }
   }
 
   checkNew(scope: RequestScope, input: ContentInput, assignment: string): void {
     if (input.kind === 'material') {
+      const inScope = scope.materials.includes(input.resource_id) || scope.history.includes(input.resource_id) || this.db.prepare(`SELECT 1 FROM records WHERE task_id=? AND kind='material.imported' AND sequence<=?
+        AND json_extract(payload_json,'$.resource_id')=?`).get(scope.task, scope.through, input.resource_id)
+      if (!inScope) invalid(input, 'outside the original request material scope or unavailable', assignment, 'MATERIAL_OUT_OF_SCOPE', '/resource_id')
       this.material(scope.task, input, assignment)
-      if (isMaterialRemoved(this.db, scope.task, input.resource_id)) invalid(input, 'removed from active materials', assignment)
-      if (!scope.materials.includes(input.resource_id) && !scope.history.includes(input.resource_id) && !this.db.prepare(`SELECT 1 FROM records WHERE task_id=? AND kind='material.imported' AND sequence<=?
-        AND json_extract(payload_json,'$.resource_id')=?`).get(scope.task, scope.through, input.resource_id)) invalid(input, 'outside the original request material scope', assignment)
+      if (isMaterialRemoved(this.db, scope.task, input.resource_id)) invalid(input, 'removed from active materials', assignment, 'MATERIAL_REMOVED', '/resource_id')
       return
     }
-    const source = this.published(scope.task, input, assignment)
+    if (scope.chapter && (scope.chapter.manifest.view_id !== input.view_id || !scope.chapter.region_ids.includes(input.node_id))) invalid(input, 'outside the original request chapter scope', assignment, 'PUBLISHED_NODE_OUT_OF_SCOPE', scope.chapter.manifest.view_id !== input.view_id ? '/view_id' : '/node_id')
     const view = this.view(scope.task, input.view_id)
-    if (!view || view.revision !== input.view_revision || view.bundle_resource_id !== source.resource) invalid(input, 'the published version changed before binding', assignment)
-    if (scope.chapter && (scope.chapter.manifest.view_id !== input.view_id || !scope.chapter.region_ids.includes(input.node_id))) invalid(input, 'outside the original request chapter scope', assignment)
-    if (source.chapter?.dependencies.some(dependency => !new ChapterState(this.db).dependencyCurrent(dependency))) invalid(input, 'a published chapter dependency changed', assignment)
+    if (!view) return invalid(input, 'unavailable in the current request', assignment, 'PUBLISHED_SNAPSHOT_UNAVAILABLE', '/view_id')
+    if (view.revision !== input.view_revision) invalid(input, 'no longer the current published version', assignment, 'PUBLISHED_VERSION_STALE', '/view_revision')
+    const source = this.published(scope.task, input, assignment)
+    if (view.bundle_resource_id !== source.resource) invalid(input, 'no longer the current published version', assignment, 'PUBLISHED_VERSION_STALE', '/view_revision')
+    if (source.chapter?.dependencies.some(dependency => !new ChapterState(this.db).dependencyCurrent(dependency))) invalid(input, 'affected by a changed published dependency', assignment, 'PUBLISHED_DEPENDENCY_CHANGED', '/node_id')
   }
 
   checkInstalled(task: string, input: ContentInput, assignment?: string): void {

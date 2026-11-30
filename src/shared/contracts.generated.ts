@@ -1352,6 +1352,19 @@ changes: {
 work_id: RouteWorkRunnerId
 instructions?: RouteWorkRunnerAssignmentText
 inputs?: RouteWorkRunnerAssignmentInputs
+plan_revision?: RouteWorkRunnerWorkRevision
+/**
+ * @minItems 1
+ * @maxItems 32
+ */
+input_edits?: ({
+op: "replace"
+index: number
+input: RouteWorkRunnerInstalledInput
+} | {
+op: "append"
+input: RouteWorkRunnerInstalledInput
+})[]
 checkpoint_id?: (RouteWorkRunnerId | null)
 }[]
 })
@@ -1367,14 +1380,15 @@ output_key: RouteWorkRunnerId
 kind: ("answer" | "artifact")
 exposure?: ("handoff" | "publish")
 }[]
-export type RouteWorkRunnerInstalledInput = (RouteWorkRunnerOutputBinding | RouteWorkRunnerMaterialBinding | RouteWorkRunnerPublishedBinding)
 /**
  * @maxItems 32
  */
-export type RouteWorkRunnerAssignmentInputs = (RouteWorkRunnerInstalledInput | {
+export type RouteWorkRunnerAssignmentInputs = (RouteWorkRunnerOutputBinding | RouteWorkRunnerMaterialBinding | RouteWorkRunnerPublishedBinding | {
 assignment_key: RouteWorkRunnerId
 output_key: RouteWorkRunnerId
 })[]
+export type RouteWorkRunnerInstalledInput = (RouteWorkRunnerOutputBinding | RouteWorkRunnerMaterialBinding | RouteWorkRunnerPublishedBinding)
+export type RouteWorkRunnerWorkRevision = number
 
 export interface RouteWorkRunnerWorkAssignment {
 assignment_key: RouteWorkRunnerId

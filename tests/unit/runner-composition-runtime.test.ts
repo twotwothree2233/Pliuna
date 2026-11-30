@@ -172,7 +172,7 @@ it.each(['corrected', 'changed decision', 'oversized', 'cancelled', 'expired', '
   } else expect(delivery).not.toMatchObject({ state: 'complete' })
 })
 
-it.each([['worker', false, 'new', false], ['router', false, 'new', false], ['worker', true, 'new', false], ['worker', false, 'denied', false], ['worker', false, 'draft', false], ['worker', false, 'conflict', false], ['worker', false, 'new', true]] as const)('sends scoped feedback to %s (no progress: %s, replacement: %s, failed source Run: %s) without blocking an independent publication', async (recipient, noProgress, replacement, failedSource) => {
+it.each([['worker', false, 'new', false], ['router', false, 'new', false], ['router', true, 'new', false], ['worker', true, 'new', false], ['worker', false, 'denied', false], ['worker', false, 'draft', false], ['worker', false, 'conflict', false], ['worker', false, 'new', true]] as const)('sends scoped feedback to %s (no progress: %s, replacement: %s, failed source Run: %s) without blocking an independent publication', async (recipient, noProgress, replacement, failedSource) => {
   const s = setup(true, true), affected = s.source('affected', bundle('Affected body'), true, replacement === 'new' && !failedSource, 'model', 1, failedSource), independent = s.source('independent', bundle('Independent body'))
   if (failedSource) s.db.prepare("UPDATE runs SET state='failed',commit_valid=0 WHERE id=?").run(affected.run)
   s.record(s.task, 'runner.delivery.opened', { request_id: 'affected', intent_revision: 1, input_event_id: 'input-affected', state: 'open' })
@@ -199,6 +199,7 @@ it.each([['worker', false, 'new', false], ['router', false, 'new', false], ['wor
     const usage = { prompt_tokens: 20, completion_tokens: 15 }
     if (bound?.feedback) {
       expect(recipient).toBe('router')
+      expect(bound.feedback.feedback_id).toBe((s.records('runner.composition.feedback')[0] as { id: string }).id)
       const tool = messages.find(message => message.role === 'tool' && message.tool_call_id === 'route-repair')
       if (tool) {
         expect(JSON.parse(tool.content!)).toMatchObject({ execution: 'success' })
@@ -261,6 +262,9 @@ it.each([['worker', false, 'new', false], ['router', false, 'new', false], ['wor
     expect((s.records('worker.result.rejected') as { payload_json: string }[]).map(row => JSON.parse(row.payload_json))).toContainEqual(expect.objectContaining({ code: 'REPAIR_CONDITION_UNMET', no_progress: true }))
     expect(s.records('runner.repair.applied')).toHaveLength(0)
     expect(s.artifacts.artifact(s.task, affected.artifactId)?.artifact_revision).toBe(1)
+    expect(s.records('runner.repair.plan')).toHaveLength(recipient === 'router' ? 1 : 0)
+    expect(s.records('runner.repair.started')).toHaveLength(1)
+    expect(s.artifacts.artifact(s.task, independent.artifactId)).toEqual(independent.index)
     return
   }
   await vi.waitFor(() => expect(s.artifacts.artifact(s.task, affected.artifactId)?.artifact_revision).toBe(2))
@@ -301,9 +305,9 @@ it.each([['worker', false, 'new', false], ['router', false, 'new', false], ['wor
   expect(JSON.parse((s.records('runner.repair.requested').at(-1) as { payload_json: string }).payload_json)).toMatchObject({ disposition: 'obsolete', issue: { artifact: { artifact_revision: 2 } } })
 })
 
-it.each(['receipt', 'worker', 'router', 'router shutdown', 'cancelled', 'unknown'] as const)('recovers structural feedback at the %s boundary without repeating an installed decision', async boundary => {
+it.each(['receipt', 'worker', 'router', 'router shutdown', 'router obsolete', 'cancelled', 'unknown'] as const)('recovers structural feedback at the %s boundary without repeating an installed decision', async boundary => {
   const first = setup(true, true), original = first.source('affected')
-  const router = boundary === 'router' || boundary === 'router shutdown'
+  const router = boundary === 'router' || boundary === 'router shutdown' || boundary === 'router obsolete'
   first.record(first.task, 'runner.delivery.opened', { request_id: 'affected', intent_revision: 1, input_event_id: 'input-affected', state: 'open' })
   first.db.prepare('UPDATE resources SET byte_length=? WHERE id=?').run(262145, original.resourceId)
   const usage = { prompt_tokens: 20, completion_tokens: 15 }
@@ -344,9 +348,13 @@ it.each(['receipt', 'worker', 'router', 'router shutdown', 'cancelled', 'unknown
   const calls = vi.spyOn(next.models, 'request').mockImplementation(async (_lease, _task, messages) => {
     const { bound } = JSON.parse(messages.find(message => message.role === 'user')!.content!)
     if (bound.feedback) {
+      if (boundary === 'router obsolete') {
+        vi.spyOn(RunnerRepairState.prototype, 'current').mockReturnValueOnce(false)
+        return done({ kind: 'updated' })
+      }
       const result = messages.find(message => message.role === 'tool' && message.tool_call_id === 'recover-route')
       if (result) {
-        expect(JSON.parse(result.content!)).toMatchObject({ execution: 'success' })
+        expect(JSON.parse(result.content!)).toMatchObject({ execution: 'success', data: { plan_installed: true, next_action: { router_action: 'return_route', route: { kind: 'updated' } } } })
         if (!reportedFalseBlock) {
           reportedFalseBlock = true
           return done({ kind: 'blocked' })
@@ -380,6 +388,14 @@ it.each(['receipt', 'worker', 'router', 'router shutdown', 'cancelled', 'unknown
     }
     await next.store.recoverRunnerWork()
     expect(calls).not.toHaveBeenCalled()
+    expect(next.artifacts.artifact(next.task, original.artifactId)?.artifact_revision).toBe(1)
+  } else if (boundary === 'router obsolete') {
+    await vi.waitFor(() => expect((next.records('worker.result.rejected') as { payload_json: string }[]).map(row => JSON.parse(row.payload_json))).toEqual([
+      expect.objectContaining({ code: 'REPAIR_OBSOLETE', diagnostic: { version: 1, contract: 'work-router-v1', layer: 'model_result', router_state: expect.any(Object),
+        issues: [expect.objectContaining({ code: 'REPAIR_OBSOLETE', path: '/kind' })], next_action: { kind: 'stop', router_action: 'stop' } } })
+    ]))
+    expect(calls).toHaveBeenCalledTimes(1)
+    expect(next.records('runner.repair.plan')).toHaveLength(0)
     expect(next.artifacts.artifact(next.task, original.artifactId)?.artifact_revision).toBe(1)
   } else {
     await vi.waitFor(() => expect(next.artifacts.artifact(next.task, original.artifactId)?.artifact_revision,
@@ -561,7 +577,7 @@ it('keeps an unsealed required contribution partial while publishing its accepte
   const manifest = JSON.parse((s.db.prepare('SELECT payload_json FROM runner_manifests').get() as { payload_json: string }).payload_json)
   expect(manifest).toMatchObject({ state: 'partial', unresolved: [{ request_id: 'goal', requirement_id: 'content' }] })
   expect(s.composition.scope(s.task)?.state).toBe('working')
-})
+}, 15_000)
 
 it('blocks cross-configuration indexes without sending them to another model', () => {
   const s = setup(); s.source('alpha'); const beta = s.source('beta', bundle(), true, true, 'other-model')

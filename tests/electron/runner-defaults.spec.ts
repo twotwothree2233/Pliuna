@@ -5,7 +5,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { HostRequest, Snapshot } from '../../src/shared/types'
-import { frame, modelServer, synthetic } from '../helpers/model-server'
+import { frame, hostToolStream, modelServer, ROUTE_WORK, synthetic, textStream } from '../helpers/model-server'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
 const goalNames = ['ALPHA', 'BETA', 'GAMMA'] as const
@@ -20,12 +20,23 @@ for (const mode of ['default', 'single', 'legacy'] as const) test(`production en
   const server = await modelServer(({ body }, response) => {
     try {
       if (synthetic(body, response)) return
-      // The legacy path includes earlier user messages in the same Task.
+      // The conversation envelope includes history; the Worker may send plain text.
       const user = [...body.messages].reverse().find(message => message.role === 'user')?.content
-      const name = goalNames.find(name => typeof user === 'string' && user.includes(`DEFAULT_GOAL_${name}`))
+      let request: unknown = user
+      if (mode === 'default' && typeof user === 'string') {
+        try { request = JSON.parse(user).request } catch { request = user }
+      }
+      const name = goalNames.find(name => typeof request === 'string' && request.includes(`DEFAULT_GOAL_${name}`))
       if (!name || arrivals.includes(name)) throw Error('Unexpected production request')
       expect(body.model).toBe('fixed-defaults-v1')
       expect(body.max_tokens).toBe(4096)
+      if (mode === 'default' && body.messages[0]?.content.startsWith('Route the latest Task message.')) {
+        if (body.messages.at(-1).role === 'tool') textStream(response, JSON.stringify({ kind: 'delegate' }))
+        else hostToolStream(response, 'call', { capability: ROUTE_WORK, arguments: { action: 'dispatch', base_revision: 0, final_answer: 'reply', assignments: [{
+          assignment_key: 'reply', instructions: `Respond to ${name}.`, required: true, requirement_ids: ['answer'], outputs: [{ kind: 'answer', output_key: 'reply' }]
+        }] } })
+        return
+      }
       arrivals.push(name)
       held.set(name, response)
       maximumProducerRequests = Math.max(maximumProducerRequests, held.size)
@@ -76,19 +87,25 @@ for (const mode of ['default', 'single', 'legacy'] as const) test(`production en
     const completed = (name: GoalName) => expect.poll(async () => (await status(name)).run_state, { timeout: 10000 }).toBe('completed')
     const admission = async (active: GoalName[], queued: GoalName[]) => {
       await expect.poll(() => [...held.keys()].sort(), { timeout: 10000 }).toEqual([...active].sort())
+      if (mode === 'default') for (const name of queued) await expect.poll(() => status(name)).toMatchObject({ state: 'queued' })
       const current = await snapshot()
-      expect(current.runs.filter(run => ['running', 'waiting'].includes(run.state))).toHaveLength(active.length)
+      const plans = current.records.filter(record => record.kind === 'runner.plan.installed')
+      const productionRuns = mode === 'default' ? current.runs.filter(run => plans.some(record => record.payload.run_id === run.id)) : current.runs
+      expect(productionRuns.filter(run => ['running', 'waiting'].includes(run.state))).toHaveLength(active.length)
       for (const name of active) {
         const request = await status(name)
         expect(request).toMatchObject({ state: 'started', run_state: 'running', run_id: expect.any(String) })
-        expect(current.runs.find(run => run.id === request.run_id)).toBeDefined()
-        if (mode !== 'legacy') expect(current.runner?.goals.find(goal => goal.request_id === request.request_id)?.run).toMatchObject({
+        expect(productionRuns.find(run => run.id === request.run_id)).toBeDefined()
+        if (mode === 'default') expect(plans.find(plan => plan.payload.run_id === request.run_id)?.payload).toMatchObject({ request_id: request.request_id, intent_revision: 1, plan_revision: 1, routed: true })
+        if (mode === 'single') expect(current.runner?.goals.find(goal => goal.request_id === request.request_id)?.run).toMatchObject({
           id: request.run_id,
           source: { purpose: 'production', task_id: task, request_id: request.request_id, run_id: request.run_id, intent_revision: 1 }
         })
       }
       for (const name of queued) {
-        expect(await status(name)).toMatchObject({ state: 'queued', run_id: null })
+        const request = await status(name)
+        expect(request).toMatchObject({ state: 'queued', ...(mode === 'default' ? {} : { run_id: null }) })
+        expect(plans.some(plan => plan.payload.request_id === request.request_id)).toBe(false)
         expect(arrivals).not.toContain(name)
       }
       if (mode === 'legacy') expect(current.runner).toBeUndefined()
@@ -113,7 +130,7 @@ for (const mode of ['default', 'single', 'legacy'] as const) test(`production en
     }
     await Promise.all(goalNames.map(completed))
     const final = await snapshot()
-    expect(final.runs).toHaveLength(3)
+    expect(final.runs).toHaveLength(mode === 'default' ? 6 : 3)
     expect(final.runs.every(run => run.state === 'completed')).toBe(true)
     expect(arrivals.slice().sort()).toEqual([...goalNames].sort())
     expect(maximumProducerRequests).toBe(mode === 'default' ? 2 : 1)
@@ -125,7 +142,7 @@ for (const mode of ['default', 'single', 'legacy'] as const) test(`production en
       expect(answers.find(record => record.payload.run_id === request.run_id)?.payload).toMatchObject({ text: `${name}_FINAL` })
       if (mode !== 'legacy') {
         expect(plans.find(record => record.payload.run_id === request.run_id)?.payload).toMatchObject({ request_id: request.request_id, intent_revision: 1 })
-        expect(final.runner?.goals.find(goal => goal.request_id === request.request_id)?.reply).toMatchObject({ purpose: 'final_answer', run_id: request.run_id, request_id: request.request_id })
+        if (mode === 'single') expect(final.runner?.goals.find(goal => goal.request_id === request.request_id)?.reply).toMatchObject({ purpose: 'final_answer', run_id: request.run_id, request_id: request.request_id })
       }
     }
     if (mode === 'legacy') {
@@ -133,17 +150,17 @@ for (const mode of ['default', 'single', 'legacy'] as const) test(`production en
       expect(plans).toHaveLength(0)
       expect(final.records.filter(record => record.kind.startsWith('runner.'))).toHaveLength(0)
     } else {
-      expect(final.runner?.goals).toHaveLength(3)
+      if (mode === 'single') expect(final.runner?.goals).toHaveLength(3)
       expect(plans).toHaveLength(3)
     }
     expect(serverErrors).toEqual([])
     expect(pageErrors).toEqual([])
   } finally {
+    for (const response of held.values()) response.destroy()
     if (app) {
       await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().forEach(window => window.destroy())).catch(() => {})
       await app.close().catch(() => {})
     }
-    for (const response of held.values()) response.destroy()
     await server.close()
     await rm(directory, { recursive: true, force: true })
   }

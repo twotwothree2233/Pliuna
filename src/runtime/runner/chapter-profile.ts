@@ -77,7 +77,7 @@ Bound data: ${JSON.stringify({ ...binding, ...(replacements ? { replacements } :
     const request = validateModel(raw)
     if (request.type === 'write' && request.input.type === 'resource.create' && request.input.content.type === 'json') {
       const value = request.input.content.value
-      if (value && typeof value === 'object' && !Array.isArray(value) && value.profile === 'managed-v1') validateProducerBundle(value)
+      if (value && typeof value === 'object' && !Array.isArray(value) && value.profile === 'managed-v1') validateProducerBundle(value, 'resource.create')
     }
   } })
 }

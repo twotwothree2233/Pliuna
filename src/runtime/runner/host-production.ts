@@ -92,8 +92,7 @@ export class RunnerHostProduction {
     return { output, indexes, inventory: inventory ? validateRunnerContract('runner_contribution_inventory', JSON.parse(inventory.payload_json)) : null }
   }
 
-  private deliveryIssue(result: ProducerResult, owner: ExecutionScope): WorkerResultIssue | null {
-    if (result.artifacts.length || result.unresolved.length) return null
+  savedBundleResources(owner: ExecutionScope): string[] {
     const rows = this.db.prepare(`SELECT a.source_json,json_extract(a.result_json,'$.data.id') AS resource_id
       FROM actions a JOIN task_resources r ON r.task_id=a.task_id AND r.resource_id=json_extract(a.result_json,'$.data.id')
       WHERE a.task_id=? AND a.run_id=? AND a.state='ended' AND a.result='success'
@@ -102,7 +101,12 @@ export class RunnerHostProduction {
         AND json_extract(a.request_json,'$.content.value.profile')='managed-v1'
         AND json_extract(a.result_json,'$.operation_id')=a.id AND json_extract(a.result_json,'$.execution')='success'
         AND json_extract(a.result_json,'$.delivery')='delivered' ORDER BY a.rowid`).all(owner.task_id, owner.run_id, owner.attempt_id) as { source_json: string; resource_id: string }[]
-    const resources = rows.filter(row => canonical(JSON.parse(row.source_json).owner) === canonical(owner)).map(row => row.resource_id)
+    return rows.filter(row => canonical(JSON.parse(row.source_json).owner) === canonical(owner)).map(row => row.resource_id)
+  }
+
+  private deliveryIssue(result: ProducerResult, owner: ExecutionScope): WorkerResultIssue | null {
+    if (result.artifacts.length || result.unresolved.length) return null
+    const resources = this.savedBundleResources(owner)
     if (!resources.length) return null
     return {
       code: 'RUNNER_DELIVERY_MISSING', path: 'artifacts', value: [], bundle_resource_ids: resources,

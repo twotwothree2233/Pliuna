@@ -1,8 +1,9 @@
 import type { ModelConfiguration, ProviderTokenUsage } from '../../shared/contracts.generated'
 import defaults from '../../shared/contracts/development-defaults.json'
-import { jsonDiagnostic, jsonIssue } from './json-diagnostic'
+import { jsonDiagnostic, jsonIssue, jsonLocation } from './json-diagnostic'
 import { diagnosticContext, inputDiagnostic, issue, type InputDiagnostic, type InputIssue } from '../../shared/input-diagnostic'
 import { modelRequestDeadline } from './limits'
+import { normalizeToolInputJson, toolInputJsonDepth } from './json-normalization'
 
 const terminalUsageWaitMs = 250
 
@@ -156,20 +157,24 @@ export class ChatAdapter {
         }
         if (delta.tool_calls !== undefined) {
           if (!Array.isArray(delta.tool_calls) || finish) throw new ModelError('UNEXPECTED_TOOL_CALL', partial)
-          for (const part of delta.tool_calls) {
+          for (const [deltaIndex, part] of delta.tool_calls.entries()) {
             partial = true
-            if (!object(part) || !Number.isInteger(part.index) || part.index < 0 || part.index >= defaults.model.tool_calls) throw new ModelError('INVALID_TOOL_DELTA', true)
+            const reject = (code: string, path: string, expected: string): never => { throw new ModelError(code, true, false, usage, undefined, inputDiagnostic(diagnosticContext('assistant.tool_calls', 'tool_batch', 'stop'), [
+              { ...issue('INVALID_TOOL_CALL', path, expected, 'No call was executed. Stop this incomplete or untrusted provider batch.'), document: 'tool_batch' }
+            ])) }
+            if (!object(part) || !Number.isInteger(part.index) || part.index < 0 || part.index >= defaults.model.tool_calls) reject('INVALID_TOOL_DELTA', `/tool_calls/${deltaIndex}/index`, `A tool index from 0 through ${defaults.model.tool_calls - 1}`)
+            const path = `/tool_calls/${part.index}`
             let call = calls.get(part.index)
             if (!call) { call = { id: '', type: 'function', function: { name: '', arguments: '' } }; calls.set(part.index, call) }
             if (part.id !== undefined) {
-              if (typeof part.id !== 'string' || !part.id || part.id.length > 200 || (call.id && call.id !== part.id) || (!call.id && callIds.has(part.id))) throw new ModelError('INVALID_TOOL_ID', true)
+              if (typeof part.id !== 'string' || !part.id || part.id.length > 200 || (call.id && call.id !== part.id) || (!call.id && callIds.has(part.id))) reject('INVALID_TOOL_ID', `${path}/id`, 'A stable tool ID unique to this batch, 1–200 characters')
               if (!call.id) { call.id = part.id; callIds.add(part.id) }
             }
-            if (part.type !== undefined && part.type !== 'function') throw new ModelError('INVALID_TOOL_TYPE', true)
+            if (part.type !== undefined && part.type !== 'function') reject('INVALID_TOOL_TYPE', `${path}/type`, 'function')
             if (part.function !== undefined) {
-              if (!object(part.function)) throw new ModelError('INVALID_TOOL_DELTA', true)
+              if (!object(part.function)) reject('INVALID_TOOL_DELTA', `${path}/function`, 'A function object')
               for (const k of ['name', 'arguments'] as const) if (part.function[k] !== undefined) {
-                if (typeof part.function[k] !== 'string') throw new ModelError('INVALID_TOOL_DELTA', true)
+                if (typeof part.function[k] !== 'string') reject('INVALID_TOOL_DELTA', `${path}/function/${k}`, 'A string fragment')
                 call.function[k] += part.function[k]
               }
             }
@@ -208,26 +213,37 @@ export class ChatAdapter {
         const [index, call] = ordered[i]!
         const path = `/tool_calls/${i}/function`
         const name = call.function.name
-        if (index !== i || !call.id) { untrusted = true; code ??= 'INVALID_TOOL_CALL'; continue }
+        if (index !== i || !call.id) {
+          untrusted = true; code ??= 'INVALID_TOOL_CALL'
+          problems.push({ ...issue('INVALID_TOOL_CALL', `/tool_calls/${i}/${index !== i ? 'index' : 'id'}`, index !== i ? `The next sequential index ${i}` : 'A nonempty, unique tool call ID', 'Stop this incomplete batch; no call was executed.'), document: 'tool_batch' })
+          continue
+        }
         const known = knownTools.includes(name)
         if (!known) code ??= 'INVALID_TOOL_CALL'
         const offered = known && tools?.some(tool => tool.function.name === name)
         const problemCount = problems.length
-        let args: unknown
-        try { args = JSON.parse(call.function.arguments) } catch {
+        const parsed = normalizeToolInputJson(call.function.arguments, false, true)
+        if (parsed.kind === 'invalid_json') {
           if (!code) { code = 'INVALID_TOOL_ARGUMENTS'; legacy = jsonDiagnostic(call.function.arguments, 'tool arguments') }
-          problems.push(jsonIssue(call.function.arguments, path + '/arguments', 'A JSON object encoded as a string'))
+          problems.push({ ...jsonIssue(call.function.arguments, path + '/arguments', 'A JSON object encoded as a string', true), document: 'tool_arguments' })
+        } else if (parsed.kind !== 'parsed') {
+          code ??= 'INVALID_TOOL_ARGUMENTS'
+          const limit = parsed.kind === 'depth_limit', duplicate = parsed.kind === 'duplicate_key'
+          const problem = issue(duplicate ? 'DUPLICATE_KEY' : limit ? 'DEPTH_LIMIT' : 'SIZE_LIMIT', path + '/arguments', duplicate ? 'Each object key appears once'
+            : limit ? `At most ${toolInputJsonDepth} JSON levels` : `At most ${defaults.transport.rpc_message_bytes} UTF-8 bytes`, 'Correct the outer arguments and resubmit only calls still needed.')
+          const location = 'offset' in parsed ? jsonLocation(call.function.arguments, parsed.offset) : undefined
+          problems.push({ ...problem, document: 'tool_arguments', ...(location ? { location: { line: location.line, column: location.column } } : {}) })
         }
-        if (args !== undefined && !object(args)) {
+        if (parsed.kind === 'parsed' && !object(parsed.value)) {
           if (!code) { code = 'INVALID_TOOL_ARGUMENTS'; legacy = 'tool arguments must be a JSON object; no input was executed' }
-          problems.push(issue('INVALID_TYPE', path + '/arguments', 'A JSON object encoded as a string', 'Encode the tool parameter object once and resubmit only needed calls.'))
+          problems.push({ ...issue('INVALID_TYPE', path + '/arguments', 'A JSON object encoded as a string', 'Encode the tool parameter object once and resubmit only needed calls.'), document: 'tool_arguments' })
         }
         if (!offered) {
           unoffered = true
-          problems.push(issue('UNKNOWN_TOOL', path + '/name', `An offered tool: ${tools?.map(tool => tool.function.name).join(', ')}`, 'Choose an offered tool name and use its declared arguments.'))
+          problems.push({ ...issue('UNKNOWN_TOOL', path + '/name', `An offered tool: ${tools?.map(tool => tool.function.name).join(', ')}`, 'Choose an offered tool name and use its declared arguments.'), document: 'tool_batch' })
         } else if (problems.length > problemCount) rejectedTools.add(name)
       }
-      if (untrusted) throw new ModelError(code ?? 'INVALID_TOOL_CALL', true, false, usage, legacy)
+      if (untrusted) throw new ModelError(code ?? 'INVALID_TOOL_CALL', true, false, usage, legacy, inputDiagnostic({ ...context, next_action: { kind: 'stop' } }, problems))
       if (code || unoffered) throw new ToolBatchError(code ?? 'INVALID_TOOL_CALL', usage, legacy, inputDiagnostic(context, problems), [...rejectedTools])
       return { text, calls: ordered.map(([, c]) => c), finish, usage }
     } catch (caught) {

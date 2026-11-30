@@ -12,6 +12,7 @@ import { ChapterHost } from '../../src/runtime/runner/chapter-host'
 import { ChapterState } from '../../src/runtime/runner/chapter-state'
 import { ContentTreeState } from '../../src/runtime/runner/content-tree-state'
 import { RunnerWorkState } from '../../src/runtime/runner/work-state'
+import { ROUTE_WORK } from '../../src/runtime/runner/orchestration-tool'
 import { loadConversation } from '../../src/runtime/runner/conversation'
 import { RuntimeStore } from '../../src/runtime/store'
 import { artifactDraft } from '../helpers/producer-draft'
@@ -54,6 +55,15 @@ function setup(conversationRouting = false, context_tokens = 100000) {
 }
 type Fixture = ReturnType<typeof setup>
 
+function routePublication(s: Fixture, withAnswer = false) {
+  const plan = { action: 'dispatch', base_revision: 0, ...(withAnswer ? { final_answer: 'content' } : {}), assignments: [{
+    assignment_key: 'content', instructions: 'Produce the requested publication.', required: true, requirement_ids: withAnswer ? ['content', 'answer'] : ['content'],
+    outputs: [{ kind: 'artifact', output_key: 'original-artifact', exposure: 'publish' }, ...(withAnswer ? [{ kind: 'answer', output_key: 'reply' }] : [])]
+  }] }
+  return s.complete.mockResolvedValueOnce({ ...answer(''), text: '', finish: 'tool_calls', calls: [{ id: 'chapter-plan', type: 'function', function: { name: 'call', arguments: JSON.stringify({ capability: ROUTE_WORK, input_json: JSON.stringify(plan) }) } }] })
+    .mockResolvedValueOnce(answer({ kind: 'new' }))
+}
+
 async function awaitHostCheck(s: Fixture, actionId?: string) {
   const snapshot = () => s.snapshot()
   const approval = () => snapshot().approvals.find(item => item.decision === 'pending' && item.validity === 'valid' && (!actionId || item.action_id === actionId))
@@ -72,7 +82,7 @@ async function publish(s: Fixture, actionId?: string) {
 }
 
 async function produceOriginal(s: Fixture, content: Bundle) {
-  if (s.conversationRouting) s.complete.mockResolvedValueOnce(answer({ kind: 'new' }))
+  if (s.conversationRouting) routePublication(s, true)
   s.complete.mockResolvedValueOnce(create(content))
   s.complete.mockImplementationOnce(async (_config, _key, messages) => {
     const result = JSON.parse(messages.at(-1)!.content!)
@@ -80,8 +90,9 @@ async function produceOriginal(s: Fixture, content: Bundle) {
     const producer = s.state().taskWorks(s.task).find(work => work.role === 'producer')!
     if (producer.purpose !== 'production') throw Error('Expected producer')
     const goal = s.state().goal(producer.request_id), section = new RunnerArtifactState(s.internal().db, s.state()).outline(s.task)!.sections[0]!
-    const candidate: ArtifactCandidate = { candidate_id: 'original-candidate', task_id: s.task, request_id: producer.request_id, intent_revision: producer.intent_revision, run_id: producer.run_id, work_id: producer.work_id, attempt_id: producer.current_attempt_id!, artifact_id: 'original-artifact', base_artifact_revision: 0, plan_revision: producer.plan_revision, bundle_resource_id: result.data.id, section_id: section.section_id, section_position_revision: section.position_revision, order_key: section.order_key, presentation_kind: 'managed-v1', width_constraint: 'full', interaction_kind: 'input', provenance_ref: { task_id: s.task, kind: 'record', id: s.state().input(goal.input_event_id).record_id }, requirement_ids: producer.requirement_ids, unresolved: [], dependencies: producer.dependencies }
-    return answer({ version: 1, complete: true, answer: '正文已完成。', artifacts: [artifactDraft(candidate)], requirement_ids: producer.requirement_ids, unresolved: [] })
+    const candidate: ArtifactCandidate = { candidate_id: 'original-candidate', task_id: s.task, request_id: producer.request_id, intent_revision: producer.intent_revision, run_id: producer.run_id, work_id: producer.work_id, attempt_id: producer.current_attempt_id!, artifact_id: 'original-artifact', base_artifact_revision: 0, plan_revision: producer.plan_revision, bundle_resource_id: result.data.id, section_id: section.section_id, section_position_revision: section.position_revision, order_key: section.order_key, presentation_kind: 'managed-v1', width_constraint: 'full', interaction_kind: 'input', provenance_ref: { task_id: s.task, kind: 'record', id: s.state().input(goal.input_event_id).record_id }, requirement_ids: ['content'], unresolved: [], dependencies: producer.dependencies }
+    const artifact = artifactDraft({ ...candidate, requirement_ids: s.conversationRouting ? ['content'] : producer.requirement_ids })
+    return answer({ version: 1, complete: true, answer: '正文已完成。', artifacts: [artifact], requirement_ids: producer.requirement_ids, unresolved: [] })
   })
   const text = 'Create two independently editable chapters'
   let run: string
@@ -112,12 +123,12 @@ const turnMessage = (s: Fixture, request: string) => (s.internal().db.prepare("S
 
 test('answers targeted progress while both production models are streaming and corrects only the selected request', async () => {
   const s = setup(true), aHold = deferred<Completion>(), bHold = deferred<Completion>(), revisedHold = deferred<Completion>()
-  s.complete.mockResolvedValueOnce(answer({ kind: 'new' })).mockImplementationOnce(() => aHold.promise)
+  routePublication(s).mockImplementationOnce(() => aHold.promise)
   const a = sendTurn(s, 'Create a short museum guide in English.'), aMessage = turnMessage(s, a)
-  await vi.waitFor(() => expect(s.complete.mock.calls).toHaveLength(2))
-  s.complete.mockResolvedValueOnce(answer({ kind: 'new' })).mockImplementationOnce(() => bHold.promise)
+  await vi.waitFor(() => expect(s.complete.mock.calls).toHaveLength(3))
+  routePublication(s).mockImplementationOnce(() => bHold.promise)
   const b = sendTurn(s, 'Create a separate travel budget.', 'other-channel-model'), bMessage = turnMessage(s, b)
-  await vi.waitFor(() => expect(s.complete.mock.calls).toHaveLength(4))
+  await vi.waitFor(() => expect(s.complete.mock.calls).toHaveLength(6))
   const aRun = turnStatus(s, a).run_id, bRun = turnStatus(s, b).run_id
   s.complete.mockResolvedValueOnce(answer({ kind: 'progress', message_id: bMessage }))
   const progress = sendTurn(s, 'How is the travel budget progressing?')
@@ -136,7 +147,7 @@ test('answers targeted progress while both production models are streaming and c
   expect(s.state().goal(b).intent_revision).toBe(1)
   expect(s.state().taskWorks(s.task).find(work => work.run_id === bRun)).toEqual(bWork)
   aHold.resolve(answer({ version: 1, complete: true, answer: 'superseded', artifacts: [], requirement_ids: ['content'], unresolved: [] }))
-  await vi.waitFor(() => expect(s.complete.mock.calls).toHaveLength(7))
+  await vi.waitFor(() => expect(s.complete.mock.calls).toHaveLength(9))
   expect(s.state().run(turnStatus(s, correction).run_id)).toMatchObject({ request_id: a, intent_revision: 2, message_id: turnMessage(s, correction) })
   expect(s.state().run(aRun).state).toBe('interrupted')
   expect(s.records('runner.answer').some(record => record.text === 'superseded')).toBe(false)
@@ -147,20 +158,20 @@ test('answers targeted progress while both production models are streaming and c
 test.each([false, true])('returns a queued correction to normal admission (cancelled=%s)', async cancelled => {
   const s = setup(true), aHold = deferred<Completion>(), bHold = deferred<Completion>(), corrected = deferred<Completion>()
   const incomplete = answer({ version: 1, complete: false, answer: null, artifacts: [], requirement_ids: [], unresolved: ['content'] })
-  s.complete.mockResolvedValueOnce(answer({ kind: 'new' })).mockImplementationOnce(() => aHold.promise)
+  routePublication(s).mockImplementationOnce(() => aHold.promise)
   const a = sendTurn(s, 'Create a museum guide.')
-  await vi.waitFor(() => expect(s.complete.mock.calls).toHaveLength(2))
-  s.complete.mockResolvedValueOnce(answer({ kind: 'new' })).mockImplementationOnce(() => bHold.promise)
+  await vi.waitFor(() => expect(s.complete.mock.calls).toHaveLength(3))
+  routePublication(s).mockImplementationOnce(() => bHold.promise)
   const b = sendTurn(s, 'Create a travel budget.', 'other-channel-model')
-  await vi.waitFor(() => expect(s.complete.mock.calls).toHaveLength(4))
-  s.complete.mockResolvedValueOnce(answer({ kind: 'new' }))
+  await vi.waitFor(() => expect(s.complete.mock.calls).toHaveLength(6))
+  routePublication(s)
   const queued = sendTurn(s, 'Create a report about buses.')
   await vi.waitFor(() => expect(turnStatus(s, queued)).toMatchObject({ state: 'queued', code: 'PRODUCTION_ADMISSION_PENDING' }))
   await s.reviseModel('chapter-model')
   s.complete.mockResolvedValueOnce(answer({ kind: 'correct_pending', message_id: turnMessage(s, queued) }))
   const correction = sendTurn(s, 'Include trains in that report too.')
   await vi.waitFor(() => expect(s.state().goal(queued).intent_revision).toBe(2))
-  expect(s.complete.mock.calls).toHaveLength(6)
+  expect(s.complete.mock.calls).toHaveLength(9)
   expect(s.state().run(turnStatus(s, a).run_id).state).toBe('running')
   expect(s.state().run(turnStatus(s, b).run_id).state).toBe('running')
   s.complete.mockResolvedValueOnce(answer({ kind: 'depends', message_id: turnMessage(s, correction) }))
@@ -306,7 +317,7 @@ test('a dependent request stops waiting when the preceding publication is denied
   await vi.waitFor(() => expect(turnStatus(s, follow)).toMatchObject({ state: 'rejected', code: 'CONVERSATION_DEPENDENCY_UNAVAILABLE' }))
   expect(s.snapshot().views).toEqual([])
   expect(s.records('conversation.dependency.ended')).toMatchObject([{ request_id: follow, preceding_request_id: source.request_id, preceding_message_id: baseMessage }])
-  expect(s.complete.mock.calls).toHaveLength(4)
+  expect(s.complete.mock.calls).toHaveLength(5)
 })
 
 test('a short request fits long history and can page messages from the original boundary', async () => {
@@ -365,9 +376,9 @@ test('stopping preserves a missing requirement; removing it creates a scope with
   const status = ({ request_id }: { request_id: string }) => s.store.handle({ type: 'request.status', task_id: s.task, request_id }) as { run_id: string; run_state: string; code: string }
   const message = (request: string) => (s.internal().db.prepare("SELECT id FROM records WHERE task_id=? AND kind='message.user' AND json_extract(payload_json,'$.request_id')=?").get(s.task, request) as { id: string }).id
   const hold = deferred<Completion>(), calls = s.complete.mock.calls.length
-  s.complete.mockResolvedValueOnce(answer({ kind: 'new' })).mockImplementationOnce(() => hold.promise)
+  routePublication(s).mockImplementationOnce(() => hold.promise)
   const appendix = send('Create a separate appendix.')
-  await vi.waitFor(() => expect(s.complete.mock.calls.length).toBe(calls + 2))
+  await vi.waitFor(() => expect(s.complete.mock.calls.length).toBe(calls + 3))
   const before = s.snapshot().runner!.scope!
   expect(before).toMatchObject({ required_content_count: 2, unresolved_count: 1 })
   s.store.handle({ type: 'run.cancel', task_id: s.task, run_id: status(appendix).run_id })

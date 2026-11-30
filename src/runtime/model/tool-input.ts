@@ -5,8 +5,8 @@ import type { ModelRequest } from '../../shared/contracts.generated'
 import defaults from '../../shared/contracts/development-defaults.json'
 import { modelTools } from './tools'
 import core from '../../shared/contracts/core.schema.json'
-import { jsonDiagnostic, jsonIssue, jsonLocation } from './json-diagnostic'
-import { normalizeToolInputJson, type JsonRepair } from './json-normalization'
+import { jsonDiagnostic, jsonIssue, jsonLocation, resourceInputJsonDiagnostic } from './json-diagnostic'
+import { normalizeToolInputJson, toolInputJsonDepth, type JsonRepair } from './json-normalization'
 
 export interface ReadSelection {
   view?: 'object' | 'text' | 'guide' | 'schema' | 'example' | 'metadata' | 'export_check'
@@ -18,6 +18,8 @@ export interface ReadSelection {
 }
 export interface ModelReadOptions { max_chars: number; selection: ReadSelection; explicit?: { max_chars?: number; selection?: ReadSelection } }
 const reads = new WeakMap<object, ModelReadOptions>()
+const submittedRouterInputs = new WeakMap<object, string>()
+export const submittedRouterInput = (input: object): string | undefined => submittedRouterInputs.get(input)
 export const readOnlyToolResult = Symbol('host-confirmed read-only tool result')
 export const setModelReadOptions = (request: object, options: ModelReadOptions): void => { reads.set(request, options) }
 export const modelReadOptions = (request: object): ModelReadOptions | undefined => reads.get(request)
@@ -36,10 +38,18 @@ export interface ModelInputNormalization {
 }
 
 function rejectJson(text: string, layer: string, context?: DiagnosticContext): never {
+  if (context?.contract === 'write.resource.create') {
+    const { message, problem } = resourceInputJsonDiagnostic(text, layer)
+    throw structuredError('INVALID_REQUEST', context, [problem], message)
+  }
   const message = jsonDiagnostic(text, layer)
   if (context) {
-    const problem = jsonIssue(text, '')
-    if (context.contract === 'write.resource.create') problem.fix = 'Resubmit using a structured input object rather than a JSON string. Preserve the original resource content; keep backslashes literal in that content.'
+    const router = context.next_action.router_action === 'retry_call'
+    const problem = jsonIssue(text, router ? `/${layer}` : '', undefined, router)
+    if (router) {
+      problem.document = 'tool_arguments'
+      if (problem.code === 'INVALID_JSON_ESCAPE') problem.fix += ' Resubmit only this call, with input_json encoded once in its arguments.'
+    }
     throw structuredError('INVALID_REQUEST', context, [problem], message)
   }
   return fail(message)
@@ -55,15 +65,16 @@ function decodeToolInput(text: string, field: ModelInputNormalization['field'], 
     if (normalized.repairs.length) onNormalized?.({ rules: normalized.repairs, layer: context.layer, field })
     return normalized.value
   }
-  if (normalized.kind === 'size_limit') {
-    throw structuredError('INVALID_REQUEST', context, [issue('SIZE_LIMIT', '', 'Input within the transport limit', 'Reduce the JSON input size and resubmit.')])
-  }
+  const router = context.next_action.router_action === 'retry_call'
+  const path = router ? `/${field}` : ''
+  const located = (problem: ReturnType<typeof issue>) => router ? { ...problem, document: 'tool_arguments' as const } : problem
+  if (normalized.kind === 'size_limit') throw structuredError('INVALID_REQUEST', context, [located(issue('SIZE_LIMIT', path, `At most ${defaults.transport.rpc_message_bytes} UTF-8 bytes`, 'Reduce the JSON input size and resubmit.'))])
   if (normalized.kind === 'depth_limit' || normalized.kind === 'duplicate_key') {
     const { line, column } = jsonLocation(text, normalized.offset)
     const problem = normalized.kind === 'depth_limit'
-      ? issue('DEPTH_LIMIT', '', 'JSON nesting within the supported depth', 'Flatten deeply nested values and resubmit.')
-      : issue('DUPLICATE_KEY', '', 'Each object key appears once', 'Remove duplicate object keys and resubmit.')
-    throw structuredError('INVALID_REQUEST', context, [{ ...problem, location: { line, column } }])
+      ? issue('DEPTH_LIMIT', path, `At most ${toolInputJsonDepth} levels of JSON nesting`, 'Flatten deeply nested values and resubmit.')
+      : issue('DUPLICATE_KEY', path, 'Each object key appears once', 'Remove or merge the duplicate key at the reported location and resubmit.')
+    throw structuredError('INVALID_REQUEST', context, [{ ...located(problem), location: { line, column } }])
   }
   return rejectJson(text, field, context)
 }
@@ -71,8 +82,10 @@ function decodeToolInput(text: string, field: ModelInputNormalization['field'], 
 // Presentation options are ephemeral; the validated execution contract stays unchanged.
 export function modelToolRequest(name: string, raw: unknown, onNormalized?: (value: ModelInputNormalization) => void): ModelRequest {
   const context = diagnosticContext(`tool.${['list', 'read', 'write', 'call'].includes(name) ? name : 'unknown'}`, 'tool_arguments', 'resubmit_tool_call')
+  const routerCall = name === 'call' && object(raw) && ['builtin:route-work:v1', 'builtin:discover-inputs:v1'].includes(String(raw.capability))
+  if (routerCall) context.next_action.router_action = 'retry_call'
   const reject = (path: string, expected: string, fix: string, code = 'INVALID_FIELD', message?: string): never => { throw structuredError('INVALID_REQUEST', context, [issue(code, path, expected, fix)], message) }
-  if (Buffer.byteLength(JSON.stringify(raw) ?? '') > defaults.transport.rpc_message_bytes) reject('', 'Input within the transport limit', 'Reduce the size of the arguments.', 'SIZE_LIMIT', 'Model wire exceeds transport limit')
+  if (Buffer.byteLength(JSON.stringify(raw) ?? '') > defaults.transport.rpc_message_bytes) reject('', `At most ${defaults.transport.rpc_message_bytes} UTF-8 bytes in tool arguments`, 'Reduce the size of the arguments.', 'SIZE_LIMIT', 'Model wire exceeds transport limit')
   // Some providers serialize the resource's structured input as JSON text.
   // Route exactly that representation through the existing encoded-input validator.
   let inputField: ModelInputNormalization['field'] = 'input_json'
@@ -91,8 +104,14 @@ export function modelToolRequest(name: string, raw: unknown, onNormalized?: (val
     if (!hasInput && !hasJson && typeof raw.operation === 'string' && executionValidators.has(raw.operation)) reject('/input_json', 'A JSON string containing the operation payload', 'Add input_json with the complete operation object encoded once.', 'REQUIRED_FIELD', payloadMessage)
   }
   const misplacedCursor = name === 'read' && object(raw) && object(raw.selection) && Object.hasOwn(raw.selection, 'cursor')
+  const materialRead = name === 'read' && object(raw) && raw.kind === 'material'
+  const readKindIssue = (problem: ReturnType<typeof issue>) => materialRead && problem.path === '/kind'
+    ? { ...issue('MATERIAL_REFERENCE_NOT_READ_KIND', '/kind', 'resource for an authorized material body', 'Use kind:"resource" with the same authorized resource ID and selection. A catalog reference with kind:"material" belongs in assignment inputs. If the Router has no read grant for that ID, bind the reference to the Worker instead.'), repair: { op: 'replace' as const, value: 'resource' } }
+    : problem
+  const resourceCreate = name === 'write' && object(raw) && raw.operation === 'resource.create'
   if (!check(raw)) {
-    const issues = schemaIssues(check.errors, { schema: check.schema, input: raw })
+    const issues = schemaIssues(check.errors, { schema: check.schema, input: raw, exactFields: routerCall,
+      misplacedFields: resourceCreate ? { '/content': 'Remove the outer content field. Keep content inside the resource.create input and resubmit only this call.' } : undefined }).map(readKindIssue)
     if (misplacedCursor) {
       issues.unshift(issue('CURSOR_LOCATION', '/selection/cursor', 'A top-level cursor', 'Remove selection.cursor. Use cursor from data.next_call at the top level of arguments for the same query.'))
     }
@@ -130,7 +149,11 @@ export function modelToolRequest(name: string, raw: unknown, onNormalized?: (val
     if (!object(decoded)) throw structuredError('INVALID_REQUEST', operation, [issue('INVALID_TYPE', '', 'A JSON object', 'Submit an object, not an array, scalar or double-encoded string.')], 'write input must be an object or input_json must decode to an object')
     if (Object.hasOwn(decoded, 'type')) throw structuredError('INVALID_REQUEST', operation, [issue('HOST_FIELD', '/type', 'Operation type supplied by the host', 'Remove type from the inner object and select the operation in the outer arguments.')], 'write input type cannot override operation')
     input = { type: value.operation, ...decoded }
-  } else if (name === 'call') input = { capability: value.capability, arguments: decodeToolInput(value.input_json, 'input_json', { ...diagnosticContext('tool.call', 'capability_input', 'resubmit_tool_call'), layer: 'capability_input' }, onNormalized), references: value.references ?? [] }
+  } else if (name === 'call') {
+    if (routerCall && value.references?.length) throw structuredError('INVALID_RUNNER_CONTRACT', context, [issue('REFERENCES_MUST_BE_EMPTY', '/references', 'An empty array or omitted references', 'Put exact input bindings inside input_json; remove the outer references.')])
+    const capabilityContext = { ...context, contract: routerCall ? value.capability : 'tool.call', layer: 'capability_input' as const }
+    input = { capability: value.capability, arguments: decodeToolInput(value.input_json, 'input_json', capabilityContext, onNormalized), references: value.references ?? [] }
+  }
   let request: ModelRequest
   try { request = validateModel({ type: name, input }) }
   catch (error) {
@@ -139,10 +162,11 @@ export function modelToolRequest(name: string, raw: unknown, onNormalized?: (val
     if (!selected) fail('Unknown operation; list object_type for supported operation contracts')
     selected!(input)
     const paths = (path: string) => name === 'read' ? path.replace(/^\/target\/(kind|id)(?=\/|$)/, '/$1').replace(/^\/target\/expected_revision$/, '/selection/revision') : path
-    const issues = schemaIssues(selected!.errors, { schema: selected!.schema, root: core, input, path: paths })
+    const issues = schemaIssues(selected!.errors, { schema: selected!.schema, root: core, input, path: paths }).map(readKindIssue)
     throw structuredError('INVALID_REQUEST', name === 'write' ? diagnosticContext(`write.${value.operation}`, 'operation_input', 'resubmit_tool_call') : context, issues)
   }
   if (options) reads.set(request, options)
+  if (routerCall && request.type === 'call') submittedRouterInputs.set(request.input, value.input_json)
   return request
 }
 
@@ -160,6 +184,7 @@ export function modelToolResult(name: string, raw: unknown, result: unknown): un
 }
 
 export function modelToolSuggestion(name: string, raw: unknown, error: ContractError, authorize?: (request: ModelRequest) => void): string | undefined {
+  if (error.diagnostic?.next_action.kind === 'resubmit_result') return undefined
   const permitted = (suggestion: string): string | undefined => {
     if (!authorize) return suggestion
     try {

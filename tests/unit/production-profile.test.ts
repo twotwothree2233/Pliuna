@@ -351,6 +351,40 @@ it('provides a static card write example that passes the producer tool contract'
   expect(profile.system).toContain('Cite public sources as visible plain text')
 })
 
+it('corrects misplaced resource and bundle fields in order and writes the original content once', async () => {
+  const profile = createProducerProfile(artifactSource()), value = bundle()
+  value.html = '<article>PRIVATE BODY</article>'
+  const input = { display_name: 'Output', content: { type: 'json', value } }
+  const misplaced = { ...input, content: { ...input.content, value: { ...value, compatibility_version: 'untrusted-version' } } }
+  const write = (id: string, fields: Record<string, unknown>): Completion => ({ text: '', finish: 'tool_calls', calls: [
+    { id, type: 'function', function: { name: 'write', arguments: JSON.stringify({ operation: 'resource.create', ...fields }) } }
+  ] })
+  const service = new ModelService(), lease: ModelLease = { id: 'model', revision: 1, config: { id: 'model', base_url: 'https://example.invalid', wire_model_id: 'synthetic', context_tokens: 100000, compatibility_profile: 'chat-max-tokens' }, release() {} }
+  const requests = vi.spyOn(service, 'request')
+    .mockResolvedValueOnce(write('outer', { input: misplaced, content: 'unused' }))
+    .mockResolvedValueOnce(write('bundle', { input: misplaced }))
+    .mockResolvedValueOnce(write('corrected', { input }))
+    .mockResolvedValueOnce(final(JSON.stringify(producerDraft(result()))))
+  const tool = vi.fn(async () => ({ execution: 'success', delivery: 'delivered', data: { id: 'bundle-resource' } }))
+  const onResult = vi.fn()
+  await runAgent(service, lease, 'task', [], { valid() {}, state() {}, budget() {}, record() {}, tool }, new AbortController().signal, undefined, { profile, onResult })
+
+  expect(requests).toHaveBeenCalledTimes(4)
+  for (const [index, id, contract, layer, path] of [
+    [1, 'outer', 'tool.write', 'tool_arguments', '/content'],
+    [2, 'bundle', 'write.resource.create', 'operation_input', '/content/value/compatibility_version']
+  ] as const) {
+    const receipt = requests.mock.calls[index]![2].find(message => message.role === 'tool' && message.tool_call_id === id)!.content!
+    expect(JSON.parse(receipt)).toMatchObject({ execution: 'not_executed', error: { code: 'INVALID_REQUEST', diagnostic: {
+      contract, layer, next_action: { kind: 'resubmit_tool_call' },
+      issues: [{ code: 'UNKNOWN_FIELDS', path, repair: { op: 'remove' } }]
+    } } })
+    expect(receipt).not.toMatch(/PRIVATE BODY|untrusted-version|unused/)
+  }
+  expect(tool).toHaveBeenCalledExactlyOnceWith(modelToolRequest('write', { operation: 'resource.create', input }), expect.any(AbortSignal))
+  expect(onResult).toHaveBeenCalledExactlyOnceWith(result())
+})
+
 it('keeps resource and task-data operations while business reads and plugins require explicit grants', () => {
   const profile = createProducerProfile(source())
   const data = { schema: { type: 'object', properties: {}, additionalProperties: false }, value: {}, references: [] }
@@ -399,10 +433,11 @@ it('retains bundle reference diagnostics for validation and creation without acc
   if (!(original instanceof contracts.ContractError)) throw Error('Expected a bundle contract error')
   const profile = createProducerProfile(artifactSource())
   const request = modelToolRequest('write', { operation: 'resource.create', input: { display_name: 'Output', content: { type: 'json', value } } })
-  for (const check of [() => validateProducerBundle(value), () => profile.authorize(request)]) {
-    expect(check).toThrow(expect.objectContaining({ code: original.code, message: original.message, suggestion: JSON.stringify({ name: 'read', arguments: { kind: 'object_type', id: 'resource.create', selection: { view: 'schema', section: 'bundle' } } }) }))
-    expect(check).toThrow(expect.objectContaining({ message: expect.not.stringContaining('PRIVATE BODY') }))
-  }
+  const suggestion = JSON.stringify({ name: 'read', arguments: { kind: 'object_type', id: 'resource.create', selection: { view: 'schema', section: 'bundle' } } })
+  expect(() => validateProducerBundle(value)).toThrow(expect.objectContaining({ code: original.code, message: original.message, suggestion }))
+  expect(() => profile.authorize(request)).toThrow(expect.objectContaining({ code: original.code, suggestion, message: expect.not.stringContaining('PRIVATE BODY'), diagnostic: expect.objectContaining({
+    issues: expect.arrayContaining([expect.objectContaining({ code: 'REQUIRED_FIELD', path: '/content/value/references/0/target' })])
+  }) }))
 })
 
 it('accepts empty references and explicit immutable targets without rewriting them', () => {
@@ -517,7 +552,9 @@ it('recovers a rejected bundle by reading the suggested schema before creating i
       case 1: {
         expect(previous?.role).toBe('tool')
         const failure = JSON.parse(previous!.content!)
-        expect(failure).toMatchObject({ execution: 'not_executed', error: { code: 'INVALID_REQUEST', message: expect.stringContaining('data/references/0') } })
+        expect(failure).toMatchObject({ execution: 'not_executed', error: { code: 'INVALID_REQUEST', diagnostic: {
+          issues: expect.arrayContaining([expect.objectContaining({ code: 'REQUIRED_FIELD', path: '/content/value/references/0/target' })])
+        } } })
         const suggestion = JSON.parse(failure.error.suggestion)
         expect(suggestion).toEqual({ name: 'read', arguments: { kind: 'object_type', id: 'resource.create', selection: { view: 'schema', section: 'bundle' } } })
         return call('schema', suggestion.name, suggestion.arguments)

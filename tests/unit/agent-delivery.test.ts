@@ -12,7 +12,7 @@ it('stops the remaining tool batch after successful execution with failed delive
   await runAgent(service, lease, 'task', [], host, new AbortController().signal)
   expect(tool).toHaveBeenCalledOnce()
   expect(JSON.parse(messages[0].content)).toEqual({ execution: 'success', delivery: 'failed' })
-  expect(JSON.parse(messages[1].content).error.code).toBe('PREVIOUS_TOOL_FAILED')
+  expect(JSON.parse(messages[1].content)).toMatchObject({ error: { code: 'PREVIOUS_TOOL_FAILED' }, data: { blocked_by: { index: 0, tool_call_id: 'first', code: 'TOOL_RESULT_DELIVERY_FAILED' } } })
 })
 it('delivers selected Unicode plaintext through the read envelope without raising other tool limits', async () => {
   const service = new ModelService(), text = '中😀'.repeat(16000), payload = { request_type: 'read', execution: 'success', delivery: 'delivered', data: { content_selection: true, data: { text } } }

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
 import type { RouteWorkRunnerInstalledInput, RouteWorkRunnerOutputBinding } from '../../shared/contracts.generated'
-import { ContractError } from '../../shared/validation'
+import { ContractError, structuredError } from '../../shared/validation'
+import { diagnosticContext, issue } from '../../shared/input-diagnostic'
 import { AssignmentContent, type PublishedInput, type RequestScope } from './assignment-content'
 import { ChapterState } from './chapter-state'
 import { ContentTreeState } from './content-tree-state'
@@ -14,7 +15,7 @@ type Entry = { kind: Kind; name: string; status: 'available' | 'published' | 'ac
 export type CatalogOutput = Entry & { kind: 'output'; reference: RouteWorkRunnerOutputBinding }
 const pageBytes = 8192, maxItems = 32
 const size = (value: unknown) => Buffer.byteLength(JSON.stringify(value))
-const cursorError = () => capabilityInputError(DISCOVER_INPUTS, 'RUNNER_CATALOG_CURSOR_INVALID', '/cursor', 'The next cursor for this exact catalog query', 'Use its next_cursor or omit cursor to restart.')
+const cursorError = () => capabilityInputError(DISCOVER_INPUTS, 'RUNNER_CATALOG_CURSOR_INVALID', '/cursor', 'The next cursor for this exact catalog query', 'Use its next_cursor without changing kind, name_query or limit, or omit cursor to restart.', 'RUNNER_CATALOG_CURSOR_INVALID')
 const validateCatalogInput = capabilityValidator<Partial<Filter> & { cursor?: string }>(DISCOVER_INPUTS, 'INVALID_RUNNER_CONTRACT', {
   type: 'object', additionalProperties: false, properties: { kind: { enum: ['material', 'published', 'output'] }, name_query: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: maxItems }, cursor: {} }
 })
@@ -32,7 +33,7 @@ export class RoutingInputCatalog {
 
   page(raw: unknown) {
     const args = validateCatalogInput(raw)
-    if (args.name_query !== undefined && Buffer.byteLength(args.name_query) > 256) throw capabilityInputError(DISCOVER_INPUTS, 'INVALID_RUNNER_CONTRACT', '/name_query', 'A name query of at most 256 bytes', 'Shorten the name query.')
+    if (args.name_query !== undefined && Buffer.byteLength(args.name_query) > 256) throw capabilityInputError(DISCOVER_INPUTS, 'INVALID_RUNNER_CONTRACT', '/name_query', 'A name query of at most 256 UTF-8 bytes', 'Shorten the name query.', 'SIZE_LIMIT')
     if (args.cursor !== undefined && (typeof args.cursor !== 'string' || args.cursor.length !== 36)) throw cursorError()
     const previous = args.cursor ? this.cursors.get(args.cursor) : undefined
     if (args.cursor && (!previous || args.kind !== undefined && args.kind !== previous.filter.kind || args.name_query !== undefined && args.name_query !== previous.filter.name_query || args.limit !== undefined && args.limit !== previous.filter.limit)) throw cursorError()
@@ -47,7 +48,7 @@ export class RoutingInputCatalog {
       items.push(entry)
     }
     if (!anchor) throw cursorError()
-    if (more && !items.length) throw new ContractError('TOOL_RESULT_LIMIT', 'One catalog entry exceeds the page byte limit')
+    if (more && !items.length) throw structuredError('TOOL_RESULT_LIMIT', { ...diagnosticContext(DISCOVER_INPUTS, 'capability_input', 'stop'), next_action: { kind: 'stop', router_action: 'wait_host' } }, [issue('TOOL_RESULT_LIMIT', '', 'A catalog page within 8192 UTF-8 bytes', 'A single entry exceeds the page limit. The Host must handle this result.')])
     const next_cursor = more ? randomUUID() : null
     if (next_cursor) {
       if (this.cursors.size >= 256) this.cursors.delete(this.cursors.keys().next().value!)
