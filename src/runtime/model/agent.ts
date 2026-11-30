@@ -165,6 +165,7 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
   let pendingCorrection: { diagnostic: InputDiagnostic; targets?: readonly ToolTarget[]; message?: ChatMessage; context?: string } | undefined
   let resultCorrection: { diagnostic: InputDiagnostic; context?: string; requiredTool?: ToolTarget } | undefined
   let correctionTurns = 0
+  const catalogFallbacks = new Set<DiagnosticQuery['arguments']['kind']>()
   const requestMessages = (): ChatMessage[] => {
     if (!pendingCorrection) return messages
     const { diagnostic, message: rejection, context } = pendingCorrection
@@ -181,6 +182,7 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
     const discovery = host.routerState && requestedCorrection?.diagnostic.next_action.router_action === 'discover_input' ? requestedCorrection.diagnostic.next_action : undefined
     const remainingQueries = [discovery?.query, ...(discovery?.additional_queries ?? [])].filter(query => query !== undefined)
     const requiredQueries = remainingQueries.length
+    if (!requiredQueries) catalogFallbacks.clear()
     const updateDiscovery = (diagnostic: InputDiagnostic, router_state = diagnostic.router_state): InputDiagnostic => {
       if (!discovery || !requiredQueries || diagnostic.next_action.kind === 'stop') return diagnostic
       const { query: _query, additional_queries: _additional, after_discovery, ...next } = discovery
@@ -307,6 +309,7 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
     let blockedBy: { index: number; tool_call_id: string; code: string } | undefined
     let replayedSuccesses = 0
     let correctedCall = false
+    let offeredCatalogFallback = false
     let toolRejection: { diagnostic: InputDiagnostic; target: ToolTarget; message: ChatMessage; code?: string } | undefined
     let replayLimit: ModelError | undefined
     const batchSuccesses = new Map<string, { content: string; delivered: boolean }>()
@@ -377,8 +380,19 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
             if (operation && !pluginRead && !routeWork) remember = { key: operation }
             wasDelivered = outcome.delivery === 'delivered'
             if (wasDelivered && catalogInput) {
-              const matchingDiscovery = remainingQueries.findIndex(query => matchesDiscovery(query, catalogInput, outcome.data))
-              if (matchingDiscovery !== -1) remainingQueries.splice(matchingDiscovery, 1)
+              for (const [index, required] of remainingQueries.entries()) {
+                const match = matchDiscovery(required, catalogInput, outcome.data)
+                if (!match) continue
+                if (match === 'complete') remainingQueries.splice(index, 1)
+                else if (!catalogFallbacks.has(required.arguments.kind)) {
+                  catalogFallbacks.add(required.arguments.kind)
+                  offeredCatalogFallback = true
+                  result = { ...outcome, data: { ...recordInput(outcome.data), next_call: {
+                    name: 'call', arguments: { capability: required.capability, input_json: JSON.stringify(required.arguments) }
+                  } } }
+                }
+                break
+              }
             }
             if (wasDelivered && !query?.repeated && requestedCorrection && !catalogInput) {
               if (resultCorrection?.requiredTool && sameToolTarget(resultCorrection.requiredTool, target)) {
@@ -474,8 +488,8 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
     if (replayLimit) throw replayLimit
     if (yielded) return
     const discoveryAdvanced = remainingQueries.length < requiredQueries
-    // A completed required lookup does not spend a turn for fixing the plan.
-    if (discoveryAdvanced) correctionTurns--
+    // Reserve a plan retry after discovery and one unfiltered fallback per required kind.
+    if (discoveryAdvanced || offeredCatalogFallback) correctionTurns--
     if (correctedCall && requestedCorrection?.diagnostic.layer !== 'tool_batch' && (!resultCorrection || !!host.routerState)) corrections.progress()
     if (toolRejection) {
       const { diagnostic, target, message, code } = toolRejection
@@ -514,15 +528,15 @@ function recordInput(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 
-function matchesDiscovery(query: DiagnosticQuery, input: Extract<ModelRequest, { type: 'call' }>['input'], page: unknown): boolean {
+function matchDiscovery(query: DiagnosticQuery, input: Extract<ModelRequest, { type: 'call' }>['input'], page: unknown): 'complete' | 'empty_filter' | undefined {
   const args = recordInput(input.arguments)
-  if (input.capability !== query.capability || args?.kind !== query.arguments.kind || args.cursor !== undefined) return false
-  const name = query.arguments.name_query
-  if (args.name_query === name) return true
+  if (input.capability !== query.capability || args?.kind !== query.arguments.kind || args.cursor !== undefined) return
+  if (args.name_query === query.arguments.name_query) return 'complete'
+  if (query.arguments.name_query !== undefined || typeof args.name_query !== 'string') return
+  if (!args.name_query.trim()) return 'complete'
   // An empty narrowed page does not establish that the kind has no candidates.
   const items = recordInput(page)?.items
-  return name === undefined && typeof args.name_query === 'string'
-    && (!args.name_query.trim() || Array.isArray(items) && items.length > 0)
+  if (Array.isArray(items)) return items.length ? 'complete' : 'empty_filter'
 }
 
 function writeTargetId(branch?: string): string | undefined {

@@ -512,7 +512,7 @@ it('records partial Router batches and counts exact draft replays and catalog re
   expect(tool).toHaveBeenCalledTimes(4)
 })
 
-it.each(['completed kind', 'unrelated kind', 'empty name filter'] as const)('does not extend Router repair for a catalog lookup with %s', async lookup => {
+it.each(['completed kind', 'unrelated kind', 'repeated empty name filter'] as const)('bounds Router repair for a catalog lookup with %s', async lookup => {
   const service = new ModelService()
   const draft = new InitialWorkDraft(undefined, undefined, () => { throw new ContractError('RUNNER_DEPENDENCY_INVALID', 'Material unavailable') },
     () => { throw new ContractError('RUNNER_OUTPUT_UNAVAILABLE', 'Output unavailable') })
@@ -531,10 +531,12 @@ it.each(['completed kind', 'unrelated kind', 'empty name filter'] as const)('doe
     .mockResolvedValueOnce(callCapability('material', DISCOVER_INPUTS, { kind: 'material' }))
     .mockResolvedValueOnce(callCapability('lookup-1', DISCOVER_INPUTS, noProgress))
     .mockResolvedValueOnce(callCapability('lookup-2', DISCOVER_INPUTS, noProgress))
-    .mockResolvedValueOnce(callCapability('output', DISCOVER_INPUTS, { kind: 'output' }))
+  const repeatedFilter = lookup === 'repeated empty name filter'
+  if (repeatedFilter) request.mockResolvedValueOnce(callCapability('lookup-3', DISCOVER_INPUTS, noProgress))
+  request.mockResolvedValueOnce(callCapability('output', DISCOVER_INPUTS, { kind: 'output' }))
   await expect(runAgent(service, lease, 'task', [], recorded.value, AbortSignal.timeout(1000))).rejects.toMatchObject({
     code: 'MODEL_TOOL_NO_PROGRESS', formatDiagnostic: { next_action: { router_action: 'discover_input', query: { arguments: { kind: 'output' } } } }
   })
-  expect(request).toHaveBeenCalledTimes(4)
+  expect(request).toHaveBeenCalledTimes(repeatedFilter ? 5 : 4)
   expect(draft.state()).toMatchObject({ draft_retained: false, revision: 0 })
 })

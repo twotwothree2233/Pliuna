@@ -98,7 +98,9 @@ for (const mode of ['planned publication', 'wrapped valid', 'malformed', 'repeat
           complete(response, { tool_calls: [{ index: 0, id: 'create-invalid-bundle', type: 'function', function: { name: 'write', arguments: JSON.stringify({ operation: 'resource.create', input: { display_name: 'invalid-bundle.json', content: { type: 'json', value: { ...bundle, references: [{ kind: 'resource', id: 'unpublished-source', name: 'source' }] } } } }) } }] }, 'tool_calls'); return
         }
         const tool = JSON.parse(last.content!)
-        if (tool.error?.code !== 'INVALID_REQUEST' || !tool.error.message.includes('data/references/0')) throw Error('Invalid bundle reference diagnostics were not returned to the worker')
+        expect(tool).toMatchObject({ execution: 'not_executed', error: { code: 'INVALID_REQUEST', diagnostic: {
+          issues: expect.arrayContaining([expect.objectContaining({ code: 'REQUIRED_FIELD', path: '/content/value/references/0/target' })])
+        } } })
         rejectionFeedbackReceived = true
         const unresolved = requirement_ids.map(requirement_id => ({ task_id: owner.task_id, request_id: owner.request_id, intent_revision: owner.intent_revision, requirement_id }))
         producedResults++
