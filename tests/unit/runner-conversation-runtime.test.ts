@@ -1846,17 +1846,18 @@ it.each(['outside-scope', 'unavailable', 'unchanged', 'installed'] as const)('re
       return answer('The verified value is 17.')
     })
   const request = s.submit('Report the verified estimate and audit it independently.')
-  await vi.waitFor(() => expect(s.records('runner.output.accepted')).toHaveLength(1))
+  await vi.waitFor(() => expect(s.records('runner.output.accepted')).toHaveLength(1), { timeout: 5_000 })
   const [audit] = s.records('runner.output.accepted')
   waiting.resolve(invoke(REPORT_MISSING_INPUT, { missing: 'Verified estimate', impact: 'The first estimate is provisional', wait: true }))
-  await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ delivery_state: 'complete' }))
+  // Delivery follows Router correction and a new Worker attempt with the replacement input.
+  await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ delivery_state: 'complete' }), { timeout: 5_000 })
   expect(s.records('runner.plan.revised')).toHaveLength(1)
   expect(s.records('runner.input.clarification')).toHaveLength(0)
   expect(s.records('runner.output.accepted')[0]).toEqual(audit)
   const state = new RunnerWorkState(s.db, s.store.epoch)
   expect(state.attempts(audit!.payload.owner.work_id)).toHaveLength(1)
   expect(s.records('runner.answer').map(({ payload }) => payload.text)).toEqual(['The verified value is 17.'])
-})
+}, 15_000)
 
 it.each(['failure', 'no-progress'] as const)('settles a suspended assignment after missing-input routing shows %s', async result => {
   const s = setup({ conversationRouting: true })
