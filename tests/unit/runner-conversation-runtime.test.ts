@@ -337,6 +337,54 @@ it.each(['together', 'separately', 'after a skipped call'] as const)('repairs st
   expect(s.records('runner.answer').at(-1)?.payload.text).toBe('The corrected plan delivered.')
 })
 
+it.each(['invalid limit', 'name filter'] as const)('resubmits a plan after the last required lookup with %s', async lookup => {
+  const s = setup({ conversationRouting: true })
+  const stale = importText(s.store, s.task, 'Retired notes', 'Old notes')
+  const current = importText(s.store, s.task, 'Replacement notes', 'Verified notes')
+  importText(s.store, s.task, 'Other notes', 'Unrelated notes')
+  s.record('material.removed', { resource_id: stale.id })
+  const query = { kind: 'material' }
+  const catalog = (id: string, args: Record<string, unknown> = query) => {
+    const completion = invoke(DISCOVER_INPUTS, args)
+    completion.calls[0]!.id = id
+    return completion
+  }
+  const receipt = (messages: ChatMessage[], id: string) => JSON.parse(messages.find(message => message.tool_call_id === id)!.content!) as Row
+
+  s.complete.mockResolvedValueOnce(answerDraft([{ kind: 'material', resource_id: stale.id }]))
+    .mockImplementationOnce(async (_config, _key, messages) => {
+      expect(receipt(messages, `call-${ROUTE_WORK}`).error.diagnostic.next_action).toMatchObject({
+        router_action: 'discover_input', query: { capability: DISCOVER_INPUTS, arguments: query }
+      })
+      return lookup === 'invalid limit' ? catalog('bad-lookup', { ...query, limit: 100 })
+        : catalog('lookup', { ...query, name_query: 'Replacement' })
+    })
+  if (lookup === 'invalid limit') s.complete.mockImplementationOnce(async (_config, _key, messages) => {
+    expect(receipt(messages, 'bad-lookup')).toMatchObject({ execution: 'not_executed', error: { diagnostic: {
+      issues: expect.arrayContaining([expect.objectContaining({ path: '/limit' })]),
+      next_action: { router_action: 'discover_input', query: { arguments: query } }
+    } } })
+    return catalog('lookup')
+  })
+  s.complete.mockImplementationOnce(async (_config, _key, messages) => {
+    const page = receipt(messages, 'lookup')
+    expect(page).toMatchObject({ execution: 'success', delivery: 'delivered' })
+    expect(page.data.items).toHaveLength(lookup === 'name filter' ? 1 : 2)
+    const reference = page.data.items.find(({ reference }: Row) => reference.resource_id === current.id)?.reference
+    expect(reference).toEqual({ kind: 'material', resource_id: current.id })
+    return answerDraft([reference])
+  }).mockImplementationOnce(async (_config, _key, messages) => {
+    expect(JSON.parse(messages.at(-1)!.content!)).toMatchObject({ execution: 'success', data: { revision: 1 } })
+    return answer('{"kind":"delegate"}')
+  }).mockResolvedValueOnce(answer('The replacement notes were used.'))
+
+  const request = s.submit('Use the replacement notes for the required answer.')
+  await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ delivery_state: 'complete' }))
+  expect(s.records('runner.plan.installed')).toHaveLength(1)
+  expect(s.records('runner.answer').at(-1)?.payload.text).toBe('The replacement notes were used.')
+  expect(s.complete).toHaveBeenCalledTimes(lookup === 'invalid limit' ? 6 : 5)
+})
+
 it('requires a replacement baseline when existing output declarations do not fit the selected delivery', async () => {
   const s = setup({ conversationRouting: true })
   s.complete.mockResolvedValueOnce(publicationDraft()).mockResolvedValueOnce(answer('{"kind":"delegate"}'))

@@ -338,7 +338,6 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
           const request = modelToolRequest(call.function.name, raw, observed => { normalization = observed })
           profile?.authorize(request)
           const catalogInput = requiredQueries && request.type === 'call' && request.input.capability === DISCOVER_INPUTS ? request.input : undefined
-          const matchingDiscovery = catalogInput ? remainingQueries.findIndex(query => matchesDiscovery(query, catalogInput)) : -1
           if (remainingQueries.length && !catalogInput) {
             const fix = 'Run every remaining catalog query before resubmitting the plan.'
             const problem = inputIssue('CATALOG_REPAIR_ORDER', '', 'Each remaining catalog query before other tool calls', fix)
@@ -371,13 +370,16 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
           if (trackQueryEvidence && (queryPattern || request.type === 'list' || request.type === 'read')) queryResultId = query?.id
           result = modelToolResult(call.function.name, raw, delivered)
           if (queryPattern && query?.repeated) result = { ...result as object, notice: WORK_OUTPUT_REPEAT_NOTICE }
-          const outcome = result as { execution?: string; operation_id?: unknown; delivery?: string; error?: { diagnostic?: InputDiagnostic } } | null
+          const outcome = result as { execution?: string; operation_id?: unknown; delivery?: string; data?: unknown; error?: { diagnostic?: InputDiagnostic } } | null
           if (outcome?.execution === 'not_executed') toolCorrection = outcome.error?.diagnostic
           const draftReplay = !!(delivered as { data?: { [DRAFT_REPLAY]?: true } } | null)?.data?.[DRAFT_REPLAY]
           if (outcome?.execution === 'success' && !original && !draftReplay) {
             if (operation && !pluginRead && !routeWork) remember = { key: operation }
             wasDelivered = outcome.delivery === 'delivered'
-            if (wasDelivered && matchingDiscovery !== -1) remainingQueries.splice(matchingDiscovery, 1)
+            if (wasDelivered && catalogInput) {
+              const matchingDiscovery = remainingQueries.findIndex(query => matchesDiscovery(query, catalogInput, outcome.data))
+              if (matchingDiscovery !== -1) remainingQueries.splice(matchingDiscovery, 1)
+            }
             if (wasDelivered && !query?.repeated && requestedCorrection && !catalogInput) {
               if (resultCorrection?.requiredTool && sameToolTarget(resultCorrection.requiredTool, target)) {
                 resultCorrection.requiredTool = undefined
@@ -472,8 +474,8 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
     if (replayLimit) throw replayLimit
     if (yielded) return
     const discoveryAdvanced = remainingQueries.length < requiredQueries
-    // A required lookup counts once per repair, including when its catalog page is unchanged.
-    if (discoveryAdvanced && remainingQueries.length) correctionTurns--
+    // A completed required lookup does not spend a turn for fixing the plan.
+    if (discoveryAdvanced) correctionTurns--
     if (correctedCall && requestedCorrection?.diagnostic.layer !== 'tool_batch' && (!resultCorrection || !!host.routerState)) corrections.progress()
     if (toolRejection) {
       const { diagnostic, target, message, code } = toolRejection
@@ -512,10 +514,15 @@ function recordInput(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
 
-function matchesDiscovery(query: DiagnosticQuery, input: Extract<ModelRequest, { type: 'call' }>['input']): boolean {
+function matchesDiscovery(query: DiagnosticQuery, input: Extract<ModelRequest, { type: 'call' }>['input'], page: unknown): boolean {
   const args = recordInput(input.arguments)
-  return input.capability === query.capability && args?.kind === query.arguments.kind
-    && args.name_query === query.arguments.name_query && args.cursor === undefined
+  if (input.capability !== query.capability || args?.kind !== query.arguments.kind || args.cursor !== undefined) return false
+  const name = query.arguments.name_query
+  if (args.name_query === name) return true
+  // An empty narrowed page does not establish that the kind has no candidates.
+  const items = recordInput(page)?.items
+  return name === undefined && typeof args.name_query === 'string'
+    && (!args.name_query.trim() || Array.isArray(items) && items.length > 0)
 }
 
 function writeTargetId(branch?: string): string | undefined {

@@ -512,7 +512,7 @@ it('records partial Router batches and counts exact draft replays and catalog re
   expect(tool).toHaveBeenCalledTimes(4)
 })
 
-it.each(['completed kind', 'unrelated kind', 'different filter'] as const)('does not extend Router repair for a catalog lookup of the %s', async lookup => {
+it.each(['completed kind', 'unrelated kind', 'empty name filter'] as const)('does not extend Router repair for a catalog lookup with %s', async lookup => {
   const service = new ModelService()
   const draft = new InitialWorkDraft(undefined, undefined, () => { throw new ContractError('RUNNER_DEPENDENCY_INVALID', 'Material unavailable') },
     () => { throw new ContractError('RUNNER_OUTPUT_UNAVAILABLE', 'Output unavailable') })
