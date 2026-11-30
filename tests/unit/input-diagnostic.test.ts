@@ -52,3 +52,16 @@ it('keeps a bounded, deduplicated diagnostic with an actionable first issue', ()
   expect(large.issues_truncated).toBe(true)
   expect(Buffer.byteLength(JSON.stringify(large))).toBeLessThanOrEqual(4096)
 })
+
+it('keeps an actionable first issue and draft state with a full batch and oversized metadata', () => {
+  const router_state = { status: 'incomplete', revision: 3, draft_retained: true, plan_installed: false, eligible_routes: [],
+    batch: Array.from({ length: 32 }, (_, index) => ({ index, status: 'failed' as const })) } as const
+  const diagnostic = inputDiagnostic({ ...context, layer: 'capability_input', router_state: { ...router_state, eligible_routes: [] }, next_action: { kind: 'resubmit_tool_call', router_action: 'append_draft', base_revision: 3 } }, [
+    { ...issue('LIMIT', '/assignments/0', '说明'.repeat(4096), '先修改这一处。'.repeat(2048)), observed: 'x'.repeat(4096) },
+    { ...issue('LIMIT', '/assignments/0', 'Same root cause', 'Duplicate fix') }
+  ])
+  expect(diagnostic).toMatchObject({ router_state, next_action: { router_action: 'append_draft', base_revision: 3 }, issues_truncated: true,
+    issues: [expect.objectContaining({ path: '/assignments/0', document: 'submitted_input' })] })
+  expect(Buffer.byteLength(JSON.stringify(diagnostic))).toBeLessThanOrEqual(4096)
+  assertContract('error', { code: 'INVALID_REQUEST', message: 'Test', diagnostic })
+})

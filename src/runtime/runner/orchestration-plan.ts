@@ -1,10 +1,10 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { ContentPlan, LogicalWork, RouteWork, RouteWorkRunnerInstalledInput, RouteWorkRunnerOutputBinding } from '../../shared/contracts.generated'
 import { assignmentInputKey } from '../../shared/runner-validation'
-import { issue } from '../../shared/input-diagnostic'
+import { issue, type InputIssue } from '../../shared/input-diagnostic'
 import { ContractError, structuredError } from '../../shared/validation'
 import { capabilityFormat } from '../model/capability-input'
-import { ROUTE_WORK, type DispatchWork } from './orchestration-tool'
+import { ROUTE_WORK, routeWorkError, routedBindingError, type DispatchWork } from './orchestration-tool'
 
 type ProductionWork = Extract<LogicalWork, { purpose: 'production' }>
 type PlanSource = Pick<ProductionWork, 'task_id' | 'run_id' | 'request_id' | 'intent_revision' | 'dependencies' | 'message_id'>
@@ -30,51 +30,59 @@ function publishesArtifact(outputs: NonNullable<ProductionWork['assignment']>['o
   return outputs.some(output => output.kind === 'artifact' && output.exposure === 'publish')
 }
 
-function coverageConflict(path: string, expected: string, message: string): never {
-  throw structuredError('RUNNER_PLAN_CONFLICT', capabilityFormat(ROUTE_WORK), [issue('RUNNER_PLAN_CONFLICT', path, expected, message)], message)
+export function assignmentDelivery(decision: DispatchWork, needs: ContentPlan['requirements'], existing: readonly ProductionWork[] = [], partial = false) {
+  const final = decision.assignments.find(item => item.assignment_key === decision.final_answer)
+  const declarations: InputIssue[] = [], incompatible: InputIssue[] = [], missing: InputIssue[] = []
+  const allowed = needs.length > 8 ? 'only requirement IDs from the request' : needs.map(need => JSON.stringify(need.requirement_id)).join(', ') || 'no requirement IDs'
+  const answer = needs.find(need => need.kind === 'answer')
+  const requirements = (item: DispatchWork['assignments'][number]) => item === final && answer && !item.requirement_ids.includes(answer.requirement_id) ? [...item.requirement_ids, answer.requirement_id] : item.requirement_ids
+  if (final && existing.some(work => work.assignment?.final_answer)) declarations.push(issue('FINAL_ANSWER_INVALID', '/final_answer', 'One final answer', 'Omit final_answer; one is already installed.'))
+  for (const [index, item] of decision.assignments.entries()) {
+    const path = `/assignments/${index}`
+    const add = (problem: InputIssue) => declarations.push({ ...problem, assignment_key: item.assignment_key })
+    if (item === final && !item.required) add(issue('FINAL_ANSWER_NOT_REQUIRED', `${path}/required`, 'required:true on the final answer assignment', 'Set required:true, or designate a different required answer assignment.'))
+    for (const [position, requirement] of item.requirement_ids.entries()) {
+      if (answer?.requirement_id === requirement && item !== final) add(issue('ANSWER_COVERAGE_MISPLACED', `${path}/requirement_ids/${position}`, 'Answer coverage only on the final assignment', 'Remove this answer claim or designate this required assignment as final_answer.'))
+      else if (!needs.some(need => need.requirement_id === requirement)) add(issue('REQUIREMENT_UNKNOWN', `${path}/requirement_ids/${position}`, allowed, `${path}/requirement_ids contains an undeclared requirement. Use ${allowed}; use [] for internal handoffs`))
+    }
+    const artifactIds = needs.filter(need => need.kind === 'artifact' && item.requirement_ids.includes(need.requirement_id)).map(need => need.requirement_id)
+    if (artifactIds.length && !publishesArtifact(item.outputs)) {
+      const retained = item.requirement_ids.filter(id => !artifactIds.includes(id))
+      add({ ...issue('CONTENT_COVERAGE_NOT_PUBLISHING', `${path}/requirement_ids`, 'Final artifact coverage only on publishing assignments', `Assignment ${index + 1} claims final artifact requirements but has no artifact output with exposure:"publish". For an internal handoff, set requirement_ids to ${JSON.stringify(retained)}; keep the separate publishing assignment.`),
+        repair: { op: 'replace', value: retained } })
+    }
+    if (!partial && needs.every(need => need.kind === 'answer')) for (const [position, output] of item.outputs.entries()) if (output.kind !== 'answer') {
+      incompatible.push({ ...issue('DELEGATE_ARTIFACT_FORBIDDEN', `${path}/outputs/${position}/kind`, 'An answer output', 'Use kind:"answer" without exposure, or choose new for intended publication.'), assignment_key: item.assignment_key })
+    }
+  }
+  if (!partial) for (const need of needs) if (need.required && !existing.some(work => work.required && work.requirement_ids.includes(need.requirement_id)
+    && (need.kind !== 'artifact' || !work.assignment || publishesArtifact(work.assignment.outputs))) && !decision.assignments.some(item => item.required && requirements(item).includes(need.requirement_id)
+    && (need.kind === 'artifact' ? publishesArtifact(item.outputs) : item === final && item.outputs.some(output => output.kind === 'answer')))) {
+    missing.push({ ...issue('REQUIRED_DELIVERY_MISSING', '/assignments', `A required assignment that covers ${JSON.stringify(need.requirement_id)}`, need.kind === 'artifact' && need.requirement_id === 'content'
+      ? 'Append a required assignment with an artifact output exposed as publish and "content" in requirement_ids.' : need.kind === 'answer'
+        ? 'Append a required assignment with an answer output and designate its key as final_answer.' : 'The draft must preserve each required user outcome'), observed: need.requirement_id })
+  }
+  return { final, requirements, declarations, incompatible, missing }
 }
 
 export function checkAssignmentRequirements(decision: DispatchWork, needs: ContentPlan['requirements'], existing: readonly ProductionWork[] = []) {
-  const final = decision.assignments.find(item => item.assignment_key === decision.final_answer)
-  if (final && (!final.required || existing.some(work => work.assignment?.final_answer))) coverageConflict('/final_answer', 'One required final answer', 'Set required:true on the designated final answer, or omit final_answer if one is already installed')
-  const answer = needs.find(need => need.kind === 'answer')
-  const requirements = (item: DispatchWork['assignments'][number]) => item === final && answer && !item.requirement_ids.includes(answer.requirement_id) ? [...item.requirement_ids, answer.requirement_id] : item.requirement_ids
-  const misplacedAnswer = decision.assignments.findIndex(item => answer && item !== final && item.requirement_ids.includes(answer.requirement_id))
-  if (misplacedAnswer !== -1) coverageConflict(`/assignments/${misplacedAnswer}/requirement_ids`, 'Answer coverage only on the final assignment', 'Remove the answer requirement from this assignment. Only the designated final source may cover it')
-  const unknownClaim = decision.assignments.findIndex(item => requirements(item).some(requirement => !needs.some(need => need.requirement_id === requirement)))
-  if (unknownClaim !== -1) {
-    const allowed = needs.length > 8 ? 'only requirement IDs from the request' : needs.map(need => JSON.stringify(need.requirement_id)).join(', ') || 'no requirement IDs'
-    coverageConflict(`/assignments/${unknownClaim}/requirement_ids`, 'Requirement IDs declared by the current request', `/assignments/${unknownClaim}/requirement_ids contains an undeclared requirement. Use ${allowed}; use [] for internal handoffs`)
-  }
-  for (const [index, item] of decision.assignments.entries()) {
-    const artifactRequirements = needs.filter(need => need.kind === 'artifact' && item.requirement_ids.includes(need.requirement_id)).map(need => need.requirement_id)
-    if (artifactRequirements.length && !publishesArtifact(item.outputs)) {
-      coverageConflict(`/assignments/${index}/requirement_ids`, 'Final artifact coverage only on publishing assignments', `Assignment ${index + 1} claims final artifact requirements but has no artifact output with exposure:"publish". Remove those requirement IDs if the assignment is internal, or declare a publishing output if it delivers them`)
-    }
-  }
-  if (needs.every(need => need.kind === 'answer')) for (const [index, item] of decision.assignments.entries()) {
-    const output = item.outputs.findIndex(output => output.kind !== 'answer')
-    if (output !== -1) coverageConflict(`/assignments/${index}/outputs/${output}/kind`, 'An answer output', 'Answer-only work cannot publish artifacts. Use kind:"answer" or remove this output')
-  }
-  for (const need of needs) if (need.required && !existing.some(work => work.required && work.requirement_ids.includes(need.requirement_id)
-    && (need.kind !== 'artifact' || !work.assignment || publishesArtifact(work.assignment.outputs))) && !decision.assignments.some(item => item.required && requirements(item).includes(need.requirement_id)
-    && (need.kind !== 'answer' || item === final && item.outputs.some(output => output.kind === 'answer')))) {
-    const expected = `A required assignment that covers ${JSON.stringify(need.requirement_id)}`
-    coverageConflict('/assignments', expected, need.kind === 'artifact' && need.requirement_id === 'content' ? 'A required assignment with a publishing artifact output must include "content" in requirement_ids' : 'The draft must preserve each required user outcome')
-  }
-  return { final, requirements }
+  const assessment = assignmentDelivery(decision, needs, existing)
+  const problems = assessment.declarations.length ? assessment.declarations : assessment.incompatible.length ? assessment.incompatible : assessment.missing
+  if (problems.length) throw structuredError('RUNNER_PLAN_CONFLICT', capabilityFormat(ROUTE_WORK), problems, problems[0]!.fix)
+  return assessment
 }
 
 export function installableAssignments(decision: DispatchWork, goal: ContentPlan, source: PlanSource, id: () => string, lookup: Lookup, existing: readonly ProductionWork[] = [], checkpoint?: Checkpoint, checkContent?: CheckContent): ProductionWork[] {
   const { final, requirements } = checkAssignmentRequirements(decision, goal.requirements, existing)
   const ids = new Map(decision.assignments.map(item => [item.assignment_key, id()]))
-  return decision.assignments.map(item => {
-    if (item.checkpoint_id) validateCheckpoint(item.checkpoint_id, checkpoint)
-    const inputs = (item.inputs ?? []).map<RouteWorkRunnerInstalledInput>(input => {
+  return decision.assignments.map((item, index) => {
+    const path = `/assignments/${index}`
+    if (item.checkpoint_id) try { validateCheckpoint(item.checkpoint_id, checkpoint) } catch (error) { routedBindingError(error, `${path}/checkpoint_id`, item.assignment_key) }
+    const inputs = (item.inputs ?? []).map<RouteWorkRunnerInstalledInput>((input, position) => {
       if ('assignment_key' in input) return { work_id: ids.get(input.assignment_key)!, plan_revision: 1, output_key: input.output_key }
-      if ('kind' in input) return checkedContent(input, item.assignment_key, checkContent)
-      const work = lookup(input)
-      return bindOutput(source.task_id, work, input)
+      const kind = 'kind' in input ? input.kind : 'output'
+      try { return 'kind' in input ? checkedContent(input, item.assignment_key, checkContent) : bindOutput(source.task_id, lookup(input), input) }
+      catch (error) { return routedBindingError(error, `${path}/inputs/${position}`, item.assignment_key, kind) }
     })
     return {
       task_id: source.task_id, run_id: source.run_id, request_id: source.request_id, intent_revision: source.intent_revision,
@@ -96,7 +104,7 @@ export function bindOutput(task: string, work: ProductionWork, input: RouteWorkR
 }
 
 function validateCheckpoint(id: string, checkpoint?: Checkpoint): void {
-  if (!checkpoint) throw new ContractError('RUNNER_PLAN_CONFLICT', 'No checkpoint is available in this routing context')
+  if (!checkpoint) throw new ContractError('RUNNER_CHECKPOINT_UNAVAILABLE', 'No checkpoint is available in this routing context')
   checkpoint(id)
 }
 
@@ -108,19 +116,38 @@ function checkedContent(input: ContentInput, assignment: string, check?: CheckCo
 
 export function assignmentRevisions(decision: Exclude<RouteWork, DispatchWork>, works: readonly ProductionWork[], lookup: Lookup, checkpoint?: Checkpoint, checkContent?: CheckContent): ProductionWork[] {
   const changes = decision.action === 'bind' ? [{ work_id: decision.work_id, input: decision.input }] : decision.changes
-  const updated = changes.map(change => {
+  const updated = changes.map((change, index) => {
+    const path = decision.action === 'bind' ? '' : `/changes/${index}`
     const previous = works.find(item => item.work_id === change.work_id)
-    if (!previous?.assignment || previous.update_id || !['planned', 'waiting'].includes(previous.state)) throw new ContractError('RUNNER_PLAN_CONFLICT', 'Only a pending assignment in this Run can be revised')
+    if (!previous?.assignment || previous.update_id || !['planned', 'waiting'].includes(previous.state)) throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue('REVISION_TARGET_INVALID', `${path}/work_id`, 'A pending production assignment in this Run', 'Choose an eligible target from the current work table.')])
     const { checkpoint_id: oldCheckpoint, ...assignment } = previous.assignment
     const nextCheckpoint = 'checkpoint_id' in change && change.checkpoint_id !== undefined ? change.checkpoint_id ?? undefined : oldCheckpoint
-    if (nextCheckpoint && nextCheckpoint !== oldCheckpoint) validateCheckpoint(nextCheckpoint, checkpoint)
-    const inputs = ('input' in change ? [...assignment.inputs, change.input] : change.inputs ?? assignment.inputs).map(item => {
-      if ('assignment_key' in item) throw new ContractError('RUNNER_PLAN_CONFLICT', 'Use exact installed work references when revising')
-      if ('kind' in item) return assignment.inputs.some(input => isDeepStrictEqual(input, item)) ? item : checkedContent(item, previous.work_id, checkContent)
-      return bindOutput(previous.task_id, lookup(item), item)
+    if (nextCheckpoint && nextCheckpoint !== oldCheckpoint) try { validateCheckpoint(nextCheckpoint, checkpoint) } catch (error) { routedBindingError(error, `${path}/checkpoint_id`) }
+    const rawInputs = 'input' in change ? [...assignment.inputs, change.input] : change.inputs ?? assignment.inputs
+    const seen = new Map<string, RouteWorkRunnerInstalledInput>(), workVersions = new Map<string, RouteWorkRunnerOutputBinding>()
+    const inputs = rawInputs.map((item, position) => {
+      const at = 'input' in change ? '/input' : `${path}/inputs/${position}`
+      if ('assignment_key' in item) throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue('INPUT_REFERENCE_SHAPE', at, 'An installed input reference', 'Use an exact reference from the work table or catalog.')])
+      const key = assignmentInputKey(item), earlier = seen.get(key)
+      if (earlier) {
+        const duplicate = isDeepStrictEqual(earlier, item)
+        if (duplicate && 'input' in change) throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue('REVISION_NO_CHANGE', '/input', 'A new binding for the target work', 'This binding is already present. Bind a different input or return the routing outcome.')])
+        throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue(duplicate ? 'DUPLICATE_ENTRY' : 'UPSTREAM_VERSION_CONFLICT', at, 'A distinct current binding', 'Keep only one current version of this source.')])
+      }
+      seen.set(key, item)
+      let bound: RouteWorkRunnerInstalledInput
+      try {
+        bound = 'kind' in item ? assignment.inputs.some(input => isDeepStrictEqual(input, item)) ? item : checkedContent(item, previous.work_id, checkContent) : bindOutput(previous.task_id, lookup(item), item)
+      } catch (error) { return routedBindingError(error, at, undefined, 'kind' in item ? item.kind : 'output') }
+      if ('work_id' in bound) {
+        const earlier = workVersions.get(bound.work_id)
+        if (earlier && (earlier.plan_revision !== bound.plan_revision || earlier.result_revision !== bound.result_revision)) throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue('UPSTREAM_VERSION_CONFLICT', at, 'One exact version per upstream work', 'Use the same authorized version for these inputs.')])
+        workVersions.set(bound.work_id, bound)
+      }
+      return bound
     })
     const instructions = 'instructions' in change ? change.instructions ?? assignment.instructions : assignment.instructions
-    if (instructions === assignment.instructions && isDeepStrictEqual(inputs, assignment.inputs) && nextCheckpoint === oldCheckpoint) throw new ContractError('RUNNER_PLAN_CONFLICT', 'Revision does not change the assignment')
+    if (instructions === assignment.instructions && isDeepStrictEqual(inputs, assignment.inputs) && nextCheckpoint === oldCheckpoint) throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue('REVISION_NO_CHANGE', path || '/input', 'At least one substantive change', 'Change instructions, inputs or checkpoint for this work, or omit the change.')])
     const { current_attempt_id: _attempt, root_cause: _cause, result_revision: _result, ...source } = previous
     return { ...source, state: 'planned' as const, plan_revision: previous.plan_revision + 1, assignment: { ...assignment, instructions, inputs, ...(nextCheckpoint ? { checkpoint_id: nextCheckpoint } : {}) } }
   })

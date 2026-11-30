@@ -53,12 +53,12 @@ it('resolves exact references within original request scope and rechecks authori
   const material = { kind: 'material', resource_id: 'old' } as const
   expect(() => content.checkNew(scope, material, 'writer')).not.toThrow()
   expect(() => content.checkNew(scope, published, 'writer')).not.toThrow()
-  expect(() => content.checkNew(scope, { ...material, resource_id: 'foreign' }, 'writer')).toThrow('Assignment writer: material foreign: source is no longer readable in this Task')
+  expect(() => content.checkNew(scope, { ...material, resource_id: 'foreign' }, 'writer')).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ code: 'MATERIAL_OUT_OF_SCOPE' })] }) }))
   expect(() => content.checkNew(scope, { ...material, resource_id: 'new' }, 'writer')).toThrow('outside the original request material scope')
-  expect(() => content.checkNew(scope, { ...published, revision: 2 }, 'writer')).toThrow('exact published node is unavailable')
+  expect(() => content.checkNew(scope, { ...published, revision: 2 }, 'writer')).toThrow('not the published version of this node')
   db.exec("UPDATE views SET revision=2 WHERE id='view'; DELETE FROM task_resources WHERE task_id='task' AND resource_id='old'")
   expect(() => content.checkNew(scope, material, 'writer')).toThrow('source is no longer readable')
-  expect(() => content.checkNew(scope, published, 'writer')).toThrow('published version changed before binding')
+  expect(() => content.checkNew(scope, published, 'writer')).toThrow('no longer the current published version')
 })
 
 it('rejects a draft with one invalid reference without keeping its valid assignment', () => {
@@ -71,11 +71,14 @@ it('rejects a draft with one invalid reference without keeping its valid assignm
     if (call.type !== 'call') throw Error('Expected a call')
     return draft.propose(call.input)
   }
-  expect(() => propose([good, bad])).toThrow('Assignment writer')
+  expect(() => propose([good, bad])).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({
+    issues: [expect.objectContaining({ code: 'MATERIAL_OUT_OF_SCOPE', document: 'submitted_input', path: '/assignments/1/inputs/0/resource_id', assignment_key: 'writer' })],
+    next_action: expect.objectContaining({ router_action: 'discover_input', base_revision: 0, query: { capability: 'builtin:discover-inputs:v1', arguments: { kind: 'material' } } })
+  }) }))
   expect(draft.decision()).toBeUndefined()
   expect(db.prepare('SELECT COUNT(*) AS count FROM runner_work').get()).toEqual({ count: 0 })
   expect(db.prepare('SELECT COUNT(*) AS count FROM task_resources').get()).toEqual({ count: 4 })
-  expect(propose([good])).toEqual({ revision: 1, assignment_keys: ['reader'] })
+  expect(propose([good])).toMatchObject({ revision: 1, assignment_keys: ['reader'], status: 'incomplete', plan_installed: false })
 })
 
 it('reads exact same-name materials and fixed chapter pages only with the consuming attempt entry', async () => {

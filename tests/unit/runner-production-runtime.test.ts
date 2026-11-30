@@ -542,6 +542,42 @@ it('keeps ordinary JSON resource creation available to production workers', asyn
   expect(s.records('worker.ended')).toMatchObject([{ state: 'succeeded' }])
 })
 
+it.each(['reuse', 'create'] as const)('corrects a text resource cited as a Bundle: %s', async correction => {
+  const s = setup({ productionRuns: 1, collator: 'rule' })
+  const bundle = { type: 'json', value: content('Preserve the lecture') }
+  const text = resourceCompletion('plain-notes', { type: 'text', text: '# Lecture notes' })
+  let textId = '', bundleId = ''
+  const result = (resourceId: string) => productionAnswer(provenanceResult(s, resourceId, { task_id: s.task, kind: 'resource', id: textId }, 'lecture-candidate'))
+  s.complete.mockResolvedValueOnce(correction === 'reuse' ? { ...text, calls: [...resourceCompletion('saved-bundle', bundle).calls, ...text.calls] } : text)
+  s.complete.mockImplementationOnce(async (_config, _key, messages) => {
+    textId = JSON.parse(messages.find(message => message.tool_call_id === 'plain-notes')!.content!).data.id
+    if (correction === 'reuse') bundleId = JSON.parse(messages.find(message => message.tool_call_id === 'saved-bundle')!.content!).data.id
+    return result(textId)
+  }).mockImplementationOnce(async (_config, _key, messages) => {
+    const feedback = messages.at(-1)?.content
+    expect(feedback).toContain('BUNDLE_SOURCE_MEDIA_TYPE')
+    expect(feedback).toContain('/artifacts/0/bundle_resource_id')
+    expect(feedback).toContain('text/plain; charset=utf-8')
+    expect(feedback).toContain('input.content.value')
+    expect(feedback).not.toContain('# Lecture notes')
+    expect(s.records('worker.result')).toEqual([])
+    if (correction === 'create') return resourceCompletion('new-bundle', bundle)
+    expect(feedback).toContain(JSON.stringify({ bundle_resource_ids: [bundleId] }))
+    return result(bundleId)
+  })
+  if (correction === 'create') s.complete.mockImplementationOnce(async (_config, _key, messages) => {
+    bundleId = JSON.parse(messages.find(message => message.tool_call_id === 'new-bundle')!.content!).data.id
+    return result(bundleId)
+  })
+  const run = s.store.start(s.task, 'Deliver the lecture', 'production', [])
+  await vi.waitFor(() => expect(s.state.run(run).state).toBe('completed'))
+  expect(s.complete).toHaveBeenCalledTimes(correction === 'reuse' ? 3 : 4)
+  expect(s.records('worker.result.rejected')).toMatchObject([{ code: 'INVALID_BUNDLE_SOURCE', diagnostic: { next_action: { kind: 'resubmit_result' } } }])
+  expect(s.records('worker.result')[0]?.value.artifacts[0].bundle_resource_id).toBe(bundleId)
+  expect(s.records('resource.created')).toHaveLength(2)
+  expect(s.records('runner.output.accepted')).toHaveLength(1)
+})
+
 it.each(['missing answer', 'text bundle'] as const)('still rejects a Producer result with %s', async failure => {
   const s = setup({ productionRuns: 2, collator: 'rule' })
   let invalidResult: Completion
@@ -557,8 +593,8 @@ it.each(['missing answer', 'text bundle'] as const)('still rejects a Producer re
   s.complete.mockImplementationOnce(async () => invalidResult)
   const run = s.store.start(s.task, 'Reject an invalid lecture result', 'production', [])
   await vi.waitFor(() => expect(s.state.run(run).state).toBe('failed'))
-  expect(s.complete).toHaveBeenCalledTimes(failure === 'missing answer' ? 3 : 2)
-  expect(s.records('worker.result.rejected')).toMatchObject(failure === 'missing answer' ? [{}, { no_progress: true }] : [])
+  expect(s.complete).toHaveBeenCalledTimes(3)
+  expect(s.records('worker.result.rejected')).toMatchObject([{}, { no_progress: true }])
   expect(s.records('worker.ended')).toMatchObject([{ state: 'failed', code: failure === 'missing answer' ? 'INVALID_WORKER_RESULT' : 'INVALID_BUNDLE_SOURCE' }])
   expect(s.records('runner.output.accepted')).toEqual([])
   expect(new RunnerArtifactState(s.db, s.state).artifact(s.task, 'invalid-lecture')).toBeNull()

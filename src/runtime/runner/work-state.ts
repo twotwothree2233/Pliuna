@@ -38,6 +38,12 @@ const terminalAttempt = new Set<ExecutionAttempt['state']>(['succeeded', 'failed
 const terminalRun = new Set<RunnerRun['state']>(['completed', 'failed', 'cancelled', 'interrupted'])
 function fail(code: string, message: string): never { throw new ContractError(code, message) }
 
+export class PlanInputFailure extends ContractError {
+  constructor(readonly workId: string, readonly inputIndex: number, readonly failure: ContractError) {
+    super(failure.code, failure.message, failure.suggestion, failure.diagnostic)
+  }
+}
+
 // Consumption callbacks are synchronous database installations. Keeping their
 // result in the same transaction makes an acknowledgement safe to repeat.
 function json(value: unknown): string {
@@ -397,8 +403,21 @@ export class RunnerWorkState {
       }
       for (const work of plan) {
         if (!sameSource(run, work) || work.current_attempt_id !== undefined || work.root_cause !== undefined || work.result_revision !== undefined || !['planned', 'queued', 'waiting'].includes(work.state) || goal && work.requirement_ids.some(id => !goal.requirements.some(requirement => requirement.requirement_id === id))) fail('RUNNER_PLAN_CONFLICT', 'Logical work does not match its current source and requirements')
-        this.dependenciesCurrent(work.dependencies, false, proposed)
-        this.checkContentInputs(work)
+        const inputs = work.purpose === 'production' ? work.assignment?.inputs ?? [] : []
+        for (const dependency of work.dependencies) try { this.dependenciesCurrent([dependency], false, proposed) } catch (error) {
+          const inputIndex = dependency.kind === 'work' ? inputs.findIndex(input => 'work_id' in input && input.work_id === dependency.work_id) : -1
+          if (inputIndex >= 0 && error instanceof ContractError && ['RUNNER_DEPENDENCY_INVALID', 'RUNNER_OUTPUT_UNAVAILABLE', 'RUNNER_DEPENDENCY_CYCLE'].includes(error.code)) {
+            // Upstream failures belong to the consumer's output binding. The upstream fields may not be visible here.
+            const scoped = error instanceof BoundContentError ? new ContractError(error.code, 'The upstream work has an invalid dependency') : error
+            throw new PlanInputFailure(work.work_id, inputIndex, scoped)
+          }
+          throw error
+        }
+        try { this.checkContentInputs(work) } catch (error) {
+          const inputIndex = error instanceof BoundContentError ? inputs.findIndex(input => equivalent(input, error.input)) : -1
+          if (inputIndex >= 0 && error instanceof ContractError) throw new PlanInputFailure(work.work_id, inputIndex, error)
+          throw error
+        }
         const row = this.db.prepare('SELECT payload_json FROM runner_work WHERE work_id=?').get(work.work_id) as PayloadRow | undefined
         if (!row) { updates.add(work.work_id); continue }
         const old = this.payload('runner_logical_work', row)

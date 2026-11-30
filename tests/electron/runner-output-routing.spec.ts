@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import type { ArtifactCandidate, ArtifactIndex, CompositionBatch, ExecutionScope, ContentPlan, HostRequest, Outline, OutlineSection, Snapshot, WorkDependency } from '../../src/shared/types'
 import { chooseModel, configureModel } from '../helpers/settings-ui'
-import { frame, modelServer, synthetic } from '../helpers/model-server'
+import { frame, modelServer, ROUTE_WORK, synthetic } from '../helpers/model-server'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
 interface ProducerBinding { owner: ExecutionScope; plan_revision: number; dependencies: WorkDependency[]; goal: ContentPlan; requirement_ids: string[]; sections: OutlineSection[] }
@@ -27,9 +27,9 @@ async function unusedPort(): Promise<number> {
   return port
 }
 
-for (const mode of ['wrapped valid', 'malformed', 'repeated invalid tool', 'unresolved'] as const) test(`Web routes ${mode} production output through acceptance`, async () => {
+for (const mode of ['planned publication', 'wrapped valid', 'malformed', 'repeated invalid tool', 'unresolved'] as const) test(`Web routes ${mode} production output through acceptance`, async () => {
   test.setTimeout(90000)
-  const malformed = mode === 'malformed', repeatedInvalidTool = mode === 'repeated invalid tool', unresolvedWork = mode === 'unresolved'
+  const planned = mode === 'planned publication', malformed = mode === 'malformed', repeatedInvalidTool = mode === 'repeated invalid tool', unresolvedWork = mode === 'unresolved'
   const reply = '已生成多臂老虎机讲义，可在内容区阅读。'
   const prefix = '我已将讲义制作成一个独立的 managed-v1 视图。'
   const unresolvedReply = '内容未发布。' + '资源校验失败，所需内容尚未完成。'.repeat(20)
@@ -41,7 +41,7 @@ for (const mode of ['wrapped valid', 'malformed', 'repeated invalid tool', 'unre
   }
   const errors: string[] = [], pageErrors: string[] = [], histories: ProviderMessage[][] = []
   let createdResource: string | undefined
-  let bundleWrites = 0, producedResults = 0
+  let bundleWrites = 0, producedResults = 0, acceptedPlans = 0
   let rejectedRequests = 0, rejectionFeedbackReceived = false
   const server = await modelServer(({ body }, response) => {
     if (synthetic(body, response)) return
@@ -59,6 +59,21 @@ for (const mode of ['wrapped valid', 'malformed', 'repeated invalid tool', 'unre
       }
       const current = [...messages].reverse().find(message => message.role === 'user')
       const request = JSON.parse(current?.content ?? '').request
+      if (planned && system.startsWith('Route the latest Task message.')) {
+        if (request === followup) {
+          histories.push(structuredClone(messages))
+          complete(response, { content: JSON.stringify({ kind: 'reply', text: secondReply }) }); return
+        }
+        expect(request).toBe(initial)
+        const tool = messages.at(-1)
+        if (tool?.role === 'tool') {
+          expect(JSON.parse(tool.content!)).toMatchObject({ execution: 'success', data: { revision: 1, assignment_keys: ['lecture'] } })
+          acceptedPlans++
+          complete(response, { content: JSON.stringify({ kind: 'new' }) }); return
+        }
+        const plan = { action: 'dispatch', base_revision: 0, assignments: [{ assignment_key: 'lecture', instructions: 'Produce the requested lecture View.', required: true, requirement_ids: ['content'], outputs: [{ kind: 'artifact', output_key: 'bandit-lecture', exposure: 'publish' }] }] }
+        complete(response, { tool_calls: [{ index: 0, id: 'plan-lecture', type: 'function', function: { name: 'call', arguments: JSON.stringify({ capability: ROUTE_WORK, input_json: JSON.stringify(plan) }) } }] }, 'tool_calls'); return
+      }
       if (request === followup) { histories.push(structuredClone(messages)); complete(response, { content: secondReply }); return }
       if (request !== initial) throw Error('Unexpected isolated output-routing input')
       const boundData = system.split('\n').find(line => line.startsWith('Bound data: '))
@@ -66,6 +81,10 @@ for (const mode of ['wrapped valid', 'malformed', 'repeated invalid tool', 'unre
       const binding = JSON.parse(boundData.slice('Bound data: '.length)) as ProducerBinding
       const { owner, plan_revision, dependencies, requirement_ids, sections } = binding, section = sections[0]!
       if (owner.purpose !== 'production') throw Error('Production source required')
+      if (planned) {
+        expect(acceptedPlans).toBe(1)
+        expect(binding).toMatchObject({ plan_revision: 1, assignment: { instructions: 'Produce the requested lecture View.' }, requirement_ids: ['content'] })
+      }
       if (repeatedInvalidTool) {
         rejectedRequests++
         if (rejectedRequests > 2) throw Error('Unchanged invalid input triggered a third model request')
@@ -104,7 +123,7 @@ for (const mode of ['wrapped valid', 'malformed', 'repeated invalid tool', 'unre
         bundle_resource_id: resourceId, presentation_kind: 'managed-v1', width_constraint: 'full', interaction_kind: 'none',
         provenance_ref: { task_id: owner.task_id, kind: 'resource', id: resourceId }, dependencies, requirement_ids, unresolved: [], title: '多臂老虎机讲义'
       }
-      const encoded = JSON.stringify({ version: 1, complete: true, answer: reply, artifacts: [artifactDraft(candidate)], requirement_ids, unresolved: [] })
+      const encoded = JSON.stringify({ version: 1, complete: true, answer: planned ? null : reply, artifacts: [artifactDraft(candidate)], requirement_ids, unresolved: [] })
       const protocol = malformed ? encoded.replace(/"([a-z_]+)":/g, '$1:') : encoded
       producedResults++
       complete(response, { content: `${prefix}\n\n\`\`\`json\n${protocol}\n\`\`\`\n这是内部交付结果。` })
@@ -120,13 +139,16 @@ for (const mode of ['wrapped valid', 'malformed', 'repeated invalid tool', 'unre
     return response.data as T
   }, request)
   try {
-    app = await electron.launch({ executablePath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: directory, PLIUNA_TEST_RUNNER: 'dual', PLIUNA_TEST_RUNNER_COLLATOR: 'model', PLIUNA_WEB: '1', PLIUNA_WEB_PORT: String(port) } })
+    const env = { ...process.env }
+    delete env.TRELLIS_TEST_RUNNER
+    delete env.PLIUNA_TEST_RUNNER
+    app = await electron.launch({ executablePath, args: ['.'], env: { ...env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: directory, PLIUNA_WEB: '1', PLIUNA_WEB_PORT: String(port), ...(planned ? {} : { PLIUNA_TEST_RUNNER: 'dual', PLIUNA_TEST_RUNNER_COLLATOR: 'model' }) } })
     await expect.poll(() => fetch(url).then(response => response.status).catch(() => 0), { timeout: 15000 }).toBe(200)
     const browserWindow = app.waitForEvent('window')
     await app.evaluate(({ BrowserWindow }, url) => { const window = new BrowserWindow({ show: false, width: 1440, height: 960, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } }); void window.loadURL(url) }, url)
     page = await browserWindow
     page.on('pageerror', error => pageErrors.push(error.message))
-    const center = page.getByRole('main'), agent = page.locator('#pane-right'), replies = agent.getByRole('region', { name: '任务回复', exact: true })
+    const center = page.getByRole('main'), agent = page.locator('#pane-right'), replies = agent.getByRole('region', { name: '任务对话', exact: true })
     await expect(page.getByRole('button', { name: '创建第一个任务', exact: true })).toBeVisible()
     await configureModel(page, { id: 'routing-main', url: server.url, key: 'isolated-routing-key', model: 'routing-wire', context: 100000, output: 4096 })
     await call({ type: 'model.test', model_id: 'routing-main', role: 'main', confirm_cost: true })
@@ -147,8 +169,7 @@ for (const mode of ['wrapped valid', 'malformed', 'repeated invalid tool', 'unre
       expect(unfinished.runner?.goals[0]?.reply).not.toBeNull()
       expect(unfinished.runner?.scope?.state).not.toBe('complete')
       expect(bundleWrites).toBe(1); expect(producedResults).toBe(1); expect(rejectionFeedbackReceived).toBe(true)
-      await expect(replies.locator('.task-reply-text[role="status"]')).toHaveText('本轮已结束，目标尚未完成。')
-      await expect(replies).not.toContainText(unresolvedReply)
+      await expect(replies).toContainText(unresolvedReply)
       await expect(replies).not.toContainText('任务已完成')
       await expect(center.getByRole('heading', { name: '尚无已发布内容', exact: true })).toBeVisible()
     } else if (malformed || repeatedInvalidTool) {
@@ -181,24 +202,35 @@ for (const mode of ['wrapped valid', 'malformed', 'repeated invalid tool', 'unre
         return (await snapshot()).views.length
       }, { timeout: 30000, intervals: [100, 200, 500] }).toBe(1)
       await expect(center.getByRole('heading', { name: 'BANDIT_PUBLISHED_LECTURE', exact: true })).toBeVisible()
-      await expect(replies).toContainText('任务已完成，内容已发布。')
-      await expect(replies).not.toContainText(reply)
+      await expect(replies).toContainText('内容已发布。')
+      if (planned) await expect(replies).not.toContainText(reply)
+      else await expect(replies).toContainText(reply)
       await expect(replies).not.toContainText(prefix)
       await expect(replies).not.toContainText('bundle_resource_id')
       await expect(replies).not.toContainText(createdResource!)
       await expect(center).not.toContainText(reply)
       const published = await snapshot()
-      expect(published.runner?.goals[0]?.delivery).toBe('published')
-      expect(published.runner?.goals[0]?.artifact_count).toBe(1)
       expect(published.views[0]?.bundle).toMatchObject({ html: bundle.html, css: bundle.css })
+      if (planned) {
+        await expect.poll(async () => (await snapshot()).runner?.scope).toMatchObject({ state: 'complete', published_count: 1 })
+        expect(published.records.filter(record => record.kind === 'runner.plan.installed').map(record => record.payload)).toEqual([expect.objectContaining({ routed: true, plan_revision: 1 })])
+      } else {
+        expect(published.runner?.goals[0]).toMatchObject({ delivery: 'published', artifact_count: 1 })
+      }
       await page.getByLabel('想从哪里开始？').fill(followup)
       await page.getByRole('button', { name: '发送消息', exact: true }).click()
       await expect(replies).toContainText(secondReply)
-      expect((await snapshot()).runner?.goals.at(-1)?.artifact_count).toBe(0)
+      if (planned) expect((await snapshot()).records.filter(record => record.kind === 'runner.plan.installed')).toHaveLength(1)
+      else expect((await snapshot()).runner?.goals.at(-1)?.artifact_count).toBe(0)
       expect(histories).toHaveLength(1)
       const history = histories[0]!.filter(message => message.role !== 'system')
-      expect(history.map(message => message.role)).toEqual(['user', 'assistant', 'user'])
-      expect(history[1]!.content).toBe(reply)
+      if (planned) {
+        expect(JSON.parse(history.at(-1)!.content!)).toMatchObject({ request: followup, preceding_delivery: { required_outputs: ['artifact'] } })
+        expect(history.every(message => message.content !== reply)).toBe(true)
+      } else {
+        expect(history.map(message => message.role)).toEqual(['user', 'assistant', 'user'])
+        expect(history[1]!.content).toBe(reply)
+      }
       expect(history.every(message => message.tool_calls === undefined)).toBe(true)
     }
     if (repeatedInvalidTool || unresolvedWork) expect(createdResource).toBeUndefined()

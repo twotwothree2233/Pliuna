@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import type { ArtifactCandidate, ArtifactIndex, CompositionBatch, ExecutionScope, HostRequest, LiveFlowSnapshot, Outline, OutlineSection, Snapshot, WorkDependency } from '../../src/shared/types'
 import { chooseModel, configureModel } from '../helpers/settings-ui'
-import { frame, modelServer, synthetic, textStream } from '../helpers/model-server'
+import { frame, hostToolStream, modelServer, ROUTE_WORK, synthetic, textStream } from '../helpers/model-server'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
 interface ProviderMessage { role: string; content: string | null; tool_calls?: unknown[] }
@@ -340,7 +340,14 @@ test('Web mode corrects an invalid managed resource in the same Worker before pu
       }
       const current = [...messages].reverse().find(message => message.role === 'user')
       if (JSON.parse(current?.content ?? '').request !== initial) throw Error('Unexpected managed resource recovery input')
-      if (!system.includes('Bound data: ')) { complete(response, { content: JSON.stringify({ kind: 'new' }) }); return }
+      if (!system.includes('Bound data: ')) {
+        if (messages.at(-1)?.role === 'tool') complete(response, { content: JSON.stringify({ kind: 'new' }) })
+        else hostToolStream(response, 'call', { capability: ROUTE_WORK, arguments: { action: 'dispatch', base_revision: 0, final_answer: 'lesson', assignments: [{
+          assignment_key: 'lesson', instructions: 'Publish the lesson and send its confirmation.', required: true, requirement_ids: ['content', 'answer'],
+          outputs: [{ kind: 'artifact', output_key: 'raw-number-lesson', exposure: 'publish' }, { kind: 'answer', output_key: 'confirmation' }]
+        }] } })
+        return
+      }
       const binding = JSON.parse(system.slice(system.indexOf('Bound data: ') + 'Bound data: '.length)) as ProducerBinding
       if (binding.owner.purpose !== 'production') throw Error('Expected production Worker')
       bindings.push(binding)
@@ -362,7 +369,7 @@ test('Web mode corrects an invalid managed resource in the same Worker before pu
         artifact_id: 'raw-number-lesson', candidate_id: 'raw-number-candidate', base_artifact_revision: 0, plan_revision,
         section_id: section.section_id, section_position_revision: section.position_revision, order_key: section.order_key,
         bundle_resource_id: resourceId!, presentation_kind: 'managed-v1', width_constraint: 'full', interaction_kind: 'input',
-        provenance_ref: { task_id: owner.task_id, kind: 'resource', id: resourceId! }, dependencies, requirement_ids, unresolved: [], title: '学习次数讲义'
+        provenance_ref: { task_id: owner.task_id, kind: 'resource', id: resourceId! }, dependencies, requirement_ids: ['content'], unresolved: [], title: '学习次数讲义'
       }
       complete(response, { content: JSON.stringify({ version: 1, complete: true, answer: reply, artifacts: [artifactDraft(candidate)], requirement_ids, unresolved: [] }) })
     } catch (error) {

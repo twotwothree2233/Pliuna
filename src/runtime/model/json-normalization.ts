@@ -117,9 +117,10 @@ function scan(text: string, resourceContent: boolean): Scan {
   return { kind: 'scanned', duplicate, punctuation: repair, invalidEscapes, bundleEscape }
 }
 
-export function normalizeToolInputJson(original: string, resourceContent = false): NormalizedJson {
+export function normalizeToolInputJson(original: string, resourceContent = false, strictOnly = false): NormalizedJson {
   if (Buffer.byteLength(original) > defaults.transport.rpc_message_bytes) return { kind: 'size_limit' }
   const strict = parse(original)
+  if (strictOnly && !strict) return { kind: 'invalid_json' }
   const repairs: JsonRepair[] = []
   let start = 0, end = original.length
   if (!strict) {

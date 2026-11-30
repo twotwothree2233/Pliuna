@@ -1367,14 +1367,14 @@ output_key: RouteWorkRunnerId
 kind: ("answer" | "artifact")
 exposure?: ("handoff" | "publish")
 }[]
-export type RouteWorkRunnerInstalledInput = (RouteWorkRunnerOutputBinding | RouteWorkRunnerMaterialBinding | RouteWorkRunnerPublishedBinding)
 /**
  * @maxItems 32
  */
-export type RouteWorkRunnerAssignmentInputs = (RouteWorkRunnerInstalledInput | {
+export type RouteWorkRunnerAssignmentInputs = (RouteWorkRunnerOutputBinding | RouteWorkRunnerMaterialBinding | RouteWorkRunnerPublishedBinding | {
 assignment_key: RouteWorkRunnerId
 output_key: RouteWorkRunnerId
 })[]
+export type RouteWorkRunnerInstalledInput = (RouteWorkRunnerOutputBinding | RouteWorkRunnerMaterialBinding | RouteWorkRunnerPublishedBinding)
 
 export interface RouteWorkRunnerWorkAssignment {
 assignment_key: RouteWorkRunnerId

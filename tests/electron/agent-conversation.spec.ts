@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import type { ServerResponse } from 'node:http'
 import { configureModel, chooseModel, chooseTheme } from '../helpers/settings-ui'
-import { hostToolStream, modelServer, synthetic, textStream } from '../helpers/model-server'
+import { hostToolStream, modelServer, ROUTE_WORK, synthetic, textStream } from '../helpers/model-server'
 import type { HostRequest, RunActivity, Snapshot, TaskMessagePage } from '../../src/shared/types'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
@@ -342,19 +342,28 @@ test('approval stays on its originating message while another Run is stopped', a
     const system = body.messages[0].content ?? '', last = body.messages.at(-1)
     const current = JSON.parse(body.messages.findLast((message: { role: string }) => message.role === 'user').content).request
     if (!system.includes('Bound data: ')) {
-      if (current === alpha) textStream(response, JSON.stringify({ kind: 'new' }))
+      if (current === alpha) {
+        if (last.role === 'tool') textStream(response, JSON.stringify({ kind: 'new' }))
+        else hostToolStream(response, 'call', { capability: ROUTE_WORK, arguments: { action: 'dispatch', base_revision: 0, assignments: [{
+          assignment_key: 'alpha', instructions: 'Remove the temporary entry and produce the requested content.', required: true, requirement_ids: ['content'],
+          outputs: [{ kind: 'artifact', output_key: 'alpha', exposure: 'publish' }]
+        }] } })
+      }
       else if (current === beta) held = response
       else textStream(response, JSON.stringify({ kind: 'reply', text: '后续对话仍然可用。' }))
       return
     }
-    const binding = JSON.parse(system.slice(system.indexOf('Bound data: ') + 'Bound data: '.length)) as { requirement_ids: string[] }
+    const binding = JSON.parse(system.slice(system.indexOf('Bound data: ') + 'Bound data: '.length)) as { owner: { task_id: string; request_id: string; intent_revision: number }; requirement_ids: string[] }
     if (last.role !== 'tool') {
       hostToolStream(response, 'write', { type: 'task_data.create', data: { schema: { type: 'string' }, value: 'PRIVATE_ALPHA_DATA', references: [] } }, '', 'alpha-create')
     } else if (last.tool_call_id === 'alpha-create') {
       dataId = JSON.parse(last.content).data.id
       removeCalls++
       hostToolStream(response, 'write', { type: 'task_data.remove', id: dataId, expected_revision: 1 }, '', 'alpha-remove')
-    } else textStream(response, JSON.stringify({ version: 1, complete: false, answer: 'ALPHA 操作已结束。', artifacts: [], requirement_ids: [], unresolved: binding.requirement_ids }))
+    } else {
+      const { task_id, request_id, intent_revision } = binding.owner
+      textStream(response, JSON.stringify({ version: 1, complete: true, answer: null, artifacts: [], requirement_ids: [], unresolved: binding.requirement_ids.map(requirement_id => ({ task_id, request_id, intent_revision, requirement_id })) }))
+    }
   })
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-runner-messages-')), env = { ...process.env }
   delete env.PLIUNA_TEST_RUNNER; delete env.TRELLIS_TEST_RUNNER

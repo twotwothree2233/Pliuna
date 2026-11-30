@@ -10,12 +10,13 @@ import { modelToolRequest } from '../../src/runtime/model/tool-input'
 import type { RunnerAdmission } from '../../src/runtime/runner/admission'
 import { RUNNER_LIMITS } from '../../src/runtime/runner/limits'
 import { DISCOVER_INPUTS, READ_BOUND_INPUT, READ_WORK_OUTPUT, REPORT_MISSING_INPUT, ROUTE_WORK } from '../../src/runtime/runner/orchestration-tool'
-import { RunnerWorkState } from '../../src/runtime/runner/work-state'
+import { PlanInputFailure, RunnerWorkState } from '../../src/runtime/runner/work-state'
 import { RuntimeStore } from '../../src/runtime/store'
 import type { ModelConfiguration } from '../../src/shared/contracts.generated'
 import defaults from '../../src/shared/contracts/development-defaults.json'
 import type { LiveFlowSnapshot, TaskMessagePage } from '../../src/shared/types'
 import { formatDeliveryNotice } from '../../src/renderer/src/model-errors'
+import { ContractError } from '../../src/shared/validation'
 
 type Row = Record<string, any>
 const stores: RuntimeStore[] = []
@@ -24,6 +25,12 @@ afterEach(() => { for (const store of stores.splice(0)) store.close(); vi.restor
 const answer = (text: string): Completion => ({ text, calls: [], finish: 'stop', usage: { prompt_tokens: 30, completion_tokens: 8 } })
 const invoke = (capability: string, input: unknown): Completion => ({ ...answer(''), finish: 'tool_calls', calls: [
   { id: `call-${capability}`, type: 'function', function: { name: 'call', arguments: JSON.stringify({ capability, input_json: JSON.stringify(input) }) } }
+] })
+const publicationDraft = () => invoke(ROUTE_WORK, { action: 'dispatch', base_revision: 0, assignments: [
+  { assignment_key: 'publish', instructions: 'Prepare the requested View', required: true, requirement_ids: ['content'], outputs: [{ kind: 'artifact', output_key: 'view', exposure: 'publish' }] }
+] })
+const answerDraft = (inputs: Row[] = []) => invoke(ROUTE_WORK, { action: 'dispatch', base_revision: 0, final_answer: 'reply', assignments: [
+  { assignment_key: 'reply', instructions: 'Write the requested reply', required: true, requirement_ids: ['answer'], outputs: [{ kind: 'answer', output_key: 'text' }], inputs }
 ] })
 function deferred<T>() {
   let resolve!: (value: T) => void
@@ -114,10 +121,41 @@ it('answers ordinary questions in one model call and reports actual progress wit
   expect(s.store.snapshot(s.task).views).toEqual([])
 })
 
+it.each(['new', 'delegate'])('requires an explicit draft before accepting %s and dispatches only after accepting it', async kind => {
+  const s = setup({ conversationRouting: true }), route = answer(JSON.stringify({ kind }))
+  s.complete.mockResolvedValueOnce(route).mockImplementationOnce(async (_config, _key, messages) => {
+    expect(messages.at(-1)?.content).toContain('work draft')
+    expect(s.records('runner.plan.installed')).toEqual([])
+    return kind === 'new' ? publicationDraft() : answerDraft()
+  }).mockImplementationOnce(async () => {
+    expect(s.records('runner.plan.installed')).toEqual([])
+    return route
+  }).mockImplementationOnce(async (_config, _key, messages) => {
+    expect(s.records('runner.plan.installed')).toHaveLength(1)
+    const { owner: { task_id, request_id, intent_revision } } = JSON.parse(messages[0]!.content!.split('Bound data: ').at(-1)!) as Row
+    return kind === 'new' ? answer(JSON.stringify({ version: 1, complete: true, answer: null, artifacts: [], requirement_ids: [], unresolved: [{ task_id, request_id, intent_revision, requirement_id: 'content' }] })) : answer('The planned response.')
+  })
+  const request = s.submit('Run the requested work.')
+  const status = () => s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })
+  await vi.waitFor(() => expect(status()).toMatchObject({ state: 'started', delivery_state: kind === 'new' ? 'incomplete' : 'complete' }), { timeout: 5000 })
+  expect(s.complete).toHaveBeenCalledTimes(4)
+  expect(s.records('runner.plan.installed').map(({ payload }) => payload)).toEqual([expect.objectContaining({ request_id: request.request_id, routed: true })])
+})
+
+it.each(['new', 'delegate'])('stops after the Router repeats %s without a draft', async kind => {
+  const s = setup({ conversationRouting: true })
+  s.complete.mockResolvedValue(answer(JSON.stringify({ kind })))
+  const request = s.submit('Run the requested work.')
+  await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ state: 'rejected', code: 'MODEL_FORMAT_UNRESOLVED' }))
+  expect(s.complete).toHaveBeenCalledTimes(2)
+  expect(s.records('runner.plan.installed')).toEqual([])
+  expect(s.records('runner.answer')).toEqual([])
+})
+
 it('saves a direct assignment while production is occupied and starts it without asking the Router again', async () => {
   const s = setup({ conversationRouting: true, productionRuns: 1 }), first = deferred<Completion>()
   const status = (request: Row) => s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id }) as Row
-  s.complete.mockResolvedValueOnce(answer('{"kind":"new"}')).mockImplementationOnce(() => first.promise)
+  s.complete.mockResolvedValueOnce(answerDraft()).mockResolvedValueOnce(answer('{"kind":"delegate"}')).mockImplementationOnce(() => first.promise)
   const blocker = s.submit('Keep the production slot occupied.')
   await vi.waitFor(() => expect(status(blocker).state).toBe('started'))
   s.complete.mockResolvedValueOnce(invoke(ROUTE_WORK, { action: 'dispatch', base_revision: 0, final_answer: 'answerer', assignments: [
@@ -129,12 +167,116 @@ it('saves a direct assignment while production is occupied and starts it without
   const queued = s.submit('Delegate this answer.')
   await vi.waitFor(() => expect(s.requestInput(queued.request_id)).toMatchObject({ code: 'PRODUCTION_ADMISSION_PENDING', admission_dispatch: { plan: { final_answer: 'answerer' } } }))
   expect(s.records('runner.plan.installed').filter(({ payload }) => payload.request_id === queued.request_id)).toHaveLength(0)
-  expect(s.complete).toHaveBeenCalledTimes(4)
+  expect(s.complete).toHaveBeenCalledTimes(5)
   first.resolve(answer('The slot can be released.'))
   await vi.waitFor(() => expect(status(queued)).toMatchObject({ state: 'started', run_state: 'completed' }))
-  expect(s.complete).toHaveBeenCalledTimes(5)
+  expect(s.complete).toHaveBeenCalledTimes(6)
   expect(s.records('runner.plan.installed').filter(({ payload }) => payload.request_id === queued.request_id)).toHaveLength(1)
   expect(s.records('runner.answer').map(({ payload }) => payload.text)).toContain('The direct result.')
+})
+
+it.each([false, true])('replans an expired queued binding once, then either installs or stops (expires again: %s)', async expiresAgain => {
+  const s = setup({ conversationRouting: true })
+  const original = importText(s.store, s.task, 'Prior notes', 'Original.'), replacement = importText(s.store, s.task, 'Other notes', 'Replacement.'), attachment = importText(s.store, s.task, 'Attachment', 'Always attached.')
+  const binding = (id: string) => ({ kind: 'material', resource_id: id })
+  let occupied = true
+  vi.spyOn(s.store as unknown as { runnerRunAvailable(): boolean }, 'runnerRunAvailable').mockImplementation(() => !occupied)
+  s.complete.mockResolvedValueOnce(answerDraft([binding(original.id)]))
+    .mockResolvedValueOnce(answer('{"kind":"delegate"}'))
+    .mockImplementationOnce(async (_config, _key, messages) => {
+      expect(JSON.parse(messages.at(-1)!.content!)).toMatchObject({ admission_replan: { kind: 'delegate', code: 'RUNNER_DEPENDENCY_INVALID', final_answer: true, base_revision: 0,
+        diagnostic: { next_action: { router_action: 'discover_input', route: { kind: 'delegate' }, base_revision: 0 }, issues: [expect.objectContaining({ code: 'MATERIAL_REMOVED', document: 'accepted_draft', path: '/assignments/0/inputs/0/resource_id', assignment_key: 'reply' })] }
+      } })
+      expect(s.records('runner.plan.installed')).toHaveLength(0)
+      occupied = expiresAgain
+      return answerDraft([binding(replacement.id)])
+    }).mockResolvedValueOnce(answer('{"kind":"delegate"}'))
+    .mockImplementationOnce(async (_config, _key, messages) => {
+      expect(expiresAgain).toBe(false)
+      expect(JSON.parse(messages.filter(message => message.role === 'user').at(-1)!.content!)).toMatchObject({ bound: { bound_inputs: [expect.objectContaining({ binding: expect.objectContaining({ resource_id: replacement.id }) })] } })
+      return answer('Reply from the current plan.')
+    })
+  const request = s.submit('Use whichever notes are available.', [attachment.id])
+  const status = () => s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id }) as Row
+  const expectQueued = (id: string) => expect(s.requestInput(request.request_id)).toMatchObject({ code: 'PRODUCTION_ADMISSION_PENDING', admission_dispatch: { plan: { assignments: [{ inputs: [binding(id)] }] } } })
+  await vi.waitFor(() => expectQueued(original.id))
+  s.record('material.removed', { resource_id: original.id })
+  occupied = false
+  if (expiresAgain) {
+    await vi.waitFor(() => expectQueued(replacement.id))
+    s.record('material.removed', { resource_id: replacement.id })
+    occupied = false
+    await vi.waitFor(() => expect(status()).toMatchObject({ state: 'rejected', code: 'RUNNER_DEPENDENCY_INVALID' }))
+  } else {
+    await vi.waitFor(() => expect(status()).toMatchObject({ state: 'started', delivery_state: 'complete' }), { timeout: 5000 })
+  }
+  expect(s.records('chapter.route.started')).toHaveLength(2)
+  const failures = s.records('runner.plan.admission_rejected').map(({ payload }) => payload)
+  expect(failures.map(payload => payload.exhausted)).toEqual(expiresAgain ? [false, true] : [false])
+  if (expiresAgain) expect(s.requestInput(request.request_id).admission_replan.diagnostic).toEqual(failures.at(-1)!.diagnostic)
+  expect(s.records('runner.plan.installed')).toHaveLength(expiresAgain ? 0 : 1)
+  expect(s.complete).toHaveBeenCalledTimes(expiresAgain ? 4 : 5)
+})
+
+it('rolls back the plan and Run when installation fails after persisting the work', async () => {
+  const s = setup({ conversationRouting: true }), originalInstall = RunnerWorkState.prototype.installPlan
+  vi.spyOn(RunnerWorkState.prototype, 'installPlan').mockImplementation(function (this: RunnerWorkState, works) {
+    originalInstall.call(this, works)
+    throw new Error('Simulate a failure after the work rows were written')
+  })
+  s.complete.mockResolvedValueOnce(answerDraft()).mockResolvedValueOnce(answer('{"kind":"delegate"}'))
+  const request = s.submit('Delegate the answer.')
+  await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ state: 'confirmation_required', code: 'REQUEST_START_FAILED' }))
+  expect(new RunnerWorkState(s.db, s.store.epoch).taskWorks(s.task)).toEqual([])
+  expect(s.store.runnerGoals({ task_id: s.task }).goals).toEqual([])
+  expect(s.records('runner.plan.installed')).toEqual([])
+  expect(s.complete).toHaveBeenCalledTimes(2)
+})
+
+it('maps an installation failure to the originating input and performs no partial dispatch', async () => {
+  const s = setup({ conversationRouting: true }), original = RunnerWorkState.prototype.installPlan
+  const source = importText(s.store, s.task, 'Approved notes', 'Original notes.'), input = { kind: 'material', resource_id: source.id }
+  let failOnce = true
+  vi.spyOn(RunnerWorkState.prototype, 'installPlan').mockImplementation(function (this: RunnerWorkState, works) {
+    const installed = original.call(this, works)
+    if (failOnce && works[0]?.purpose === 'production' && works[0].assignment) {
+      failOnce = false
+      throw new PlanInputFailure(works[0].work_id, 0, new ContractError('RUNNER_DEPENDENCY_INVALID', 'Simulated stale binding inside the installation transaction'))
+    }
+    return installed
+  })
+  s.complete.mockResolvedValueOnce(answerDraft([input])).mockResolvedValueOnce(answer('{"kind":"delegate"}'))
+    .mockImplementationOnce(async (_config, _key, messages) => {
+      expect(new RunnerWorkState(s.db, s.store.epoch).taskWorks(s.task)).toEqual([])
+      expect(s.records('runner.plan.installed')).toHaveLength(0)
+      expect(s.records('worker.state')).toHaveLength(0)
+      expect(JSON.parse(messages.at(-1)!.content!)).toMatchObject({ admission_replan: { diagnostic: {
+        issues: [expect.objectContaining({ path: '/assignments/0/inputs/0', assignment_key: 'reply', document: 'accepted_draft' })], next_action: { base_revision: 0, route: { kind: 'delegate' } }
+      } } })
+      return answerDraft([input])
+    }).mockResolvedValueOnce(answer('{"kind":"delegate"}')).mockResolvedValueOnce(answer('The authorized answer.'))
+  const request = s.submit('Delegate the answer using the notes.')
+  await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ delivery_state: 'complete' }))
+  expect(s.records('runner.plan.installed')).toHaveLength(1)
+  expect(s.records('runner.plan.admission_rejected')).toHaveLength(1)
+})
+
+it('requires a replacement baseline when existing output declarations do not fit the selected delivery', async () => {
+  const s = setup({ conversationRouting: true })
+  s.complete.mockResolvedValueOnce(publicationDraft()).mockResolvedValueOnce(answer('{"kind":"delegate"}'))
+    .mockImplementationOnce(async (_config, _key, messages) => {
+      expect(messages.at(-1)?.content).toContain('"router_action":"replace_draft"')
+      expect(messages.at(-1)?.content).toContain('"base_revision":2')
+      expect(messages.at(-1)?.content).toContain('"draft_retained":false')
+      expect(s.records('runner.plan.installed')).toHaveLength(0)
+      const fixed = answerDraft(), args = JSON.parse(fixed.calls[0]!.function.arguments)
+      fixed.calls[0]!.function.arguments = JSON.stringify({ ...args, input_json: JSON.stringify({ ...JSON.parse(args.input_json), base_revision: 2 }) })
+      return fixed
+    }).mockResolvedValueOnce(answer('{"kind":"delegate"}')).mockResolvedValueOnce(answer('An answer with no publication.'))
+  const request = s.submit('Give the answer in chat.')
+  await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ delivery_state: 'complete' }))
+  expect(s.records('runner.plan.installed')).toHaveLength(1)
+  expect(s.store.snapshot(s.task).views).toHaveLength(0)
 })
 
 it('asks the Router to correct a trailing status report without repeating a saved dispatch', async () => {
@@ -145,7 +287,8 @@ it('asks the Router to correct a trailing status report without repeating a save
     expect(messages[0]?.content).toContain('no prose, Markdown or status report')
     return answer('{"kind":"delegate"}\n\nThe assignment has started.')
   }).mockImplementationOnce(async (_config, _key, messages) => {
-    expect(messages.at(-1)?.content).toContain('keep that draft and return only its route')
+    expect(messages.at(-1)?.content).toContain('"router_action":"return_route"')
+    expect(messages.at(-1)?.content).toContain('"route":{"kind":"delegate"}')
     expect(JSON.parse(messages.find(message => message.role === 'tool')!.content!)).toMatchObject({ execution: 'success', data: { revision: 1 } })
     expect(s.records('runner.plan.installed')).toHaveLength(0)
     return answer('{"kind":"delegate"}')
@@ -280,6 +423,12 @@ it('returns a stale content binding to the Router before installing a draft', as
       expect(messages.at(-1)?.content).toContain('removed from active materials')
       expect(messages.at(-1)?.content).not.toContain(material.id)
       expect(runtime.records('runner.plan.installed')).toHaveLength(0)
+      return invoke(DISCOVER_INPUTS, { kind: 'material' })
+    }).mockImplementationOnce(async (_config, _key, messages) => {
+      const page = JSON.parse(messages.find(message => message.tool_call_id === `call-${DISCOVER_INPUTS}`)!.content!)
+      expect(page).toMatchObject({ execution: 'success', data: { items: [] } })
+      expect(messages.at(-1)?.content).toContain('"router_action":"replace_draft"')
+      expect(messages.at(-1)?.content).toContain('"base_revision":2')
       return dispatch(2, [])
     }).mockResolvedValueOnce(answer('{"kind":"delegate"}')).mockResolvedValueOnce(answer('Reply without the removed material.'))
   const request = runtime.submit('Use the active notes if available.')
@@ -288,11 +437,51 @@ it('returns a stale content binding to the Router before installing a draft', as
   expect(runtime.records('runner.plan.installed')).toHaveLength(1)
 })
 
+it('recovers a batch of attachment reads before repairing a separate plan error', async () => {
+  const s = setup({ conversationRouting: true })
+  const markers = ['FIRST ATTACHMENT', 'SECOND ATTACHMENT', 'THIRD ATTACHMENT']
+  const attachments = markers.map((text, index) => importText(s.store, s.task, `Notes ${index + 1}`, text))
+  const reads = (kind: string, prefix: string): Completion => ({ ...answer(''), finish: 'tool_calls', calls: attachments.map(({ id }, index) => ({
+    id: `${prefix}-${index}`, type: 'function', function: { name: 'read', arguments: JSON.stringify({ kind, id, selection: { lines: [1, 1] } }) }
+  })) })
+  const result = (messages: ChatMessage[], id: string) => JSON.parse(messages.find(message => message.tool_call_id === id)!.content!) as Row
+  const bindings = attachments.map(({ id }) => ({ kind: 'material', resource_id: id }))
+  s.complete.mockResolvedValueOnce(invoke(DISCOVER_INPUTS, { kind: 'material' }))
+    .mockImplementationOnce(async (_config, _key, messages) => {
+      expect(result(messages, `call-${DISCOVER_INPUTS}`).data.items.map((entry: Row) => entry.reference)).toEqual(expect.arrayContaining(bindings))
+      return reads('material', 'wrong')
+    }).mockImplementationOnce(async (_config, _key, messages) => {
+      expect(result(messages, 'wrong-0')).toMatchObject({ execution: 'not_executed', error: { code: 'INVALID_REQUEST', diagnostic: {
+        issues: [{ code: 'MATERIAL_REFERENCE_NOT_READ_KIND', path: '/kind', fix: expect.stringContaining('kind:"resource"'), repair: { op: 'replace', value: 'resource' } }],
+        router_state: { batch: [{ index: 0, status: 'failed' }, { index: 1, status: 'skipped' }, { index: 2, status: 'skipped' }] }
+      } } })
+      for (const id of ['wrong-1', 'wrong-2']) expect(result(messages, id)).toMatchObject({ execution: 'not_executed', data: { blocked_by: { index: 0, tool_call_id: 'wrong-0', code: 'INVALID_REQUEST' } } })
+      const run = s.records('model.tool_result').at(-1)!.payload.run_id
+      const activity = s.store.handle({ type: 'host.run.activity', task_id: s.task, run_id: run }) as Row
+      expect(activity.items.map(({ error, blocked_by_error }: Row) => [error, blocked_by_error])).toEqual([
+        ['INVALID_REQUEST', undefined], ['PREVIOUS_TOOL_FAILED', 'INVALID_REQUEST'], ['PREVIOUS_TOOL_FAILED', 'INVALID_REQUEST']
+      ])
+      expect(JSON.stringify(activity)).not.toMatch(/wrong-0|MATERIAL_REFERENCE_NOT_READ_KIND/)
+      return reads('resource', 'fixed')
+    }).mockImplementationOnce(async (_config, _key, messages) => {
+      for (const [index, text] of markers.entries()) expect(result(messages, `fixed-${index}`)).toMatchObject({ execution: 'success', delivery: 'delivered', data: { text: expect.stringContaining(text) } })
+      return invoke(ROUTE_WORK, { action: 'dispatch', base_revision: 0, final_answer: {}, assignments: [] })
+    }).mockImplementationOnce(async (_config, _key, messages) => {
+      expect(result(messages, `call-${ROUTE_WORK}`)).toMatchObject({ execution: 'not_executed', error: { code: 'INVALID_RUNNER_CONTRACT' } })
+      return answerDraft(bindings)
+    }).mockResolvedValueOnce(answer('{"kind":"delegate"}')).mockResolvedValueOnce(answer('All three attachments were considered.'))
+  const request = s.submit('Compare the three attachments and answer in chat.', attachments.map(({ id }) => id))
+  await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ delivery_state: 'complete' }))
+  expect(s.records('runner.plan.installed')).toHaveLength(1)
+  expect(s.records('model.format.rejected')).toHaveLength(2)
+})
+
 it('supplies the previous publication requirement on continuation and keeps the lecture body out of chat', async () => {
   const s = setup({ conversationRouting: true })
   const status = (request: Row) => s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id }) as Row
+  const result = (messages: ChatMessage[], id: string) => JSON.parse(messages.find(message => message.tool_call_id === id)!.content!) as Row
   const lecture = 'The Markov property conditions transitions on the current state.'
-  s.complete.mockResolvedValueOnce(answer('{"kind":"new"}')).mockImplementationOnce(async (_config, _key, messages) => {
+  s.complete.mockResolvedValueOnce(publicationDraft()).mockResolvedValueOnce(answer('{"kind":"new"}')).mockImplementationOnce(async (_config, _key, messages) => {
     const { owner } = JSON.parse(messages[0]!.content!.split('Bound data: ').at(-1)!) as Row
     const { task_id, request_id, intent_revision } = owner
     return answer(JSON.stringify({ version: 1, complete: true, answer: null, artifacts: [], requirement_ids: [], unresolved: [{ task_id, request_id, intent_revision, requirement_id: 'content' }] }))
@@ -303,22 +492,48 @@ it('supplies the previous publication requirement on continuation and keeps the 
 
   s.complete.mockImplementationOnce(async (_config, _key, messages) => {
     expect(messages[0]?.content).toContain('Do not substitute a chat answer for an unfinished publication.')
+    expect(messages[0]?.content).toContain('the publishing Worker renders it to HTML')
     expect(JSON.parse(messages.at(-1)!.content!)).toMatchObject({ request: '继续', preceding_delivery: {
       request_id: original.request_id, intent_revision: 1, state: 'incomplete', required_outputs: ['artifact']
     } })
     return invoke(ROUTE_WORK, { action: 'dispatch', base_revision: 0, assignments: [
-      { assignment_key: 'lecture', instructions: 'Publish the lecture in the View', required: true, requirement_ids: ['content'], outputs: [{ kind: 'artifact', output_key: 'lecture', exposure: 'publish' }] }
+      { assignment_key: 'lecture', instructions: 'Publish a standalone Markdown lecture in the View', required: true, requirement_ids: ['content'], outputs: [{ kind: 'artifact', output_key: 'lecture', exposure: 'publish' }] }
     ] })
   }).mockResolvedValueOnce(answer('{"kind":"new"}')).mockImplementationOnce(async (_config, _key, messages) => {
     expect(messages[0]?.content).toContain('Return answer:null')
+    expect(messages[0]?.content).toContain('The declared artifact outputs determine the delivery format')
+    expect(messages[0]?.content).not.toContain(READ_WORK_OUTPUT)
+    return { ...answer(''), finish: 'tool_calls', calls: [{ id: 'write-markdown', type: 'function', function: { name: 'write', arguments: JSON.stringify({ operation: 'resource.create', input: { display_name: '强化学习讲义', content: { type: 'text', text: `# Lecture\n\n${lecture}` } } }) } }] }
+  }).mockImplementationOnce(async (_config, _key, messages) => {
+    const receipt = JSON.parse(messages.find(message => message.tool_call_id === 'write-markdown')!.content!) as Row
+    expect(receipt).toMatchObject({ execution: 'not_executed', error: { code: 'INVALID_REQUEST', diagnostic: {
+      contract: 'write.resource.create', next_action: { kind: 'resubmit_tool_call' },
+      issues: [{ code: 'ARTIFACT_RESOURCE_CONTENT_TYPE', path: '/content/type', observed: 'text', fix: expect.stringContaining('input.content.value.html') }]
+    } } })
+    expect(receipt).not.toHaveProperty('data.id')
+    expect(s.records('resource.created')).toEqual([])
+    return { ...answer(''), finish: 'tool_calls', calls: [{ id: 'write-non-bundle-json', type: 'function', function: { name: 'write', arguments: JSON.stringify({ operation: 'resource.create', input: { display_name: '强化学习讲义', content: { type: 'json', value: { html: lecture } } } }) } }] }
+  }).mockImplementationOnce(async (_config, _key, messages) => {
+    const receipt = JSON.parse(messages.find(message => message.tool_call_id === 'write-non-bundle-json')!.content!) as Row
+    expect(receipt).toMatchObject({ execution: 'not_executed', error: { diagnostic: { issues: [{ code: 'ARTIFACT_BUNDLE_PROFILE_REQUIRED', path: '/content/value/profile', expected: 'managed-v1' }] } } })
+    expect(s.records('resource.created')).toEqual([])
     return { ...answer(''), finish: 'tool_calls', calls: [{ id: 'write-lecture', type: 'function', function: { name: 'write', arguments: JSON.stringify({ operation: 'resource.create', input: { display_name: '强化学习讲义', content: { type: 'json', value: {
       profile: 'managed-v1', html: `<article><h1>强化学习讲义</h1><p>${lecture}</p></article>`, css: '', state: { schema: { type: 'object', properties: {}, additionalProperties: false }, initial: {}, compatibility_version: 'static' }, forms: [], behaviors: [], references: [], export: []
     } } } }) } }] }
   }).mockImplementationOnce(async (_config, _key, messages) => {
+    expect(result(messages, 'write-lecture').execution).toBe('success')
+    return { ...answer(''), finish: 'tool_calls', calls: [{ id: 'write-probe', type: 'function', function: { name: 'write', arguments: JSON.stringify({ operation: 'resource.create', input: { display_name: 'probe', content: { type: 'text', text: 'probe' } } }) } }] }
+  }).mockImplementationOnce(async (_config, _key, messages) => {
     const { sections } = JSON.parse(messages[0]!.content!.split('Bound data: ').at(-1)!) as Row
-    const result = JSON.parse(messages.find(message => message.tool_call_id === 'write-lecture')!.content!) as Row
+    const probe = result(messages, 'write-probe')
+    const saved = result(messages, 'write-lecture')
+    expect(probe).toMatchObject({ execution: 'not_executed', error: { diagnostic: {
+      next_action: { kind: 'resubmit_result' }, issues: [{ path: '/content/type', fix: expect.stringContaining(saved.data.id) }]
+    } } })
+    expect(probe.error).not.toHaveProperty('suggestion')
+    expect(s.records('resource.created')).toHaveLength(1)
     return answer(JSON.stringify({ version: 1, complete: true, answer: null, requirement_ids: ['content'], unresolved: [], artifacts: [{
-      output_key: 'lecture', section_id: sections[0].section_id, bundle_resource_id: result.data.id, provenance_ref: result.provenance_ref, presentation_kind: 'managed-v1', width_constraint: 'full', interaction_kind: 'none', requirement_ids: ['content'], unresolved: []
+      output_key: 'lecture', section_id: sections[0].section_id, bundle_resource_id: saved.data.id, provenance_ref: saved.provenance_ref, presentation_kind: 'managed-v1', width_constraint: 'full', interaction_kind: 'none', requirement_ids: ['content'], unresolved: []
     }] }))
   })
   const continued = s.submit('继续')
@@ -429,8 +644,39 @@ it.each([
   independent.resolve(answer('Internal check.'))
   await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ state: 'started', run_state: 'completed', delivery_state: 'complete' }))
   expect(s.records('runner.answer').map(({ payload }) => payload.text)).toEqual(['The assembled answer.'])
+  const original = s.messages().find(message => message.kind === 'message.user' && message.request_id === request.request_id)
+  expect(s.messages().filter(message => message.role === 'assistant')).toEqual([expect.objectContaining({ kind: 'runner.answer', reply_to: original!.id, request_id: request.request_id, text: 'The assembled answer.' })])
   expect(s.complete).toHaveBeenCalledTimes(7 + pageCount)
   expect(s.db.prepare("SELECT count(*) AS count FROM runner_runs WHERE purpose='composition'").get()).toEqual({ count: 0 })
+})
+
+it.each([false, true])('runs independent inputs together and gates their consumer on both accepted versions (upstream fails: %s)', async fails => {
+  const s = setup({ conversationRouting: true }), left = deferred<void>(), right = deferred<void>(), called = new Set<string>()
+  const assignment = (key: string) => ({ assignment_key: key, instructions: `Perform ${key} branch`, required: true, requirement_ids: [], outputs: [{ kind: 'answer', output_key: 'text' }] })
+  const work = () => new RunnerWorkState(s.db, s.store.epoch).taskWorks(s.task)
+  s.complete.mockResolvedValueOnce(invoke(ROUTE_WORK, { action: 'dispatch', base_revision: 0, final_answer: 'assemble', assignments: [
+    assignment('left'), assignment('right'), { ...assignment('assemble'), requirement_ids: ['answer'], inputs: ['left', 'right'].map(assignment_key => ({ assignment_key, output_key: 'text' })) }
+  ] })).mockResolvedValueOnce(answer('{"kind":"delegate"}')).mockImplementation(async (_config, _key, messages) => {
+    const branch = /Perform (left|right|assemble) branch/.exec(messages[0]!.content!)?.[1]
+    expect(branch).toBeDefined()
+    called.add(branch!)
+    if (branch === 'left') { await left.promise; if (fails) throw new ModelError('MODEL_STREAM_INTERRUPTED'); return answer('Accepted left.') }
+    if (branch === 'right') { await right.promise; return answer('Accepted right.') }
+    const { bound: { work_outputs } } = JSON.parse(messages.filter(message => message.role === 'user').at(-1)!.content!) as Row
+    expect(work_outputs).toEqual(work().slice(0, 2).map(item => expect.objectContaining({ work_id: item.work_id, plan_revision: item.plan_revision, result_revision: item.result_revision, output_key: 'text' })))
+    return answer('Assembled from both branches.')
+  })
+  const request = s.submit('Gather two independent inputs and combine them.')
+  const status = () => s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })
+  await vi.waitFor(() => expect(called).toEqual(new Set(['left', 'right'])))
+  left.resolve()
+  await vi.waitFor(() => expect(work().slice(0, 2).map(item => item.state)).toEqual([fails ? 'failed' : 'succeeded', 'running']))
+  expect(called.has('assemble')).toBe(false)
+  right.resolve()
+  await vi.waitFor(() => expect(status()).toMatchObject({ run_state: fails ? 'failed' : 'completed', delivery_state: fails ? 'incomplete' : 'complete' }))
+  expect(work()[1]).toMatchObject({ state: 'succeeded', result_revision: 1 })
+  expect(called.has('assemble')).toBe(!fails)
+  expect(s.records('runner.answer').map(({ payload }) => payload.text)).toEqual(fails ? [] : ['Assembled from both branches.'])
 })
 
 it('reports repeated handoff pages and rejected reads but lets the assigned Worker finish', async () => {
@@ -602,9 +848,12 @@ it('lets the Router correct an invalid completed output reference before install
     return invoke(ROUTE_WORK, assign('Use the first result', [{ ...reference, output_key: 'wrong-key' }]))
   }).mockImplementationOnce(async (_config, _key, messages) => {
     const receipt = JSON.parse(messages.at(-1)!.content!) as Row
-    expect(receipt).toMatchObject({ execution: 'not_executed', error: { code: 'RUNNER_DEPENDENCY_INVALID', message: expect.stringContaining('wrong-key') } })
-    const routed = JSON.parse(messages.filter(message => message.role === 'user').at(-1)!.content!) as Row
-    const { kind: _kind, ...reference } = routed.work_table[0].outputs[0]
+    expect(receipt).toMatchObject({ execution: 'not_executed', error: { code: 'RUNNER_DEPENDENCY_INVALID', diagnostic: { issues: [expect.objectContaining({ code: 'OUTPUT_KEY_UNKNOWN', path: '/assignments/0/inputs/0/output_key', assignment_key: 'answerer' })], next_action: { router_action: 'discover_input', query: { capability: DISCOVER_INPUTS, arguments: { kind: 'output' } } } } } })
+    return invoke(DISCOVER_INPUTS, { kind: 'output' })
+  }).mockImplementationOnce(async (_config, _key, messages) => {
+    expect(messages.at(-1)?.content).toContain('\"router_action\":\"retry_call\"')
+    const page = JSON.parse(messages.find(message => message.tool_call_id === `call-${DISCOVER_INPUTS}`)!.content!) as Row
+    const reference = page.data.items.find((item: Row) => item.reference.output_key === 'text').reference
     return invoke(ROUTE_WORK, assign('Use the exact first result', [reference]))
   }).mockResolvedValueOnce(answer('{"kind":"delegate"}')).mockImplementationOnce(async (_config, _key, messages) => {
     const { kind: _kind, ...reference } = input(messages).bound.work_outputs[0]
@@ -616,7 +865,7 @@ it('lets the Router correct an invalid completed output reference before install
   const second = s.submit('Delegate a follow-up using the first result.')
   await vi.waitFor(() => expect(status(second)).toMatchObject({ run_state: 'completed' }))
   expect(s.records('runner.output.handoff').map(({ payload }) => payload)).toEqual([expect.objectContaining({ request_id: second.request_id, result_revision: 1 })])
-  expect(s.complete).toHaveBeenCalledTimes(8)
+  expect(s.complete).toHaveBeenCalledTimes(9)
 })
 
 it('rejects binding a missing assignment to an interrupted output with no eligible continuation', async () => {
@@ -900,9 +1149,9 @@ it('discovers and delivers existing materials with a pinned chapter and an in-fl
   const bundle = (html: string) => ({ profile: 'managed-v1', html, css: '', state: { schema: { type: 'object', properties: {}, additionalProperties: false }, initial: {}, compatibility_version: 'v1' }, forms: [], behaviors: [], references: [], export: [] })
   const surface = s.store.snapshot(s.task).surface
   const seed = deferred<Completion>()
-  s.complete.mockResolvedValueOnce(answer('{"kind":"new"}')).mockImplementationOnce(() => seed.promise)
+  s.complete.mockResolvedValueOnce(publicationDraft()).mockResolvedValueOnce(answer('{"kind":"new"}')).mockImplementationOnce(() => seed.promise)
   s.submit('Seed the published policy')
-  await vi.waitFor(() => expect(s.complete).toHaveBeenCalledTimes(2))
+  await vi.waitFor(() => expect(s.complete).toHaveBeenCalledTimes(3))
   const fixture = s.records('runner.plan.installed')[0]!.payload.run_id
   const publication = s.store.modelTool(s.task, fixture, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'policy', slot_id: 'main', bundle: { type: 'inline', bundle: bundle(`<h1>交付规则</h1><p>${chapterText}</p><h1>其他事项</h1><p>${otherText}</p>`) } }] } }) as Row
   const viewId = publication.views[0].view_id
@@ -1011,45 +1260,57 @@ it('discovers and delivers existing materials with a pinned chapter and an in-fl
   expect(s.store.snapshot(s.task).views.find(view => view.id !== viewId)!.bundle.html).toContain(`${oldText} ${chapterText} ${statisticsText}`)
 })
 
-it('corrects conflicting coverage at both routing and handoff result boundaries', async () => {
+it('repairs the incident at the tool boundary and installs a four-assignment publication once', async () => {
   const runtime = setup({ conversationRouting: true })
-  const dispatch = (base_revision: number, draftClaims: string[], publishClaims = ['content']) => invoke(ROUTE_WORK, { action: 'dispatch', base_revision, assignments: [
-    { assignment_key: 'collect', instructions: 'Collect the inventory', required: true, requirement_ids: draftClaims, outputs: [{ output_key: 'draft', kind: 'artifact', exposure: 'handoff' }] },
-    { assignment_key: 'release', instructions: 'Publish the inventory summary', required: true, requirement_ids: publishClaims, outputs: [{ output_key: 'summary', kind: 'artifact', exposure: 'publish' }], inputs: [{ assignment_key: 'collect', output_key: 'draft' }] }
+  const chunks = ['ch01_02', 'ch03', 'ch04_05']
+  const dispatch = (wrong: boolean) => invoke(ROUTE_WORK, { action: 'dispatch', base_revision: 0, assignments: [
+    ...chunks.map((assignment_key, i) => ({ assignment_key, instructions: `Prepare chapter group ${i + 1}`, required: true, requirement_ids: wrong ? ['content'] : [], outputs: [{ output_key: `draft-${i}`, kind: 'artifact', exposure: 'handoff' }] })),
+    { assignment_key: 'assemble', instructions: 'Publish the inventory summary', required: true, requirement_ids: ['content'], outputs: [{ output_key: 'summary', kind: 'artifact', exposure: 'publish' }], inputs: chunks.map((assignment_key, i) => ({ assignment_key, output_key: `draft-${i}` })) }
   ] })
-  runtime.complete.mockResolvedValueOnce(dispatch(0, ['content'])).mockResolvedValueOnce(answer('{"kind":"new"}'))
+  const badEscape = dispatch(true)
+  const padding = ' '.repeat(1967 - '{"instructions":"'.length)
+  badEscape.calls[0]!.function.arguments = JSON.stringify({ capability: ROUTE_WORK, input_json: `{"instructions":"${padding}\\g"}` })
+  const unpublished = () => {
+    expect(runtime.records('runner.plan.installed')).toHaveLength(0)
+    expect(runtime.records('worker.state')).toHaveLength(0)
+  }
+  const receipt = (messages: readonly ChatMessage[]) => JSON.parse(messages.filter(message => message.role === 'tool').at(-1)!.content!)
+  runtime.complete.mockResolvedValueOnce(badEscape)
     .mockImplementationOnce(async (_config, _key, messages) => {
-      expect(runtime.records('runner.plan.installed')).toHaveLength(0)
-      expect(runtime.records('worker.state')).toHaveLength(0)
-      expect(messages.at(-1)?.content).toContain('Assignment 1 claims final artifact requirements')
-      expect(messages.at(-1)?.content).toContain('"path":"/assignments/0/requirement_ids"')
-      expect(messages.at(-1)?.content).toContain('base_revision: 2')
-      return dispatch(2, [], [])
-    }).mockResolvedValueOnce(answer('{"kind":"new"}'))
-    .mockImplementationOnce(async (_config, _key, messages) => {
-      expect(runtime.records('runner.plan.installed')).toHaveLength(0)
-      expect(messages.at(-1)?.content).toMatch(/a publishing artifact output must include/i)
-      expect(messages.at(-1)?.content).toContain('"path":"/assignments"')
-      expect(messages.at(-1)?.content).toContain('base_revision: 4')
-      return dispatch(4, [])
-    }).mockResolvedValueOnce(answer('{"kind":"new"}'))
+      unpublished()
+      expect(receipt(messages)).toMatchObject({ execution: 'not_executed', error: { code: 'INVALID_REQUEST', diagnostic: {
+        issues: [expect.objectContaining({ code: 'INVALID_JSON_ESCAPE', document: 'tool_arguments', path: '/input_json', location: { line: 1, column: 1969 } })], next_action: { router_action: 'retry_call' }
+      } } })
+      return dispatch(true)
+    }).mockImplementationOnce(async (_config, _key, messages) => {
+      unpublished()
+      expect(receipt(messages)).toMatchObject({ execution: 'not_executed', error: { code: 'RUNNER_PLAN_CONFLICT', diagnostic: {
+        issues: chunks.map((assignment_key, i) => expect.objectContaining({ code: 'CONTENT_COVERAGE_NOT_PUBLISHING', path: `/assignments/${i}/requirement_ids`, assignment_key, repair: { op: 'replace', value: [] } })),
+        router_state: { status: 'empty', revision: 0 }, next_action: { router_action: 'retry_call', base_revision: 0 }
+      } } })
+      return dispatch(false)
+    }).mockImplementationOnce(async (_config, _key, messages) => {
+      unpublished()
+      expect(receipt(messages)).toMatchObject({ execution: 'success', data: { status: 'ready', revision: 1, plan_installed: false, next_action: { router_action: 'return_route', route: { kind: 'new' } } } })
+      return answer('{"kind":"new"}')
+    })
     .mockImplementation(async (_config, _key, messages) => {
       const binding = JSON.parse(messages[0]!.content!.split('Bound data: ').at(-1)!) as Row
       const output = binding.assignment.outputs[0], isDraft = output.exposure === 'handoff'
       const input = JSON.parse(messages.find(message => message.role === 'user')!.content!) as Row
       expect(binding.requirement_ids).toEqual(isDraft ? [] : ['content'])
-      if (!isDraft) expect(input.bound.work_outputs).toEqual([expect.objectContaining({ kind: 'artifact', output_key: 'draft', result_revision: 1 })])
+      if (!isDraft) expect(input.bound.work_outputs).toEqual(chunks.map((_, i) => expect.objectContaining({ kind: 'artifact', output_key: `draft-${i}`, result_revision: 1 })))
       const receipt = messages.find(message => message.tool_call_id === `write-${output.output_key}`)
       if (!receipt) return { ...answer(''), finish: 'tool_calls', calls: [{ id: `write-${output.output_key}`, type: 'function', function: { name: 'write', arguments: JSON.stringify({ operation: 'resource.create', input: { display_name: output.output_key, content: { type: 'json', value: {
         profile: 'managed-v1', html: `<article><p>${isDraft ? 'Internal inventory draft' : 'Published inventory summary'}</p></article>`, css: '', state: { schema: { type: 'object', properties: {}, additionalProperties: false }, initial: {}, compatibility_version: 'static' }, forms: [], behaviors: [], references: [], export: []
       } } } }) } }] }
       const result = JSON.parse(receipt.content!) as Row
       const correction = messages.at(-1)?.role === 'system' ? messages.at(-1)?.content : undefined
-      if (isDraft && correction) {
+      if (output.output_key === 'draft-0' && correction) {
         expect(correction).toContain('Set requirement_ids and unresolved to [] both at the result root and in every artifact.')
         expect(correction).toContain('reuse saved bundles')
       }
-      const requirement_ids = isDraft && !correction ? ['content'] : binding.requirement_ids
+      const requirement_ids = output.output_key === 'draft-0' && !correction ? ['content'] : binding.requirement_ids
       return answer(JSON.stringify({ version: 1, complete: true, answer: null, requirement_ids, unresolved: [], artifacts: [{
         output_key: output.output_key, section_id: binding.sections[0].section_id, bundle_resource_id: result.data.id, provenance_ref: result.provenance_ref,
         presentation_kind: 'managed-v1', width_constraint: 'full', interaction_kind: 'none', requirement_ids, unresolved: []
@@ -1064,10 +1325,12 @@ it('corrects conflicting coverage at both routing and handoff result boundaries'
   await runtime.store.handle({ type: 'surface.respond', task_id: runtime.task, action_id: approval.action_id, proceed: true, confirm_discard: false })
   await vi.waitFor(() => expect(runtime.store.handle({ type: 'request.status', task_id: runtime.task, request_id: request.request_id })).toMatchObject({ delivery_state: 'complete' }))
   const rejections = runtime.records('worker.result.rejected').map(({ payload }) => payload)
-  expect(rejections.map(payload => payload.code)).toEqual(['RUNNER_PLAN_CONFLICT', 'RUNNER_PLAN_CONFLICT', 'INVALID_WORKER_RESULT'])
+  expect(rejections.map(payload => payload.code)).toEqual(['INVALID_WORKER_RESULT'])
   expect(rejections.every(payload => !payload.no_progress)).toBe(true)
-  expect(runtime.records('resource.created')).toHaveLength(2)
-  expect(runtime.records('runner.output.handoff').map(({ payload }) => payload.output_key)).toEqual(['draft'])
+  expect(runtime.records('runner.plan.installed')).toHaveLength(4)
+  expect(runtime.records('resource.created')).toHaveLength(4)
+  expect(runtime.records('runner.output.handoff').map(({ payload }) => payload.output_key)).toEqual(chunks.map((_, i) => `draft-${i}`))
+  expect(runtime.records('runner.answer')).toHaveLength(0)
   const published = runtime.store.snapshot(runtime.task).views.map(view => view.bundle.html)
   expect(published).toEqual([expect.stringContaining('Published inventory summary')])
   expect(published[0]).not.toContain('Internal inventory draft')
@@ -1085,13 +1348,13 @@ it.each(['early', 'late', 'missing'] as const)('hands off migration evidence and
     { assignment_key: 'summarize', instructions: 'Summarize the assigned card', required: true, requirement_ids: reply === 'late' ? [] : ['answer'], outputs: [{ kind: 'answer', output_key: 'summary' }], inputs: [{ assignment_key: 'compose', output_key: 'reference' }] }
   ]
   const dispatch = (base_revision: number, draft = assignments) => invoke(ROUTE_WORK, { action: 'dispatch', base_revision, final_answer: 'summarize', assignments: draft })
-  if (reply === 'early') s.complete.mockResolvedValueOnce(dispatch(0, assignments.map(item => ({ ...item, requirement_ids: [] }))))
+  if (reply === 'early') s.complete.mockResolvedValueOnce(invoke(ROUTE_WORK, { action: 'dispatch', base_revision: 0, assignments: [assignments[0]] }))
     .mockResolvedValueOnce(answer('{"kind":"new"}'))
     .mockImplementationOnce(async (_config, _key, messages) => {
       expect(s.records('runner.plan.installed')).toHaveLength(0)
-      expect(messages.at(-1)?.content).toContain('a publishing artifact output must include')
-      expect(messages.at(-1)?.content).toContain('base_revision: 2')
-      return dispatch(2)
+      expect(messages.at(-1)?.content).toContain('"router_action":"append_draft"')
+      expect(messages.at(-1)?.content).toContain('"base_revision":1')
+      return dispatch(1, assignments.slice(1))
     })
   else s.complete.mockResolvedValueOnce(dispatch(0))
   s.complete.mockResolvedValueOnce(answer('{"kind":"new"}'))
@@ -1155,7 +1418,7 @@ it.each(['early', 'late', 'missing'] as const)('hands off migration evidence and
     })
   const request = s.submit('用绑定的官方计划制作 Node.js 20 迁移决策卡。由一个 Worker 提取证据和风险标签，另一个 Worker 原样引用标签。卡片发布后，在对话中汇报。', [material.id])
   const pendingApproval = () => s.store.snapshot(s.task).approvals.find(item => item.decision === 'pending' && item.validity === 'valid')
-  await vi.waitFor(() => expect(pendingApproval()).toBeDefined())
+  await vi.waitFor(() => expect(pendingApproval()).toBeDefined(), { timeout: 3000 })
   expect(s.records('runner.answer')).toHaveLength(0)
   const approval = pendingApproval()!
   s.store.handle({ type: 'approval.decide', task_id: s.task, approval_id: approval.id, decision: 'approve' })
@@ -1183,6 +1446,7 @@ it.each(['early', 'late', 'missing'] as const)('hands off migration evidence and
 it.each(['layout', 'feedback', 'feedback-only', 'feedback-receipt-interrupted', 'failure', 'recovered'] as const)('follows the release Collator model decision: %s', async path => {
   let s = setup({ releaseProfile: true })
   const repairGate = deferred<void>()
+  const withAnswer = path === 'feedback-only'
   const expectsFeedback = path === 'feedback' || path === 'feedback-only' || path === 'feedback-receipt-interrupted' || path === 'recovered'
   const statement = 'PRIVATE_UPSTREAM_EVIDENCE', independent = 'Independent published card', repaired = 'Required detail card'
   const dispatch = (key: string, instructions: string, output: string, artifact = false, requirement_ids: string[] = []) => ({
@@ -1190,7 +1454,7 @@ it.each(['layout', 'feedback', 'feedback-only', 'feedback-receipt-interrupted', 
   })
   const assignments = [
     { ...dispatch('detail', 'Produce required detail', 'detail', true, ['content']), inputs: [{ assignment_key: 'source', output_key: 'evidence' }] },
-    dispatch('source', 'Produce private upstream evidence', 'evidence'), ...(path === 'feedback-only' ? [] : [dispatch('independent', 'Produce independent card', 'independent', true)])
+    dispatch('source', 'Produce private upstream evidence', 'evidence'), ...(withAnswer ? [dispatch('reply', 'Write the original final reply', 'answer', false, ['answer'])] : [dispatch('independent', 'Produce independent card', 'independent', true)])
   ]
   if (path === 'recovered') {
     const state = new RunnerWorkState(s.db, s.store.epoch)
@@ -1222,14 +1486,26 @@ it.each(['layout', 'feedback', 'feedback-only', 'feedback-receipt-interrupted', 
       }
       const tools = messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content!) as Row)
       if (input.bound?.feedback) {
+        const repair = dispatch('repair', 'Supply required detail', 'detail', true, ['content'])
+        const decision = { action: 'dispatch', base_revision: input.bound.base_revision, assignments: [repair] }
+        if (withAnswer && tools.length < 2) {
+          if (!tools.length) return invoke(ROUTE_WORK, { ...decision, final_answer: 'alternate', assignments: [repair, dispatch('alternate', 'Replace the final reply', 'answer')] })
+          expect(tools[0]).toMatchObject({ execution: 'not_executed', error: { code: 'RUNNER_PLAN_CONFLICT' } })
+          return invoke(ROUTE_WORK, { ...decision, assignments: [repair, dispatch('extra', 'Publish an unrelated card', 'extra', true)] })
+        }
+        if (withAnswer && tools.length === 2) {
+          expect(tools[1]).toMatchObject({ execution: 'not_executed', error: { code: 'REPAIR_SCOPE_INVALID' } })
+          return invoke(ROUTE_WORK, decision)
+        }
         if (tools.length) {
-          expect(tools[0]).toMatchObject({ execution: 'success' })
+          expect(tools.at(-1)).toMatchObject({ execution: 'success' })
           if (path === 'feedback-receipt-interrupted') throw new ModelError('MODEL_STREAM_INTERRUPTED')
           return answer('{"kind":"updated"}')
         }
-        return invoke(ROUTE_WORK, { action: 'dispatch', base_revision: input.bound.base_revision, assignments: [dispatch('repair', 'Supply required detail', 'detail', true, ['content'])] })
+        return invoke(ROUTE_WORK, decision)
       }
       if (system.includes('Produce private upstream evidence')) return answer(statement)
+      if (system.includes('Write the original final reply')) return answer('The original designated reply.')
       const binding = JSON.parse(system.split('Bound data: ').at(-1)!) as Row
       const content = system.includes('Produce independent card') ? independent : repaired
       const source = system.includes('Produce required detail')
@@ -1253,7 +1529,7 @@ it.each(['layout', 'feedback', 'feedback-only', 'feedback-receipt-interrupted', 
       return answer(JSON.stringify({ version: 1, complete: true, answer: null, requirement_ids, unresolved: [], artifacts: [{ output_key: content === independent ? 'independent' : 'detail',
         section_id: binding.sections[0].section_id, bundle_resource_id: resource.data.id, provenance_ref: resource.provenance_ref, presentation_kind: 'managed-v1', width_constraint: 'full', interaction_kind: 'none', requirement_ids, unresolved: [] }] }))
   }
-  s.complete.mockResolvedValueOnce(invoke(ROUTE_WORK, { action: 'dispatch', base_revision: 0, assignments })).mockResolvedValueOnce(answer('{"kind":"new"}')).mockImplementation(model)
+  s.complete.mockResolvedValueOnce(invoke(ROUTE_WORK, { action: 'dispatch', base_revision: 0, assignments, ...(withAnswer ? { final_answer: 'reply' } : {}) })).mockResolvedValueOnce(answer('{"kind":"new"}')).mockImplementation(model)
   const request = s.submit('Create a document with a required detail and an independent card.')
   if (path === 'recovered') {
     await vi.waitFor(() => expect(s.records('runner.output.accepted')).toHaveLength(2))
@@ -1266,7 +1542,7 @@ it.each(['layout', 'feedback', 'feedback-only', 'feedback-receipt-interrupted', 
     expect(s.records('runner.production.resumed')).toContainEqual(expect.objectContaining({ payload: expect.objectContaining({ previous_run_id: original }) }))
   }
   if (path === 'failure') {
-    await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ run_state: 'completed', delivery_state: 'incomplete' }))
+    await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ run_state: 'completed', delivery_state: 'incomplete' }), { timeout: 3000 })
     expect((s.store.handle({ type: 'request.list', task_id: s.task }) as Row).items).toContainEqual(expect.objectContaining({ request_id: request.request_id, run_state: 'completed', delivery_state: 'incomplete', missing_requirement_ids: ['content'] }))
     const batches = s.db.prepare("SELECT json_extract(payload_json,'$.state') AS state FROM runner_batches WHERE task_id=?").all(s.task)
     expect(batches).toEqual([{ state: 'failed' }])
@@ -1303,7 +1579,7 @@ it.each(['layout', 'feedback', 'feedback-only', 'feedback-receipt-interrupted', 
   expect(s.records('runner.output.handoff')).toHaveLength(1)
   expect(s.records('runner.composition.feedback')).toHaveLength(expectsFeedback ? 1 : 0)
   expect(s.records('runner.repair.plan')).toHaveLength(expectsFeedback ? 1 : 0)
-  expect(s.records('runner.answer')).toHaveLength(0)
+  expect(s.records('runner.answer').map(({ payload }) => payload.text)).toEqual(withAnswer ? ['The original designated reply.'] : [])
 })
 
 it('lets a waiting Worker release its slot and resume after Router-directed supplemental work', async () => {
@@ -1323,11 +1599,15 @@ it('lets a waiting Worker release its slot and resume after Router-directed supp
       expect((s.db.prepare('SELECT state FROM runner_attempts WHERE attempt_id=?').get(report.attempt_id) as Row).state).toBe('revoked')
       const receipts = tools(messages)
       if (!receipts.length) return invoke(ROUTE_WORK, { action: 'dispatch', base_revision, assignments: [assignment('supply', 'Supply the missing value')] })
-      if (receipts.length === 1) {
+      if (receipts.length <= 2) {
         const { work_id, plan_revision } = receipts[0]!.data.works[0]
-        return invoke(ROUTE_WORK, { action: 'bind', base_revision: receipts[0]!.data.revision, work_id: report.work_id, input: { work_id, plan_revision, output_key: 'text' } })
+        if (receipts.length === 2) {
+          expect(receipts[1]).toMatchObject({ execution: 'not_executed', error: { code: 'RUNNER_PLAN_CONFLICT' } })
+          expect(s.records('runner.plan.revised')).toHaveLength(1)
+        }
+        return invoke(ROUTE_WORK, { action: 'bind', base_revision: receipts.length === 1 ? base_revision : receipts[0]!.data.revision, work_id: report.work_id, input: { work_id, plan_revision, output_key: 'text' } })
       }
-      expect(receipts[1]).toMatchObject({ execution: 'success', data: { revision: 3 } })
+      expect(receipts[2]).toMatchObject({ execution: 'success', data: { revision: 3 } })
       return answer('{"kind":"updated"}')
     }
     if (system.includes('Supply the missing value')) return answer('Exact missing value')
@@ -1356,6 +1636,59 @@ it('lets a waiting Worker release its slot and resume after Router-directed supp
   expect(s.records('runner.input.routed')).toHaveLength(1)
 })
 
+it.each(['outside-scope', 'unavailable', 'unchanged'] as const)('replaces a reported input after a rejection (%s) without revising unrelated work', async rejection => {
+  const s = setup({ conversationRouting: true }), waiting = deferred<Completion>()
+  const old = importText(s.store, s.task, 'Old estimate', 'The estimate is provisional.'), replacement = importText(s.store, s.task, 'Verified estimate', 'The verified value is 17.')
+  const originalInput = { kind: 'material', resource_id: old.id }, nextInput = { kind: 'material', resource_id: replacement.id }
+  const assignments = [
+    { assignment_key: 'reply', instructions: 'Report the verified estimate', required: true, requirement_ids: ['answer'], outputs: [{ kind: 'answer', output_key: 'estimate' }], inputs: [originalInput] },
+    { assignment_key: 'audit', instructions: 'Finish the independent audit', required: true, requirement_ids: [], outputs: [{ kind: 'answer', output_key: 'audit' }] }
+  ]
+  s.complete.mockResolvedValueOnce(invoke(ROUTE_WORK, { action: 'dispatch', base_revision: 0, final_answer: 'reply', assignments }))
+    .mockResolvedValueOnce(answer('{"kind":"delegate"}')).mockImplementation(async (_config, _key, messages) => {
+      const system = messages[0]?.content ?? '', { bound } = JSON.parse(messages.find(message => message.role === 'user')!.content!) as Row
+      const receipts = messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content!) as Row)
+      if (system.includes('Finish the independent audit')) return answer('Accepted audit evidence.')
+      if (bound.report) {
+        const { base_revision, report, report_id, work_table } = bound
+        const audit = work_table.find((work: Row) => work.instructions === assignments[1]!.instructions)
+        expect(audit).toMatchObject({ state: 'succeeded', plan_revision: 1, outputs: [{ output_key: 'audit', result_revision: 1 }] })
+        expect(report_id).toBe(s.records('runner.input.reported')[0]!.id)
+        const revise = (work_id: string, input: Row) => invoke(ROUTE_WORK, { action: 'revise', base_revision, changes: [{ work_id, inputs: [input] }] })
+        if (!receipts.length) return rejection === 'outside-scope' ? revise(audit.work_id, nextInput)
+          : revise(report.work_id, rejection === 'unavailable' ? { ...nextInput, resource_id: 'missing-material' } : originalInput)
+        const [code, path] = { 'outside-scope': ['REPAIR_SCOPE_INVALID', '/changes/0/work_id'], unavailable: ['MATERIAL_OUT_OF_SCOPE', '/changes/0/inputs/0/resource_id'], unchanged: ['REVISION_NO_CHANGE', '/changes/0'] }[rejection]
+        expect(receipts[0]).toMatchObject({ execution: 'not_executed', error: { diagnostic: { issues: [expect.objectContaining({ code, path })] } } })
+        if (receipts.length === 1) return rejection === 'unavailable' ? invoke(DISCOVER_INPUTS, { kind: 'material' }) : revise(report.work_id, nextInput)
+        if (rejection === 'unavailable' && receipts.length === 2) {
+          expect(receipts[1]).toMatchObject({ execution: 'success', data: { items: expect.arrayContaining([expect.objectContaining({ reference: nextInput })]) } })
+          return revise(report.work_id, receipts[1]!.data.items.find((item: Row) => item.name === 'Verified estimate').reference)
+        }
+        expect(receipts.at(-1)).toMatchObject({ execution: 'success', data: { plan_installed: true, works: [{ work_id: report.work_id, plan_revision: 2 }] } })
+        return answer('{"kind":"updated"}')
+      }
+      expect(system).toContain(assignments[0]!.instructions)
+      const [selected] = bound.bound_inputs
+      if (selected.binding.resource_id === old.id) return waiting.promise
+      expect(bound.bound_inputs).toEqual([expect.objectContaining({ binding: nextInput })])
+      if (!receipts.length) return invoke(READ_BOUND_INPUT, { input_ref: selected.input_ref })
+      expect(receipts[0]).toMatchObject({ execution: 'success' })
+      expect(JSON.stringify(receipts[0]!.data)).toContain('The verified value is 17.')
+      return answer('The verified value is 17.')
+    })
+  const request = s.submit('Report the verified estimate and audit it independently.')
+  await vi.waitFor(() => expect(s.records('runner.output.accepted')).toHaveLength(1))
+  const [audit] = s.records('runner.output.accepted')
+  waiting.resolve(invoke(REPORT_MISSING_INPUT, { missing: 'Verified estimate', impact: 'The first estimate is provisional', wait: true }))
+  await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ delivery_state: 'complete' }))
+  expect(s.records('runner.plan.revised')).toHaveLength(1)
+  expect(s.records('runner.input.clarification')).toHaveLength(0)
+  expect(s.records('runner.output.accepted')[0]).toEqual(audit)
+  const state = new RunnerWorkState(s.db, s.store.epoch)
+  expect(state.attempts(audit!.payload.owner.work_id)).toHaveLength(1)
+  expect(s.records('runner.answer').map(({ payload }) => payload.text)).toEqual(['The verified value is 17.'])
+})
+
 it.each(['failure', 'no-progress'] as const)('settles a suspended assignment after missing-input routing shows %s', async result => {
   const s = setup({ conversationRouting: true })
   s.complete.mockResolvedValueOnce(invoke(ROUTE_WORK, { action: 'dispatch', base_revision: 0, final_answer: 'reply', assignments: [
@@ -1372,6 +1705,9 @@ it.each(['failure', 'no-progress'] as const)('settles a suspended assignment aft
   expect(s.records('runner.input.routed')).toHaveLength(1)
   expect(s.records('runner.input.clarification')).toHaveLength(0)
   expect(s.records('worker.result.rejected')).toHaveLength(result === 'failure' ? 0 : 2)
+  if (result === 'no-progress') expect(s.records('worker.result.rejected')[0]?.payload.diagnostic).toMatchObject({
+    issues: [{ code: 'REPAIR_NO_PROGRESS', path: '/kind' }], next_action: { router_action: 'retry_call', base_revision: 1 }
+  })
 })
 
 it('resumes the waiting assignment only for an exact user reply under its confirmed configuration', async () => {

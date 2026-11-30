@@ -109,8 +109,8 @@ describe('orchestration capability dispatch', () => {
     const draft = new InitialWorkDraft()
     draft.propose(call(ROUTE_WORK, dispatch).input)
     const next = { action: 'dispatch', base_revision: 1, assignments: [
-      { ...assignment, assignment_key: 'first', inputs: [{ assignment_key: 'second', output_key: 'answer' }] },
-      { ...assignment, assignment_key: 'second', inputs: [{ assignment_key: 'first', output_key: 'answer' }] }
+      { ...assignment, assignment_key: 'first', requirement_ids: [], inputs: [{ assignment_key: 'second', output_key: 'answer' }] },
+      { ...assignment, assignment_key: 'second', requirement_ids: [], inputs: [{ assignment_key: 'first', output_key: 'answer' }] }
     ] }
     expect(() => draft.propose(call(ROUTE_WORK, next).input)).toThrow(expect.objectContaining({
       code: 'RUNNER_DEPENDENCY_CYCLE', diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ path: '/assignments/1/inputs/0/assignment_key' })] })
@@ -196,7 +196,7 @@ describe('orchestration capability dispatch', () => {
       }
       const request = call(ROUTE_WORK, { ...dispatch, final_answer })
       const diagnostic = expect.objectContaining({ code: 'INVALID_RUNNER_CONTRACT', message: expect.not.stringContaining('Do not echo this'), diagnostic: expect.objectContaining({
-        contract: ROUTE_WORK, next_action: { kind: 'resubmit_tool_call' }, issues: [expect.objectContaining({
+        contract: ROUTE_WORK, next_action: expect.objectContaining({ kind: 'resubmit_tool_call', router_action: 'retry_call' }), issues: [expect.objectContaining({
           path: '/final_answer', expected: expect.stringContaining('assignment_key'), fix: expect.stringContaining('"final_answer":"reply"')
         })]
       }) })
@@ -205,7 +205,7 @@ describe('orchestration capability dispatch', () => {
     }
     expect(draft.decision()).toBeUndefined()
     expect(host.route).not.toHaveBeenCalled()
-    expect(draft.propose(call(ROUTE_WORK, dispatch).input)).toEqual({ revision: 1, assignment_keys: ['writer'] })
+    expect(draft.propose(call(ROUTE_WORK, dispatch).input)).toMatchObject({ revision: 1, assignment_keys: ['writer'], status: 'ready', eligible_routes: ['delegate'], plan_installed: false })
   })
 
   it('points to the offending entry in both initial and installed routing', () => {
@@ -219,7 +219,7 @@ describe('orchestration capability dispatch', () => {
       [{ ...dispatch, assignments: [{ ...assignment, inputs: [{ assignment_key: 'writer', output_key: 'missing' }] }] }, '/assignments/0/inputs/0/output_key']
     ] as const
     const diagnostic = (path: string) => expect.objectContaining({ code: 'INVALID_RUNNER_CONTRACT', diagnostic: expect.objectContaining({ contract: ROUTE_WORK,
-      next_action: { kind: 'resubmit_tool_call' }, issues: [expect.objectContaining({ path, fix: expect.any(String) })]
+      next_action: expect.objectContaining({ kind: 'resubmit_tool_call', router_action: 'retry_call' }), issues: [expect.objectContaining({ path, fix: expect.any(String) })]
     }) })
     for (const [input, path] of cases) {
       const request = call(ROUTE_WORK, input)
@@ -228,7 +228,7 @@ describe('orchestration capability dispatch', () => {
     }
     expect(draft.decision()).toBeUndefined()
     expect(host.route).not.toHaveBeenCalled()
-    expect(draft.propose(call(ROUTE_WORK, dispatch).input)).toEqual({ revision: 1, assignment_keys: ['writer'] })
+    expect(draft.propose(call(ROUTE_WORK, dispatch).input)).toMatchObject({ revision: 1, assignment_keys: ['writer'], status: 'ready', eligible_routes: ['delegate'], plan_installed: false })
     expect(() => draft.propose(call(ROUTE_WORK, { ...dispatch, base_revision: 1 }).input)).toThrow(diagnostic('/assignments/0/assignment_key'))
     expect(draft.decision()).toEqual(dispatch)
     const revise = call(ROUTE_WORK, { action: 'revise', base_revision: 0, changes: [{ work_id: 'writer', inputs: [{ assignment_key: 'local', output_key: 'answer' }] }] })
@@ -253,4 +253,32 @@ describe('orchestration capability dispatch', () => {
     expect(dispatchOrchestrationTool(request.input, worker, host)).toEqual({ report_id: 'missing' })
     expect(host.report).toHaveBeenCalledExactlyOnceWith(report, worker)
   })
+})
+
+
+it('rejects three independent handoff coverage claims without advancing the draft', () => {
+  const host = new InitialWorkDraft()
+  const handoffs = ['ch01_02', 'ch03', 'ch04_05'].map(assignment_key => ({ ...assignment, assignment_key, requirement_ids: ['content'], outputs: [{ kind: 'artifact', output_key: 'draft', exposure: 'handoff' }] }))
+  const publish = { ...assignment, assignment_key: 'assemble', requirement_ids: ['content'], outputs: [{ kind: 'artifact', output_key: 'view', exposure: 'publish' }], inputs: handoffs.map(item => ({ assignment_key: item.assignment_key, output_key: 'draft' })) }
+  const propose = (assignments: unknown[]) => host.propose(call(ROUTE_WORK, { action: 'dispatch', base_revision: 0, assignments }).input)
+  expect(() => propose([...handoffs, publish])).toThrow(expect.objectContaining({ code: 'RUNNER_PLAN_CONFLICT', diagnostic: expect.objectContaining({
+    issues: handoffs.map(({ assignment_key }, i) => expect.objectContaining({ code: 'CONTENT_COVERAGE_NOT_PUBLISHING', document: 'submitted_input', path: `/assignments/${i}/requirement_ids`, assignment_key, repair: { op: 'replace', value: [] } })),
+    router_state: expect.objectContaining({ status: 'empty', revision: 0, plan_installed: false })
+  }) }))
+  expect(propose([...handoffs.map(item => ({ ...item, requirement_ids: [] })), publish])).toMatchObject({ status: 'ready', revision: 1, eligible_routes: ['new'], plan_installed: false, next_action: { router_action: 'return_route', route: { kind: 'new' } } })
+})
+
+it('checks merged limits and only reuses a receipt for the current draft and exact parameters', () => {
+  const host = new InitialWorkDraft()
+  const handoffs = Array.from({ length: 15 }, (_, i) => ({ ...assignment, assignment_key: `chunk-${i}`, required: false, requirement_ids: [] }))
+  const first = call(ROUTE_WORK, { action: 'dispatch', base_revision: 0, assignments: handoffs }).input
+  const receipt = host.propose(first)
+  expect(receipt).toMatchObject({ status: 'incomplete', revision: 1, plan_installed: false, next_action: { router_action: 'append_draft', base_revision: 1 } })
+  expect(host.propose(first)).toMatchObject(receipt)
+  const append = (assignments: unknown[], final_answer: unknown = 'writer') => call(ROUTE_WORK, { ...dispatch, base_revision: 1, assignments, final_answer }).input
+  expect(() => host.propose(append([assignment], null))).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ path: '/final_answer', code: 'FINAL_ANSWER_INVALID' })] }) }))
+  expect(() => host.propose(append([assignment, { ...assignment, assignment_key: 'more', requirement_ids: [] }]))).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ path: '/assignments', code: 'SIZE_LIMIT', observed: 17 })] }) }))
+  expect(host.state()).toMatchObject({ revision: 1, draft_retained: true })
+  expect(host.propose(append([assignment]))).toMatchObject({ status: 'ready', revision: 2, eligible_routes: ['delegate'] })
+  expect(() => host.propose(first)).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ path: '/base_revision', code: 'DRAFT_REVISION_CONFLICT' })] }) }))
 })

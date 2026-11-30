@@ -211,6 +211,39 @@ it('locates malformed JSON without echoing payload contents or repairing it', ()
   expect(() => decodeModelInput('{"x":')).toThrow('offset 5')
 })
 
+it.each(['input', 'input_json'])('pinpoints an unescaped HTML attribute quote inside resource.create %s', field => {
+  const html = '<div class="PRIVATE_CARD">保密😀</div>'
+  const input = { display_name: 'Fixture', content: { type: 'json', value: { profile: 'managed-v1', html, css: '' } } }
+  const malformed = JSON.stringify(input, null, 2).replace('\\"PRIVATE_CARD\\"', '"PRIVATE_CARD"')
+  const submit = (value: unknown) => modelToolRequest('write', { operation: 'resource.create', [field]: value })
+  const observe = vi.fn()
+  try {
+    modelToolRequest('write', { operation: 'resource.create', [field]: malformed }, observe)
+    expect.unreachable('a raw HTML attribute quote cannot be normalized')
+  } catch (error) {
+    expect(error).toMatchObject({ code: 'INVALID_REQUEST', diagnostic: {
+      contract: 'write.resource.create', layer: 'operation_input', next_action: { kind: 'resubmit_tool_call' }, issues: [{
+        code: 'INVALID_JSON_UNESCAPED_QUOTE', path: '/content/value/html', location: { line: 7, column: 27 },
+        observed: expect.stringContaining('double quote ended the inner JSON string early'),
+        fix: expect.stringContaining('Pass input and input.content.value as objects, with input.content.value.html as a string.')
+      }]
+    } })
+    expect(JSON.stringify(error) + String(error)).not.toMatch(/PRIVATE_CARD|保密/)
+  }
+  expect(observe).not.toHaveBeenCalled()
+  expect(submit(JSON.stringify(input))).toEqual(modelToolRequest('write', { operation: 'resource.create', input }))
+  expect(modelToolRequest('write', { operation: 'resource.create', input }).input).toMatchObject({ content: { value: { html } } })
+})
+
+it('does not guess a resource HTML attribute error when the syntax points elsewhere', () => {
+  const reject = (input: string, path: string) => expect(() => modelToolRequest('write', { operation: 'resource.create', input })).toThrow(expect.objectContaining({
+    diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ code: 'INVALID_JSON', path })] })
+  }))
+  reject('{"content":{"value":{"html":"<div class=" "css":""}}}', '')
+  reject('{"content":{"value":{"html":"truncated', '/content/value/html')
+  reject('{"content":{"value":{"nested":{"html":"<div class="x">"}}}}', '')
+})
+
 it('reports replace/remove branch fields, never unrelated create fields', () => {
   for (const type of ['view.replace', 'view.remove']) {
     const input = { surface_id: 's', expected_revision: 1, operations: [{ type, view_id: 'v', expected_view_revision: 1 }] }
@@ -222,4 +255,18 @@ it('reports replace/remove branch fields, never unrelated create fields', () => 
   const input = JSON.parse((operationContract('surface.update')!.example as any).input_json)
   input.operations.push({ type: 'view.replace', view_id: 'v', expected_view_revision: 1, bundle: { type: 'resource', resource: { kind: 'resource' } }, state_transition: { type: 'reset', expected_state_revision: 1 } })
   expect(() => modelToolRequest('write', { operation: 'surface.update', input_json: JSON.stringify(input) })).toThrow('/operations/1/bundle/resource')
+})
+
+it('distinguishes the Router tool envelope, inner JSON syntax and legitimate literal escapes', () => {
+  const capability = 'builtin:route-work:v1', submit = (input_json: string) => modelToolRequest('call', { capability, input_json })
+  const cases = [
+    [String.raw`{"text":"\g"}`, 'INVALID_JSON_ESCAPE', 'capability_input'],
+    [String.raw`{"x":0,"\u0078":1}`, 'DUPLICATE_KEY', 'capability_input'],
+    ['['.repeat(129) + ']'.repeat(129), 'DEPTH_LIMIT', 'capability_input'],
+    ['x'.repeat(1048576), 'SIZE_LIMIT', 'tool_arguments']
+  ] as const
+  for (const [input, code, layer] of cases) expect(() => submit(input)).toThrow(expect.objectContaining({ code: 'INVALID_REQUEST', diagnostic: expect.objectContaining({ layer,
+    issues: [expect.objectContaining({ code, document: 'tool_arguments', path: layer === 'capability_input' ? '/input_json' : '' })], next_action: { kind: 'resubmit_tool_call', router_action: 'retry_call' }
+  }) }))
+  expect(submit(String.raw`{"text":"\\g"}`).input).toMatchObject({ arguments: { text: String.raw`\g` } })
 })

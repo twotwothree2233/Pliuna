@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3'
 import type { RunActivity } from '../shared/types'
 import { runMessage } from './runner/conversation-query'
 
-type Item = RunActivity['items'][number] & { sequence: number; position: number; created_at: string }
+type Item = Omit<RunActivity['items'][number], 'blocked_by_error'> & { sequence: number; position: number; created_at: string; blocked_by_error?: string | null }
 
 // Project only status metadata. Tool arguments, results and reply bodies stay in their original records.
 export function runActivity(db: Database.Database, task: string, run: string): RunActivity {
@@ -41,7 +41,8 @@ export function runActivity(db: Database.Database, task: string, run: string): R
       substr(coalesce(json_extract(result,'$.data.metadata.display_name'),json_extract(result,'$.data.data.display_name'),json_extract(input,'$.display_name')),1,120) label,
       substr(json_extract(result,'$.execution'),1,32) execution,
       substr(json_extract(result,'$.delivery'),1,32) delivery,
-      substr(json_extract(result,'$.error.code'),1,80) error
+      substr(json_extract(result,'$.error.code'),1,80) error,
+      CASE WHEN json_extract(result,'$.error.code')='PREVIOUS_TOOL_FAILED' THEN substr(json_extract(result,'$.data.blocked_by.code'),1,80) END blocked_by_error
     FROM details
   `).all(task, run, task, run) as Item[]
 
@@ -67,6 +68,6 @@ export function runActivity(db: Database.Database, task: string, run: string): R
   const text = request?.text
   return {
     request: text ? (Array.from(text).length > 120 ? Array.from(text).slice(0, 120).join('') + '…' : text) : null,
-    items: recent.map(({ sequence, position, created_at, ...item }) => item)
+    items: recent.map(({ sequence, position, created_at, blocked_by_error, ...item }) => ({ ...item, ...(/^[A-Z0-9_]{1,80}$/.test(blocked_by_error ?? '') && blocked_by_error ? { blocked_by_error } : {}) }))
   }
 }

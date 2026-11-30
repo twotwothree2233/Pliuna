@@ -33,7 +33,7 @@ import defaults from '../shared/contracts/development-defaults.json'
 import type { Bundle, IpcRequest, ModelRequest } from '../shared/contracts.generated'
 import type { Snapshot, Task, RunnerProjection } from '../shared/types'
 import { ContractError, assertContract, structuredError, validateIpc, validateModel } from '../shared/validation'
-import { diagnosticContext, issue, schemaIssues, type DiagnosticContext, type InputDiagnostic } from '../shared/input-diagnostic'
+import { diagnosticContext, inputDiagnostic, issue, schemaIssues, type DiagnosticAction, type DiagnosticContext, type InputDiagnostic, type InputIssue } from '../shared/input-diagnostic'
 import { answerValues, checkBundle, checkDraft, fieldSchema, getField, setField, schemaCheck } from './managed'
 import { canonical, replacementDraft } from './surface-transition'
 import { ObjectQueries } from './queries'
@@ -58,7 +58,7 @@ import { PluginQueries } from './plugins/queries'
 import { readPluginResource, readPluginBytes } from './plugins/resource-reader'
 import { PluginDerivations } from './plugins/derivations'
 import { bundleResources, imageUrl } from './view-resources'
-import { loadBundleSource, checkPersonalBindings, type BundleSource } from './bundle-source'
+import { BundleSourceMediaTypeError, loadBundleSource, checkPersonalBindings, type BundleSource } from './bundle-source'
 import { ExportControl } from './export-control'
 import { generateExport, type ExportRunner, type ExportGeneration, type ExportInput } from './export-generation'
 import { captureCheck, ExportChecks, type CheckRunner } from './export-check'
@@ -66,16 +66,16 @@ import { backgroundCheck } from './export-check-runner'
 import { RpcError } from './plugins/rpc'
 import { boundedRecent, snapshotValue } from './snapshot-summary'
 import { runActivity } from './run-activity'
-import { RunnerWorkState, type AssignmentSupplement, type QualifiedAttempt } from './runner/work-state'
+import { PlanInputFailure, RunnerWorkState, type AssignmentSupplement, type QualifiedAttempt } from './runner/work-state'
 import { WorkerContext } from './runner/worker-context'
 import { captureConversation, fitConversation, loadConversation, precedingDelivery, type ConversationBinding, type ConversationHistory, type ConversationResult } from './runner/conversation'
 import { liveRunnerFlow } from './runner/live-flow'
 import { approvalMessages, conversationContentPlan, conversationDependencyResult, conversationDependencyRunning, conversationPublicationRun, conversationReference, runMessage, type BoundConversationDependency } from './runner/conversation-query'
 import type { WorkerGrant, WorkerProfile } from './runner/worker-profile'
-import { dispatchOrchestrationTool, DISCOVER_INPUTS, InitialWorkDraft, orchestrationCapability, READ_BOUND_INPUT, READ_WORK_OUTPUT, REPORT_MISSING_INPUT, ROUTE_WORK, validateWorkOutputInput, WORK_OUTPUT_REPEAT_NOTICE, type DispatchWork, type OrchestrationInstallation } from './runner/orchestration-tool'
+import { dispatchOrchestrationTool, DISCOVER_INPUTS, InitialWorkDraft, orchestrationCapability, READ_BOUND_INPUT, READ_WORK_OUTPUT, REPORT_MISSING_INPUT, ROUTE_WORK, routeWorkError, routedBindingError, validateWorkOutputInput, WORK_OUTPUT_REPEAT_NOTICE, type DeliveryConstraint, type DispatchWork, type OrchestrationInstallation } from './runner/orchestration-tool'
 import { capabilityInputError } from './model/capability-input'
-import { assignmentRevisions, bindOutput, checkAssignmentRequirements, initialDeliveryRequirements, installableAssignments, propagateAssignmentRevisions } from './runner/orchestration-plan'
-import { AssignmentContent, BoundContentError, BoundContentReader, boundContentInputs } from './runner/assignment-content'
+import { assignmentRevisions, initialDeliveryRequirements, installableAssignments, propagateAssignmentRevisions } from './runner/orchestration-plan'
+import { AssignmentContent, BoundContentReader, boundContentInputs } from './runner/assignment-content'
 import { RoutingInputCatalog, type CatalogOutput } from './runner/routing-input-catalog'
 import { captureExecutionScope } from './model/request-evidence'
 import type { ExecutionScope, ExecutionAttempt, InputEvent, ContentPlan, ReportMissingInput, RouteWork } from '../shared/contracts.generated'
@@ -669,21 +669,43 @@ export class RuntimeStore {
       const content = new AssignmentContent(this.db), contentScope = content.scope(task, requestId, materials.map(material => material.id))
       const catalog = new RoutingInputCatalog(this.db, contentScope, () => this.catalogOutputs(task))
       const workState = new RunnerWorkState(this.db, this.epoch)
-      const checkOutput = (binding: RouteWorkRunnerOutputBinding, assignment: string) => {
-        try { this.routedOutputSource(workState, task, binding) }
-        catch (error) {
-          if (!(error instanceof ContractError)) throw error
-          fail(error.code, `Assignment ${assignment}: output ${binding.work_id}/${binding.output_key}: ${error.message}`)
-        }
-      }
-      const draft = new InitialWorkDraft(savedRoute ? input.admission_dispatch?.plan : undefined, checkpoint => {
+      const checkOutput = (binding: RouteWorkRunnerOutputBinding) => { this.routedOutputSource(workState, task, binding) }
+      const replan = input.admission_replan as (DeliveryConstraint & { code: string; diagnostic?: InputDiagnostic; base_revision?: number }) | undefined
+      const draft = new InitialWorkDraft(undefined, checkpoint => {
         WorkerContext.checkpoint(this.db, task, checkpoint, { model_config_id: lease.id, model_config_revision: lease.revision })
-      }, (binding, assignment) => content.checkNew(contentScope, binding, assignment), checkOutput)
+      }, (binding, assignment) => content.checkNew(contentScope, binding, assignment), checkOutput, replan)
+      const checkedDraft = (kind: 'new' | 'delegate', accepted: InitialWorkDraft): DispatchWork => {
+        const decision = accepted.decision()
+        if (!decision) throw routeWorkError('RUNNER_PLAN_CONFLICT', [{ ...issue('DRAFT_REQUIRED', '/kind', 'A ready draft for this route', 'Submit an initial work draft before returning this route.'), document: 'route' }])
+        const { declarations, incompatible, missing } = accepted.assess(kind)
+        const problems = declarations.length || incompatible.length ? [...declarations, ...incompatible] : missing
+        if (problems.length) throw routeWorkError('RUNNER_PLAN_CONFLICT', problems.map(problem => ({ ...problem, document: 'accepted_draft' })))
+        accepted.checkInputs(decision)
+        return decision
+      }
+      const recordAdmissionFailure = (kind: 'new' | 'delegate', final_answer: boolean, error: ContractError): boolean => {
+        if (!error.diagnostic || error.diagnostic.next_action.kind === 'stop') return false
+        const { admission_dispatch: _draft, admission_route: _route, ...original } = JSON.parse(row.input_json)
+        const exhausted = !!replan
+        const diagnostic = inputDiagnostic({ ...error.diagnostic, router_state: new InitialWorkDraft(undefined, undefined, undefined, undefined, { kind, final_answer }).state(), next_action: exhausted ? { kind: 'stop', router_action: 'stop' } : {
+          ...error.diagnostic.next_action, router_action: error.diagnostic.next_action.query ? 'discover_input' : 'replace_draft',
+          kind: 'resubmit_tool_call', base_revision: 0, route: { kind }
+        } }, error.diagnostic.issues.map(problem => ({ ...problem, document: problem.document === 'route' ? 'route' : 'accepted_draft' })))
+        const rejected = { kind, code: error.code, final_answer, diagnostic, base_revision: 0 }
+        this.db.transaction(() => {
+          valid()
+          this.db.prepare("UPDATE requests SET state=?,input_json=? WHERE task_id=? AND id=? AND state='queued'")
+            .run(exhausted ? 'rejected' : 'queued', json({ ...original, admission_replan: rejected, code: exhausted ? error.code : null }), task, requestId)
+          this.record(task, 'runner.plan.admission_rejected', { request_id: requestId, route: kind, code: error.code, diagnostic, exhausted })
+        })()
+        return true
+      }
+      let savedPlan: DispatchWork | undefined
       const findReference = (refId: string) => conversationReference(this.db, task, refId, input.conversation.through_sequence)
       const reference = (refId: string) => findReference(refId) ?? fail('CONVERSATION_REFERENCE_INVALID', 'Reference must identify a saved message within the accepted history')
       const checkRouteReferences = (route: ConversationRoute): WorkerResultIssue | null => {
         const reject = (path: string, expected: string, fix: string, code = 'CONVERSATION_REFERENCE_INVALID'): WorkerResultIssue =>
-          ({ code, path, value: null, message: fix, issues: [issue(code, path, expected, fix)] })
+          ({ code, path, value: null, message: fix, issues: [{ ...issue(code, path, expected, fix), document: 'route' }] })
         if (route.kind === 'reply') {
           return route.references && !findReference(route.references)
             ? reject('/references', 'A saved message in the accepted conversation', 'Copy the exact ID from the conversation history or omit references if the reply does not need a citation.') : null
@@ -722,6 +744,16 @@ export class RuntimeStore {
           : 'Copy the exact earlier user message ID for the work referenced by the latest message. Do not use reply, request or run IDs.')
       }
       if (input.admission_dispatch && !isDeepStrictEqual(input.admission_dispatch.materials, materials)) fail('REQUEST_MATERIAL_UNAVAILABLE', 'Draft materials changed before production admission')
+      if (dialogue && (savedRoute?.kind === 'new' || savedRoute?.kind === 'delegate')) {
+        try {
+          savedPlan = checkedDraft(savedRoute.kind, new InitialWorkDraft(input.admission_dispatch?.plan, checkpoint => {
+            WorkerContext.checkpoint(this.db, task, checkpoint, { model_config_id: lease.id, model_config_revision: lease.revision })
+          }, (binding, assignment) => content.checkNew(contentScope, binding, assignment), checkOutput, replan))
+        } catch (error) {
+          if (!(error instanceof ContractError) || !recordAdmissionFailure(savedRoute.kind, savedRoute.kind === 'delegate' || !!input.admission_dispatch?.plan?.final_answer, error)) throw error
+          return ''
+        }
+      }
       if (dialogue && !savedRoute) {
         this.db.prepare("INSERT INTO runs(id,task_id,request_id,state,runtime_epoch,limits_json,budget_json,created_at) VALUES (?,?,?,'running',?,?,?,?)")
           .run(operation, task, requestId, this.epoch, json({ ...defaults, run: lease.config.limits ?? {} }), json({ model_requests: 0, tool_requests: 0, tokens: 0 }), now())
@@ -736,12 +768,14 @@ export class RuntimeStore {
           ...(candidate.truncated ? { conversation_truncated: true } : {}), pending_clarifications: clarifications,
           ...(phase === profile && pendingWorkerInputs.length ? { pending_worker_inputs: pendingWorkerInputs.map(({ id, question, request_id, work_id }) => ({ id, question, request_id, work_id })) } : {}),
           ...(phase === profile && priorDelivery ? { preceding_delivery: priorDelivery } : {}),
+          ...(phase === profile && replan ? { admission_replan: replan } : {}),
           ...(phase === profile && workTable.length ? { work_table: workTable } : {}),
           ...(boundResult ? { preceding_result: boundResult } : {}), ...(publishedContext === undefined ? {} : { published_context: publishedContext })
         }) : text }]
         const fitted = fitConversation(history, candidate => !budget.plan([{ role: 'system', content: phase.system }, ...messages(candidate)], phase.tools).needsCompaction)
         let result!: T
         await runAgent(this.models, lease, task, messages(fitted), {
+          ...(phase === profile ? { routerState: () => draft.state() } : {}),
           valid, state: (state, reason) => { if (routingRun) { valid(); this.actionState(routingRun, state, reason) } },
           budget: value => { if (routingRun) this.db.prepare('UPDATE runs SET budget_json=? WHERE id=?').run(json(value), routingRun) },
           record: (kind, payload) => { this.record(task, kind, { ...payload, routing_operation_id: operation, input_request_id: requestId, ...(routingRun ? { run_id: routingRun } : {}) }) },
@@ -768,42 +802,43 @@ export class RuntimeStore {
               if (event !== boundResult?.id && !conversationReference(this.db, task, event, input.conversation.through_sequence)) fail('CONVERSATION_REFERENCE_INVALID', 'Event is outside the accepted conversation history')
             }
             const result = await (kind === 'content_tree' || kind === 'content_node' ? this.contentTreeQuery(task, query, source, allowBody) : this.query(task, query, source))
-            valid(); return result
+            valid()
+            if (dialogue && phase === profile) return { ...result as object, execution: 'success', delivery: 'delivered' }
+            return result
           }
         }, controller.signal, budget, { profile: phase, validateResult, onResult: value => { valid(); result = value } })
         return result
       }
       if (!savedRoute) this.record(task, 'chapter.route.started', { request_id: requestId, operation_id: operation })
-      let replacementRevision: number | undefined
+      let pendingDelivery: 'new' | 'delegate' | undefined = replan?.kind
       const raw = savedRoute ?? await runPhase(profile, false, `chapter-route:${operation}`, undefined, route => {
         if (!dialogue) return null
+        if (pendingDelivery && route.kind !== pendingDelivery) {
+          const message = `Keep the ${pendingDelivery} delivery route while correcting the work plan.`
+          const diagnostic = inputDiagnostic({ ...diagnosticContext(profile.id, 'model_result', 'resubmit_result'), router_state: draft.state(),
+            next_action: { kind: 'resubmit_result', router_action: 'return_route', route: { kind: pendingDelivery } } }, [{ ...issue('DELIVERY_ROUTE_CHANGED', '/kind', pendingDelivery, message), document: 'route' }])
+          return { code: 'RUNNER_PLAN_CONFLICT', path: '/kind', value: null, message, diagnostic }
+        }
         if (route.kind !== 'new' && route.kind !== 'delegate') return checkRouteReferences(route)
         const decision = draft.decision()
-        try {
-          if (decision) {
-            checkAssignmentRequirements(decision, initialDeliveryRequirements(route.kind, decision))
-            for (const assignment of decision.assignments) for (const binding of assignment.inputs ?? []) {
-              if ('work_id' in binding) checkOutput(binding, assignment.assignment_key)
-              else if ('kind' in binding) content.checkNew(contentScope, binding, assignment.assignment_key)
-            }
-          }
-          else if (replacementRevision !== undefined) fail('RUNNER_PLAN_CONFLICT', 'The rejected work draft has not been replaced')
-          else if (route.kind === 'delegate') fail('RUNNER_PLAN_CONFLICT', 'Delegated answers require a work draft')
-          return null
-        } catch (error) {
-          if (!(error instanceof ContractError)) throw error
-          if (decision) replacementRevision = draft.discard()
-          const guidance = error.code === 'RUNNER_PLAN_CONFLICT' ? error.message : error instanceof BoundContentError
-            ? `A bound source was ${error.reason}. Remove its binding or select an available source.` : 'Use only currently authorized material and work output references.'
-          const resubmit = `No assignments were installed. Submit a corrected draft with base_revision: ${replacementRevision ?? 0} before returning this route.`
-          const issues = error.code === 'RUNNER_PLAN_CONFLICT' ? error.diagnostic?.issues.map(problem => ({ ...problem, fix: `${problem.fix}. ${resubmit}` })) : undefined
-          return { code: error.code, path: issues?.[0]?.path ?? 'dispatch', value: null, message: `${guidance}. ${resubmit}`, issues, requiredTool: { name: 'call', branch: ROUTE_WORK } }
+        try { checkedDraft(route.kind, draft); return null }
+        catch (error) {
+          if (!(error instanceof ContractError) || !error.diagnostic) throw error
+          pendingDelivery = route.kind
+          const { issues, next_action } = error.diagnostic
+          const append = !!decision && decision.assignments.length < 16 && issues.every(problem => problem.code === 'REQUIRED_DELIVERY_MISSING')
+          if (decision && !append) draft.discard()
+          const router_state = draft.state()
+          const diagnostic = inputDiagnostic({ ...error.diagnostic, router_state, next_action: { ...next_action, kind: 'resubmit_tool_call',
+            router_action: next_action.query ? 'discover_input' : append ? 'append_draft' : 'replace_draft',
+            base_revision: router_state.revision, route: { kind: route.kind }
+          } }, issues.map(problem => problem.code === 'REQUIRED_DELIVERY_MISSING' && !append ? { ...problem, fix: 'Replace the full draft with a complete plan that provides this delivery.' } : problem))
+          return { code: error.code, path: diagnostic.issues[0]!.path, value: null, message: error.message, diagnostic, requiredTool: { name: 'call', branch: ROUTE_WORK } }
         }
       })
       valid()
       const route = (dialogue ? validateConversationRoute : validateChapterRoute)(raw, this.publishedChapterManifests(task))
-      const dispatch = route.kind === 'new' || route.kind === 'delegate' ? draft.decision() : undefined
-      if (route.kind === 'delegate' && !dispatch) fail('RUNNER_PLAN_CONFLICT', 'Delegated answers require a work draft')
+      const dispatch = route.kind === 'new' || route.kind === 'delegate' ? savedPlan ?? draft.decision() : undefined
       if (!savedRoute) this.record(task, 'chapter.route.resolved', { request_id: requestId, operation_id: operation, route: route.kind === 'reply' ? { kind: route.kind } : route })
       if (routingRun && route.kind === 'supply_input') {
         const target = pendingWorkerInputs.find(item => item.id === route.message_id)
@@ -899,6 +934,7 @@ export class RuntimeStore {
       }
       delete input.admission_route
       delete input.admission_dispatch
+      delete input.admission_replan
       if (route.kind === 'clarify') {
         const original = reference(route.message_id)
         if (original.kind !== 'chapter.route.clarification' || !original.request_id) fail('CONVERSATION_REFERENCE_INVALID', 'Reply does not identify a saved clarification')
@@ -930,10 +966,16 @@ export class RuntimeStore {
       const chapterQuery = (route.kind === 'query' || route.kind === 'explanation') && route.view_id && route.region_ids
         ? { manifest: this.chapters().state.manifest(task, route.view_id)!, region_ids: route.region_ids }
         : undefined
-      return this.start(task, text, config, attachments, requestId, { input, route, draft: dispatch, chapterQuery })
+      try { return this.start(task, text, config, attachments, requestId, { input, route, draft: dispatch, chapterQuery }) }
+      catch (error) {
+        if ((route.kind === 'new' || route.kind === 'delegate') && dispatch && error instanceof ContractError
+          && recordAdmissionFailure(route.kind, route.kind === 'delegate' || !!dispatch.final_answer, error)) return ''
+        throw error
+      }
     } catch (error) {
       if (routingRun && !this.closed && this.db.open) this.finish(task, routingRun, controller.signal.aborted ? 'cancelled' : 'failed', error instanceof ModelError || error instanceof ContractError ? error.code : 'REQUEST_START_FAILED')
-      if (!this.closed && !controller.signal.aborted && (error instanceof ContractError && error.diagnostic || error instanceof ModelError && error.formatDiagnostic)) {
+      const failure = error instanceof ContractError ? error.diagnostic : error instanceof ModelError ? error.formatDiagnostic : undefined
+      if (!this.closed && !controller.signal.aborted && failure && failure.next_action.kind !== 'stop') {
         this.db.prepare("UPDATE requests SET state='rejected',input_json=json_set(input_json,'$.code','MODEL_FORMAT_UNRESOLVED') WHERE id=? AND task_id=? AND state='queued'").run(requestId, task)
       }
       throw error
@@ -1439,6 +1481,7 @@ export class RuntimeStore {
         const input = routed?.input ?? JSON.parse(request.input_json)
         if (request.state !== 'queued' || input.epoch !== this.epoch) fail('REQUEST_SOURCE_INVALID', 'Request is no longer eligible')
         if (routed && ((main && main.revision !== JSON.parse(request.config_selection_json).revision) || json(this.requestSelection(config)) !== request.config_selection_json)) fail('REQUEST_CONFIGURATION_CHANGED', 'Confirm the model configuration before production')
+        if (this.features.runner?.conversationRouting && (routed?.route.kind === 'new' || routed?.route.kind === 'delegate') && !routed.draft) fail('RUNNER_PLAN_CONFLICT', 'Routed production requires an accepted work plan')
         userRecord = input.user_record_id
         if (userRecord) {
           const source = this.one("SELECT payload_json FROM records WHERE id=? AND task_id=? AND kind='message.user'", userRecord, taskId)
@@ -1509,7 +1552,7 @@ export class RuntimeStore {
     if (dispatch) {
       const content = new AssignmentContent(this.db), scope = content.scope(taskId, requestId)
       const works = installableAssignments(dispatch, goal, source, id, binding => this.routedOutputSource(state, taskId, binding), [], checkpoint => { WorkerContext.checkpoint(this.db, taskId, checkpoint, { model_config_id: main.id, model_config_revision: main.revision }) }, (binding, assignment) => content.checkNew(scope, binding, assignment))
-      state.installPlan(works)
+      this.installRoutedPlan(state, dispatch, works)
       const sealer = works.find(work => work.assignment?.final_answer) ?? works.find(work => work.required)!
       this.runnerComposition().designateSource({ task_id: taskId, request_id: requestId, intent_revision: goal.intent_revision, work_id: sealer.work_id, plan_revision: sealer.plan_revision })
       for (const work of works) this.record(taskId, 'runner.plan.installed', { run_id: runId, request_id: requestId, intent_revision: goal.intent_revision, work_id: work.work_id, plan_revision: work.plan_revision, routed: true })
@@ -1820,17 +1863,37 @@ export class RuntimeStore {
     return work
   }
   private routedOutputSource(state: RunnerWorkState, task: string, binding: RouteWorkRunnerOutputBinding): AssignedWork {
-    const work = this.orchestrationSource(state, task, binding), exact = bindOutput(task, work, binding)
-    if (work.state === 'succeeded') this.assignedOutput(work, exact)
-    else {
+    const reject = (code: string, path: string, expected: string, fix = 'Refresh the output catalog and select an equivalent authorized reference.'): never => { throw routeWorkError('RUNNER_DEPENDENCY_INVALID', [issue(code, path, expected, fix)]) }
+    if (!this.db.prepare('SELECT 1 FROM runner_work WHERE task_id=? AND work_id=?').get(task, binding.work_id)) return reject('OUTPUT_NOT_VISIBLE', '/work_id', 'An available production work in this Task')
+    const work = state.work(binding.work_id)
+    if (work.purpose !== 'production' || !work.assignment) return reject('OUTPUT_NOT_VISIBLE', '/work_id', 'An available production work in this Task')
+    if (work.plan_revision !== binding.plan_revision) return reject('OUTPUT_PLAN_STALE', '/plan_revision', 'The current plan revision from the output catalog')
+    if (!work.assignment.outputs.some(output => output.output_key === binding.output_key)) return reject('OUTPUT_KEY_UNKNOWN', '/output_key', 'A declared output key from the output catalog')
+    if (!['planned', 'queued', 'running', 'waiting', 'succeeded'].includes(work.state)) return reject('OUTPUT_SOURCE_INELIGIBLE', '/work_id', 'A work that can still deliver this output')
+    if (binding.result_revision !== undefined && (work.state !== 'succeeded' || binding.result_revision !== work.result_revision)) return reject('OUTPUT_RESULT_STALE', '/result_revision', 'An exact accepted result revision, omitted for expected outputs')
+    if (work.state === 'succeeded') {
+      try { this.assignedOutput(work, binding) } catch (error) {
+        if (!(error instanceof ContractError) || !['RUNNER_DEPENDENCY_INVALID', 'RUNNER_OUTPUT_UNAVAILABLE'].includes(error.code)) throw error
+        return reject('OUTPUT_NOT_ACCEPTED', '/result_revision', 'A successfully validated and accepted output')
+      }
+    } else {
       const run = state.run(work.run_id), goal = state.goal(work.request_id)
-      if (!run.commit_valid || run.runtime_epoch !== this.epoch || goal.state !== 'active' || goal.intent_revision !== work.intent_revision) fail('RUNNER_DEPENDENCY_INVALID', 'The selected work can no longer deliver its output')
+      if (!run.commit_valid || run.runtime_epoch !== this.epoch || goal.state !== 'active' || goal.intent_revision !== work.intent_revision) return reject('OUTPUT_SOURCE_INELIGIBLE', '/work_id', 'A work that can still deliver this output')
     }
     return work
   }
   private routingRevision(task: string, run: string): number {
     return (this.db.prepare(`SELECT COALESCE(MAX(json_extract(payload_json,'$.revision')),1) AS revision FROM records
       WHERE task_id=? AND kind='runner.plan.revised' AND json_extract(payload_json,'$.run_id')=?`).get(task, run) as { revision: number }).revision
+  }
+  private installRoutedPlan(state: RunnerWorkState, decision: DispatchWork, works: LogicalWork[]) {
+    try { return state.installPlan(works) } catch (error) {
+      if (!(error instanceof PlanInputFailure)) throw error
+      const index = works.findIndex(work => work.work_id === error.workId)
+      const assignment = decision.assignments[index], input = assignment?.inputs?.[error.inputIndex]
+      if (!assignment || !input) throw error.failure
+      routedBindingError(error.failure, `/assignments/${index}/inputs/${error.inputIndex}`, assignment.assignment_key, 'kind' in input ? input.kind : 'work_id' in input ? 'output' : undefined)
+    }
   }
   private *catalogOutputs(task: string): Iterable<CatalogOutput> {
     const state = new RunnerWorkState(this.db, this.epoch)
@@ -1889,7 +1952,24 @@ export class RuntimeStore {
   }
   private applyWorkRouting(state: RunnerWorkState, owner: Extract<ExecutionScope, { purpose: 'production' }>, origin: AssignedWork, decision: RouteWork): unknown {
     const task = owner.task_id, runId = owner.run_id, goal = state.goal(owner.request_id)
-    if (decision.base_revision !== this.routingRevision(task, runId) || goal.intent_revision !== owner.intent_revision) fail('RUNNER_PLAN_CONFLICT', 'This routing context is no longer current')
+    const currentRevision = this.routingRevision(task, runId)
+    if (decision.base_revision !== currentRevision) throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue('INSTALLED_REVISION_CONFLICT', '/base_revision', `Installed revision ${currentRevision}`, 'Use the current baseline after checking the work table.')], { base_revision: currentRevision })
+    if (goal.intent_revision !== owner.intent_revision) fail('RUNNER_PLAN_CONFLICT', 'This routing context is no longer current')
+    const current = state.work(origin.work_id)
+    if (current.run_id !== runId || current.plan_revision !== origin.plan_revision || current.current_attempt_id !== origin.current_attempt_id || !['running', 'waiting'].includes(current.state)) throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue('REVISION_TARGET_INVALID', '/action', 'The still-current assignment that reported missing input', 'This report is obsolete. Stop without revising other work.')], { kind: 'stop', router_action: 'stop' })
+    if (decision.action === 'dispatch') {
+      const problems: InputIssue[] = []
+      if (decision.final_answer !== undefined) problems.push(issue('REPAIR_SCOPE_INVALID', '/final_answer', 'No replacement final answer', 'Omit final_answer in supplemental work.'))
+      for (const [i, assignment] of decision.assignments.entries()) {
+        if (assignment.requirement_ids.length) problems.push(issue('REPAIR_SCOPE_INVALID', `/assignments/${i}/requirement_ids`, 'No delivery requirements on supplemental work', 'Use an empty requirement_ids array.'))
+        for (const [j, output] of assignment.outputs.entries()) if (output.exposure === 'publish') problems.push(issue('REPAIR_SCOPE_INVALID', `/assignments/${i}/outputs/${j}/exposure`, 'An internal handoff', 'Set exposure to handoff for supplemental artifacts.'))
+      }
+      if (problems.length) throw routeWorkError('RUNNER_PLAN_CONFLICT', problems)
+    } else {
+      const targets = decision.action === 'bind' ? [decision] : decision.changes
+      const problems = targets.flatMap((change, index) => change.work_id === origin.work_id ? [] : [issue('REPAIR_SCOPE_INVALID', decision.action === 'bind' ? '/work_id' : `/changes/${index}/work_id`, 'The assignment that reported missing input', 'Use only the reporting assignment from this input report.')])
+      if (problems.length) throw routeWorkError('RUNNER_PLAN_CONFLICT', problems)
+    }
     const works = state.taskWorks(task).filter((work): work is AssignedWork => work.purpose === 'production' && work.run_id === runId && !!work.assignment)
     const lookup = (binding: RouteWorkRunnerOutputBinding) => this.routedOutputSource(state, task, binding)
     const model = state.attempt(owner.attempt_id)
@@ -1897,18 +1977,30 @@ export class RuntimeStore {
     const content = new AssignmentContent(this.db), scope = content.scope(task, owner.request_id)
     const checkContent: Parameters<typeof assignmentRevisions>[4] = (binding, assignment) => content.checkNew(scope, binding, assignment)
     const installed = decision.action === 'dispatch'
-      ? state.installPlan(installableAssignments(decision, goal, {
+      ? this.installRoutedPlan(state, decision, installableAssignments(decision, goal, {
           task_id: task, run_id: runId, request_id: owner.request_id, intent_revision: owner.intent_revision,
           dependencies: origin.dependencies, ...(owner.message_id ? { message_id: owner.message_id } : {})
         }, id, lookup, works, checkpoint, checkContent))
-      : state.installAssignmentRevisions(assignmentRevisions(decision, works, lookup, checkpoint, checkContent))
+      : (() => {
+          const revised = assignmentRevisions(decision, works, lookup, checkpoint, checkContent)
+          try { return state.installAssignmentRevisions(revised) } catch (error) {
+            if (!(error instanceof PlanInputFailure)) throw error
+            const revisedWork = revised.find(work => work.work_id === error.workId)
+            const previous = works.find(work => work.work_id === error.workId)
+            const position = decision.action === 'revise' ? decision.changes.findIndex(change => change.work_id === error.workId) : -1
+            const input = decision.action === 'bind' ? decision.work_id === error.workId && error.inputIndex === previous?.assignment?.inputs.length ? decision.input : undefined
+              : decision.changes[position]?.inputs?.[error.inputIndex]
+            if (!revisedWork || !input) throw error.failure
+            routedBindingError(error.failure, decision.action === 'bind' ? '/input' : `/changes/${position}/inputs/${error.inputIndex}`, undefined, 'kind' in input ? input.kind : 'work_id' in input ? 'output' : undefined)
+          }
+        })()
     const inventorySource = this.runnerComposition().source(task, goal.request_id, goal.intent_revision)
     const revisedSource = installed.find(work => work.work_id === inventorySource?.work_id)
     if (inventorySource && revisedSource) this.runnerComposition().designateSource({ ...inventorySource, plan_revision: revisedSource.plan_revision }, inventorySource)
     const revision = decision.base_revision + 1
     const installedRefs = installed.map((work, index) => ({ work_id: work.work_id, plan_revision: work.plan_revision, ...(decision.action === 'dispatch' ? { assignment_key: decision.assignments[index]!.assignment_key } : {}) }))
     this.record(task, 'runner.plan.revised', { owner, run_id: runId, request_id: goal.request_id, revision, works: installedRefs })
-    return { revision, works: installedRefs }
+    return { revision, plan_installed: true, works: installedRefs }
   }
   private reportAssignedInput(owner: Extract<ExecutionScope, { purpose: 'production' }>, work: AssignedWork, report: ReportMissingInput): string {
     const task = owner.task_id
@@ -1993,7 +2085,7 @@ export class RuntimeStore {
       let affected: LogicalWork[] = []
       void this.executeWorker(attempt.attempt_id, profile, {
         text: this.runnerGoalText(task, origin.request_id, origin.intent_revision),
-        bound: { base_revision: revision(), report: source, work_table: this.routingWorkTable(state, task, attempt, origin.run_id) },
+        bound: { base_revision: revision(), report_id: row.id, report: source, work_table: this.routingWorkTable(state, task, attempt, origin.run_id) },
         orchestration: {
           get revision() { return revision() },
           route: (decision, owner) => this.applyWorkRouting(state, owner, origin, decision),
@@ -2012,17 +2104,21 @@ export class RuntimeStore {
         }
       }, undefined, undefined, result => {
         const current = stillWaiting()
-        if (result.kind === 'clarification' && !current) return {
-          code: 'RUNNER_PLAN_CONFLICT', path: 'kind', value: result.kind, message: 'No assignment is waiting for a user reply. Return updated if a decision was installed, or blocked.'
-        }
-        if (!current || result.kind === 'blocked') return null
-        if (state.attempt(source.attempt_id).attempt_number >= current.max_attempts) return {
-          code: 'RUNNER_ATTEMPTS_EXHAUSTED', path: 'kind', value: result.kind, message: 'The waiting assignment has no attempts left. A user reply cannot resume it. Return blocked.'
-        }
-        return result.kind === 'updated' ? {
-          code: 'RUNNER_PLAN_CONFLICT', path: 'kind', value: result.kind,
-          message: 'The reporting assignment is still waiting. Bind or revise that assignment, ask for clarification, or return blocked.'
-        } : null
+        const installed = !!this.db.prepare("SELECT 1 FROM records WHERE task_id=? AND kind='runner.plan.revised' AND json_extract(payload_json,'$.owner.attempt_id')=?").get(task, attempt.attempt_id)
+        const reject = (code: string, reason: string, expected: string, message: string, next_action: DiagnosticAction) => ({
+          code, path: 'kind', value: result.kind, message,
+          diagnostic: inputDiagnostic({ ...diagnosticContext(profile.id, 'model_result', next_action.kind), next_action }, [issue(reason, '/kind', expected, message)])
+        })
+        const returnRoute = (kind: 'updated' | 'blocked'): DiagnosticAction => ({ kind: 'resubmit_result', router_action: 'return_route', route: { kind } })
+        if (!current && installed) return result.kind === 'updated' ? null : reject('RUNNER_PLAN_CONFLICT', 'REPAIR_NO_PROGRESS', 'updated', 'The routing decision was installed. Return updated.', returnRoute('updated'))
+        if (result.kind === 'blocked') return null
+        if (result.kind === 'clarification' && !current) return reject('RUNNER_PLAN_CONFLICT', 'REVISION_TARGET_INVALID', 'An assignment waiting for user input', 'No assignment is waiting for a user reply. Return blocked.', returnRoute('blocked'))
+        if (current && state.attempt(source.attempt_id).attempt_number >= current.max_attempts) return reject('RUNNER_ATTEMPTS_EXHAUSTED', 'RUNNER_ATTEMPTS_EXHAUSTED', 'blocked', 'The waiting assignment has no attempts left. Return blocked.', returnRoute('blocked'))
+        if (result.kind === 'clarification') return null
+        return reject('RUNNER_PLAN_CONFLICT', 'REPAIR_NO_PROGRESS', 'An installed decision that resolves the report', current
+          ? 'The reporting assignment is still waiting. Bind or revise it, ask for clarification, or return blocked.'
+          : 'No routing decision was installed. Install an authorized decision or return blocked.',
+        { kind: 'resubmit_tool_call', router_action: 'retry_call', base_revision: revision() })
       }).then(() => this.settleDependentRuns(task, affected, origin.run_id), error => {
         if (this.closed || this.closing || !this.db.open || !state.run(origin.run_id).commit_valid) return
         const router = state.attempt(attempt.attempt_id), current = stillWaiting()
@@ -2288,41 +2384,51 @@ export class RuntimeStore {
     }
   }
   private executeRepairRouter(state: RunnerWorkState, task: string, repairs: RunnerRepairState, repair: PendingRepair, work: AssignedWork, attempt: ExecutionAttempt, profile: ReturnType<typeof createWorkRouterProfile>, index: ReturnType<RunnerArtifactState['artifact']>, requirements: string[]) {
-    const { issue, request_record_id, request_id, intent_revision, problem_key } = repair, runId = work.run_id
+    const { issue: feedbackIssue, feedback_id, request_record_id, request_id, intent_revision, problem_key } = repair, runId = work.run_id
+    const routeIssueForRepair = (path: string, expected: string, fix: string) => issue('REPAIR_SCOPE_INVALID', path, expected, fix)
     const revision = () => this.routingRevision(task, runId)
     const installedPlan = () => !!this.db.prepare("SELECT 1 FROM records WHERE task_id=? AND kind='runner.repair.plan' AND json_extract(payload_json,'$.request_record_id')=?").get(task, request_record_id)
     const content = new AssignmentContent(this.db), scope = content.scope(task, request_id)
     const catalog = new RoutingInputCatalog(this.db, scope, () => this.catalogOutputs(task))
     return this.executeWorker(attempt.attempt_id, profile, {
       text: this.runnerGoalText(task, request_id, intent_revision),
-      bound: { base_revision: revision(), feedback: { issue, request_record_id }, work_table: this.routingWorkTable(state, task, attempt, runId) },
+      bound: { base_revision: revision(), feedback: { issue: feedbackIssue, feedback_id, request_record_id }, work_table: this.routingWorkTable(state, task, attempt, runId) },
       orchestration: {
         get revision() { return revision() },
         catalog: query => catalog.page(query),
         route: (decision, owner) => {
-          if (!repairs.current(task, repair)) fail('REPAIR_OBSOLETE', 'Feedback no longer refers to a current problem')
-          if (decision.action !== 'dispatch' || decision.final_answer !== undefined || installedPlan()) fail('RUNNER_PLAN_CONFLICT', 'Feedback installs one scoped dispatch without changing the original final answer source')
-          const requirementId = issue.kind === 'missing_requirement' ? issue.requirement.requirement_id : undefined
+          if (!repairs.current(task, repair)) throw routeWorkError('REPAIR_OBSOLETE', [issue('REPAIR_OBSOLETE', '/action', 'Open feedback for the current goal', 'This feedback is obsolete. End this repair without another dispatch.')], { kind: 'stop', router_action: 'stop' })
+          if (installedPlan()) throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue('REPAIR_NO_PROGRESS', '/action', 'Only one dispatch per repair', 'A repair plan is already installed. Return {"kind":"updated"}.')], { kind: 'resubmit_result', router_action: 'return_route', route: { kind: 'updated' } })
+          if (decision.action !== 'dispatch') throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue('ACTION_NOT_ALLOWED_IN_PHASE', '/action', 'dispatch', 'Use a scoped dispatch for feedback; do not bind or revise existing work.')])
+          if (decision.final_answer !== undefined) throw routeWorkError('RUNNER_PLAN_CONFLICT', [{ ...issue('REPAIR_SCOPE_INVALID', '/final_answer', 'The original final answer stays bound', 'Omit final_answer from this repair.'), repair: { op: 'remove' } }])
+          const requirementId = feedbackIssue.kind === 'missing_requirement' ? feedbackIssue.requirement.requirement_id : undefined
           const allowed = requirementId ? [requirementId] : requirements
-          if (decision.assignments.some(assignment => assignment.requirement_ids.some(requirement => !allowed.includes(requirement)))) fail('REPAIR_SCOPE_INVALID', 'Feedback cannot add unrelated requirement work')
-          if (index && (decision.assignments.length !== 1 || decision.assignments[0]!.outputs.length !== 1 || decision.assignments[0]!.outputs[0]!.exposure !== 'publish')) fail('REPAIR_SCOPE_INVALID', 'An exact artifact replacement uses one publishing assignment')
+          const problems: InputIssue[] = []
+          for (const [index, assignment] of decision.assignments.entries()) {
+            for (const [position, requirement] of assignment.requirement_ids.entries()) if (!allowed.includes(requirement)) problems.push({ ...routeIssueForRepair(`/assignments/${index}/requirement_ids/${position}`, `Only the scoped requirements: ${JSON.stringify(allowed)}`, 'Remove unrelated requirement coverage.'), assignment_key: assignment.assignment_key })
+            if (requirementId && assignment.outputs.some(output => output.exposure === 'publish') && !assignment.requirement_ids.includes(requirementId)) problems.push({ ...routeIssueForRepair(`/assignments/${index}/requirement_ids`, `Coverage of ${JSON.stringify(requirementId)}`, 'Declare the reported requirement for this publishing assignment.'), assignment_key: assignment.assignment_key })
+          }
+          if (index && decision.assignments.length !== 1) problems.push(routeIssueForRepair('/assignments', 'One publishing assignment', 'Keep one assignment for this exact artifact replacement.'))
+          if (index && decision.assignments.length === 1 && decision.assignments[0]!.outputs.length !== 1) problems.push(routeIssueForRepair('/assignments/0/outputs', 'One publishing output', 'Keep only one output for this exact artifact replacement.'))
+          if (index && decision.assignments.length === 1 && decision.assignments[0]!.outputs.length === 1 && decision.assignments[0]!.outputs[0]!.exposure !== 'publish') problems.push(routeIssueForRepair('/assignments/0/outputs/0/exposure', 'publish', 'Declare one publishing artifact for the exact replacement.'))
           const covering = decision.assignments.findIndex(assignment => assignment.required && allowed.every(requirement => assignment.requirement_ids.includes(requirement)) && assignment.outputs.some(output => output.exposure === 'publish'))
-          if (covering < 0) fail('REPAIR_SCOPE_INVALID', 'A repair must preserve its required publication coverage')
+          if (!problems.length && covering < 0) problems.push(routeIssueForRepair('/assignments', 'Required publication coverage for the scoped repair', 'Assign the required coverage only to a required publishing assignment.'))
+          if (problems.length) throw routeWorkError('REPAIR_SCOPE_INVALID', problems)
           const signature = canonical(decision.assignments.map(assignment => ({ instructions: assignment.instructions.trim().replace(/\s+/g, ' '), requirements: assignment.requirement_ids, inputs: assignment.inputs?.map(input => 'assignment_key' in input ? input.output_key : 'work_id' in input ? [input.work_id, input.output_key] : input), outputs: assignment.outputs.map(output => [output.kind, output.exposure]) })))
-          if (this.db.prepare(`SELECT 1 FROM records WHERE task_id=? AND kind='runner.repair.plan' AND json_extract(payload_json,'$.problem_key')=? AND json_extract(payload_json,'$.signature')=?`).get(task, problem_key, signature)) fail('REPAIR_NO_PROGRESS', 'This problem already received the same repair plan')
+          if (this.db.prepare(`SELECT 1 FROM records WHERE task_id=? AND kind='runner.repair.plan' AND json_extract(payload_json,'$.problem_key')=? AND json_extract(payload_json,'$.signature')=?`).get(task, problem_key, signature)) throw routeWorkError('REPAIR_NO_PROGRESS', [issue('REPAIR_NO_PROGRESS', '/assignments', 'A substantive repair for the reported issue', 'Address the reported issue with different work, or return blocked.')])
           const goal = state.goal(request_id), oldSource = this.runnerComposition().source(task, request_id, intent_revision)
           const existing = state.taskWorks(task).filter((item): item is AssignedWork => item.purpose === 'production' && item.request_id === request_id && item.intent_revision === intent_revision && item.state === 'succeeded')
           const planned = installableAssignments(decision, goal, work, id, binding => {
             const selected = this.routedOutputSource(state, task, binding)
             if (index && selected.state === 'succeeded') {
               const output = this.assignedOutput(selected, binding)
-              if (output.kind === 'artifact' && output.artifact_id === index.artifact_id) fail('REPAIR_SCOPE_INVALID', 'The replacement baseline is already bound; it cannot be its own live output dependency')
+              if (output.kind === 'artifact' && output.artifact_id === index.artifact_id) throw routeWorkError('REPAIR_SCOPE_INVALID', [issue('REPAIR_SCOPE_INVALID', '', 'An input other than the bound replacement baseline', 'Remove this input; the baseline is already bound to the Worker.')])
             }
             return selected
           }, existing, checkpoint => { WorkerContext.checkpoint(this.db, task, checkpoint, attempt) }, (binding, assignment) => content.checkNew(scope, binding, assignment))
-          const installed = state.installPlan(planned)
-          if (index && issue.kind !== 'missing_requirement') {
-            const binding: ArtifactRepair = { request_record_id, problem_key, request_id, intent_revision, issue, previous: index, repair_run_id: runId, repair_work_id: installed[0]!.work_id }
+          const installed = this.installRoutedPlan(state, decision, planned)
+          if (index && feedbackIssue.kind !== 'missing_requirement') {
+            const binding: ArtifactRepair = { request_record_id, problem_key, request_id, intent_revision, issue: feedbackIssue, previous: index, repair_run_id: runId, repair_work_id: installed[0]!.work_id }
             this.record(task, 'runner.repair.started', binding)
           } else {
             const sealer = installed[covering]!
@@ -2331,18 +2437,28 @@ export class RuntimeStore {
           this.record(task, 'runner.repair.plan', { request_record_id, problem_key, request_id, intent_revision, run_id: runId, owner, requirement_id: requirementId ?? null, signature, work_ids: installed.map(item => item.work_id) })
           const nextRevision = decision.base_revision + 1
           this.record(task, 'runner.plan.revised', { owner, run_id: runId, request_id, revision: nextRevision, works: installed.map(item => ({ work_id: item.work_id, plan_revision: item.plan_revision })) })
-          return { revision: nextRevision, works: installed.map(item => ({ work_id: item.work_id, plan_revision: item.plan_revision })) }
+          return { revision: nextRevision, plan_installed: true, next_action: { kind: 'resubmit_result', router_action: 'return_route', route: { kind: 'updated' } }, works: installed.map(item => ({ work_id: item.work_id, plan_revision: item.plan_revision })) }
         },
         report: () => fail('WORKER_CAPABILITY_DENIED', 'Router cannot report on behalf of an assigned Worker')
       }
     }, (result, owner) => this.record(task, 'runner.repair.response', { request_record_id, problem_key, request_id, intent_revision, run_id: runId, owner, kind: result.kind }), undefined, undefined, result => {
       const installed = installedPlan()
       if (result.kind === (installed ? 'updated' : 'blocked')) return null
+      if (!installed && !repairs.current(task, repair)) {
+        const message = 'This feedback is obsolete. Do not install another plan.'
+        return { code: 'REPAIR_OBSOLETE', path: 'kind', value: result.kind, message, diagnostic: inputDiagnostic({
+          ...diagnosticContext(profile.id, 'model_result', 'stop'), next_action: { kind: 'stop', router_action: 'stop' }
+        }, [issue('REPAIR_OBSOLETE', '/kind', 'Open feedback for the current goal', message)]) }
+      }
       const message = installed ? 'A repair plan was installed. Return updated without dispatching again.' : 'No repair plan was installed. Install a scoped repair before returning updated, or return blocked.'
+      const diagnostic = inputDiagnostic({ ...diagnosticContext(profile.id, 'model_result', 'resubmit_result'), next_action: installed
+        ? { kind: 'resubmit_result', router_action: 'return_route', route: { kind: 'updated' } } : { kind: 'resubmit_tool_call', router_action: 'retry_call', base_revision: revision() } }, [
+        { ...issue(installed ? 'REPAIR_NO_PROGRESS' : 'DRAFT_REQUIRED', '/kind', installed ? 'updated for the installed repair plan' : 'blocked unless a repair plan is installed', message), document: 'route' }
+      ])
       return {
         code: 'RUNNER_PLAN_CONFLICT', path: 'kind', value: result.kind,
         ...(!installed ? { requiredTool: { name: 'call', branch: ROUTE_WORK } } : {}),
-        message, issues: [{ code: 'RUNNER_PLAN_CONFLICT', path: '/kind', expected: installed ? 'updated for the installed repair plan' : 'blocked unless a repair plan is installed', fix: message }]
+        message, diagnostic
       }
     })
   }
@@ -2364,15 +2480,24 @@ export class RuntimeStore {
     if (outputs.some(output => output.kind === 'answer')) grants.push({ type: 'call', capability: READ_WORK_OUTPUT })
     if (boundInputs.length) grants.push({ type: 'call', capability: READ_BOUND_INPUT })
     if (work.assignment) grants.push({ type: 'call', capability: REPORT_MISSING_INPUT })
-    const profile = createProducerProfile({ owner, work, goal, sections, grants, repair: !!repair, normalize: (draft, response) => host.normalize(draft, owner, response) })
+    const profile = createProducerProfile({ owner, work, goal, sections, grants, repair: !!repair, savedBundleResources: () => host.savedBundleResources(owner), normalize: (draft, response) => host.normalize(draft, owner, response) })
     const loadArtifact = (resourceId: string) => loadBundleSource(this.db, this.root, work.task_id, { type: 'resource', resource: { kind: 'resource', id: resourceId } }, row => this.journal.assertResource(row)).bundle
     const preflight = (value: ProducerResult): WorkerResultIssue | null => {
-      const issue = host.preflight(value, owner, materials.map(material => material.provenance_ref))
-      if (issue) return issue
+      const resultIssue = host.preflight(value, owner, materials.map(material => material.provenance_ref))
+      if (resultIssue) return resultIssue
       for (const [index, candidate] of value.artifacts.entries()) {
         try { checkPersonalBindings(this.db, work.task_id, loadArtifact(candidate.bundle_resource_id), true) }
         catch (error) {
           if (!(error instanceof ContractError)) throw error
+          if (error instanceof BundleSourceMediaTypeError) {
+            const path = `/artifacts/${index}/bundle_resource_id`, bundle_resource_ids = host.savedBundleResources(owner)
+            const reuse = bundle_resource_ids.length ? 'Reuse a listed bundle_resource_id if it matches this artifact. ' : ''
+            const create = 'If no matching bundle was saved, call write with operation resource.create, input.content.type "json", and the complete managed-v1 object in input.content.value. Copy data.id from the successful receipt.'
+            const message = `${reuse}${create} Resubmit the full result with the corrected bundle_resource_id. Keep the other artifacts unchanged.`
+            return { code: error.code, path, value: candidate.bundle_resource_id, message, bundle_resource_ids,
+              requiredTool: { name: 'write', branch: 'resource.create', action: 'managed-v1' },
+              issues: [{ ...issue('BUNDLE_SOURCE_MEDIA_TYPE', path, 'ID of a saved same-task managed-v1 JSON bundle', message), observed: error.mediaType }] }
+          }
           // Other failures retain their existing acceptance outcome.
           if (error.code !== 'PERSONAL_BINDING_REQUIRED' && error.code !== 'PERSONAL_BINDING_INVALID') continue
           return { code: error.code, path: `artifacts[${index}].bundle_resource_id`, value: candidate.bundle_resource_id, message: `${error.message} Create a corrected bundle resource and return its new ID.`, requiredTool: { name: 'write', branch: 'resource.create', action: 'managed-v1' } }
@@ -2696,6 +2821,7 @@ export class RuntimeStore {
         context: (messages, recovery) => this.prepareWorkerContext(worker, messages, recovery),
         withResultEvidence: validate => this.db.transaction(validate).immediate(),
         ...(diagnostic ? { allowFormatCorrection: () => diagnostic.allowCorrection() } : {}),
+        ...(profile.role === 'router' && worker.orchestration ? { routerState: () => ({ status: 'installed', revision: worker.orchestration!.revision, draft_retained: false, plan_installed: true, eligible_routes: [] }) } : {}),
         valid: () => { this.qualifyWorker(attemptId) },
         state: (value, reason) => this.workerState(worker, value, reason),
         budget: value => { this.qualifyWorker(attemptId); this.db.prepare('UPDATE runs SET budget_json=? WHERE id=?').run(json(value), runId) },
@@ -4235,7 +4361,7 @@ export class RuntimeStore {
       if (context?.owner?.purpose === 'production' && input.content.type === 'json') {
         const value = input.content.value
         if (value && typeof value === 'object' && !Array.isArray(value) && value.profile === 'managed-v1') {
-          const bundle = validateProducerBundle(value)
+          const bundle = validateProducerBundle(value, 'resource.create')
           checkPersonalBindings(this.db, taskId, bundle, true)
           this.checkedBundle(taskId, bundle, context.owner.attempt_id)
         }

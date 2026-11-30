@@ -43,7 +43,7 @@ export interface RunnerProjection {
 }
 export interface RunActivity {
   request: string | null
-  items: { id: string; type: 'tool' | 'reply'; name: string; operation: string | null; target_kind: string | null; target_id: string | null; label: string | null; execution: string | null; delivery: string | null; error: string | null }[]
+  items: { id: string; type: 'tool' | 'reply'; name: string; operation: string | null; target_kind: string | null; target_id: string | null; label: string | null; execution: string | null; delivery: string | null; error: string | null; blocked_by_error?: string }[]
 }
 export type RunnerFlowRole = 'Router' | 'Worker' | 'Collator' | 'Host'
 export const liveFlowPageSize = 8

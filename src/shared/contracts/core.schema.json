@@ -1298,6 +1298,30 @@
         }
       ]
     },
+    "diagnostic_document": { "enum": ["tool_batch", "tool_arguments", "submitted_input", "accepted_draft", "route"] },
+    "diagnostic_target": {
+      "type": "object",
+      "properties": { "document": { "$ref": "#/$defs/diagnostic_document" }, "path": { "$ref": "#/$defs/json_pointer" } },
+      "required": ["document", "path"], "additionalProperties": false
+    },
+    "diagnostic_router_state": {
+      "type": "object",
+      "properties": {
+        "status": { "enum": ["empty", "incomplete", "ready", "installed"] },
+        "revision": { "type": "integer", "minimum": 0 },
+        "draft_retained": { "type": "boolean" },
+        "plan_installed": { "type": "boolean" },
+        "eligible_routes": { "type": "array", "maxItems": 2, "items": { "enum": ["new", "delegate"] } },
+        "missing_delivery": { "type": "array", "items": { "type": "string" } },
+        "batch": { "type": "array", "maxItems": 32, "items": { "$ref": "#/$defs/diagnostic_batch_result" } }
+      },
+      "required": ["status", "revision", "draft_retained", "plan_installed", "eligible_routes"], "additionalProperties": false
+    },
+    "diagnostic_batch_result": {
+      "type": "object",
+      "properties": { "index": { "type": "integer", "minimum": 0, "maximum": 31 }, "status": { "enum": ["succeeded", "failed", "skipped", "unknown"] } },
+      "required": ["index", "status"], "additionalProperties": false
+    },
     "input_diagnostic": {
       "type": "object",
       "properties": {
@@ -1315,6 +1339,18 @@
               "path": { "type": "string", "pattern": "^(?:/(?:[^~/]|~[01])*)*$" },
               "expected": { "type": "string", "minLength": 1 },
               "fix": { "type": "string", "minLength": 1 },
+              "document": { "$ref": "#/$defs/diagnostic_document" },
+              "observed": { "type": ["string", "number", "boolean", "null"] },
+              "assignment_key": { "type": "string" },
+              "related_paths": { "type": "array", "items": { "$ref": "#/$defs/diagnostic_target" } },
+              "repair": {
+                "type": "object",
+                "properties": {
+                  "op": { "enum": ["remove", "replace"] },
+                  "value": { "type": ["string", "number", "boolean", "null", "array"], "items": { "type": "string" } }
+                },
+                "required": ["op"], "additionalProperties": false
+              },
               "location": {
                 "type": "object",
                 "properties": {
@@ -1333,12 +1369,28 @@
           "type": "object",
           "properties": {
             "kind": { "enum": ["resubmit_tool_batch", "resubmit_tool_call", "resubmit_result", "resubmit_sample_stage", "reassess_bound_action", "stop"] },
-            "locked_decision": { "enum": ["approve", "deny", "escalate"] }
+            "locked_decision": { "enum": ["approve", "deny", "escalate"] },
+            "router_action": { "enum": ["retry_call", "append_draft", "replace_draft", "return_route", "discover_input", "wait_host", "await_user", "stop"] },
+            "base_revision": { "type": "integer", "minimum": 0 },
+            "target": { "$ref": "#/$defs/diagnostic_target" },
+            "route": { "type": "object", "properties": { "kind": { "enum": ["new", "delegate"] } }, "required": ["kind"], "additionalProperties": false },
+            "query": {
+              "type": "object",
+              "properties": {
+                "capability": { "type": "string" },
+                "arguments": {
+                  "type": "object", "properties": { "kind": { "enum": ["material", "published", "output"] }, "name_query": { "type": "string" } },
+                  "required": ["kind"], "additionalProperties": false
+                }
+              },
+              "required": ["capability", "arguments"], "additionalProperties": false
+            }
           },
           "required": ["kind"],
           "additionalProperties": false
         },
-        "issues_truncated": { "const": true }
+        "issues_truncated": { "const": true },
+        "router_state": { "$ref": "#/$defs/diagnostic_router_state" }
       },
       "required": ["version", "contract", "layer", "issues", "next_action"],
       "additionalProperties": false
@@ -6538,7 +6590,9 @@
       "type": "array", "maxItems": 32,
       "items": {
         "oneOf": [
-          { "$ref": "#/$defs/runner_installed_input" },
+          { "$ref": "#/$defs/runner_output_binding" },
+          { "$ref": "#/$defs/runner_material_binding" },
+          { "$ref": "#/$defs/runner_published_binding" },
           {
             "type": "object", "additionalProperties": false,
             "properties": { "assignment_key": { "$ref": "#/$defs/runner_id" }, "output_key": { "$ref": "#/$defs/runner_id" } },
