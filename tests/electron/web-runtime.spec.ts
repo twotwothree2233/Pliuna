@@ -416,8 +416,8 @@ test('Web mode corrects an invalid managed resource in the same Worker before pu
     expect((await resources()).items.some(resource => resource.display_name === invalidName)).toBe(false)
     releaseCorrection()
     await expect.poll(async () => {
-      for (const approval of (await snapshot()).approvals.filter(approval => approval.decision === 'pending' && approval.validity === 'valid')) await call({ type: 'approval.decide', task_id: task, approval_id: approval.id, decision: 'approve' })
-      for (const update of (await snapshot()).surface_updates) await call({ type: 'surface.respond', task_id: task, action_id: update.action_id, proceed: true, confirm_discard: false })
+      for (const approval of (await snapshot()).approvals.filter(approval => approval.decision === 'pending' && approval.validity === 'valid' && approval.handling === 'awaiting_human')) await call({ type: 'approval.decide', task_id: task, approval_id: approval.id, decision: 'approve' })
+      // The renderer responds to the non-destructive host check.
       return (await snapshot()).views.length
     }, { timeout: 30000, intervals: [100, 200, 500] }).toBe(1)
     const center = page.getByRole('main')
