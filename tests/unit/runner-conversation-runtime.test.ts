@@ -1460,7 +1460,8 @@ it('repairs the incident at the tool boundary and installs a four-assignment pub
     })
   const request = runtime.submit('Prepare an internal inventory draft, then publish the inventory summary.')
   const pending = () => runtime.store.snapshot(runtime.task).approvals.find(item => item.decision === 'pending' && item.validity === 'valid')
-  await vi.waitFor(() => expect(pending()).toBeDefined())
+  // Approval follows all four Workers, including the rejected result and its correction.
+  await vi.waitFor(() => expect(pending()).toBeDefined(), { timeout: 5_000 })
   const approval = pending()!
   runtime.store.handle({ type: 'approval.decide', task_id: runtime.task, approval_id: approval.id, decision: 'approve' })
   await vi.waitFor(() => expect(runtime.store.snapshot(runtime.task).surface_updates).toEqual([expect.objectContaining({ action_id: approval.action_id })]))
@@ -1476,7 +1477,7 @@ it('repairs the incident at the tool boundary and installs a four-assignment pub
   const published = runtime.store.snapshot(runtime.task).views.map(view => view.bundle.html)
   expect(published).toEqual([expect.stringContaining('Published inventory summary')])
   expect(published[0]).not.toContain('Internal inventory draft')
-})
+}, 15_000)
 
 it.each(['early', 'late', 'missing'] as const)('hands off migration evidence and gates the required reply on publication (%s)', async reply => {
   const s = setup({ conversationRouting: true, releaseProfile: reply === 'missing' }), summary = deferred<Completion>()

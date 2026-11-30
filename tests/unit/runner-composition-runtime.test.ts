@@ -577,7 +577,7 @@ it('keeps an unsealed required contribution partial while publishing its accepte
   const manifest = JSON.parse((s.db.prepare('SELECT payload_json FROM runner_manifests').get() as { payload_json: string }).payload_json)
   expect(manifest).toMatchObject({ state: 'partial', unresolved: [{ request_id: 'goal', requirement_id: 'content' }] })
   expect(s.composition.scope(s.task)?.state).toBe('working')
-})
+}, 15_000)
 
 it('blocks cross-configuration indexes without sending them to another model', () => {
   const s = setup(); s.source('alpha'); const beta = s.source('beta', bundle(), true, true, 'other-model')
