@@ -74,7 +74,7 @@ import { approvalMessages, conversationContentPlan, conversationDependencyResult
 import type { WorkerGrant, WorkerProfile } from './runner/worker-profile'
 import { dispatchOrchestrationTool, DISCOVER_INPUTS, InitialWorkDraft, orchestrationCapability, READ_BOUND_INPUT, READ_WORK_OUTPUT, REPORT_MISSING_INPUT, ROUTE_WORK, routeWorkError, routedBindingError, validateWorkOutputInput, WORK_OUTPUT_REPEAT_NOTICE, type DeliveryConstraint, type DispatchWork, type OrchestrationInstallation } from './runner/orchestration-tool'
 import { capabilityInputError } from './model/capability-input'
-import { assignmentRevisions, initialDeliveryRequirements, installableAssignments, propagateAssignmentRevisions } from './runner/orchestration-plan'
+import { assignmentRevisions, initialDeliveryRequirements, installableAssignments, propagateAssignmentRevisions, revisionInputs, routedRevisionInputFailure } from './runner/orchestration-plan'
 import { AssignmentContent, BoundContentReader, boundContentInputs } from './runner/assignment-content'
 import { RoutingInputCatalog, type CatalogOutput } from './runner/routing-input-catalog'
 import { captureExecutionScope } from './model/request-evidence'
@@ -674,21 +674,14 @@ export class RuntimeStore {
       const draft = new InitialWorkDraft(undefined, checkpoint => {
         WorkerContext.checkpoint(this.db, task, checkpoint, { model_config_id: lease.id, model_config_revision: lease.revision })
       }, (binding, assignment) => content.checkNew(contentScope, binding, assignment), checkOutput, replan)
-      const checkedDraft = (kind: 'new' | 'delegate', accepted: InitialWorkDraft): DispatchWork => {
-        const decision = accepted.decision()
-        if (!decision) throw routeWorkError('RUNNER_PLAN_CONFLICT', [{ ...issue('DRAFT_REQUIRED', '/kind', 'A ready draft for this route', 'Submit an initial work draft before returning this route.'), document: 'route' }])
-        const { declarations, incompatible, missing } = accepted.assess(kind)
-        const problems = declarations.length || incompatible.length ? [...declarations, ...incompatible] : missing
-        if (problems.length) throw routeWorkError('RUNNER_PLAN_CONFLICT', problems.map(problem => ({ ...problem, document: 'accepted_draft' })))
-        accepted.checkInputs(decision)
-        return decision
-      }
       const recordAdmissionFailure = (kind: 'new' | 'delegate', final_answer: boolean, error: ContractError): boolean => {
         if (!error.diagnostic || error.diagnostic.next_action.kind === 'stop') return false
         const { admission_dispatch: _draft, admission_route: _route, ...original } = JSON.parse(row.input_json)
         const exhausted = !!replan
+        const next = error.diagnostic.next_action
         const diagnostic = inputDiagnostic({ ...error.diagnostic, router_state: new InitialWorkDraft(undefined, undefined, undefined, undefined, { kind, final_answer }).state(), next_action: exhausted ? { kind: 'stop', router_action: 'stop' } : {
-          ...error.diagnostic.next_action, router_action: error.diagnostic.next_action.query ? 'discover_input' : 'replace_draft',
+          ...next, ...(next.target?.document === 'submitted_input' ? { target: { ...next.target, document: 'accepted_draft' } } : {}),
+          ...(next.query ? { router_action: 'discover_input', after_discovery: 'replace_draft' } : { router_action: 'replace_draft' }),
           kind: 'resubmit_tool_call', base_revision: 0, route: { kind }
         } }, error.diagnostic.issues.map(problem => ({ ...problem, document: problem.document === 'route' ? 'route' : 'accepted_draft' })))
         const rejected = { kind, code: error.code, final_answer, diagnostic, base_revision: 0 }
@@ -746,9 +739,9 @@ export class RuntimeStore {
       if (input.admission_dispatch && !isDeepStrictEqual(input.admission_dispatch.materials, materials)) fail('REQUEST_MATERIAL_UNAVAILABLE', 'Draft materials changed before production admission')
       if (dialogue && (savedRoute?.kind === 'new' || savedRoute?.kind === 'delegate')) {
         try {
-          savedPlan = checkedDraft(savedRoute.kind, new InitialWorkDraft(input.admission_dispatch?.plan, checkpoint => {
+          savedPlan = new InitialWorkDraft(input.admission_dispatch?.plan, checkpoint => {
             WorkerContext.checkpoint(this.db, task, checkpoint, { model_config_id: lease.id, model_config_revision: lease.revision })
-          }, (binding, assignment) => content.checkNew(contentScope, binding, assignment), checkOutput, replan))
+          }, (binding, assignment) => content.checkNew(contentScope, binding, assignment), checkOutput, replan).checkedRoute(savedRoute.kind)
         } catch (error) {
           if (!(error instanceof ContractError) || !recordAdmissionFailure(savedRoute.kind, savedRoute.kind === 'delegate' || !!input.admission_dispatch?.plan?.final_answer, error)) throw error
           return ''
@@ -810,9 +803,9 @@ export class RuntimeStore {
         return result
       }
       if (!savedRoute) this.record(task, 'chapter.route.started', { request_id: requestId, operation_id: operation })
-      let pendingDelivery: 'new' | 'delegate' | undefined = replan?.kind
       const raw = savedRoute ?? await runPhase(profile, false, `chapter-route:${operation}`, undefined, route => {
         if (!dialogue) return null
+        const pendingDelivery = draft.intendedRoute
         if (pendingDelivery && route.kind !== pendingDelivery) {
           const message = `Keep the ${pendingDelivery} delivery route while correcting the work plan.`
           const diagnostic = inputDiagnostic({ ...diagnosticContext(profile.id, 'model_result', 'resubmit_result'), router_state: draft.state(),
@@ -820,19 +813,10 @@ export class RuntimeStore {
           return { code: 'RUNNER_PLAN_CONFLICT', path: '/kind', value: null, message, diagnostic }
         }
         if (route.kind !== 'new' && route.kind !== 'delegate') return checkRouteReferences(route)
-        const decision = draft.decision()
-        try { checkedDraft(route.kind, draft); return null }
+        try { draft.checkedRoute(route.kind); return null }
         catch (error) {
           if (!(error instanceof ContractError) || !error.diagnostic) throw error
-          pendingDelivery = route.kind
-          const { issues, next_action } = error.diagnostic
-          const append = !!decision && decision.assignments.length < 16 && issues.every(problem => problem.code === 'REQUIRED_DELIVERY_MISSING')
-          if (decision && !append) draft.discard()
-          const router_state = draft.state()
-          const diagnostic = inputDiagnostic({ ...error.diagnostic, router_state, next_action: { ...next_action, kind: 'resubmit_tool_call',
-            router_action: next_action.query ? 'discover_input' : append ? 'append_draft' : 'replace_draft',
-            base_revision: router_state.revision, route: { kind: route.kind }
-          } }, issues.map(problem => problem.code === 'REQUIRED_DELIVERY_MISSING' && !append ? { ...problem, fix: 'Replace the full draft with a complete plan that provides this delivery.' } : problem))
+          const diagnostic = error.diagnostic
           return { code: error.code, path: diagnostic.issues[0]!.path, value: null, message: error.message, diagnostic, requiredTool: { name: 'call', branch: ROUTE_WORK } }
         }
       })
@@ -1874,7 +1858,7 @@ export class RuntimeStore {
     if (work.state === 'succeeded') {
       try { this.assignedOutput(work, binding) } catch (error) {
         if (!(error instanceof ContractError) || !['RUNNER_DEPENDENCY_INVALID', 'RUNNER_OUTPUT_UNAVAILABLE'].includes(error.code)) throw error
-        return reject('OUTPUT_NOT_ACCEPTED', '/result_revision', 'A successfully validated and accepted output')
+        throw routeWorkError(error.code, [issue('OUTPUT_NOT_ACCEPTED', '', 'A successfully validated and accepted output', 'Query the output catalog and copy an equivalent authorized reference.')])
       }
     } else {
       const run = state.run(work.run_id), goal = state.goal(work.request_id)
@@ -1985,13 +1969,10 @@ export class RuntimeStore {
           const revised = assignmentRevisions(decision, works, lookup, checkpoint, checkContent)
           try { return state.installAssignmentRevisions(revised) } catch (error) {
             if (!(error instanceof PlanInputFailure)) throw error
-            const revisedWork = revised.find(work => work.work_id === error.workId)
             const previous = works.find(work => work.work_id === error.workId)
-            const position = decision.action === 'revise' ? decision.changes.findIndex(change => change.work_id === error.workId) : -1
-            const input = decision.action === 'bind' ? decision.work_id === error.workId && error.inputIndex === previous?.assignment?.inputs.length ? decision.input : undefined
-              : decision.changes[position]?.inputs?.[error.inputIndex]
-            if (!revisedWork || !input) throw error.failure
-            routedBindingError(error.failure, decision.action === 'bind' ? '/input' : `/changes/${position}/inputs/${error.inputIndex}`, undefined, 'kind' in input ? input.kind : 'work_id' in input ? 'output' : undefined)
+            const entry = previous?.assignment && revisionInputs(decision, { ...previous, assignment: previous.assignment })[error.inputIndex]
+            if (!entry || !previous?.assignment) throw error.failure
+            routedRevisionInputFailure(error.failure, entry, decision, { ...previous, assignment: previous.assignment })
           }
         })()
     const inventorySource = this.runnerComposition().source(task, goal.request_id, goal.intent_revision)
@@ -2825,6 +2806,12 @@ export class RuntimeStore {
         valid: () => { this.qualifyWorker(attemptId) },
         state: (value, reason) => this.workerState(worker, value, reason),
         budget: value => { this.qualifyWorker(attemptId); this.db.prepare('UPDATE runs SET budget_json=? WHERE id=?').run(json(value), runId) },
+        recordToolResult: payload => {
+          // Once a call returns, its receipt is evidence even if the attempt lost authority meanwhile.
+          if (!this.closed && this.db.open) this.db.transaction(() => {
+            this.record(taskId, 'model.tool_result', { ...payload, run_id: runId, owner, model_config_id: worker.main.id })
+          })()
+        },
         record: (kind, payload) => {
           this.qualifyWorker(attemptId)
           if (diagnostic && ['message.assistant', 'message.assistant.partial'].includes(kind)) return

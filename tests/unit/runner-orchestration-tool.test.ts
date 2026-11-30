@@ -8,8 +8,9 @@ import { MONTY_ID, validateMontyInput } from '../../src/runtime/monty/contract'
 import { createConversationRouterProfile, createWorkRouterProfile } from '../../src/runtime/runner/chapter-router'
 import { createWorkerProfile } from '../../src/runtime/runner/worker-profile'
 import type { ContentPlan, ExecutionScope, ModelRequest, RouteWork } from '../../src/shared/contracts.generated'
-import { checkAssignmentRequirements, installableAssignments } from '../../src/runtime/runner/orchestration-plan'
+import { assignmentRevisions, checkAssignmentRequirements, installableAssignments } from '../../src/runtime/runner/orchestration-plan'
 import { validateRunnerContract } from '../../src/shared/runner-validation'
+import { assertContract, ContractError } from '../../src/shared/validation'
 
 type Owner = Extract<ExecutionScope, { purpose: 'production' }>
 const owner: Owner = { task_id: 'task', run_id: 'run', request_id: 'request', intent_revision: 1, work_id: 'router', attempt_id: 'attempt', purpose: 'production', role: 'router' }
@@ -281,4 +282,100 @@ it('checks merged limits and only reuses a receipt for the current draft and exa
   expect(host.state()).toMatchObject({ revision: 1, draft_retained: true })
   expect(host.propose(append([assignment]))).toMatchObject({ status: 'ready', revision: 2, eligible_routes: ['delegate'] })
   expect(() => host.propose(first)).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ path: '/base_revision', code: 'DRAFT_REVISION_CONFLICT' })] }) }))
+})
+
+it('reports independent draft issues across validators before saving anything', () => {
+  const host = new InitialWorkDraft(undefined, () => { throw new ContractError('RUNNER_CHECKPOINT_UNAVAILABLE', 'Not available') },
+    () => { throw new ContractError('RUNNER_DEPENDENCY_INVALID', 'Material removed') },
+    () => { throw new ContractError('RUNNER_OUTPUT_UNAVAILABLE', 'Not accepted') })
+  const plan = call(ROUTE_WORK, { action: 'dispatch', base_revision: 0, assignments: [{ ...assignment, requirement_ids: ['content'],
+    inputs: [material, binding], checkpoint_id: 'old' }] })
+  expect(() => host.propose(plan.input)).toThrow(expect.objectContaining({ code: 'RUNNER_PLAN_CONFLICT', diagnostic: expect.objectContaining({
+    issues: [
+      expect.objectContaining({ code: 'MATERIAL_UNAVAILABLE', path: '/assignments/0/inputs/0', document: 'submitted_input' }),
+      expect.objectContaining({ code: 'CONTENT_COVERAGE_NOT_PUBLISHING', path: '/assignments/0/requirement_ids' }),
+      expect.objectContaining({ code: 'OUTPUT_NOT_ACCEPTED', path: '/assignments/0/inputs/1' }),
+      expect.objectContaining({ code: 'RUNNER_CHECKPOINT_UNAVAILABLE', path: '/assignments/0/checkpoint_id' })
+    ],
+    next_action: expect.objectContaining({ router_action: 'discover_input', base_revision: 0, after_discovery: 'retry_call', query: { capability: DISCOVER_INPUTS, arguments: { kind: 'material' } } })
+  }) }))
+  expect(host.state()).toMatchObject({ revision: 0, draft_retained: false, plan_installed: false })
+})
+
+it('invalidates an accepted stale binding even when new errors exceed the issue budget', () => {
+  let expired = false
+  const host = new InitialWorkDraft(undefined, undefined, () => { if (expired) throw new ContractError('RUNNER_DEPENDENCY_INVALID', 'Removed') })
+  const planned = call(ROUTE_WORK, { ...dispatch, assignments: [{ ...assignment, inputs: [material] }] })
+  host.propose(planned.input)
+  expired = true
+  const many = Array.from({ length: 9 }, (_, i) => ({ ...assignment, assignment_key: `chunk-${i}`, requirement_ids: ['unknown'] }))
+  expect(() => host.propose(call(ROUTE_WORK, { action: 'dispatch', base_revision: 1, assignments: many }).input)).toThrow(expect.objectContaining({
+    code: 'RUNNER_PLAN_CONFLICT', diagnostic: expect.objectContaining({ issues_truncated: true,
+      issues: expect.arrayContaining([expect.objectContaining({ document: 'accepted_draft', path: '/assignments/0/inputs/0' })]),
+      router_state: expect.objectContaining({ revision: 2, draft_retained: false }),
+      next_action: expect.objectContaining({ router_action: 'discover_input', after_discovery: 'replace_draft', base_revision: 2 }) })
+  }))
+  expect(() => host.propose(planned.input)).toThrow(expect.objectContaining({ code: 'RUNNER_PLAN_CONFLICT' }))
+  expect(host.state().revision).toBe(2)
+})
+
+it('replaces a full incomplete draft without repeatedly consuming revisions', () => {
+  const host = new InitialWorkDraft()
+  const full = Array.from({ length: 16 }, (_, i) => ({ ...assignment, assignment_key: `chunk-${i}`, required: false, requirement_ids: [],
+    outputs: [{ kind: 'artifact', output_key: 'chunk', exposure: 'handoff' }] }))
+  const propose = (assignments: unknown[], base_revision: number) => host.propose(call(ROUTE_WORK, { action: 'dispatch', assignments, base_revision }).input)
+  const replace = (base_revision: number) => expect.objectContaining({ code: 'RUNNER_PLAN_CONFLICT', diagnostic: expect.objectContaining({
+    issues: [expect.objectContaining({ code: 'REQUIRED_DELIVERY_MISSING', observed: 'content' })],
+    next_action: expect.objectContaining({ router_action: 'replace_draft', base_revision, route: { kind: 'new' } }) }) })
+  expect(() => propose(full, 0)).toThrow(replace(0))
+  expect(propose(full.slice(0, 15), 0)).toMatchObject({ revision: 1, next_action: { router_action: 'append_draft' } })
+  expect(() => propose(full.slice(15), 1)).toThrow(replace(2))
+  expect(host.state()).toMatchObject({ revision: 2, draft_retained: false, plan_installed: false })
+  expect(() => propose(full.slice(15), 1)).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ code: 'DRAFT_REVISION_CONFLICT' })] }) }))
+  expect(() => propose(full, 2)).toThrow(replace(2))
+  const publisher = { ...full[15], required: true, requirement_ids: ['content'], outputs: [{ kind: 'artifact', output_key: 'view', exposure: 'publish' }] }
+  expect(propose([...full.slice(0, 15), publisher], 2)).toMatchObject({ revision: 3, next_action: { router_action: 'return_route', route: { kind: 'new' } } })
+  expect(host.checkedRoute('new').assignments).toHaveLength(16)
+})
+
+it('does not switch delivery after the selected final route rejects a full draft', () => {
+  const host = new InitialWorkDraft()
+  const notes = Array.from({ length: 15 }, (_, index) => ({ ...assignment, assignment_key: `notes-${index}`, required: false, requirement_ids: [] }))
+  const plan = { ...dispatch, assignments: [...notes, assignment] }
+  expect(host.propose(call(ROUTE_WORK, plan).input)).toMatchObject({ revision: 1, eligible_routes: ['delegate'] })
+  const replacement = (base_revision: number) => expect.objectContaining({ diagnostic: expect.objectContaining({ next_action: expect.objectContaining({
+    router_action: 'replace_draft', base_revision, route: { kind: 'new' }
+  }) }) })
+  expect(() => host.checkedRoute('new')).toThrow(replacement(2))
+  expect(() => host.propose(call(ROUTE_WORK, { ...plan, base_revision: 2 }).input)).toThrow(replacement(2))
+  expect(host.state()).toMatchObject({ revision: 2, missing_delivery: ['content'] })
+})
+
+it('targets an installed binding by work version and repairs it without replacing other inputs', () => {
+  const source = { task_id: 'task', run_id: 'run', request_id: 'request', intent_revision: 1, dependencies: [], purpose: 'production', role: 'producer',
+    state: 'waiting', work_id: 'consumer', plan_revision: 4, required: true, requirement_ids: ['answer'], max_attempts: 2 } as const
+  const work = { ...source, dependencies: [], requirement_ids: [...source.requirement_ids], assignment: { instructions: 'Answer', inputs: [binding, published], outputs: [answer] } }
+  const bind = { action: 'bind', base_revision: 8, work_id: work.work_id, input: material } satisfies RouteWork
+  const replacement = { ...material, resource_id: 'other-notes' }
+  const lookup = () => { throw new ContractError('RUNNER_OUTPUT_UNAVAILABLE', 'Not accepted') }
+  const execute = (decision: typeof bind | Extract<RouteWork, { action: 'revise' }>) => assignmentRevisions(decision, [work], lookup, undefined, () => {})
+  try { execute(bind); throw Error('Expected rejection') } catch (error) {
+    expect(error).toMatchObject({ code: 'RUNNER_OUTPUT_UNAVAILABLE', diagnostic: {
+      issues: [expect.objectContaining({ document: 'installed_work', path: '/assignment/inputs/0', work_id: 'consumer', plan_revision: 4 })],
+      next_action: { router_action: 'discover_input', tool_action: 'revise', base_revision: 8,
+        target: { document: 'installed_work', path: '/assignment/inputs/0', work_id: 'consumer', plan_revision: 4 } }
+    } })
+    assertContract('input_diagnostic', (error as ContractError).diagnostic)
+  }
+  const revise = { action: 'revise', base_revision: 8, changes: [{ work_id: 'consumer', plan_revision: 4, input_edits: [
+    { op: 'replace', index: 0, input: replacement }, { op: 'append', input: material }
+  ] }] } satisfies RouteWork
+  expect(dispatchOrchestrationTool(call(ROUTE_WORK, revise).input, owner, fixture(8))).toEqual({ revision: 9 })
+  expect(execute(revise)).toMatchObject([{ plan_revision: 5, assignment: { inputs: [replacement, published, material] } }])
+  expect(() => execute({ ...revise, changes: [{ ...revise.changes[0]!, plan_revision: 3 }] })).toThrow(expect.objectContaining({ diagnostic: expect.objectContaining({
+    issues: [expect.objectContaining({ code: 'WORK_REVISION_CONFLICT', path: '/changes/0/plan_revision', repair: { op: 'replace', value: 4 } })]
+  }) }))
+  expect(() => assignmentRevisions({ ...bind, input: binding }, [{ ...work, assignment: { ...work.assignment, inputs: [] } }], lookup)).toThrow(expect.objectContaining({
+    diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ document: 'submitted_input', path: '/input' })] })
+  }))
 })

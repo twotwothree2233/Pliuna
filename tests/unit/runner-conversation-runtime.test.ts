@@ -8,6 +8,7 @@ import { ChatAdapter, ModelError, type ChatMessage, type Completion } from '../.
 import { ModelService, type ModelLease } from '../../src/runtime/model/service'
 import { modelToolRequest } from '../../src/runtime/model/tool-input'
 import type { RunnerAdmission } from '../../src/runtime/runner/admission'
+import { BoundContentError } from '../../src/runtime/runner/assignment-content'
 import { RUNNER_LIMITS } from '../../src/runtime/runner/limits'
 import { DISCOVER_INPUTS, READ_BOUND_INPUT, READ_WORK_OUTPUT, REPORT_MISSING_INPUT, ROUTE_WORK } from '../../src/runtime/runner/orchestration-tool'
 import { PlanInputFailure, RunnerWorkState } from '../../src/runtime/runner/work-state'
@@ -259,6 +260,26 @@ it('maps an installation failure to the originating input and performs no partia
   await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: request.request_id })).toMatchObject({ delivery_state: 'complete' }))
   expect(s.records('runner.plan.installed')).toHaveLength(1)
   expect(s.records('runner.plan.admission_rejected')).toHaveLength(1)
+})
+
+it.each(['RUNNER_OUTPUT_UNAVAILABLE', 'RUNNER_DEPENDENCY_INVALID'])('keeps %s when a declared output no longer resolves', async code => {
+  const s = setup({ conversationRouting: true })
+  s.complete.mockResolvedValueOnce(answerDraft()).mockResolvedValueOnce(answer('{"kind":"delegate"}')).mockResolvedValueOnce(answer('Prior result'))
+  const prior = s.submit('Delegate a reply.')
+  await vi.waitFor(() => expect(s.store.handle({ type: 'request.status', task_id: s.task, request_id: prior.request_id })).toMatchObject({ delivery_state: 'complete' }))
+  const source = new RunnerWorkState(s.db, s.store.epoch).taskWorks(s.task).find(work => work.purpose === 'production' && work.assignment)!
+  const binding = { work_id: source.work_id, plan_revision: source.plan_revision, output_key: 'text' }
+  vi.spyOn(s.store as unknown as { assignedOutput(): never }, 'assignedOutput').mockImplementation(() => { throw new ContractError(code, 'Output not accepted') })
+  s.complete.mockResolvedValueOnce(answerDraft([binding])).mockResolvedValueOnce(answer('{"kind":"reply","text":"The prior result is unavailable."}'))
+  const request = s.submit('Use the prior delegated result.')
+  await vi.waitFor(() => {
+    const receipt = s.records('model.tool_result').find(({ payload }) => payload.input_request_id === request.request_id)
+    expect(receipt).toBeDefined()
+    expect(JSON.parse(receipt!.payload.message.content)).toMatchObject({ execution: 'not_executed', error: { code, diagnostic: {
+      issues: [expect.objectContaining({ code: 'OUTPUT_NOT_ACCEPTED', path: '/assignments/0/inputs/0', document: 'submitted_input' })],
+      next_action: { router_action: 'discover_input', base_revision: 0, query: { capability: DISCOVER_INPUTS, arguments: { kind: 'output' } } }
+    } } })
+  })
 })
 
 it('requires a replacement baseline when existing output declarations do not fit the selected delivery', async () => {
@@ -1636,10 +1657,22 @@ it('lets a waiting Worker release its slot and resume after Router-directed supp
   expect(s.records('runner.input.routed')).toHaveLength(1)
 })
 
-it.each(['outside-scope', 'unavailable', 'unchanged'] as const)('replaces a reported input after a rejection (%s) without revising unrelated work', async rejection => {
+it.each(['outside-scope', 'unavailable', 'unchanged', 'installed'] as const)('replaces a reported input after a rejection (%s) without revising unrelated work', async rejection => {
   const s = setup({ conversationRouting: true }), waiting = deferred<Completion>()
   const old = importText(s.store, s.task, 'Old estimate', 'The estimate is provisional.'), replacement = importText(s.store, s.task, 'Verified estimate', 'The verified value is 17.')
-  const originalInput = { kind: 'material', resource_id: old.id }, nextInput = { kind: 'material', resource_id: replacement.id }
+  const originalInput = { kind: 'material' as const, resource_id: old.id }, nextInput = { kind: 'material', resource_id: replacement.id }
+  const supplement = rejection === 'installed' ? importText(s.store, s.task, 'Supplement', 'Supporting evidence.') : undefined
+  const extraInput = supplement ? { kind: 'material', resource_id: supplement.id } : undefined
+  if (rejection === 'installed') {
+    const install = RunnerWorkState.prototype.installAssignmentRevisions
+    vi.spyOn(RunnerWorkState.prototype, 'installAssignmentRevisions').mockImplementation(function (this: RunnerWorkState, works, supplementId) {
+      const first = works[0]
+      if (first?.assignment?.inputs.some(input => 'resource_id' in input && input.resource_id === old.id)) {
+        throw new PlanInputFailure(first.work_id, 0, new BoundContentError(originalInput, 'unavailable at installation', first.work_id))
+      }
+      return install.call(this, works, supplementId)
+    })
+  }
   const assignments = [
     { assignment_key: 'reply', instructions: 'Report the verified estimate', required: true, requirement_ids: ['answer'], outputs: [{ kind: 'answer', output_key: 'estimate' }], inputs: [originalInput] },
     { assignment_key: 'audit', instructions: 'Finish the independent audit', required: true, requirement_ids: [], outputs: [{ kind: 'answer', output_key: 'audit' }] }
@@ -1655,6 +1688,20 @@ it.each(['outside-scope', 'unavailable', 'unchanged'] as const)('replaces a repo
         expect(audit).toMatchObject({ state: 'succeeded', plan_revision: 1, outputs: [{ output_key: 'audit', result_revision: 1 }] })
         expect(report_id).toBe(s.records('runner.input.reported')[0]!.id)
         const revise = (work_id: string, input: Row) => invoke(ROUTE_WORK, { action: 'revise', base_revision, changes: [{ work_id, inputs: [input] }] })
+        if (rejection === 'installed') {
+          if (!receipts.length) return invoke(ROUTE_WORK, { action: 'bind', base_revision, work_id: report.work_id, input: extraInput })
+          const diagnostic = receipts[0]!.error.diagnostic
+          expect(diagnostic).toMatchObject({ issues: [expect.objectContaining({ code: 'MATERIAL_UNAVAILABLE', document: 'installed_work', path: '/assignment/inputs/0/resource_id', work_id: report.work_id, plan_revision: 1 })],
+            next_action: { router_action: 'discover_input', tool_action: 'revise', base_revision, target: { work_id: report.work_id, plan_revision: 1 } } })
+          if (receipts.length === 1) return invoke(DISCOVER_INPUTS, { kind: 'material' })
+          if (receipts.length === 2) {
+            const { target } = diagnostic.next_action
+            return invoke(ROUTE_WORK, { action: 'revise', base_revision: diagnostic.next_action.base_revision, changes: [{ work_id: target.work_id, plan_revision: target.plan_revision,
+              input_edits: [{ op: 'replace', index: 0, input: receipts[1]!.data.items.find((item: Row) => item.name === 'Verified estimate').reference }, { op: 'append', input: extraInput }] }] })
+          }
+          expect(receipts.at(-1)).toMatchObject({ execution: 'success', data: { plan_installed: true } })
+          return answer('{"kind":"updated"}')
+        }
         if (!receipts.length) return rejection === 'outside-scope' ? revise(audit.work_id, nextInput)
           : revise(report.work_id, rejection === 'unavailable' ? { ...nextInput, resource_id: 'missing-material' } : originalInput)
         const [code, path] = { 'outside-scope': ['REPAIR_SCOPE_INVALID', '/changes/0/work_id'], unavailable: ['MATERIAL_OUT_OF_SCOPE', '/changes/0/inputs/0/resource_id'], unchanged: ['REVISION_NO_CHANGE', '/changes/0'] }[rejection]
@@ -1670,7 +1717,7 @@ it.each(['outside-scope', 'unavailable', 'unchanged'] as const)('replaces a repo
       expect(system).toContain(assignments[0]!.instructions)
       const [selected] = bound.bound_inputs
       if (selected.binding.resource_id === old.id) return waiting.promise
-      expect(bound.bound_inputs).toEqual([expect.objectContaining({ binding: nextInput })])
+      expect(bound.bound_inputs).toEqual([expect.objectContaining({ binding: nextInput }), ...(extraInput ? [expect.objectContaining({ binding: extraInput })] : [])])
       if (!receipts.length) return invoke(READ_BOUND_INPUT, { input_ref: selected.input_ref })
       expect(receipts[0]).toMatchObject({ execution: 'success' })
       expect(JSON.stringify(receipts[0]!.data)).toContain('The verified value is 17.')

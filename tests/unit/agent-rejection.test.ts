@@ -7,6 +7,7 @@ import { modelErrorMessage } from '../../src/renderer/src/model-errors'
 import { createWorkerProfile } from '../../src/runtime/runner/worker-profile'
 import { DISCOVER_INPUTS, InitialWorkDraft, READ_BOUND_INPUT, ROUTE_WORK } from '../../src/runtime/runner/orchestration-tool'
 import { operationReplayLimits } from '../../src/runtime/model/limits'
+import { restoreMessages } from '../../src/runtime/model/context'
 import { readOnlyToolResult } from '../../src/runtime/model/tool-input'
 import { frame } from '../helpers/model-server'
 import type { ModelRequest } from '../../src/shared/contracts.generated'
@@ -166,6 +167,30 @@ it('retains a successful write, rejects the middle call and fills every original
   expect(tool.mock.calls.map(([request]) => (request as { input: { display_name: string } }).input.display_name)).toEqual(['A', 'B', 'C', 'A'])
   expect((recorded.results as ChatMessage[]).filter(message => ['A', 'repeat-A', 'new-A'].includes(message.tool_call_id!)).map(message => JSON.parse(message.content!).data.id)).toEqual([1, 1, 4])
   expect(recorded.events.filter(event => event.kind === 'model.input.normalized').map(event => event.payload.tool_call_id)).toEqual(['A'])
+})
+
+it.each(['cancelled', 'oversize', 'unknown-oversize'])('preserves Router tool receipts before a later call is %s', async failure => {
+  const service = new ModelService(), controller = new AbortController(), draft = new InitialWorkDraft()
+  const batch = ['first', 'second', 'third'].map(id => callCapability(id, DISCOVER_INPUTS, { name_query: id }).calls[0]!)
+  const requests = vi.spyOn(service, 'request').mockResolvedValueOnce({ text: '', finish: 'tool_calls', calls: batch })
+  const tool = vi.fn<AgentHost['tool']>()
+    .mockResolvedValueOnce({ execution: 'success', delivery: 'delivered', operation_id: 'op-1', data: {} })
+    .mockImplementationOnce(async () => {
+      expect(recorded.results).toHaveLength(1)
+      if (failure === 'cancelled') { controller.abort(); throw new Error('Cancelled') }
+      return { execution: failure === 'oversize' ? 'success' : 'unknown', delivery: 'delivered', operation_id: 'op-2', data: 'x'.repeat(1024 * 1024) }
+    })
+  const recorded = host(tool)
+  recorded.value.routerState = () => draft.state()
+  await expect(runAgent(service, lease, 'task', [], recorded.value, controller.signal)).rejects.toMatchObject({ code: failure === 'cancelled' ? 'MODEL_CANCELLED' : 'TOOL_RESULT_LIMIT' })
+  const results = (recorded.results as ChatMessage[]).map(message => ({ id: message.tool_call_id, ...JSON.parse(message.content!) }))
+  expect(results[0]).toMatchObject({ id: 'first', execution: 'success', operation_id: 'op-1' })
+  if (failure === 'cancelled') expect(results).toHaveLength(1)
+  else expect(results[1]).toMatchObject({ id: 'second', execution: failure === 'oversize' ? 'success' : 'unknown', delivery: 'failed', operation_id: 'op-2', error: { code: 'TOOL_RESULT_LIMIT' } })
+  const history = restoreMessages(recorded.events.map(({ kind, payload }, index) => ({ id: String(index), sequence: index, kind, payload })))
+  expect(history).toEqual([expect.objectContaining({ role: 'user', content: expect.stringContaining('interrupted_history') })])
+  expect(requests).toHaveBeenCalledOnce()
+  expect(tool).toHaveBeenCalledTimes(2)
 })
 
 it.each([[DISCOVER_INPUTS, {}], [READ_BOUND_INPUT, { input_ref: 'source' }]] as const)('runs a fresh %s read during format correction', async (capability, input) => {

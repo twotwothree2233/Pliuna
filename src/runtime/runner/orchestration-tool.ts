@@ -1,6 +1,6 @@
 import type { ExecutionScope, ModelRequest, ReportMissingInput, RouteWork, RouteWorkRunnerOutputBinding } from '../../shared/contracts.generated'
 import { isDeepStrictEqual } from 'node:util'
-import { inputDiagnostic, issue, type DeliveryRoute, type DiagnosticAction, type InputDocument, type InputIssue, type RouterState } from '../../shared/input-diagnostic'
+import { inputDiagnostic, inputTarget, issue, type DeliveryRoute, type DiagnosticAction, type InputIssue, type InputTarget, type RouterState } from '../../shared/input-diagnostic'
 import { assignmentInputKey, validateRunnerContract } from '../../shared/runner-validation'
 import { assignmentDelivery, initialDeliveryRequirements, type ContentInput } from './orchestration-plan'
 import { ContractError, structuredError } from '../../shared/validation'
@@ -50,15 +50,21 @@ export function routeWorkError(code: string, issues: readonly InputIssue[], next
   return structuredError(code, routeWorkFormat(next, state), issues)
 }
 
-export function routedBindingError(error: unknown, path: string, assignment_key?: string, kind?: 'material' | 'published' | 'output', document: InputDocument = 'submitted_input'): never {
+type ReferenceKind = NonNullable<DiagnosticAction['query']>['arguments']['kind']
+function catalogAction(kind: ReferenceKind, target: InputTarget, after_discovery: 'retry_call' | 'replace_draft' = 'retry_call'): Partial<DiagnosticAction> {
+  return { router_action: 'discover_input', target, after_discovery, query: { capability: DISCOVER_INPUTS, arguments: { kind } } }
+}
+
+export function routedBindingError(error: unknown, path: string, assignment_key?: string, kind?: ReferenceKind, source?: InputTarget, next?: Partial<DiagnosticAction>): never {
   if (!(error instanceof ContractError) || !['RUNNER_DEPENDENCY_INVALID', 'RUNNER_OUTPUT_UNAVAILABLE', 'RUNNER_DEPENDENCY_CYCLE', 'RUNNER_CHECKPOINT_UNAVAILABLE', 'REPAIR_SCOPE_INVALID'].includes(error.code)) throw error
   const fallback = kind ? issue(kind === 'output' ? 'OUTPUT_SOURCE_INELIGIBLE' : kind === 'material' ? 'MATERIAL_UNAVAILABLE' : 'PUBLISHED_SNAPSHOT_UNAVAILABLE', '', `An eligible ${kind} reference`, 'Select an equivalent authorized reference from the input catalog.')
     : issue('RUNNER_CHECKPOINT_UNAVAILABLE', '', 'An eligible checkpoint in the work table', 'Select an eligible checkpoint or omit checkpoint_id.')
   const detail = error.diagnostic?.issues[0] ?? (error.code === 'RUNNER_DEPENDENCY_CYCLE' ? issue('RUNNER_DEPENDENCY_CYCLE', '', 'An acyclic work dependency', 'Remove this input or replace it with an upstream source that does not depend on this work.') : fallback)
-  const target = { document, path: path + detail.path }
-  throw routeWorkError(error.code, [{ ...detail, ...target, ...(assignment_key ? { assignment_key } : {}) }], kind && error.code !== 'RUNNER_DEPENDENCY_CYCLE' ? {
-    router_action: 'discover_input', target, query: { capability: DISCOVER_INPUTS, arguments: { kind } }
-  } : undefined)
+  const target: InputTarget = { ...(source ?? { document: 'submitted_input' }), path: path + detail.path }
+  const fix = next?.router_action === 'wait_host' ? 'The Host must handle this dependent assignment. Do not revise it.' : detail.fix
+  throw routeWorkError(error.code, [{ ...detail, ...target, fix, ...(assignment_key ? { assignment_key } : {}) }], {
+    target, ...(kind && error.code !== 'RUNNER_DEPENDENCY_CYCLE' ? catalogAction(kind, target) : {}), ...next
+  })
 }
 
 const referencesError = () => routeWorkError('INVALID_RUNNER_CONTRACT', [{ ...issue('REFERENCES_MUST_BE_EMPTY', '/references', 'An empty array or omitted references', 'Put exact input bindings inside input_json; remove the outer references.'), document: 'tool_arguments' }])
@@ -74,8 +80,10 @@ function validateRouteWork(raw: unknown): RouteWork {
 }
 
 type Assignment = DispatchWork['assignments'][number]
-type Pointer = NonNullable<InputIssue['related_paths']>[number]
+type Pointer = Exclude<InputTarget, { document: 'installed_work' }>
 type AssignmentInput = NonNullable<Assignment['inputs']>[number]
+const MAX_DRAFT_ASSIGNMENTS = 16
+const draftCanAppend = (plan: DispatchWork) => plan.assignments.length < MAX_DRAFT_ASSIGNMENTS
 
 function duplicateIssues<T>(items: readonly T[], key: (item: T) => string, pointer: (index: number) => Pointer, expected: string, fix: string, conflicts = false): InputIssue[] {
   const seen = new Map<string, number>(), problems: InputIssue[] = []
@@ -107,14 +115,18 @@ function inputIssues(inputs: readonly AssignmentInput[], path: (index: number) =
   return problems
 }
 
-function dispatchIssues(decision: DispatchWork, previous?: DispatchWork): { structural: InputIssue[]; cycles: InputIssue[] } {
+function dispatchIssues(decision: DispatchWork, previous?: DispatchWork) {
   const proposed = [...previous?.assignments ?? [], ...decision.assignments], offset = previous?.assignments.length ?? 0
   const pointer = (index: number, suffix = ''): Pointer => ({ document: index < offset ? 'accepted_draft' : 'submitted_input', path: `/assignments/${index < offset ? index : index - offset}${suffix}` })
   const structural = duplicateIssues(proposed, item => item.assignment_key, index => pointer(index, '/assignment_key'), 'An assignment_key unique to this plan', 'Choose a new key and update any references to it, or omit the repeated assignment.')
-  if (proposed.length > 16) structural.unshift({ ...issue('SIZE_LIMIT', '/assignments', 'At most 16 assignments in the merged draft', `Keep at most ${16 - offset} assignments in this batch. Existing assignments count toward the limit.`), observed: proposed.length })
+  if (proposed.length > MAX_DRAFT_ASSIGNMENTS) structural.unshift({ ...issue('SIZE_LIMIT', '/assignments', `At most ${MAX_DRAFT_ASSIGNMENTS} assignments in the merged draft`, `Keep at most ${MAX_DRAFT_ASSIGNMENTS - offset} assignments in this batch. Existing assignments count toward the limit.`), observed: proposed.length })
   const assignments = new Map<string, { assignment: Assignment; index: number }>()
-  for (const [index, assignment] of proposed.entries()) if (!assignments.has(assignment.assignment_key)) assignments.set(assignment.assignment_key, { assignment, index })
-  if (decision.final_answer !== undefined && !assignments.get(decision.final_answer)?.assignment.outputs.some(output => output.kind === 'answer')) structural.push(issue('FINAL_ANSWER_INVALID', '/final_answer', finalAnswerExpected, finalAnswerFix))
+  const ambiguous = new Set<string>()
+  for (const [index, assignment] of proposed.entries()) {
+    if (assignments.has(assignment.assignment_key)) ambiguous.add(assignment.assignment_key)
+    else assignments.set(assignment.assignment_key, { assignment, index })
+  }
+  if (decision.final_answer !== undefined && !ambiguous.has(decision.final_answer) && !assignments.get(decision.final_answer)?.assignment.outputs.some(output => output.kind === 'answer')) structural.push(issue('FINAL_ANSWER_INVALID', '/final_answer', finalAnswerExpected, finalAnswerFix))
   if (previous?.final_answer && decision.final_answer !== undefined && previous.final_answer !== decision.final_answer) structural.push({ ...issue('FINAL_ANSWER_INVALID', '/final_answer', 'Preserve the accepted final_answer when appending', 'Omit final_answer or keep the key in the accepted draft.'), related_paths: [{ document: 'accepted_draft', path: '/final_answer' }] })
   for (const [index, assignment] of proposed.entries()) {
     if (index < offset) continue
@@ -134,6 +146,7 @@ function dispatchIssues(decision: DispatchWork, previous?: DispatchWork): { stru
       if (output.kind === 'artifact' && output.exposure === undefined) add(at(`${outputPath}/exposure`), 'ARTIFACT_EXPOSURE_REQUIRED', 'Artifact output requires exposure: handoff or publish', 'Add exposure with the intended audience.')
     }
     for (const [position, input] of (assignment.inputs ?? []).entries()) if ('assignment_key' in input) {
+      if (ambiguous.has(input.assignment_key)) continue
       const source = assignments.get(input.assignment_key)?.assignment, part = `/inputs/${position}`
       if (!source) add(at(`${part}/assignment_key`), 'UPSTREAM_ASSIGNMENT_UNKNOWN', 'An assignment_key declared in this plan', `Copy a producer key: ${[...assignments.keys()].map(key => JSON.stringify(key)).join(', ')}.`)
       else if (!source.outputs.some(output => output.output_key === input.output_key)) add(at(`${part}/output_key`), 'UPSTREAM_OUTPUT_UNKNOWN', 'An output_key declared by the referenced assignment', `Use one of: ${source.outputs.map(output => JSON.stringify(output.output_key)).join(', ')}.`)
@@ -143,9 +156,9 @@ function dispatchIssues(decision: DispatchWork, previous?: DispatchWork): { stru
   const edges: { key: string; at: Pointer }[] = [], visited = new Set<string>()
   function visit(key: string): void {
     const entry = assignments.get(key)
-    if (!entry || visited.has(key)) return
+    if (!entry || visited.has(key) || ambiguous.has(key)) return
     for (const [position, input] of (entry.assignment.inputs ?? []).entries()) if ('assignment_key' in input) {
-      if (!assignments.get(input.assignment_key)?.assignment.outputs.some(output => output.output_key === input.output_key)) continue
+      if (ambiguous.has(input.assignment_key) || !assignments.get(input.assignment_key)?.assignment.outputs.some(output => output.output_key === input.output_key)) continue
       const at = pointer(entry.index, `/inputs/${position}/assignment_key`)
       const cycle = edges.findIndex(edge => edge.key === input.assignment_key)
       if (input.assignment_key === key || cycle >= 0) {
@@ -157,8 +170,8 @@ function dispatchIssues(decision: DispatchWork, previous?: DispatchWork): { stru
     }
     visited.add(key)
   }
-  if (!structural.some(problem => problem.code === 'DUPLICATE_ENTRY' && problem.path.endsWith('/assignment_key'))) for (const key of assignments.keys()) visit(key)
-  return { structural, cycles }
+  for (const key of assignments.keys()) visit(key)
+  return { structural, cycles, ambiguous }
 }
 
 function checkInstalledShape(decision: RouteWork): void {
@@ -169,6 +182,7 @@ function checkInstalledShape(decision: RouteWork): void {
     const at = (path: string): Pointer => ({ document: 'submitted_input', path })
     const problems = duplicateIssues(decision.changes, change => change.work_id, index => at(`/changes/${index}/work_id`), 'One change per work_id', 'Merge or remove repeated changes for the same work.')
     for (const [index, change] of decision.changes.entries()) {
+      if (change.inputs && change.input_edits) problems.push(issue('FIELD_COMBINATION', `/changes/${index}/inputs`, 'Either inputs or input_edits', 'Remove inputs to keep the indexed edits.'))
       for (const [position, input] of (change.inputs ?? []).entries()) if ('assignment_key' in input) problems.push(issue('INPUT_REFERENCE_SHAPE', `/changes/${index}/inputs/${position}`, 'An installed work output or content reference', 'Use work_id, output_key and plan_revision for installed work instead of assignment_key.'))
       problems.push(...inputIssues(change.inputs ?? [], position => at(`/changes/${index}/inputs/${position}`)))
     }
@@ -178,9 +192,11 @@ function checkInstalledShape(decision: RouteWork): void {
 
 export type DeliveryConstraint = { kind: DeliveryRoute; final_answer: boolean }
 export type DraftReceipt = RouterState & { assignment_keys: string[]; next_action: Pick<DiagnosticAction, 'router_action' | 'base_revision' | 'route'>; [DRAFT_REPLAY]?: true }
+type ReferenceFailure = { code: string; problem: InputIssue; kind?: ReferenceKind }
 export class InitialWorkDraft {
   private draft?: DispatchWork
   private revision = 0
+  private requestedRoute?: DeliveryRoute
   private last?: { input: DispatchWork; wire?: string; receipt: DraftReceipt }
 
   constructor(saved?: unknown, private readonly checkpoint?: (id: string) => void, private readonly checkContent?: (input: ContentInput, assignment: string) => void, private readonly checkOutput?: (input: RouteWorkRunnerOutputBinding, assignment: string) => void, private readonly delivery?: DeliveryConstraint) {
@@ -194,9 +210,16 @@ export class InitialWorkDraft {
 
   decision(): DispatchWork | undefined { return this.draft }
 
-  discard(): number { this.draft = undefined; this.last = undefined; return ++this.revision }
+  get intendedRoute(): DeliveryRoute | undefined { return this.delivery?.kind ?? this.requestedRoute }
 
-  assess(kind: DeliveryRoute, plan = this.draft) {
+  private discard(): void {
+    if (!this.draft) return
+    this.draft = undefined
+    this.last = undefined
+    ++this.revision
+  }
+
+  private assess(kind: DeliveryRoute, plan = this.draft) {
     const candidate: DispatchWork = plan ?? { action: 'dispatch', base_revision: 0, assignments: [] }
     const needs = initialDeliveryRequirements(kind, kind === this.delivery?.kind && this.delivery.final_answer && !candidate.final_answer ? { ...candidate, final_answer: 'required' } : candidate)
     const assessment = assignmentDelivery(candidate, needs)
@@ -205,7 +228,8 @@ export class InitialWorkDraft {
   }
 
   state(): RouterState {
-    const routes: DeliveryRoute[] = this.delivery ? [this.delivery.kind] : ['new', 'delegate']
+    const intended = this.intendedRoute
+    const routes: DeliveryRoute[] = intended ? [intended] : ['new', 'delegate']
     const assessments = routes.map(kind => ({ kind, ...this.assess(kind) }))
     const eligible_routes = this.draft ? assessments.filter(({ declarations, incompatible, missing }) => !(declarations.length || incompatible.length || missing.length)).map(({ kind }) => kind) : []
     const missing_delivery = eligible_routes.length ? [] : [...new Set(assessments.filter(({ declarations, incompatible }) => !declarations.length && !incompatible.length).flatMap(({ missing }) => missing.map(problem => String(problem.observed))))]
@@ -213,21 +237,17 @@ export class InitialWorkDraft {
       plan_installed: false, eligible_routes, ...(missing_delivery.length ? { missing_delivery } : {}) }
   }
 
-  checkInputs(plan: DispatchWork, document: InputDocument = 'accepted_draft', submitOffset = 0): void {
-    const problems: InputIssue[] = []
-    let code: string | undefined, action: Partial<DiagnosticAction> | undefined
-    const collect = (error: unknown, path: string, assignment_key: string, kind?: 'material' | 'published' | 'output') => {
+  private inputFailures(plan: DispatchWork, document: 'submitted_input' | 'accepted_draft'): ReferenceFailure[] {
+    const failures: ReferenceFailure[] = []
+    const collect = (error: unknown, path: string, assignment_key: string, kind?: ReferenceKind) => {
       if (!(error instanceof ContractError) || !['RUNNER_DEPENDENCY_INVALID', 'RUNNER_OUTPUT_UNAVAILABLE', 'RUNNER_CHECKPOINT_UNAVAILABLE'].includes(error.code)) throw error
-      code ??= error.code
       const cause = error.diagnostic?.issues[0]
-      const base = cause ?? (kind ? issue(kind === 'material' ? 'MATERIAL_UNAVAILABLE' : kind === 'published' ? 'PUBLISHED_SNAPSHOT_UNAVAILABLE' : 'OUTPUT_NOT_VISIBLE', '', `A current authorized ${kind} reference`, 'Copy an equivalent authorized reference from the input catalog or request the missing input.')
+      const base = cause ?? (kind ? issue(kind === 'material' ? 'MATERIAL_UNAVAILABLE' : kind === 'published' ? 'PUBLISHED_SNAPSHOT_UNAVAILABLE' : error.code === 'RUNNER_OUTPUT_UNAVAILABLE' ? 'OUTPUT_NOT_ACCEPTED' : 'OUTPUT_SOURCE_INELIGIBLE', '', `A current authorized ${kind} reference`, 'Copy an equivalent authorized reference from the input catalog or request the missing input.')
         : issue('RUNNER_CHECKPOINT_UNAVAILABLE', '', 'An eligible checkpoint for this Task and model', 'Select an eligible checkpoint from the work table or omit checkpoint_id.'))
-      const located = { ...base, path: path + base.path, document, assignment_key }
-      problems.push(located)
-      if (kind && !action) action = { router_action: 'discover_input', target: { document, path: located.path }, query: { capability: DISCOVER_INPUTS, arguments: { kind } } }
+      failures.push({ code: error.code, kind, problem: { ...base, path: path + base.path, document, assignment_key } })
     }
     for (const [index, assignment] of plan.assignments.entries()) {
-      const at = `/assignments/${index + submitOffset}`
+      const at = `/assignments/${index}`
       for (const [position, input] of (assignment.inputs ?? []).entries()) {
         try {
           if ('kind' in input) this.checkContent?.(input, assignment.assignment_key)
@@ -239,7 +259,39 @@ export class InitialWorkDraft {
         this.checkpoint(assignment.checkpoint_id)
       } catch (error) { collect(error, `${at}/checkpoint_id`, assignment.assignment_key) }
     }
-    if (problems.length) throw routeWorkError(code!, problems, action)
+    return failures
+  }
+
+  private reject(code: string, issues: readonly InputIssue[], references: readonly ReferenceFailure[], action: 'retry_call' | 'append_draft' | 'replace_draft', route?: DeliveryRoute): never {
+    const query = references.find(item => item.kind)
+    const first = query?.problem ?? (action === 'replace_draft' ? references[0]?.problem : undefined) ?? issues[0] ?? references[0]!.problem
+    const target = inputTarget(first) ?? { document: 'submitted_input' as const, path: first.path }
+    const problems = [...issues, ...references.map(item => item.problem)]
+    // The issue driving the next action must survive the diagnostic budget.
+    if (first !== problems[0]) {
+      problems.splice(problems.indexOf(first), 1)
+      problems.unshift(first)
+    }
+    throw routeWorkError(code, problems, { router_action: action, target, ...(query?.kind ? catalogAction(query.kind, target, action === 'replace_draft' ? action : 'retry_call') : {}),
+      base_revision: this.revision, ...(route ? { route: { kind: route } } : {}) }, this.state())
+  }
+
+  checkedRoute(kind: DeliveryRoute): DispatchWork {
+    const decision = this.draft
+    if (!decision) {
+      this.requestedRoute = kind
+      this.reject('RUNNER_PLAN_CONFLICT', [{ ...issue('DRAFT_REQUIRED', '/kind', 'A ready draft for this route', 'Submit an initial work draft before returning this route.'), document: 'route' }], [], 'replace_draft', kind)
+    }
+    const { declarations, incompatible, missing } = this.assess(kind)
+    const deliveryIssues = declarations.length || incompatible.length ? [...declarations, ...incompatible] : missing
+    const references = this.inputFailures(decision, 'accepted_draft')
+    if (!deliveryIssues.length && !references.length) return decision
+    this.requestedRoute = kind
+    const append = !references.length && !declarations.length && !incompatible.length && draftCanAppend(decision)
+    if (!append) this.discard()
+    const problems = deliveryIssues.map((problem): InputIssue => ({ ...problem, document: 'accepted_draft',
+      ...(problem.code === 'REQUIRED_DELIVERY_MISSING' && !append ? { fix: 'Replace the full draft with a complete plan that provides this delivery.' } : {}) }))
+    this.reject(deliveryIssues.length ? 'RUNNER_PLAN_CONFLICT' : references[0]!.code, problems, references, append ? 'append_draft' : 'replace_draft', kind)
   }
 
   propose(call: Call): DraftReceipt {
@@ -250,45 +302,71 @@ export class InitialWorkDraft {
       if (decision.action !== 'dispatch') throw routeWorkError('INVALID_RUNNER_CONTRACT', [issue('ACTION_NOT_ALLOWED_IN_PHASE', '/action', 'dispatch', 'Use dispatch to draft initial work; there is no installed plan to modify.')])
       const wire = submittedRouterInput(call)
       if (this.last && wire === this.last.wire && isDeepStrictEqual(decision, this.last.input)) {
-        this.checkInputs(this.draft!)
+        const failures = this.inputFailures(this.draft!, 'accepted_draft')
+        if (failures.length) {
+          this.discard()
+          this.reject(failures[0]!.code, [], failures, 'replace_draft', this.intendedRoute)
+        }
         return { ...this.last.receipt, [DRAFT_REPLAY]: true }
       }
-      if (decision.base_revision !== this.revision) throw routeWorkError('RUNNER_PLAN_CONFLICT', [{ ...issue('DRAFT_REVISION_CONFLICT', '/base_revision', `Current draft revision ${this.revision}`, `Use base_revision:${this.revision}. Submit only new assignments if the current draft is retained.`), observed: decision.base_revision, repair: { op: 'replace', value: this.revision } }])
-      const { structural, cycles } = dispatchIssues(decision, this.draft)
+      if (decision.base_revision !== this.revision) this.reject('RUNNER_PLAN_CONFLICT', [{ ...issue('DRAFT_REVISION_CONFLICT', '/base_revision', `Current draft revision ${this.revision}`,
+        this.draft ? 'Use the reported base_revision and submit only the assignments to append.' : 'Use the reported base_revision and submit the full replacement plan.'),
+        observed: decision.base_revision, repair: { op: 'replace', value: this.revision } }], [], this.draft ? 'retry_call' : 'replace_draft', this.intendedRoute)
+      const { structural, cycles, ambiguous } = dispatchIssues(decision, this.draft)
       const finalAnswer = decision.final_answer ?? this.draft?.final_answer
       const offset = this.draft?.assignments.length ?? 0
       const merged: DispatchWork = { action: 'dispatch', base_revision: 0, assignments: [...this.draft?.assignments ?? [], ...decision.assignments], ...(finalAnswer ? { final_answer: finalAnswer } : {}) }
-      const declarations = assignmentDelivery(merged, initialDeliveryRequirements('new', { ...merged, final_answer: finalAnswer ?? 'allowed' }), [], true).declarations.map(problem => {
+      const draftIssue = (problem: InputIssue): InputIssue => {
+        if (problem.path === '/final_answer' && decision.final_answer === undefined && this.draft?.final_answer) return { ...problem, document: 'accepted_draft' }
         const match = /^\/assignments\/(\d+)(.*)$/.exec(problem.path)
         if (!match) return problem
         const index = Number(match[1])
         return { ...problem, path: `/assignments/${index < offset ? index : index - offset}${match[2]}`, document: index < offset ? 'accepted_draft' as const : 'submitted_input' as const }
-      })
+      }
+      const declarations = assignmentDelivery(merged, initialDeliveryRequirements('new', { ...merged, final_answer: finalAnswer ?? 'allowed' }), [], true).declarations.map(draftIssue)
       if (this.delivery && !this.delivery.final_answer && finalAnswer) declarations.push({ ...issue('FINAL_ANSWER_INVALID', '/final_answer', 'No final_answer for the original publication', 'Omit final_answer and preserve content-only delivery.'), repair: { op: 'remove' } })
-      if (this.delivery?.kind === 'delegate') declarations.push(...this.assess('delegate', merged).incompatible.map(problem => {
-        const match = /^\/assignments\/(\d+)(.*)$/.exec(problem.path)
-        return match ? { ...problem, path: `/assignments/${Number(match[1]) - offset}${match[2]}` } : problem
-      }))
+      if (this.intendedRoute === 'delegate') declarations.push(...this.assess('delegate', merged).incompatible.map(draftIssue))
       const finalInvalid = structural.some(problem => problem.path === '/final_answer')
-      const duplicateKeys = structural.some(problem => problem.code === 'DUPLICATE_ENTRY' && problem.path.endsWith('/assignment_key'))
-      const problems = [...structural, ...cycles, ...declarations.filter(problem => !((finalInvalid || duplicateKeys) && problem.code === 'ANSWER_COVERAGE_MISPLACED'))]
-      if (problems.length) throw routeWorkError(structural.length ? 'INVALID_RUNNER_CONTRACT' : cycles.length ? 'RUNNER_DEPENDENCY_CYCLE' : 'RUNNER_PLAN_CONFLICT', problems)
-      this.checkInputs(decision, 'submitted_input')
-      if (this.draft) this.checkInputs(this.draft)
+      const finalAmbiguous = finalAnswer !== undefined && ambiguous.has(finalAnswer)
+      const deliveryProblems = declarations.filter(problem => {
+        if ((finalInvalid || finalAmbiguous) && ['ANSWER_COVERAGE_MISPLACED', 'FINAL_ANSWER_NOT_REQUIRED'].includes(problem.code)) return false
+        if (problem.code !== 'CONTENT_COVERAGE_NOT_PUBLISHING') return true
+        const sameAssignment = `${problem.path.slice(0, -'/requirement_ids'.length)}/outputs/`
+        return !structural.some(shape => shape.document === problem.document && shape.code === 'ARTIFACT_EXPOSURE_REQUIRED' && shape.path.startsWith(sameAssignment))
+      })
+      const problems = [...structural, ...cycles, ...deliveryProblems]
+      const submitted = this.inputFailures(decision, 'submitted_input')
+      const accepted = this.draft ? this.inputFailures(this.draft, 'accepted_draft') : []
+      if (accepted.length) this.discard()
+      if (problems.length || accepted.length || submitted.length) {
+        const code = structural.length ? 'INVALID_RUNNER_CONTRACT' : cycles.length ? 'RUNNER_DEPENDENCY_CYCLE' : deliveryProblems.length ? 'RUNNER_PLAN_CONFLICT' : (submitted[0] ?? accepted[0])!.code
+        this.reject(code, problems, [...accepted, ...submitted], accepted.length ? 'replace_draft' : 'retry_call', this.intendedRoute)
+      }
+      const hinted = this.intendedRoute ?? (merged.assignments.some(item => item.outputs.some(output => output.kind === 'artifact')) ? 'new' : merged.final_answer ? 'delegate' : undefined)
+      if (!draftCanAppend(merged)) {
+        const intended = this.intendedRoute
+        const routes: DeliveryRoute[] = intended ? [intended] : ['new', 'delegate']
+        const candidates = routes.map(kind => ({ kind, ...this.assess(kind, merged) }))
+        if (candidates.every(({ declarations, incompatible, missing }) => declarations.length || incompatible.length || missing.length)) {
+          const candidate = candidates.find(item => item.kind === hinted)
+          const issues = candidate ? [...candidate.declarations, ...candidate.incompatible, ...candidate.missing].map(draftIssue) : [issue(
+            'REQUIRED_DELIVERY_MISSING', '/assignments', 'A complete draft for the user’s intended delivery',
+            'Replace the draft. For publication include required content coverage; for delegated chat include a required final_answer assignment.')]
+          this.discard()
+          this.reject('RUNNER_PLAN_CONFLICT', issues.map(problem => candidate && problem.code === 'REQUIRED_DELIVERY_MISSING' ? { ...problem, fix: `Replace the draft with at most ${MAX_DRAFT_ASSIGNMENTS} assignments that provide ${JSON.stringify(problem.observed)}.` } : problem), [], 'replace_draft', candidate?.kind)
+        }
+      }
       this.draft = merged
       ++this.revision
       const state = this.state(), route = state.eligible_routes[0]
-      const hinted = this.delivery?.kind ?? (merged.assignments.some(item => item.outputs.some(output => output.kind === 'artifact')) ? 'new' : merged.final_answer ? 'delegate' : undefined)
       const receipt: DraftReceipt = { ...state, assignment_keys: merged.assignments.map(assignment => assignment.assignment_key), next_action: route
         ? { router_action: 'return_route', route: { kind: route } } : { router_action: 'append_draft', base_revision: this.revision, ...(hinted ? { route: { kind: hinted } } : {}) } }
       this.last = { input: decision, wire, receipt }
       return receipt
     } catch (error) {
-      if (!(error instanceof ContractError) || !error.diagnostic) throw error
-      const stale = this.draft && error.diagnostic.issues.some(problem => problem.document === 'accepted_draft' && (problem.code === 'RUNNER_CHECKPOINT_UNAVAILABLE' || ['RUNNER_DEPENDENCY_INVALID', 'RUNNER_OUTPUT_UNAVAILABLE'].includes(error.code)))
-      if (stale) this.discard()
+      if (!(error instanceof ContractError) || !error.diagnostic || error.diagnostic.router_state) throw error
       const next = error.diagnostic.next_action
-      const diagnostic = inputDiagnostic({ ...error.diagnostic, router_state: this.state(), next_action: { ...next, base_revision: this.revision, ...(stale && !next.query ? { router_action: 'replace_draft' as const } : {}) } }, error.diagnostic.issues)
+      const diagnostic = inputDiagnostic({ ...error.diagnostic, router_state: this.state(), next_action: { ...next, base_revision: this.revision } }, error.diagnostic.issues)
       throw new ContractError(error.code, error.message, error.suggestion, diagnostic)
     }
   }

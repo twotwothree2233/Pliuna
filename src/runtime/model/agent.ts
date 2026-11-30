@@ -3,7 +3,7 @@ import defaults from '../../shared/contracts/development-defaults.json'
 import agentTemplate from './prompts/agent-v0.1.txt?raw'
 import type { ModelRequest } from '../../shared/contracts.generated'
 import { ContractError } from '../../shared/validation'
-import { diagnosticContext, inputDiagnostic, issue as inputIssue, pointerPart, type InputDiagnostic, type InputIssue, type RouterState } from '../../shared/input-diagnostic'
+import { diagnosticContext, inputDiagnostic, inputTarget, issue as inputIssue, pointerPart, type InputDiagnostic, type InputIssue, type RouterState } from '../../shared/input-diagnostic'
 import { ModelError, ToolBatchError, type ChatMessage, type Completion, type ToolCall, type ToolDefinition } from './adapter'
 import { ModelService, type ModelLease } from './service'
 
@@ -27,6 +27,7 @@ export interface AgentHost {
   state(state: 'running' | 'waiting', reason?: string): void
   budget(value: BudgetState): void
   record(kind: string, payload: Record<string, unknown>): void
+  recordToolResult?(payload: Record<string, unknown>): void
   withResultEvidence?<Result>(validate: () => Result): Result
   tool(request: unknown, signal: AbortSignal): Promise<unknown>
   toolsSettled?(): void
@@ -53,7 +54,7 @@ export function correctionWindow(maximum = 2): { admit(diagnostic: InputDiagnost
   const seen = new Set<string>()
   return {
     admit(diagnostic) {
-      const signature = JSON.stringify([diagnostic.contract, diagnostic.layer, diagnostic.issues.map(item => [item.code, item.path, item.expected]).sort()])
+      const signature = JSON.stringify([diagnostic.contract, diagnostic.layer, diagnostic.issues.map(item => [item.code, inputTarget(item) ?? item.path, item.expected]).sort()])
       if (seen.size >= maximum || seen.has(signature)) return false
       seen.add(signature)
       return true
@@ -298,7 +299,6 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
     let replayLimit: ModelError | undefined
     const batchSuccesses = new Map<string, { content: string; delivered: boolean }>()
     const batch: NonNullable<RouterState['batch']> = []
-    const batchMessages: { message: ChatMessage; evidence: Record<string, unknown>; result: unknown }[] = []
     for (const [index, call] of response.calls.entries()) {
       host.valid(); if (signal.aborted) throw new ModelError('MODEL_CANCELLED')
       const errorCall = collator && !['list', 'read', 'write', 'call'].includes(call.function.name) ? { ...call, function: { ...call.function, name: 'unknown' } } : call
@@ -310,6 +310,7 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
       let wasDelivered = false
       let target: ToolTarget = { name: call.function.name }
       let toolCorrection: InputDiagnostic | undefined
+      let mayYield = false
       const skipped = yielded || blockedBy !== undefined
       if (yielded) result = toolError(errorCall, 'WORKER_WAITING_INPUT', 'This attempt requested a wait; this call was not executed')
       else if (blockedBy) result = { ...toolError(errorCall, 'PREVIOUS_TOOL_FAILED', `Call ${blockedBy.index + 1} stopped this batch (${blockedBy.code}); this call was not executed. Follow that receipt and resubmit only calls still needed. Keep successful results; do not repeat calls with unknown outcomes.`), data: { blocked_by: blockedBy } }
@@ -327,7 +328,7 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
           const discovery = requestedCorrection?.diagnostic.next_action.query
           const matchingDiscovery = discovery && request.type === 'call' && request.input.capability === discovery.capability
             && recordInput(request.input.arguments)?.kind === discovery.arguments.kind
-          if (host.routerState && discovery && !matchingDiscovery && !(discoveredInput && request.type === 'call' && request.input.capability === ROUTE_WORK)) {
+          if (host.routerState && discovery && !matchingDiscovery && !(discoveredInput && request.type === 'call' && [ROUTE_WORK, DISCOVER_INPUTS].includes(request.input.capability))) {
             throw new ContractError('INVALID_REQUEST', 'Use the authorized catalog query for the pending input repair', undefined, requestedCorrection.diagnostic)
           }
           if (request.type === 'write') target.write = writeTarget(request.input.type, request.input)
@@ -378,7 +379,7 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
             result = { ...result as object, recovery: unknownOperationNotice }
             if (operation && !original) remember = { key: operation, unknown: unknownOperationReceipt(request.type, outcome) }
           }
-          yielded = host.yieldAfterTools?.() === true
+          mayYield = true
         } catch (caught) {
           host.valid(); if (signal.aborted) throw new ModelError('MODEL_CANCELLED')
           if (caught instanceof ModelError && caught.code === 'MODEL_TOOL_REPLAY_LIMIT') replayLimit = caught
@@ -406,42 +407,51 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
           result = toolError(errorCall, e instanceof ContractError || e instanceof ModelError ? e.code : 'TOOL_FAILED', replayLimit ? 'Tool not executed; the host cannot determine whether this would repeat an earlier operation.' : collator ? 'Collator tool request was denied; only frozen runner metadata is available' : e instanceof ContractError ? e.message : 'Tool not executed; no automatic replay', suggestion, toolCorrection)
         }
       }
-      const outcome = result as { execution?: string; delivery?: string; error?: { code?: unknown } } | null
+      const outcome = result as { execution?: string; delivery?: string; operation_id?: unknown; error?: { code?: unknown } } | null
       if (!skipped && ((outcome?.execution && outcome.execution !== 'success') || outcome?.delivery === 'failed')) {
         const code = outcome?.error?.code
         blockedBy = { index, tool_call_id: call.id, code: typeof code === 'string' && /^[A-Z0-9_]{1,80}$/.test(code) ? code : outcome?.delivery === 'failed' ? 'TOOL_RESULT_DELIVERY_FAILED' : 'TOOL_FAILED' }
       }
-      const content = JSON.stringify(result)
-      if (Buffer.byteLength(content) > (call.function.name === 'read' ? accountingResultLimit(result) : defaults.read.text_bytes)) throw new ModelError('TOOL_RESULT_LIMIT')
+      const status = skipped ? 'skipped' : outcome?.execution === 'unknown' ? 'unknown' : outcome?.execution === 'success' && outcome.delivery !== 'failed' ? 'succeeded' : 'failed'
+      batch.push({ index, status })
+      if (toolCorrection && !toolRejection && host.routerState) {
+        // A rejection stops execution. The remaining calls cannot run, so the summary is already known.
+        const diagnostic = routerFormat(toolCorrection), firstTarget = inputTarget(diagnostic.issues[0]!)
+        const next_action = { ...diagnostic.next_action,
+          ...(!diagnostic.next_action.target && firstTarget ? { target: firstTarget } : {}),
+          ...(target.branch === ROUTE_WORK && diagnostic.next_action.kind === 'resubmit_tool_call' && diagnostic.next_action.base_revision === undefined ? { base_revision: diagnostic.router_state!.revision } : {}) }
+        const remaining = response.calls.slice(index + 1).map((_, offset) => ({ index: index + offset + 1, status: 'skipped' as const }))
+        toolCorrection = inputDiagnostic({ ...diagnostic, next_action, router_state: { ...diagnostic.router_state!, batch: [...batch, ...remaining] } }, diagnostic.issues)
+        result = { ...result as object, error: { ...outcome?.error, diagnostic: toolCorrection } }
+      }
+      let content = JSON.stringify(result)
+      const overLimit = Buffer.byteLength(content) > (call.function.name === 'read' ? accountingResultLimit(result) : defaults.read.text_bytes)
+      if (overLimit) {
+        const execution = outcome?.execution === 'success' || outcome?.execution === 'not_executed' ? outcome.execution : 'unknown'
+        const operation_id = outcome?.operation_id
+        content = JSON.stringify({ request_type: errorCall.function.name, execution, delivery: 'failed', truncated: true,
+          ...(typeof operation_id === 'string' && operation_id.length <= 400 ? { operation_id } : {}),
+          error: { code: 'TOOL_RESULT_LIMIT', message: 'The tool result exceeded the delivery limit.' }, ...(execution === 'unknown' ? { recovery: unknownOperationNotice } : {}) })
+      }
       if (remember?.unknown) unknownOperations.remember(remember.key, content, remember.unknown)
-      else if (remember) batchSuccesses.set(remember.key, { content, delivered: wasDelivered })
+      else if (remember) batchSuccesses.set(remember.key, { content, delivered: !overLimit && wasDelivered })
       const message: ChatMessage = { role: 'tool', tool_call_id: call.id, content }
-      if (toolCorrection && !toolRejection) toolRejection = { diagnostic: toolCorrection, target, message, code: (result as { error?: { code?: string } } | null)?.error?.code }
+      if (toolCorrection && !toolRejection) toolRejection = { diagnostic: toolCorrection, target, message, code: typeof outcome?.error?.code === 'string' ? outcome.error.code : undefined }
       const evidence = { ...association, ...(queryPattern ? { query_pattern: queryPattern } : {}), ...(queryResultId === undefined ? {} : { query_result_id: queryResultId }) }
-      if (host.routerState) {
-        batch.push({ index, status: skipped ? 'skipped' : outcome?.execution === 'unknown' ? 'unknown' : outcome?.execution === 'success' && outcome.delivery !== 'failed' ? 'succeeded' : 'failed' })
-        batchMessages.push({ message, evidence, result })
-      } else { host.record('model.tool_result', { message, ...evidence }); messages.push(message) }
+      if (host.recordToolResult) host.recordToolResult({ message, ...evidence })
+      else host.record('model.tool_result', { message, ...evidence })
+      if (overLimit) throw new ModelError('TOOL_RESULT_LIMIT')
+      messages.push(message)
+      if (mayYield) yielded = host.yieldAfterTools?.() === true
       if (normalization) {
         const execution = (result as { execution?: string } | null)?.execution
         const validation = execution === 'success' ? 'accepted' : execution === 'not_executed' ? 'rejected' : 'unknown'
         try { host.record('model.input.normalized', { ...normalization, validation, tool_call_id: call.id, ...association }) } catch {}
       }
     }
-    const rejection = toolRejection
-    if (rejection && host.routerState) {
-      const diagnostic = routerFormat(rejection.diagnostic)
-      const first = diagnostic.issues[0]!
-      const next_action = { ...diagnostic.next_action,
-        ...(!diagnostic.next_action.target && first.document ? { target: { document: first.document, path: first.path } } : {}),
-        ...(rejection.target.branch === ROUTE_WORK && diagnostic.next_action.kind === 'resubmit_tool_call' && diagnostic.next_action.base_revision === undefined ? { base_revision: diagnostic.router_state!.revision } : {}) }
-      rejection.diagnostic = inputDiagnostic({ ...diagnostic, next_action, router_state: { ...diagnostic.router_state!, batch } }, diagnostic.issues)
-      const entry = batchMessages.find(item => item.message === rejection.message)!
-      const result = entry.result as { error: object }
-      rejection.message.content = JSON.stringify({ ...result, error: { ...result.error, diagnostic: rejection.diagnostic } })
-    }
-    for (const { message, evidence } of batchMessages) { host.record('model.tool_result', { message, ...evidence }); messages.push(message) }
     for (const [key, result] of batchSuccesses) successfulOperations.remember(key, result.content, result.delivered)
+    host.valid()
+    if (signal.aborted) throw new ModelError('MODEL_CANCELLED')
     host.toolsSettled?.()
     if (replayLimit) throw replayLimit
     if (yielded) return
@@ -464,9 +474,9 @@ export async function runAgent<Result = void>(service: ModelService, lease: Mode
       if (host.routerState && resultCorrection && !resultCorrection.requiredTool) resultCorrection = undefined
       pendingCorrection = resultCorrection
     } else if (host.routerState && requestedCorrection?.diagnostic.next_action.router_action === 'discover_input' && !blockedBy && discoveredInput) {
-      const current = host.routerState(), { query: _query, ...next } = requestedCorrection.diagnostic.next_action
+      const current = host.routerState(), { query: _query, after_discovery, ...next } = requestedCorrection.diagnostic.next_action
       const diagnostic = inputDiagnostic({ ...requestedCorrection.diagnostic, router_state: { ...current, batch }, next_action: {
-        ...next, router_action: current.draft_retained || next.target?.document !== 'accepted_draft' ? 'retry_call' : 'replace_draft'
+        ...next, router_action: after_discovery ?? (current.draft_retained || next.target?.document !== 'accepted_draft' ? 'retry_call' : 'replace_draft')
       } }, requestedCorrection.diagnostic.issues)
       pendingCorrection = { ...requestedCorrection, diagnostic, message: undefined }
       if (resultCorrection) resultCorrection = { ...resultCorrection, diagnostic }

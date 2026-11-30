@@ -1298,10 +1298,12 @@
         }
       ]
     },
-    "diagnostic_document": { "enum": ["tool_batch", "tool_arguments", "submitted_input", "accepted_draft", "route"] },
+    "diagnostic_document": { "enum": ["tool_batch", "tool_arguments", "submitted_input", "accepted_draft", "installed_work", "route"] },
     "diagnostic_target": {
       "type": "object",
-      "properties": { "document": { "$ref": "#/$defs/diagnostic_document" }, "path": { "$ref": "#/$defs/json_pointer" } },
+      "properties": { "document": { "$ref": "#/$defs/diagnostic_document" }, "path": { "$ref": "#/$defs/json_pointer" }, "work_id": { "$ref": "#/$defs/runner_id" }, "plan_revision": { "$ref": "#/$defs/runner_work_revision" } },
+      "if": { "properties": { "document": { "const": "installed_work" } }, "required": ["document"] },
+      "then": { "required": ["work_id", "plan_revision"] },
       "required": ["document", "path"], "additionalProperties": false
     },
     "diagnostic_router_state": {
@@ -1342,6 +1344,8 @@
               "document": { "$ref": "#/$defs/diagnostic_document" },
               "observed": { "type": ["string", "number", "boolean", "null"] },
               "assignment_key": { "type": "string" },
+              "work_id": { "$ref": "#/$defs/runner_id" },
+              "plan_revision": { "$ref": "#/$defs/runner_work_revision" },
               "related_paths": { "type": "array", "items": { "$ref": "#/$defs/diagnostic_target" } },
               "repair": {
                 "type": "object",
@@ -1361,6 +1365,8 @@
                 "additionalProperties": false
               }
             },
+            "if": { "properties": { "document": { "const": "installed_work" } }, "required": ["document"] },
+            "then": { "required": ["work_id", "plan_revision"] },
             "required": ["code", "path", "expected", "fix"],
             "additionalProperties": false
           }
@@ -1371,6 +1377,8 @@
             "kind": { "enum": ["resubmit_tool_batch", "resubmit_tool_call", "resubmit_result", "resubmit_sample_stage", "reassess_bound_action", "stop"] },
             "locked_decision": { "enum": ["approve", "deny", "escalate"] },
             "router_action": { "enum": ["retry_call", "append_draft", "replace_draft", "return_route", "discover_input", "wait_host", "await_user", "stop"] },
+            "after_discovery": { "enum": ["retry_call", "replace_draft"] },
+            "tool_action": { "const": "revise" },
             "base_revision": { "type": "integer", "minimum": 0 },
             "target": { "$ref": "#/$defs/diagnostic_target" },
             "route": { "type": "object", "properties": { "kind": { "enum": ["new", "delegate"] } }, "required": ["kind"], "additionalProperties": false },
@@ -6536,6 +6544,7 @@
       "maxLength": 128
     },
     "runner_plan_base": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+    "runner_work_revision": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
     "runner_assignment_text": { "type": "string", "minLength": 1, "maxLength": 4000, "pattern": "\\S" },
     "runner_assignment_outputs": {
       "type": "array", "minItems": 1, "maxItems": 16,
@@ -6661,8 +6670,28 @@
                   "work_id": { "$ref": "#/$defs/runner_id" },
                   "instructions": { "$ref": "#/$defs/runner_assignment_text" },
                   "inputs": { "$ref": "#/$defs/runner_assignment_inputs" },
+                  "plan_revision": { "$ref": "#/$defs/runner_work_revision" },
+                  "input_edits": {
+                    "type": "array", "minItems": 1, "maxItems": 32,
+                    "items": {
+                      "oneOf": [
+                        {
+                          "type": "object", "additionalProperties": false,
+                          "properties": { "op": { "const": "replace" }, "index": { "type": "integer", "minimum": 0, "maximum": 31 }, "input": { "$ref": "#/$defs/runner_installed_input" } },
+                          "required": ["op", "index", "input"]
+                        },
+                        {
+                          "type": "object", "additionalProperties": false,
+                          "properties": { "op": { "const": "append" }, "input": { "$ref": "#/$defs/runner_installed_input" } },
+                          "required": ["op", "input"]
+                        }
+                      ]
+                    }
+                  },
                   "checkpoint_id": { "oneOf": [{ "$ref": "#/$defs/runner_id" }, { "type": "null" }] }
                 },
+                "if": { "required": ["input_edits"] },
+                "then": { "required": ["plan_revision"] },
                 "required": ["work_id"], "minProperties": 2
               }
             }

@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import type { ContentPlan, LogicalWork, RouteWork, RouteWorkRunnerInstalledInput, RouteWorkRunnerOutputBinding } from '../../shared/contracts.generated'
 import { assignmentInputKey } from '../../shared/runner-validation'
-import { issue, type InputIssue } from '../../shared/input-diagnostic'
+import { issue, type InputIssue, type InputTarget } from '../../shared/input-diagnostic'
 import { ContractError, structuredError } from '../../shared/validation'
 import { capabilityFormat } from '../model/capability-input'
 import { ROUTE_WORK, routeWorkError, routedBindingError, type DispatchWork } from './orchestration-tool'
@@ -114,34 +114,81 @@ function checkedContent(input: ContentInput, assignment: string, check?: CheckCo
   return input
 }
 
-export function assignmentRevisions(decision: Exclude<RouteWork, DispatchWork>, works: readonly ProductionWork[], lookup: Lookup, checkpoint?: Checkpoint, checkContent?: CheckContent): ProductionWork[] {
+type Revision = Exclude<RouteWork, DispatchWork>
+type InstalledWork = ProductionWork & { assignment: NonNullable<ProductionWork['assignment']> }
+type SubmittedBinding = NonNullable<Extract<Revision, { action: 'revise' }>['changes'][number]['inputs']>[number]
+type RevisionInput = { input: SubmittedBinding; source: InputTarget }
+
+export function revisionInputs(decision: Revision, previous: InstalledWork): RevisionInput[] {
+  const existing = previous.assignment.inputs.map((input, index): RevisionInput => ({ input, source: {
+    document: 'installed_work', path: `/assignment/inputs/${index}`, work_id: previous.work_id, plan_revision: previous.plan_revision
+  } }))
+  const submitted = (input: SubmittedBinding, path: string): RevisionInput => ({ input, source: { document: 'submitted_input', path } })
+  if (decision.action === 'bind') return decision.work_id === previous.work_id ? [...existing, submitted(decision.input, '/input')] : existing
+  const index = decision.changes.findIndex(change => change.work_id === previous.work_id)
+  if (index < 0) return existing
+  const change = decision.changes[index]!, path = `/changes/${index}`
+  if (change.inputs) return change.inputs.map((input, position) => submitted(input, `${path}/inputs/${position}`))
+  const replaced = new Set<number>(), appended: RevisionInput[] = []
+  for (const [position, edit] of (change.input_edits ?? []).entries()) {
+    const at = `${path}/input_edits/${position}`
+    if (edit.op === 'append') { appended.push(submitted(edit.input, `${at}/input`)); continue }
+    if (edit.index >= existing.length || replaced.has(edit.index)) throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue(
+      replaced.has(edit.index) ? 'DUPLICATE_ENTRY' : 'REVISION_INPUT_INDEX_INVALID', `${at}/index`, 'A unique index in the installed assignment inputs',
+      existing.length ? `Select an installed input index from 0 to ${existing.length - 1} once.` : 'This assignment has no input to replace. Use append.')])
+    replaced.add(edit.index)
+    existing[edit.index] = submitted(edit.input, `${at}/input`)
+  }
+  return [...existing, ...appended]
+}
+
+export function routedRevisionInputFailure(error: unknown, entry: RevisionInput, decision: Revision, previous: InstalledWork): never {
+  const { input, source } = entry
+  const kind = 'kind' in input ? input.kind : 'work_id' in input ? 'output' : undefined
+  const direct = decision.action === 'bind' ? decision.work_id === previous.work_id : decision.changes.some(change => change.work_id === previous.work_id)
+  if (!direct) return routedBindingError(error, source.path, undefined, kind, source, { kind: 'stop', router_action: 'wait_host', query: undefined, after_discovery: undefined })
+  return routedBindingError(error, source.path, undefined, kind, source, { base_revision: decision.base_revision,
+    ...(source.document === 'installed_work' ? { tool_action: 'revise' } : {}) })
+}
+
+export function assignmentRevisions(decision: Revision, works: readonly ProductionWork[], lookup: Lookup, checkpoint?: Checkpoint, checkContent?: CheckContent): ProductionWork[] {
   const changes = decision.action === 'bind' ? [{ work_id: decision.work_id, input: decision.input }] : decision.changes
   const updated = changes.map((change, index) => {
     const path = decision.action === 'bind' ? '' : `/changes/${index}`
     const previous = works.find(item => item.work_id === change.work_id)
     if (!previous?.assignment || previous.update_id || !['planned', 'waiting'].includes(previous.state)) throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue('REVISION_TARGET_INVALID', `${path}/work_id`, 'A pending production assignment in this Run', 'Choose an eligible target from the current work table.')])
+    if ('plan_revision' in change && change.plan_revision !== undefined && change.plan_revision !== previous.plan_revision) throw routeWorkError('RUNNER_PLAN_CONFLICT', [{
+      ...issue('WORK_REVISION_CONFLICT', `${path}/plan_revision`, `Current work plan revision ${previous.plan_revision}`, 'Review the current assignment inputs and use the reported work version.'),
+      observed: change.plan_revision, repair: { op: 'replace', value: previous.plan_revision }
+    }], { base_revision: decision.base_revision, tool_action: 'revise' })
     const { checkpoint_id: oldCheckpoint, ...assignment } = previous.assignment
     const nextCheckpoint = 'checkpoint_id' in change && change.checkpoint_id !== undefined ? change.checkpoint_id ?? undefined : oldCheckpoint
     if (nextCheckpoint && nextCheckpoint !== oldCheckpoint) try { validateCheckpoint(nextCheckpoint, checkpoint) } catch (error) { routedBindingError(error, `${path}/checkpoint_id`) }
-    const rawInputs = 'input' in change ? [...assignment.inputs, change.input] : change.inputs ?? assignment.inputs
+    const target = { ...previous, assignment: previous.assignment }
+    const rawInputs = revisionInputs(decision, target)
+    if (rawInputs.length > 32) {
+      const at = 'input' in change ? '/input' : `${path}/input_edits`
+      throw routeWorkError('RUNNER_PLAN_CONFLICT', [{ ...issue('SIZE_LIMIT', at, 'At most 32 installed inputs', 'Keep the resulting assignment within 32 inputs.'), observed: rawInputs.length }], { base_revision: decision.base_revision })
+    }
     const seen = new Map<string, RouteWorkRunnerInstalledInput>(), workVersions = new Map<string, RouteWorkRunnerOutputBinding>()
-    const inputs = rawInputs.map((item, position) => {
-      const at = 'input' in change ? '/input' : `${path}/inputs/${position}`
-      if ('assignment_key' in item) throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue('INPUT_REFERENCE_SHAPE', at, 'An installed input reference', 'Use an exact reference from the work table or catalog.')])
+    const inputs = rawInputs.map(entry => {
+      const { input: item, source } = entry
+      const at = source.path
+      if ('assignment_key' in item) throw routeWorkError('RUNNER_PLAN_CONFLICT', [{ ...issue('INPUT_REFERENCE_SHAPE', at, 'An installed input reference', 'Use an exact reference from the work table or catalog.'), ...source }])
       const key = assignmentInputKey(item), earlier = seen.get(key)
       if (earlier) {
         const duplicate = isDeepStrictEqual(earlier, item)
         if (duplicate && 'input' in change) throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue('REVISION_NO_CHANGE', '/input', 'A new binding for the target work', 'This binding is already present. Bind a different input or return the routing outcome.')])
-        throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue(duplicate ? 'DUPLICATE_ENTRY' : 'UPSTREAM_VERSION_CONFLICT', at, 'A distinct current binding', 'Keep only one current version of this source.')])
+        throw routeWorkError('RUNNER_PLAN_CONFLICT', [{ ...issue(duplicate ? 'DUPLICATE_ENTRY' : 'UPSTREAM_VERSION_CONFLICT', at, 'A distinct current binding', 'Keep only one current version of this source.'), ...source }])
       }
       seen.set(key, item)
       let bound: RouteWorkRunnerInstalledInput
       try {
         bound = 'kind' in item ? assignment.inputs.some(input => isDeepStrictEqual(input, item)) ? item : checkedContent(item, previous.work_id, checkContent) : bindOutput(previous.task_id, lookup(item), item)
-      } catch (error) { return routedBindingError(error, at, undefined, 'kind' in item ? item.kind : 'output') }
+      } catch (error) { return routedRevisionInputFailure(error, entry, decision, target) }
       if ('work_id' in bound) {
         const earlier = workVersions.get(bound.work_id)
-        if (earlier && (earlier.plan_revision !== bound.plan_revision || earlier.result_revision !== bound.result_revision)) throw routeWorkError('RUNNER_PLAN_CONFLICT', [issue('UPSTREAM_VERSION_CONFLICT', at, 'One exact version per upstream work', 'Use the same authorized version for these inputs.')])
+        if (earlier && (earlier.plan_revision !== bound.plan_revision || earlier.result_revision !== bound.result_revision)) throw routeWorkError('RUNNER_PLAN_CONFLICT', [{ ...issue('UPSTREAM_VERSION_CONFLICT', at, 'One exact version per upstream work', 'Use the same authorized version for these inputs.'), ...source }])
         workVersions.set(bound.work_id, bound)
       }
       return bound

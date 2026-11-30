@@ -3,7 +3,9 @@ import type { ErrorObject } from 'ajv'
 export type InputLayer = 'tool_batch' | 'tool_arguments' | 'operation_input' | 'capability_input' | 'model_result' | 'host_input' | 'host_response'
 export type CorrectionKind = 'resubmit_tool_batch' | 'resubmit_tool_call' | 'resubmit_result' | 'resubmit_sample_stage' | 'reassess_bound_action' | 'stop'
 export type ApprovalDecision = 'approve' | 'deny' | 'escalate'
-export type InputDocument = 'tool_batch' | 'tool_arguments' | 'submitted_input' | 'accepted_draft' | 'route'
+export type InputDocument = 'tool_batch' | 'tool_arguments' | 'submitted_input' | 'accepted_draft' | 'installed_work' | 'route'
+export type InputTarget = { document: Exclude<InputDocument, 'installed_work'>; path: string }
+  | { document: 'installed_work'; path: string; work_id: string; plan_revision: number }
 export type RouterAction = 'retry_call' | 'append_draft' | 'replace_draft' | 'return_route' | 'discover_input' | 'wait_host' | 'await_user' | 'stop'
 export type DeliveryRoute = 'new' | 'delegate'
 export interface RouterState {
@@ -19,9 +21,11 @@ export interface DiagnosticAction {
   kind: CorrectionKind
   locked_decision?: ApprovalDecision
   router_action?: RouterAction
+  after_discovery?: 'retry_call' | 'replace_draft'
+  tool_action?: 'revise'
   base_revision?: number
   route?: { kind: DeliveryRoute | 'updated' | 'blocked' }
-  target?: { document: InputDocument; path: string }
+  target?: InputTarget
   query?: { capability: string; arguments: { kind: 'material' | 'published' | 'output'; name_query?: string } }
 }
 export interface DiagnosticContext {
@@ -30,14 +34,18 @@ export interface DiagnosticContext {
   next_action: DiagnosticAction
   router_state?: RouterState
 }
-export interface InputIssue {
-  code: string; path: string; expected: string; fix: string
-  document?: InputDocument
+export type InputIssue = { code: string; path: string; expected: string; fix: string
   location?: { line: number; column: number }
   observed?: string | number | boolean | null
   assignment_key?: string
-  related_paths?: { document: InputDocument; path: string }[]
+  related_paths?: InputTarget[]
   repair?: { op: 'remove' } | { op: 'replace'; value: string | number | boolean | null | string[] }
+} & (Omit<Extract<InputTarget, { document: 'installed_work' }>, 'path'> | { document?: Exclude<InputDocument, 'installed_work'> })
+
+export function inputTarget(problem: InputIssue): InputTarget | undefined {
+  const { document, path } = problem
+  if (document === 'installed_work') return { document, path, work_id: problem.work_id, plan_revision: problem.plan_revision }
+  if (document) return { document, path }
 }
 export interface InputDiagnostic extends DiagnosticContext { version: 1; issues: InputIssue[]; issues_truncated?: true }
 
@@ -57,6 +65,10 @@ export function inputDiagnostic(context: DiagnosticContext, problems: readonly I
   if ('issues_truncated' in context && context.issues_truncated) diagnostic.issues_truncated = true
   const bytes = (issues: InputIssue[]) => Buffer.byteLength(JSON.stringify({ ...diagnostic, issues, issues_truncated: true }))
   const clip = (text: string, limit: number) => text.length > limit ? text.slice(0, limit - 1) + '…' : text
+  const boundedPointer = (path: string): string => {
+    while (Buffer.byteLength(path) > 512) path = path.slice(0, path.lastIndexOf('/'))
+    return path
+  }
   const document: InputDocument | undefined = layer === 'capability_input' ? 'submitted_input' : layer === 'model_result' ? 'route'
     : layer === 'tool_batch' || layer === 'tool_arguments' ? layer : undefined
   if (bytes([formatIssue]) > 3500 && diagnostic.router_state) {
@@ -64,7 +76,7 @@ export function inputDiagnostic(context: DiagnosticContext, problems: readonly I
     diagnostic.issues_truncated = true
   }
   if (bytes([formatIssue]) > 3200) {
-    if (diagnostic.next_action.target) delete diagnostic.next_action.target
+    if (diagnostic.next_action.target) diagnostic.next_action.target = { ...diagnostic.next_action.target, path: boundedPointer(diagnostic.next_action.target.path) }
     if (diagnostic.next_action.query) {
       const { capability, arguments: { kind } } = diagnostic.next_action.query
       diagnostic.next_action.query = { capability: clip(capability, 160), arguments: { kind } }
@@ -75,7 +87,7 @@ export function inputDiagnostic(context: DiagnosticContext, problems: readonly I
   const seen = new Set<string>()
   for (const original of problems) {
     let problem = original.document || !next_action.router_action || !document ? original : { ...original, document }
-    const key = JSON.stringify([problem.document, problem.path, problem.code, problem.location])
+    const key = JSON.stringify([inputTarget(problem) ?? problem.path, problem.code, problem.location])
     if (seen.has(key)) continue
     seen.add(key)
     if (!diagnostic.issues.length && bytes([problem]) > 4096) {
@@ -84,7 +96,7 @@ export function inputDiagnostic(context: DiagnosticContext, problems: readonly I
       diagnostic.issues_truncated = true
       if (bytes([problem]) > 4096) {
         const { assignment_key: _key, ...core } = problem
-        problem = { ...core, path: problem.path.length > 512 ? '' : problem.path, expected: clip(core.expected, 96), fix: clip(core.fix, 160) }
+        problem = { ...core, path: boundedPointer(problem.path), expected: clip(core.expected, 96), fix: clip(core.fix, 160) }
       }
     }
     if (diagnostic.issues.length >= 8 || bytes([...diagnostic.issues, problem]) > 4096) {
