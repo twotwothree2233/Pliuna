@@ -5,7 +5,7 @@ import { hostRequest } from './ModelSettings'
 const MaterialPdfPreview = lazy(() => import('./MaterialPdfPreview'))
 type Chunk = { base64: string; mime: string; offset: number; next_offset: number | null; byte_length: number; content_version: string }
 
-export function MaterialBinaryPreview({ taskId, resourceId, name, mime, byteLength }: { taskId: string; resourceId: string; name: string; mime: string; byteLength: number }) {
+export function MaterialBinaryPreview({ taskId, resourceId, name, mime, byteLength, expectedVersion, initialPage }: { taskId: string; resourceId: string; name: string; mime: string; byteLength: number; expectedVersion?: string; initialPage?: number }) {
   const [payload, setPayload] = useState('')
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
@@ -16,7 +16,7 @@ export function MaterialBinaryPreview({ taskId, resourceId, name, mime, byteLeng
     setError('')
     async function load() {
       const pieces: string[] = []
-      let version: string | undefined
+      let version = expectedVersion
       // The chunk size is divisible by three, so only the last piece has base64 padding.
       for (let offset = 0; offset < byteLength && active; offset += binaryPreviewChunk) {
         const part = await hostRequest<Chunk>({ type: 'material.read', representation: 'preview', task_id: taskId, resource_id: resourceId, offset })
@@ -34,13 +34,13 @@ export function MaterialBinaryPreview({ taskId, resourceId, name, mime, byteLeng
       if (active) setError(reason.code === 'UNSUPPORTED_REPRESENTATION' ? '文件内容与格式不符。' : '无法读取文件预览。')
     })
     return () => { active = false }
-  }, [taskId, resourceId, mime, byteLength, tooLarge, attempt])
+  }, [taskId, resourceId, mime, byteLength, tooLarge, attempt, expectedVersion])
 
   if (!byteLength) return <p className="muted">文件为空。</p>
   if (tooLarge) return <p className="muted">此文件超过 8 MB，已保存原件。</p>
   if (error) return <p className="error" role="alert">{error} <button onClick={() => { setPayload(''); setError(''); setAttempt(value => value + 1) }}>重试</button></p>
   const loading = <p className="record-caption" role="status">正在加载预览…</p>
   if (!payload) return loading
-  if (mime === 'application/pdf') return <Suspense fallback={loading}><MaterialPdfPreview base64={payload} name={name} /></Suspense>
+  if (mime === 'application/pdf') return <Suspense fallback={loading}><MaterialPdfPreview base64={payload} name={name} initialPage={initialPage} /></Suspense>
   return <img className="material-image" alt={name} src={`data:${mime};base64,${payload}`} onError={() => setError('无法解码此图片。')} />
 }

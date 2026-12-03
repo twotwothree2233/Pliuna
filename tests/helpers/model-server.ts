@@ -48,3 +48,10 @@ export function synthetic(body: any, res: ServerResponse): boolean {
   if (prompt.startsWith('Synthetic approval')) { textStream(res, '{"decision":"escalate","reason":"synthetic test"}'); return true }
   return false
 }
+
+export function learningPlanStream(body: Exchange['body'], response: ServerResponse, decide: (request: string) => unknown): boolean {
+  if (!body.tools?.some((tool: { function: { name: string } }) => tool.function.name === 'plan_learning_delivery')) return false
+  const request = body.messages.filter((message: { role: string }) => message.role === 'user').at(-1)?.content ?? ''
+  toolStream(response, 'plan_learning_delivery', decide(request))
+  return true
+}

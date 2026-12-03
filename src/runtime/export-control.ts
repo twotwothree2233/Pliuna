@@ -11,6 +11,11 @@ import { exportCompositionIssue, exportCompositionSummary, validateExportComposi
 
 export interface ExportResource { id: string; storage_key: string; sha256: string; byte_length: number; media_type: string; display_name: string }
 export type ExportPhase = 'preparing' | 'preview' | 'saving' | 'saved' | 'cancelled' | 'failed' | 'interrupted' | 'unknown'
+export type ExportSelectionBindings = {
+  version: 3
+  views: { history_id: string; view_id: string; view_revision: number; fragments: { id: string }[] }[]
+  answers: { answer_id: string; history_id: string; feedback_id?: string }[]
+}
 export interface ExportJob {
   version: IdentityEncoding; id: string; task_id: string; epoch: string; selected: string; created_at: string;
   phase: ExportPhase; resources: ExportResource[]; snapshot: unknown; issues: string[]; html: string | null;
@@ -67,8 +72,13 @@ export class ExportControl {
     if (snapshot && typeof snapshot === 'object' && 'version' in snapshot) {
       const keys = (value: any, expected: string) => !!value && typeof value === 'object' && Object.keys(value).sort().join(',') === expected
       const unique = (values: unknown[]) => values.every(v => typeof v === 'string' && uuid.test(v)) && new Set(values).size === values.length
-      if (!keys(snapshot, snapshot.version === 2 ? 'answer_ids,runner,title,version,views' : 'answer_ids,title,version,views') || ![1, 2].includes(snapshot.version) || typeof snapshot.title !== 'string' || !Array.isArray(snapshot.views) || !snapshot.views.length || snapshot.views.length > 50 || !Array.isArray(snapshot.answer_ids) || snapshot.answer_ids.length > 50 || !unique(snapshot.answer_ids) || !unique(snapshot.views.map((v: any) => v?.view_id))) fail()
-      if (snapshot.version === 2) {
+      const runner = snapshot.version === 2 || snapshot.version === 3 && Object.hasOwn(snapshot, 'runner')
+      const expected = ['answer_ids', 'title', 'version', 'views', ...(runner ? ['runner'] : []), ...(snapshot.version === 3 ? ['answers'] : [])].sort().join(',')
+      if (!keys(snapshot, expected) || ![1, 2, 3].includes(snapshot.version) || typeof snapshot.title !== 'string' || !Array.isArray(snapshot.views) || !snapshot.views.length || snapshot.views.length > 50 || !Array.isArray(snapshot.answer_ids) || snapshot.answer_ids.length > 50 || !unique(snapshot.answer_ids) || !unique(snapshot.views.map((v: any) => v?.view_id))) fail()
+      if (snapshot.version === 3 && (!Array.isArray(snapshot.answers) || snapshot.answers.length !== snapshot.answer_ids.length || snapshot.answers.some((answer: any, index: number) =>
+        !keys(answer, answer?.feedback_id === undefined ? 'answer_id,history_id' : 'answer_id,feedback_id,history_id') || answer.answer_id !== snapshot.answer_ids[index] || typeof answer.history_id !== 'string' || !uuid.test(answer.history_id) ||
+        (answer.feedback_id !== undefined && (typeof answer.feedback_id !== 'string' || !uuid.test(answer.feedback_id)))))) fail()
+      if (runner) {
         validateExportComposition(snapshot.runner, job.task_id)
         if (snapshot.runner.publications.some((entry: FrozenExportComposition['publications'][number]) => !snapshot.views.some((view: any) => view.view_id === entry.view_id && view.view_revision === entry.view_revision) || !job.resources.some(resource => resource.id === entry.published_bundle_resource_id))) fail()
       }

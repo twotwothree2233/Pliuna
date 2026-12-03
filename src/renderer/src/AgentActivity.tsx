@@ -30,7 +30,7 @@ export function AgentActivity({ snapshot, run }: { snapshot: Snapshot; run: Run 
       if (!cancelled) { setSaved({ key, value }); setError('') }
     }).catch(() => { if (!cancelled) { setSaved(null); setError(key) } })
     return () => { cancelled = true }
-  }, [key, snapshot.record_total, snapshot.records.at(-1)?.id, run.state, run.wait_reason, retry])
+  }, [key, snapshot.record_total, snapshot.records.at(-1)?.id, snapshot.harness?.cursor, run.state, run.wait_reason, retry])
   const activity = saved?.key === key ? saved.value : null
   return <section className="agent-activity" aria-label="本次执行动态">
     {activity?.request && <div className="agent-request"><span>本次指令</span><p>{activity.request}</p></div>}

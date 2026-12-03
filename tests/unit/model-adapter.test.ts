@@ -164,6 +164,16 @@ describe('Chat Completions wire adapter via real HTTP', () => {
     const server = await modelServer((_x, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(payload) }); cleanups.push(server.close)
     await expect(new ChatAdapter().complete(config(server.url), '', [], tool, new AbortController().signal)).rejects.toMatchObject({ code, retryable: false })
   })
+  it('separates a drained unconfirmed tool stream from an unaccounted stream', async () => {
+    const delta = frame({ tool_calls: [{ index: 0, id: 'unconfirmed', type: 'function', function: { name: 'list', arguments: '{}' } }] })
+    const usage = { prompt_tokens: 120, completion_tokens: 20 }
+    for (const known of [true, false]) {
+      const payload = delta + (known ? `data: ${JSON.stringify({ choices: [], usage })}\n\n` : '') + 'data: [DONE]\n\n'
+      const adapter = new ChatAdapter(async () => new Response(payload, { headers: { 'content-type': 'text/event-stream' } }))
+      await expect(adapter.complete(config('https://example.invalid'), '', [], tool, new AbortController().signal, undefined, undefined, 'individual-receipts'))
+        .rejects.toMatchObject({ code: known ? 'MODEL_STREAM_MISSING_FINISH' : 'MODEL_STREAM_INVALID_FINISH', usage: known ? usage : undefined })
+    }
+  })
   it.each([
     ['length', 'data: [DONE]\n\n', 'MODEL_OUTPUT_TOKEN_LIMIT'],
     ['content_filter', 'data: [DONE]\n\n', 'MODEL_REFUSAL'],

@@ -12,6 +12,7 @@ import { digest,resourceBody } from './resources'
 import { describeDatabase,flushFile,RestoreJournal,verifyDatabase } from './restore-journal'
 import { assertCurrentBusinessFormat,readBusinessSchema,upgradeCandidate,type BusinessSchema } from './schema-upgrade'
 import { validateRunnerResourceReferences } from './runner/resource-references'
+import { assertHarnessRestoreReady, fenceRestoredHarness } from './harness/recovery'
 
 type Row = Record<string, any>
 type Material = { id: string; storage_key: string; sha256: string; byte_length: number }
@@ -225,6 +226,7 @@ export class RecoveryManager {
   restore(token: string, pointId: string, sha256: string): Promise<unknown> {
     this.assertWrite(token)
     this.journal.assertRecoverySafe(this.db)
+    assertHarnessRestoreReady(this.db)
     if (!this.reservation || this.reservation.phase !== 'preparing') fail('MAINTENANCE_EXPIRED', 'A saved-input reservation is required')
     if (!this.state.active || this.state.active.id !== pointId || this.state.active.database_sha256 !== sha256) fail('RECOVERY_CHANGED', 'Refresh and personally confirm the current recovery point')
     if (this.state.active!.schema_version > readBusinessSchema(this.db)) fail('SCHEMA_VERSION', 'Enable the required business schema before restoring this newer recovery point')
@@ -258,6 +260,7 @@ export class RecoveryManager {
         candidate.pragma('synchronous=FULL')
         if (businessVersion === 2) upgradeCandidate(candidate)
         candidate.transaction(() => {
+          if (businessVersion === 2) fenceRestoredHarness(candidate)
           candidate.prepare("UPDATE runs SET state=COALESCE(intended_terminal,'interrupted'),primary_reason=COALESCE(primary_reason,'data_restored'),commit_valid=0,ended_at=? WHERE state IN ('running','waiting')").run(new Date().toISOString())
           candidate.prepare('UPDATE runs SET commit_valid=0').run()
           candidate.prepare("UPDATE actions SET state='ended',result=COALESCE(result,'not_executed'),commit_valid=0 WHERE state!='ended'").run()

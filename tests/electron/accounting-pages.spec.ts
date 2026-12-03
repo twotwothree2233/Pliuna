@@ -51,7 +51,7 @@ test('paged accounting replaces pages, preserves snapshots and survives isolated
     await test.step('load first ledger page', async () => { await usage.getByRole('button', { name: '查询单次请求用量', exact: true }).click() })
     await expect(usage.locator('details')).toHaveCount(20); await expect(usage).toContainText('不是整个 Run 的合计')
     for (let n = 0; n < 3; n++) await test.step('load ledger page ' + (n + 2), async () => { await usage.getByRole('button', { name: '下一页请求用量', exact: true }).click() })
-    await expect(usage.locator('details')).toHaveCount(15); await expect(usage).toContainText('请求 75'); await expect(usage).toContainText('另有 1 个请求 usage 未知')
+    await expect(usage.locator('details')).toHaveCount(15); await expect(usage).toContainText('请求 75'); await expect(usage).toContainText('未知用量：1 个请求')
     await usage.locator('details').last().locator('summary').click(); await usage.getByRole('button', { name: '查看此请求原用量事件', exact: true }).last().click(); await expect(usage.getByLabel('原用量事件')).toContainText('request-74')
     const first = await call({ type: 'host.run.accounting', task_id: task, run_id: 'paged-run' })
     await app.close(); app = await launch(); page = await app.firstWindow(); await page.waitForFunction(() => !!window.pliuna)

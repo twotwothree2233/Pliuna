@@ -120,7 +120,10 @@ app.whenReady().then(() => {
               finish: (phase, reason) => runtimeRequest({ type: 'export.internal.finish', task_id: r.task_id, operation_id: r.operation_id, phase, reason })
             })
             return { ok: true, data }
-          } catch { return { ok: false, error: { code: 'EXPORT_SAVE_UNRESOLVED', message: 'Query the original export result; no automatic replay' } } }
+          } catch (error) {
+            if (error instanceof Error && error.message === 'EXPORT_SOURCE_CHANGED') return { ok: false, error: { code: 'EXPORT_SOURCE_CHANGED', message: '原选择已不可用。取消这个预览后重新选择。' } }
+            return { ok: false, error: { code: 'EXPORT_SAVE_UNRESOLVED', message: 'Query the original export result; no automatic replay' } }
+          }
           finally { exportSaving = false }
         })()
       }

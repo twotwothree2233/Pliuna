@@ -2,14 +2,14 @@ import type { Bundle } from '../shared/contracts.generated'
 import type { ExportResource } from './export-control'
 import { resourceBody } from './resources'
 import { imageBodyUrl } from './view-resources'
-import { staticDocument, type ExportIssue } from './static-export'
+import { staticDocument, type ExportCitation, type ExportIssue } from './static-export'
 import { ContractError } from '../shared/validation'
 import { isBundleMediaType } from '../shared/branding'
 import type { FrozenExportComposition } from './export-composition'
 
 export interface ExportInput {
-  root: string; title: string; resources: ExportResource[]; views: { bundle_id: string; resource_ids: string[]; fragment_ids?: string[] }[];
-  answers: { bundle_id: string; resource_ids: string[]; value: unknown; label: string }[]
+  root: string; title: string; resources: ExportResource[]; views: { bundle_id: string; resource_ids: string[]; fragment_ids?: string[]; citations?: ExportCitation[]; publication_pending?: boolean }[];
+  answers: { bundle_id: string; resource_ids: string[]; value: unknown; label: string; feedback?: string; citations?: ExportCitation[] }[]
   composition?: FrozenExportComposition
 }
 export interface ExportResult { html: string; issues: string[] }
@@ -33,6 +33,6 @@ export function generateExportBody(input: Omit<ExportInput, 'root'>, body: (reso
     }
     return { bundle, resolve }
   }
-  const result = staticDocument(input.title, input.views.map(v => ({ ...load(v.bundle_id, v.resource_ids), fragment_ids: v.fragment_ids })), input.answers.map(a => ({ value: a.value, label: a.label, question: load(a.bundle_id, a.resource_ids) })), 'export', diagnose)
+  const result = staticDocument(input.title, input.views.map(v => ({ ...load(v.bundle_id, v.resource_ids), fragment_ids: v.fragment_ids, citations: v.citations, publication_pending: v.publication_pending })), input.answers.map(a => ({ value: a.value, label: a.label, feedback: a.feedback, question: { ...load(a.bundle_id, a.resource_ids), citations: a.citations } })), 'export', diagnose)
   return { html: result.html, issues: result.issues }
 }

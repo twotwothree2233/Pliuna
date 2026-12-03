@@ -13,7 +13,7 @@ import { RpcError } from './rpc'
 import type { PluginDerivations } from './derivations'
 
 type Row = Record<string, any>
-export type CallSource = { run_id: string | null; action_id?: string; parent_call_id?: string; instance_id?: string; chain: string[]; signal: AbortSignal; owner?: ExecutionScope; valid(): void; authorize?(request: ModelRequest): void; accountTool?(operationId: string, phase: ToolAccountingPhase): void; approve(action: string, input: unknown, signal: AbortSignal): Promise<void>; checkApproval(action: string, input: unknown): void }
+export type CallSource = { run_id: string | null; action_id?: string; parent_call_id?: string; instance_id?: string; chain: string[]; signal: AbortSignal; owner?: ExecutionScope; harness?: Readonly<{ run_id: string; request_id: string; operation_key: string }>; valid(): void; authorize?(request: ModelRequest): void; accountTool?(operationId: string, phase: ToolAccountingPhase): void; approve(action: string, input: unknown, signal: AbortSignal): Promise<void>; checkApproval(action: string, input: unknown): void }
 export type PluginCallResourceScope = { call_id: string; task_id: string; run_id: string | null; parent_call_id: string | null; instance_key: string; instance_id: string | null; owner?: ExecutionScope }
 type Active = { task: string; digest: string; source: CallSource; controller: AbortController; settled: Promise<void>; instance?: string; ended_reason?: string }
 const now = () => new Date().toISOString()
@@ -31,6 +31,8 @@ export class PluginCalls {
     checkSource(); this.references(task, references)
     const resolved = await this.directory.capability(task, capabilityId)
     checkSource()
+    if (source.harness && resolved.capability.effect === 'external-write')
+      throw new ContractError('HARNESS_EXTERNAL_WRITE_LEGACY', 'Use the compatibility entry for external writing capabilities without a recoverable operation identity.')
     const copy = this.control.get(resolved.digest)
     await this.directory.validateArguments(task,capabilityId,args)
     checkSource()
@@ -41,7 +43,7 @@ export class PluginCalls {
     const entry: Active = { task, digest: resolved.digest, source: { ...source, chain: [...source.chain, instanceKey] }, controller, settled: new Promise(resolve => { settled = resolve }) }
     this.db.transaction(() => {
       source.accountTool?.(id, 'reserved')
-      this.db.prepare("INSERT INTO calls (id,task_id,run_id,parent_call_id,instance_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES (?,?,?,?,?,?,'registered','not_sent','pending',?,?,1,?)").run(id, task, source.run_id, source.parent_call_id ?? null, source.instance_id ?? null, capabilityId, JSON.stringify({ arguments: args, references }), JSON.stringify({ ...defaults, package_digest: resolved.digest, plugin_version: copy.manifest.version, runtime_epoch: this.epoch, chain: entry.source.chain, instance_key: instanceKey, ...(owner ? { owner } : {}) }), now())
+      this.db.prepare("INSERT INTO calls (id,task_id,run_id,parent_call_id,instance_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES (?,?,?,?,?,?,'registered','not_sent','pending',?,?,1,?)").run(id, task, source.run_id, source.parent_call_id ?? null, source.instance_id ?? null, capabilityId, JSON.stringify({ arguments: args, references }), JSON.stringify({ ...defaults, package_digest: resolved.digest, plugin_version: copy.manifest.version, runtime_epoch: this.epoch, chain: entry.source.chain, instance_key: instanceKey, ...(owner ? { owner } : {}), ...(source.harness ? { harness: source.harness, effect: resolved.capability.effect } : {}) }), now())
     })()
     source.signal.addEventListener('abort', abort, { once: true }); if (source.signal.aborted) abort()
     this.active.set(id, entry)
@@ -62,7 +64,7 @@ export class PluginCalls {
       if (resolved.capability.effect !== 'read') {
         if (!action) {
           action = randomUUID()
-          this.db.prepare("INSERT INTO actions (id,task_id,run_id,call_id,kind,state,source_json,request_json,commit_valid,created_at) VALUES (?,?,?,?,'invocation','registered',?,?,1,?)").run(action, task, source.run_id, id, JSON.stringify({ type: source.run_id ? 'run' : 'plugin', id: source.run_id ?? source.instance_id, epoch: this.epoch, ...(owner ? { owner } : {}) }), JSON.stringify(input), now())
+          this.db.prepare("INSERT INTO actions (id,task_id,run_id,call_id,kind,state,source_json,request_json,commit_valid,created_at) VALUES (?,?,?,?,'invocation','registered',?,?,1,?)").run(action, task, source.run_id, id, JSON.stringify({ type: source.run_id ? 'run' : 'plugin', id: source.run_id ?? source.instance_id, epoch: this.epoch, ...(owner ? { owner } : {}), ...(source.harness ? { harness: source.harness } : {}) }), JSON.stringify(input), now())
         }
         this.db.prepare("UPDATE calls SET state='waiting',wait_reason='approval' WHERE id=?").run(id)
         await source.approve(action, input, controller.signal); valid()
@@ -117,6 +119,7 @@ export class PluginCalls {
       this.db.transaction(() => {
         this.db.prepare("UPDATE calls SET state='ended',execution=?,delivery=?,result_json=?,commit_valid=0,ended_at=? WHERE id=?").run(execution, delivery, JSON.stringify(result), now(), id)
         if (action) this.db.prepare("UPDATE actions SET state='ended',result=?,commit_valid=0,result_json=?,ended_at=? WHERE id=? AND state!='ended'").run(row.dispatch === 'not_sent' ? 'not_executed' : 'unknown', JSON.stringify(result), now(), action)
+        if (action && source.harness) this.db.prepare("UPDATE approvals SET validity='revoked',handling='resolved' WHERE action_id=? AND validity='valid' AND decision='pending'").run(action)
         this.record(task, 'plugin.call.ended', { call_id: id, package_digest: resolved.digest, execution, ...(owner ? { owner: { ...owner } } : {}) })
       })()
       return result

@@ -7,10 +7,12 @@ import { tmpdir } from 'node:os'
 import { RuntimeStore } from '../../src/runtime/store'
 import { ModelService, type ModelLease } from '../../src/runtime/model/service'
 import { runAgent } from '../../src/runtime/model/agent'
-import type { Completion } from '../../src/runtime/model/adapter'
+import { ChatAdapter, type Completion } from '../../src/runtime/model/adapter'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import { pluginCapabilityId } from '../../src/runtime/plugins/directory'
+import type { TaskMessagePage } from '../../src/shared/types'
 let root: string, store: RuntimeStore, task: string, db: Database.Database
+let adapter: ChatAdapter
 const call = (type: string, extra: Record<string, unknown> = {}): any => store.handle({ type, ...extra })
 const backend = `
 const rl=require('node:readline').createInterface({input:process.stdin});
@@ -27,6 +29,8 @@ rl.on('line',line=>{
  if(value&&value.delay){setTimeout(()=>finish('delayed'),value.delay);return}
  if(value&&value.early){request('actions.submit',{task_id:m.params.task_id,mutation:value.early},()=>finish('returned before approval'));return}
  if(value&&value.cross){request('objects.list',{task_id:value.cross,input:{kind:'task_data'}},r=>finish(r.result||{rpc_error:r.error}));return}
+ if(value&&value.scoped_read){request('objects.read',value.scoped_read,r=>finish(r.result||{rpc_error:r.error}));return}
+ if(value&&value.scoped_write){request('actions.submit',value.scoped_write,r=>finish(r.result||{rpc_error:r.error}));return}
  if(value&&value.inspect_surface){request('surface.stage',{task_id:m.params.task_id,mutation:value.inspect_surface},r=>finish(r.result||{rpc_error:r.error}));return}
  if(value&&value.nested){
   request('tools.call',{task_id:m.params.task_id,...value.nested},r=>{
@@ -71,7 +75,7 @@ async function run(capability:string, value:unknown):Promise<{id:string;result:P
  return {id,result}
 }
 async function approval():Promise<any>{for(let n=0;n<100;n++){const found=store.snapshot(task).approvals.find(a=>a.decision==='pending');if(found)return found;await new Promise(r=>setTimeout(r,10))}throw Error('approval missing')}
-beforeEach(async()=>{root=await mkdtemp(join(tmpdir(),'pliuna-plugin-calls-'));store=new RuntimeStore(root,new ModelService(),{viewReplacement:true});task=store.create('fixture').task.id;db=new Database(join(root,'pliuna.sqlite'))})
+beforeEach(async()=>{root=await mkdtemp(join(tmpdir(),'pliuna-plugin-calls-'));adapter=new ChatAdapter();store=new RuntimeStore(root,new ModelService(adapter),{viewReplacement:true,learningHarness:true});task=store.create('fixture').task.id;db=new Database(join(root,'pliuna.sqlite'))})
 afterEach(async()=>{vi.restoreAllMocks();await (store as any).pluginProcesses.shutdown('test_cleanup',20);await store.shutdown();db.close();await rm(root,{recursive:true,force:true})})
 it('keeps Run and task in cleanup until the ordinary child exits, including kill failure',async()=>{
  const p=await plugin(),r=await run(p.capability,{delay:1000})
@@ -203,6 +207,107 @@ it('normal configuration changes are blocked while invocation approval owns a Ru
  await expect(call('plugin.workflow',{task_id:task,selection:null})).rejects.toMatchObject({code:'PLUGIN_CONFIGURATION_BUSY'})
  await call('plugin.revoke',{digest:p.digest});expect(await r.result).toMatchObject({execution:'not_executed'})
  expect(()=>call('approval.decide',{task_id:task,approval_id:a.id,decision:'approve'})).toThrow()
+})
+
+const harnessText = (text: string): Completion => ({ text, calls: [], finish: 'stop', usage: { prompt_tokens: 20, completion_tokens: 5 } })
+const harnessInvoke = (id: string, capability: string, value: unknown, references: unknown[] = []): Completion => ({
+ ...harnessText(''), finish: 'tool_calls', calls: [{ id, type: 'function', function: { name: 'invoke_plugin', arguments: JSON.stringify({ capability, arguments: { value }, references }) } }],
+})
+function harnessModel() {
+ store.models.configure({ type: 'model.configure', configuration: { id: 'learning-model', base_url: 'https://example.invalid/v1', wire_model_id: 'fixture',
+  context_tokens: 16000, max_output_tokens: 512, compatibility_profile: 'chat-max-tokens' }, api_key: 'fixture', confirm_memory_only: true })
+ return vi.spyOn(adapter, 'complete')
+}
+function harnessRequest(text: string, resources: string[] = []) {
+ const run = call('request.submit', { task_id: task, request_key: crypto.randomUUID(), text, model_config_id: 'learning-model', resource_ids: resources, import_ids: [] })
+ return { id: run.run_id as string, status: () => call('request.status', { task_id: task, request_id: run.request_id }).run_state }
+}
+function material(id: string) {
+ const operation_id = call('material.internal.register', { task_id: id, items: [{ display_name: 'Notes', source: 'text' }] }).items[0].operation_id
+ const data = Buffer.from('A private test note')
+ call('material.internal.begin', { task_id: id, operation_id, byte_length: data.length, media_type: 'text/plain; charset=utf-8' })
+ call('material.internal.chunk', { task_id: id, operation_id, offset: 0, data: data.toString('base64') })
+ return call('material.internal.finish', { task_id: id, operation_id }).resource.id as string
+}
+it('confines a real harness plugin to its declared materials and task', async () => {
+ const p = await plugin('read', 'fixture.harness-scoped', true), model = harnessModel(), other = store.create('Other task').task.id
+ const ownMaterial = material(task), otherMaterial = material(other)
+ const plan = await call('plugin.plan', { task_id: other, digest: p.digest })
+ await call('plugin.enable', { task_id: other, digest: p.digest, fingerprint: plan.fingerprint, confirm_cross_task: true })
+ const reference = (id: string) => ({ name: 'notes', target: { kind: 'resource', id } })
+ const read = (task_id: string, id: string) => ({ scoped_read: { task_id, input: { target: { kind: 'resource', id } } } })
+ const mutation = { type: 'task_data.create', data: { schema: { type: 'object' }, value: {}, references: [] } }
+ const scenarios = [
+  [read(task, ownMaterial), [], { status: 'ok', data: { data: { value: { rpc_error: expect.any(Object) } } } }],
+  [read(other, otherMaterial), [reference(ownMaterial)], { status: 'ok', data: { data: { value: { rpc_error: expect.any(Object) } } } }],
+  [{ scoped_write: { task_id: other, mutation } }, [], { status: 'ok', data: { data: { value: { rpc_error: expect.any(Object) } } } }],
+  ['wrong task reference', [reference(otherMaterial)], { status: 'failed', code: 'HARNESS_SCOPE_DENIED' }],
+  [read(task, ownMaterial), [reference(ownMaterial)], { status: 'ok', data: { data: { value: { data: { id: ownMaterial, content: { text: 'A private test note' } } } } } }],
+ ] as const
+ for (const [i, [value, references, expected]] of scenarios.entries()) {
+  model.mockResolvedValueOnce(harnessInvoke(`read-${i}`, p.capability, value, [...references])).mockResolvedValueOnce(harnessText('Inspected'))
+  const request = harnessRequest(`Inspect ${i}`, [ownMaterial])
+  await vi.waitFor(() => expect(request.status()).toBe('completed'))
+  const output = model.mock.calls.at(-1)![2].find(message => message.role === 'tool')!
+  expect(JSON.parse(output.content!)).toMatchObject(expected)
+ }
+ expect(db.prepare('SELECT count(*) total FROM task_data WHERE task_id IN (?,?)').get(task, other)).toEqual({ total: 0 })
+ expect(db.prepare('SELECT count(*) total FROM calls').get()).toEqual({ total: 4 })
+})
+
+it.each(['approve', 'expire', 'revoke', 'cancel'] as const)('holds plugin dispatch until approval and handles %s', async decision => {
+ const p = await plugin('task-write'), model = harnessModel()
+ model.mockImplementation(async (_lease, _task, messages) => messages.at(-1)?.role === 'tool' ? harnessText('Follow-up') :
+  messages.at(-1)?.content === 'Unrelated foreground question' ? harnessText('Available') : harnessInvoke('plugin-write', p.capability, 'application'))
+ const request = harnessRequest('Write with approval'), a = await approval()
+ expect(request.status()).toBe('waiting')
+ const origin = (call('host.messages.page', { task_id: task }) as TaskMessagePage).items.find(message => message.role === 'user' && message.text === 'Write with approval')
+ expect(a).toMatchObject({ run_id: request.id, message_ids: [origin?.id] })
+ const original = db.prepare('SELECT limits_json FROM calls WHERE dispatch=\'not_sent\'').get() as { limits_json: string }
+ expect(JSON.parse(original.limits_json)).toMatchObject({ harness: { run_id: request.id } })
+ expect(db.prepare("SELECT count(*) total FROM harness_attempts WHERE run_id=? AND state='active'").get(request.id)).toEqual({ total: 0 })
+ const foreground = harnessRequest('Unrelated foreground question')
+ await vi.waitFor(() => expect(foreground.status()).toBe('completed'))
+ if (decision === 'expire') {
+  db.prepare('UPDATE approvals SET expires_at=? WHERE id=?').run(new Date(0).toISOString(), a.id)
+  expect(() => call('approval.decide', { task_id: task, approval_id: a.id, decision: 'approve' })).toThrow(expect.objectContaining({ code: 'APPROVAL_EXPIRED' }))
+ } else if (decision === 'revoke') {
+  await call('plugin.revoke', { digest: p.digest })
+  expect(() => call('approval.decide', { task_id: task, approval_id: a.id, decision: 'approve' })).toThrow()
+ } else if (decision === 'cancel') {
+  call('run.cancel', { task_id: task, run_id: request.id })
+  expect(() => call('approval.decide', { task_id: task, approval_id: a.id, decision: 'approve' })).toThrow()
+ } else call('approval.decide', { task_id: task, approval_id: a.id, decision: 'approve' })
+ await vi.waitFor(() => expect(db.prepare('SELECT state,dispatch,execution FROM calls').get()).toEqual(decision === 'approve' ?
+  { state: 'ended', dispatch: 'sent', execution: 'success' } : { state: 'ended', dispatch: 'not_sent', execution: 'not_executed' }))
+ if (decision === 'cancel') expect(request.status()).toBe('cancelled')
+ else {
+  await vi.waitFor(() => expect(request.status()).toBe('completed'))
+  const output = model.mock.calls.at(-1)![2].find(message => message.role === 'tool')!
+  expect(JSON.parse(output.content!)).toMatchObject({ status: decision === 'approve' ? 'ok' : 'failed' })
+ }
+ const messages = (call('host.messages.page', { task_id: task }) as TaskMessagePage).items
+ expect(call('host.run.results', { task_id: task, run_id: request.id, offset: 0 }).items).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'call', state: 'ended' })]))
+ expect(call('host.run.results', { task_id: task, run_id: foreground.id, offset: 0 }).total).toBe(0)
+ expect(messages.filter(message => message.text === 'Available').map(message => message.run_id)).toEqual([foreground.id])
+})
+
+it('uses assisted approval on its original action and counts its input and output tokens', async () => {
+ const p = await plugin('task-write'), model = harnessModel()
+ model.mockResolvedValueOnce(harnessText('{"decision":"escalate","reason":"synthetic test"}'))
+ await store.models.test('learning-model', 'approval')
+ model.mockClear()
+ call('approval.configure', { mode: 'assisted', model_id: 'learning-model', confirm_external_processing: true })
+ model.mockResolvedValueOnce(harnessInvoke('assisted-write', p.capability, 'lesson note'))
+  .mockResolvedValueOnce(harnessText(JSON.stringify({ decision: 'approve', reason: 'User asked to store this lesson note.' })))
+  .mockResolvedValueOnce(harnessText('Lesson note stored'))
+ const request = harnessRequest('Save a lesson note')
+ await vi.waitFor(() => expect(request.status()).toBe('completed'))
+ expect(model).toHaveBeenCalledTimes(3)
+ expect(model.mock.calls[1]![3]).toBeUndefined()
+ expect(store.snapshot(task).approvals[0]).toMatchObject({ mode: 'assisted', decision: 'approve', evaluation: { decided_by: 'model' } })
+ expect(db.prepare("SELECT dispatch,execution FROM calls").get()).toEqual({ dispatch: 'sent', execution: 'success' })
+ expect(db.prepare('SELECT sum(input_tokens) input,sum(output_tokens) output FROM harness_attempts WHERE run_id=?').get(request.id)).toEqual({ input: 60, output: 15 })
 })
 it('startup preserves dispatched unknown facts without replaying calls',async()=>{
  const id=crypto.randomUUID();db.prepare("INSERT INTO calls (id,task_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES (?,?,'historical','executing','sent','pending','{}','{}',1,'now')").run(id,task)

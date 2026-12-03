@@ -145,56 +145,23 @@ test('real resources reach the working copy through bounded model Collators whil
     await expect.poll(() => Boolean(held.beta)).toBe(true)
     expect((await call<RunnerProjection>({ type: 'host.runner.status', task_id: task })).goals).toHaveLength(2)
     const flowTab = page.getByRole('tab', { name: '执行流程', exact: true }), contentTab = page.getByRole('tab', { name: /^内容/ })
-    const graph = page.getByRole('region', { name: '实时执行流程', exact: true })
-    const workerLane = graph.getByRole('region', { name: 'Worker', exact: true })
-    const collatorLane = graph.getByRole('region', { name: 'Collator', exact: true })
+    const graph = page.getByRole('region', { name: '执行流程', exact: true })
     const message = (name: string) => reply.getByRole('article', { name: '你的消息' }).filter({ hasText: name })
     await page.emulateMedia({ reducedMotion: 'no-preference' })
     const agentTabs = agent.getByRole('navigation', { name: 'Agent 视图' })
     const agentRecords = () => agentTabs.getByRole('button', { name: '执行记录', exact: true }).click()
     const agentChat = () => agentTabs.getByRole('button', { name: '对话', exact: true }).click()
-    await message('RESOURCE_ALPHA').getByRole('button', { name: '执行详情' }).press('Enter')
-    await page.getByRole('dialog', { name: '本次请求详情' }).getByRole('button', { name: '查看此执行流程' }).press('Enter')
-    await expect(flowTab).toHaveAttribute('aria-selected', 'true')
-    await expect(workerLane.locator('.flow-card')).toHaveCount(2)
-    await expect(workerLane.locator('.flow-card[aria-pressed=true]')).toBeFocused()
-    await expect(graph.locator('.flow-packet')).toHaveCount(0)
-    await graph.evaluate(element => {
-      document.body.dataset.flowEmissions = '[]'
-      new MutationObserver(changes => {
-        const ids = JSON.parse(document.body.dataset.flowEmissions ?? '[]') as string[]
-        for (const change of changes) for (const added of change.addedNodes) if (added instanceof Element) {
-          const packets = added.matches('.flow-packet') ? [added] : [...added.querySelectorAll('.flow-packet')]
-          for (const packet of packets) ids.push(packet.closest<HTMLElement>('[data-kind]')?.dataset.kind ?? '')
-        }
-        document.body.dataset.flowEmissions = JSON.stringify(ids)
-      }).observe(element, { childList: true, subtree: true })
-    })
+    await flowTab.click()
+    await expect(graph.getByText('这个任务还没有执行记录。')).toBeVisible()
     await page.setViewportSize({ width: 575, height: 760 })
     await expect(graph).toBeVisible()
     await expect(page.getByRole('navigation', { name: '工作区视图' })).toBeVisible()
-    expect(await graph.evaluate(el => [...el.querySelectorAll('.flow-lane')].every(node => node.getBoundingClientRect().left === el.querySelector('.flow-lane')!.getBoundingClientRect().left))).toBe(true)
     createResource(held.alpha!, 'ALPHA'); held.alpha = null
     await expect.poll(() => Boolean(alphaLayout)).toBe(true)
     const alphaBatch = collators[0]!.snapshot.batch
-    const alphaCard = graph.locator(`[data-flow-id="batch:${alphaBatch.batch_id}"].flow-card`)
-    await expect(collatorLane.locator('.flow-card')).toHaveCount(1)
-    await expect(alphaCard).toContainText('排版中')
-    await expect(alphaCard).toContainText('Worker → Collator')
-    await expect(graph.getByRole('heading', { name: '实时执行流程' })).toBeFocused()
     hostToolStream(held.beta!, 'write', { type: 'task_data.create', data: { schema: { type: 'string' }, value: 'BETA_PENDING_APPROVAL', references: [] } }, '', 'beta-create')
     held.beta = null
-    const betaCard = workerLane.locator('.flow-card[data-state="approval"]')
-    await expect(betaCard).toBeVisible()
-    const betaKey = await betaCard.getAttribute('data-flow-id')
-    const beta = workerLane.locator(`[data-flow-id="${betaKey}"]`)
-    await beta.focus()
-    await expect(alphaCard).toContainText('排版中')
-    await expect(beta).toBeFocused()
-    await page.screenshot({ path: test.info().outputPath('runner-flow-concurrent.png') })
     alphaLayout!.complete()
-    await expect(graph.getByRole('region', { name: 'Host', exact: true }).locator('.flow-card')).toContainText('Collator → Host')
-    await expect(beta).toBeFocused()
     const snapshot = () => call<Snapshot>({ type: 'task.snapshot', task_id: task })
     const publishThroughHost = async (count: number, actionId?: string) => {
       await expect.poll(async () => {
@@ -210,17 +177,7 @@ test('real resources reach the working copy through bounded model Collators whil
       return snapshot()
     }
     const first = await publishThroughHost(1, alphaBatch.action_id), alpha = first.views[0]!
-    await expect(alphaCard).toHaveCount(0)
-    await expect(beta).toContainText('待审批')
-    await expect(beta).toBeFocused()
-    await expect(graph.locator('.flow-packet')).toHaveCount(0)
-    const emissions = await page.evaluate(() => JSON.parse(document.body.dataset.flowEmissions ?? '[]'))
-    expect(emissions.filter((kind: string) => kind === 'indexes')).toHaveLength(1)
-    expect(emissions.filter((kind: string) => kind === 'plan')).toHaveLength(1)
-    await page.emulateMedia({ reducedMotion: 'reduce' })
-    await contentTab.click(); await flowTab.click()
-    await expect(beta).toContainText('Router → Worker')
-    await expect(graph.locator('.flow-packet')).toHaveCount(0)
+    await expect(graph.locator('[data-flow-request]')).toHaveCount(0)
     await page.setViewportSize({ width: 1440, height: 960 })
     await contentTab.click()
     await expect(center.getByRole('heading', { name: 'ALPHA_PUBLISHED', exact: true })).toBeVisible()
@@ -283,8 +240,8 @@ test('real resources reach the working copy through bounded model Collators whil
     const live = await call<LiveFlowSnapshot>({ type: 'host.runner.flow', task_id: task })
     expect(Object.values(live.lanes).every(lane => lane.total === 0)).toBe(true)
     await flowTab.click()
-    await expect(graph.getByText('当前没有正在执行的工作')).toBeVisible()
-    await expect(graph.locator('.flow-card')).toHaveCount(0)
+    await expect(graph.getByText('这个任务还没有执行记录。')).toBeVisible()
+    await expect(graph.locator('[data-flow-request]')).toHaveCount(0)
     expect(errors).toEqual([])
   } finally {
     held.alpha?.destroy(); held.beta?.destroy(); alphaLayout?.response.destroy()

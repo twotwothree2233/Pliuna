@@ -14,6 +14,7 @@ import { RepresentationPager } from './model/representation'
 import { runnerFailureReason } from './runner/failure-reason'
 import { materialRemoved } from './material-removals'
 import { conversationPage, conversationText } from './runner/conversation-query'
+import { confirmedHarnessAnswer } from './runner/conversation'
 
 type Row = Record<string, any>
 type Query = Extract<ModelRequest, { type: 'list' | 'read' }>
@@ -25,7 +26,8 @@ const directories: Record<string, { from: string; scope: string; time?: string; 
   view: { from: 'views o JOIN surfaces s ON s.id=o.surface_id', scope: 's.task_id=?' },
   view_history: { from: 'view_history o', scope: 'o.task_id=?' },
   task_data: { from: 'task_data o', scope: 'o.task_id=?' },
-  message: { from: 'records o', scope: 'o.task_id=?', time: 'o.created_at', extra: "o.kind LIKE 'message.%'" },
+  message: { from: 'records o', scope: 'o.task_id=?', time: 'o.created_at', extra: `o.kind LIKE 'message.%' OR (o.kind='harness.answer' AND EXISTS
+    (SELECT 1 FROM records r WHERE r.id=o.id AND r.task_id=o.task_id AND ${confirmedHarnessAnswer}))` },
   event: { from: 'records o', scope: 'o.task_id=?', time: 'o.created_at' },
   answer: { from: 'answers o', scope: 'o.task_id=?', time: 'o.created_at' },
   run: { from: 'runs o', scope: 'o.task_id=?', time: 'o.created_at', status: 'o.state' },
@@ -59,7 +61,7 @@ export class ObjectQueries {
     } catch { return fail('INVALID_CURSOR', 'Cursor expired or belongs to another source, task, query or representation; restart this query') }
   }
   accounting(task: string, run: string, cursor?: string): unknown {
-    if (!this.db.prepare('SELECT id FROM runs WHERE task_id=? AND id=?').get(task, run)) fail('NOT_FOUND', 'Run unavailable within current task')
+    this.requireRun(task, run)
     const binding = hash(['host-accounting-v1', task, run])
     const previous = cursor ? this.position(cursor, binding) : null
     if (previous && (!Array.isArray(previous) || previous.length !== 3 || !Number.isSafeInteger(previous[0]) || !Number.isSafeInteger(previous[1]) || previous[0] < previous[1] || previous[1] < 0 || typeof previous[2] !== 'string')) fail('INVALID_CURSOR', 'Invalid ledger snapshot')
@@ -72,8 +74,11 @@ export class ObjectQueries {
     return { version: 1, consistency: 'snapshot', through_sequence: through, requests: page.requests, next_cursor: page.next_after === null ? null : this.token(binding, [through, page.next_after, anchor]), complete: page.next_after === null, notice: 'Only this fixed snapshot is covered. Refresh for new requests or late usage. Missing usage is unknown, never zero; no automatic retry.' }
   }
   runUsage(task: string, run: string): RunUsageSummary {
-    if (!this.db.prepare('SELECT id FROM runs WHERE task_id=? AND id=?').get(task, run)) fail('NOT_FOUND', 'Run unavailable within current task')
+    this.requireRun(task, run)
     return { ...this.usageFor(task, run), run_id: run }
+  }
+  private requireRun(task: string, run: string): void {
+    if (!this.db.prepare("SELECT id FROM runs WHERE task_id=@task AND id=@run UNION ALL SELECT id FROM harness_runs WHERE task_id=@task AND id=@run AND engine='harness'").get({ task, run })) fail('NOT_FOUND', 'Run unavailable within current task')
   }
   taskUsage(task: string): TaskUsageSummary { return this.usageFor(task) }
   private usageFor(task: string, run?: string): TaskUsageSummary {
@@ -141,7 +146,7 @@ export class ObjectQueries {
     const binding = hash([source, taskId, request.type, kind, request.type === 'list' ? request.input.filters ?? {} : request.input.target]).slice(0, 22)
     let where = descriptor?.scope ?? ''
     const args: unknown[] = [taskId]
-    if (descriptor?.extra) where += ' AND ' + descriptor.extra
+    if (descriptor?.extra) where += ` AND (${descriptor.extra})`
     if (request.type === 'list') {
       if (kind === 'resource') where += ' AND NOT ' + materialRemoved('t.task_id', 'o.id')
       const filters = request.input.filters ?? {}

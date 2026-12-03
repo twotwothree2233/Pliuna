@@ -69,12 +69,19 @@ export function openRegularFileSync(file: string, writable = false): number {
 }
 export async function openRegularFile(file: string, links = 1): Promise<fs.promises.FileHandle> {
   file = absoluteFilePath(file)
-  const folder = await fs.promises.realpath(dirname(file)), parent = await fileStat(folder)
+  const parentIdentity = async (folder: string) => {
+    // An unrelated publication can change directory timestamps during this
+    // read. The security check binds the directory identity, not its contents.
+    const stat = await fs.promises.stat(folder, { bigint: true })
+    if (!stat.isDirectory()) error('FILE_DIRECTORY_UNSAFE')
+    return exactFileIdentity(stat)
+  }
+  const folder = await fs.promises.realpath(dirname(file)), parent = await parentIdentity(folder)
   const before = regularFile(await fileLstat(file), links)
   const handle = await fs.promises.open(file, constants.O_RDONLY | noFollow)
   try {
     const actual = regularFile(await fileHandleStat(handle), links), current = regularFile(await fileLstat(file), links)
-    const afterFolder = await fs.promises.realpath(dirname(file)), afterParent = await fileStat(afterFolder)
+    const afterFolder = await fs.promises.realpath(dirname(file)), afterParent = await parentIdentity(afterFolder)
     if (!sameFileIdentity(before, actual) || !sameFileIdentity(before, current) || relative(folder, afterFolder) !== '' || !sameFileIdentity(parent, afterParent)) error('FILE_CHANGED')
     return handle
   } catch (e) { await handle.close(); throw e }

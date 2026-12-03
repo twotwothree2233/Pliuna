@@ -3,6 +3,7 @@ import Database from 'better-sqlite3'
 import { afterEach, expect, it } from 'vitest'
 import type { ExecutionScope } from '../../src/shared/contracts.generated'
 import { captureConversation, fitConversation, loadConversation, type ConversationHistory } from '../../src/runtime/runner/conversation'
+import { installHarnessSchema } from '../../src/runtime/harness/schema'
 
 const coreSql = readFileSync(new URL('../../src/shared/contracts/001-core.sql', import.meta.url), 'utf8')
 const runnerSql = readFileSync(new URL('../../src/shared/contracts/002-runner.sql', import.meta.url), 'utf8')
@@ -11,7 +12,7 @@ afterEach(() => { for (const db of databases.splice(0)) db.close() })
 const owner: ExecutionScope = { task_id: 'task', run_id: 'run', work_id: 'work', attempt_id: 'attempt', role: 'producer', purpose: 'production', request_id: 'first', intent_revision: 1 }
 
 function setup() {
-  const db = new Database(':memory:'); databases.push(db); db.exec(coreSql); db.exec(runnerSql)
+  const db = new Database(':memory:'); databases.push(db); db.exec(coreSql); db.exec(runnerSql); installHarnessSchema(db)
   db.prepare("INSERT INTO tasks(id,title,state,revision) VALUES ('task','Task','active',1),('other','Other','active',1)").run()
   let ordinal = 0
   const record = (kind: string, payload: unknown, task = 'task') => {

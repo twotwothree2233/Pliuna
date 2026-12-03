@@ -2392,6 +2392,26 @@
           "type": "object",
           "properties": {
             "type": {
+              "enum": ["harness.pause", "harness.resume"]
+            },
+            "task_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "run_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": ["type", "task_id", "run_id"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
               "const": "approval.decide"
             },
             "task_id": {
@@ -2504,6 +2524,10 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 200
+            },
+            "intent_key": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
             }
           },
           "required": [
@@ -2514,6 +2538,20 @@
             "expected_state_revision",
             "form_id"
           ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "const": "answer.status" },
+            "task_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "view_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "view_revision": { "type": "integer", "minimum": 1 },
+            "expected_state_revision": { "type": "integer", "minimum": 1 },
+            "form_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "intent_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" }
+          },
+          "required": ["type", "task_id", "view_id", "view_revision", "expected_state_revision", "form_id", "intent_key"],
           "additionalProperties": false
         },
         {
@@ -3768,6 +3806,31 @@
           "properties": {
             "type": {
               "const": "request.submit"
+            },
+            "request_key": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+            },
+            "learning_feedback": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": { "answer_id": { "type": "string", "minLength": 1, "maxLength": 200 } },
+                  "required": ["answer_id"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "view_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "view_revision": { "type": "integer", "minimum": 1 },
+                    "form_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "intent_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" }
+                  },
+                  "required": ["view_id", "view_revision", "form_id", "intent_key"],
+                  "additionalProperties": false
+                }
+              ]
             },
             "task_id": {
               "type": "string",

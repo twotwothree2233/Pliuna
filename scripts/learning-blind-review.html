@@ -1,0 +1,366 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>辅学对照盲评</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #fff; --soft: #f5f5f3; --ink: #23262a; --muted: #585f66;
+      --line: #dedfdb; --field: #a2a8aa; --accent: #35617d; --deep: #294d65;
+      --tint: #eaf1f5; --warn: #8a3c25;
+      font: 16px/1.65 -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      color: var(--ink); background: var(--bg); accent-color: var(--accent);
+      scroll-padding-top: 5.5rem;
+    }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    ::selection { background: #d8e8ef; color: var(--deep); }
+    :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+    body { margin: 0; }
+    h1, h2, h3, h4, p { margin: 0; }
+    h1, h2, h3 { line-height: 1.35; }
+    h1 { font-size: 1.5rem; font-weight: 680; }
+    h2 { font-size: 1.25rem; font-weight: 680; }
+    h3 { font-size: 1rem; font-weight: 680; }
+    h4 { font-size: .875rem; font-weight: 660; }
+    .shell { width: min(100% - 3rem, 78rem); margin-inline: auto; }
+    .topbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .75rem 1.5rem; padding-block: 1.15rem; }
+    .actions, .navigation, .jump { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+    button, input { font: inherit; }
+    button {
+      border: 1px solid var(--line); border-radius: 5px; color: var(--ink); background: var(--bg);
+      padding: .45rem .75rem; font-size: .875rem; min-height: 2.45rem; cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: var(--soft); border-color: var(--field); }
+    button:disabled { color: var(--muted); cursor: default; opacity: .57; }
+    .toolbar { z-index: 2; position: sticky; top: 0; border-block: 1px solid var(--line); background: var(--soft); }
+    .controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .6rem 1.2rem; min-height: 4.3rem; padding-block: .55rem; }
+    .progress { display: flex; align-items: center; flex-wrap: wrap; gap: .3rem .7rem; font-size: .875rem; font-variant-numeric: tabular-nums; }
+    progress { appearance: none; width: 6rem; height: .35rem; border: 0; border-radius: 2px; background: #dce0df; }
+    progress::-webkit-progress-bar { border-radius: 2px; background: #dce0df; }
+    progress::-webkit-progress-value { border-radius: 2px; background: var(--accent); }
+    progress::-moz-progress-bar { border-radius: 2px; background: var(--accent); }
+    small, .small { color: var(--muted); font-size: .8rem; }
+    .jump { font-size: .875rem; flex-wrap: nowrap; }
+    #position { width: 3.7rem; padding: .33rem .45rem; min-height: 2.45rem; font-variant-numeric: tabular-nums; }
+    input { border: 1px solid var(--field); border-radius: 5px; color: var(--ink); background: var(--bg); caret-color: var(--accent); }
+    #notice { padding-block: .55rem; }
+    .warning { color: var(--warn); }
+    .layout { min-height: 65vh; padding-block: 1.55rem 2rem; overflow-wrap: anywhere; }
+    #sample-title { font-variant-numeric: tabular-nums; margin-bottom: 1rem; }
+    .turn { margin-block: 0 1.85rem; }
+    .turn + .turn { border-top: 1px solid var(--line); padding-top: 1.55rem; }
+    .prompt { margin-top: .45rem; padding: .8rem 1rem; background: var(--soft); white-space: pre-wrap; border-radius: 5px; }
+    .materials { display: grid; gap: .4rem; margin-top: .6rem; }
+    details { padding: .5rem .7rem; border: 1px solid var(--line); border-radius: 5px; }
+    .rubric { margin-top: .6rem; }
+    .rubric ul { margin: .55rem 0 .3rem; padding-left: 1.4rem; }
+    summary { cursor: pointer; font-size: .875rem; color: var(--deep); }
+    .verbatim { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: .6rem; }
+    .comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 1.15rem; border-block: 1px solid var(--line); }
+    .delivery { min-width: 0; padding: 1rem 1.3rem 1.25rem; }
+    .delivery + .delivery { border-left: 1px solid var(--line); }
+    .delivery h3 { font-size: 1.1rem; margin-bottom: .75rem; }
+    .delivery details { margin-bottom: .55rem; }
+    .reply { overflow-wrap: anywhere; line-height: 1.8; }
+    .reply + .reply { margin-top: 1rem; padding-top: 1rem; border-top: 1px solid var(--line); }
+    .reply :is(p, ul, ol, blockquote, pre, table) { margin-block: .55rem .9rem; }
+    .reply :is(ul, ol) { padding-left: 1.65em; }
+    .reply :is(h1, h2, h3, h4, h5, h6) { font-size: 1.05rem; margin-block: 1.15rem .45rem; }
+    .reply blockquote { padding-left: 1rem; border-left: 1px solid var(--field); color: var(--muted); }
+    .reply pre { padding: .6rem .8rem; background: var(--soft); white-space: pre-wrap; }
+    .reply table { border-collapse: collapse; max-width: 100%; }
+    .reply :is(td, th) { text-align: start; border: 1px solid var(--line); padding: .25em .45em; }
+    .quote-link { min-height: 0; padding: 0 .15em; border: 0; color: var(--deep); text-decoration: underline; text-underline-offset: .18em; }
+    .vote-bar { position: sticky; bottom: 0; z-index: 2; background: var(--soft); border-top: 1px solid var(--line); }
+    .vote-inner { display: flex; gap: .65rem 1.5rem; align-items: center; justify-content: space-between; padding-block: .7rem; }
+    #vote-title { font-size: 1rem; }
+    .choices { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: min(100%, 30rem); gap: .45rem; }
+    .choices button { border-color: var(--accent); color: var(--deep); font-weight: 650; min-height: 2.75rem; }
+    .choices button:hover { border-color: var(--accent); background: var(--tint); }
+    .choices button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+    dialog { width: min(40rem, 100% - 2rem); max-height: min(35rem, 100% - 2rem); border: 1px solid var(--line); border-radius: 8px; padding: 1.15rem; color: var(--ink); background: var(--bg); }
+    dialog::backdrop { background: #23262a64; }
+    .dialog-head { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+    @media (max-width: 50rem) {
+      .shell { width: calc(100% - 2rem); }
+      .layout { padding-top: 1.2rem; }
+      .delivery { padding-inline: .75rem; }
+      :root { scroll-padding-top: 8rem; }
+    }
+    @media (max-width: 41rem) {
+      .comparison { grid-template-columns: minmax(0, 1fr); }
+      .delivery + .delivery { border-left: 0; border-top: 1px solid var(--line); }
+      .vote-inner { flex-direction: column; align-items: stretch; gap: .45rem; }
+      .choices { width: 100%; }
+    }
+    @media (max-width: 29rem) {
+      .shell { width: calc(100% - 1.5rem); }
+      .topbar { padding-block: .8rem; }
+      .controls { gap: .4rem; }
+      .navigation, .jump { gap: .3rem; }
+      .navigation button, .jump button { padding-inline: .5rem; }
+    }
+  </style>
+</head>
+<body>
+  <header class="shell topbar">
+    <h1>辅学对照盲评</h1>
+    <div class="actions" id="file-actions" hidden>
+      <button type="button" id="import">导入结果</button>
+      <input id="review-file" type="file" accept=".json,application/json" hidden>
+      <button type="button" id="export">导出结果</button>
+    </div>
+  </header>
+  <noscript><p class="shell">请启用 JavaScript 后重新打开本页。</p></noscript>
+  <p class="shell" id="load-state" role="status">正在打开评审稿…</p>
+  <div class="toolbar" id="toolbar" hidden>
+    <div class="shell controls">
+      <div class="progress">
+        <strong id="completed" aria-live="polite"></strong>
+        <progress id="progress" aria-label="评审进度" value="0"></progress>
+        <span class="small" id="storage-state" role="status"></span>
+      </div>
+      <div class="navigation" role="group" aria-label="对照组导航">
+        <button type="button" id="prev">上一组</button>
+        <button type="button" id="next">下一组</button>
+        <button type="button" id="pending">找未评</button>
+      </div>
+      <form class="jump" id="jump">
+        <label for="position">第</label>
+        <input type="text" inputmode="numeric" pattern="[0-9]+" id="position" aria-label="跳转组序号" required>
+        <span id="total"></span>
+        <button type="submit">跳转</button>
+      </form>
+    </div>
+  </div>
+  <p class="shell small" id="notice" role="status" hidden></p>
+  <main class="shell layout" id="work" aria-labelledby="sample-title" hidden>
+    <h2 id="sample-title" tabindex="-1"></h2>
+    <div id="turns"></div>
+  </main>
+  <section class="vote-bar" id="vote-bar" aria-labelledby="vote-title" hidden>
+    <div class="shell vote-inner">
+      <div>
+        <h2 id="vote-title">哪个答案更好？</h2>
+        <p id="sample-status" class="small" role="status"></p>
+      </div>
+      <div class="choices" id="choices" role="group" aria-label="本组偏好">
+        <button type="button" data-side="0" aria-pressed="false">A 更好</button>
+        <button type="button" data-side="tie" aria-pressed="false">差不多</button>
+        <button type="button" data-side="1" aria-pressed="false">B 更好</button>
+      </div>
+    </div>
+  </section>
+  <dialog id="quote" aria-labelledby="quote-title">
+    <div class="dialog-head">
+      <h2 id="quote-title">引文原段</h2>
+      <form method="dialog"><button type="submit" autofocus>关闭</button></form>
+    </div>
+    <p id="quote-text" class="verbatim"></p>
+  </dialog>
+  <script>
+    'use strict'
+    const payload = /*__REVIEW_DATA__*/ null
+    if (payload) start(payload)
+    else document.getElementById('load-state').textContent = '这是评审页面模板，请打开已生成的评审稿。'
+
+    function start({ round, items }) {
+      const $ = id => document.getElementById(id)
+      const filename = `pair-review-${round}.json`
+      const key = `pliuna-pair-review:v1:${round}:${items.length}:${items[0].id}:${items.at(-1).id}`
+      const byId = new Map(items.map(item => [item.id, item]))
+      const selected = new Map()
+      const validChoice = (id, value) => byId.has(id) && (value === 'tie' || byId.get(id).answers.some(answer => answer.id === value))
+      let index = 0
+      let storage = true
+      let loadProblem = false
+      try {
+        const saved = JSON.parse(localStorage.getItem(key) ?? 'null')
+        if (saved?.choices && typeof saved.choices === 'object') {
+          for (const [id, value] of Object.entries(saved.choices)) if (validChoice(id, value)) selected.set(id, value)
+          if (Number.isInteger(saved.index) && saved.index >= 0 && saved.index < items.length) index = saved.index
+        }
+      } catch { loadProblem = true }
+
+      const current = () => items[index]
+      const sideNames = ['A', 'B']
+      const voteButtons = [...$('choices').querySelectorAll('button')]
+      const choice = button => button.dataset.side === 'tie' ? 'tie' : current().answers[Number(button.dataset.side)].id
+      const notice = text => { $('notice').hidden = !text; $('notice').textContent = text }
+      function save() {
+        try { localStorage.setItem(key, JSON.stringify({ index, choices: Object.fromEntries(selected) })); storage = true }
+        catch { storage = false }
+        $('storage-state').classList.toggle('warning', !storage)
+        const state = storage ? '自动保存' : '本机保存不可用，请及时导出'
+        if ($('storage-state').textContent !== state) $('storage-state').textContent = state
+      }
+      function sync() {
+        const text = `已评 ${selected.size} / ${items.length} 组`
+        if ($('completed').textContent !== text) $('completed').textContent = text
+        $('progress').value = selected.size
+        $('prev').disabled = index === 0
+        $('next').disabled = index === items.length - 1
+        $('pending').disabled = selected.size === items.length
+        $('export').disabled = selected.size === 0
+        const pick = selected.get(current().id)
+        for (const button of voteButtons) button.setAttribute('aria-pressed', String(choice(button) === pick))
+        const label = voteButtons.find(button => choice(button) === pick)?.textContent
+        const status = label ? `本组已选：${label}` : '点选后自动进入下一组未评'
+        if ($('sample-status').textContent !== status) $('sample-status').textContent = status
+      }
+      function make(tag, text, className) {
+        const el = document.createElement(tag)
+        if (text !== undefined) el.textContent = text
+        if (className) el.className = className
+        return el
+      }
+      function details(label, text, open = false) {
+        const panel = make('details')
+        panel.open = open
+        panel.append(make('summary', label), make('div', text, 'verbatim'))
+        return panel
+      }
+      function render(moveFocus) {
+        const item = current()
+        $('position').value = index + 1
+        $('position').setCustomValidity('')
+        const heading = $('sample-title')
+        heading.textContent = `第 ${index + 1} 组`
+        $('turns').replaceChildren(...item.turns.map((turn, i) => {
+          const panel = make('section', undefined, 'turn')
+          panel.append(make('h3', turn.title), make('p', turn.prompt, 'prompt'))
+          if (i === 0) {
+            if (item.materials.length) {
+              const materials = make('div', undefined, 'materials')
+              materials.append(...item.materials.map((text, j) => details(`查看题目附件 ${j + 1}`, text)))
+              panel.append(materials)
+            }
+            const rubric = make('details', undefined, 'rubric')
+            const list = make('ul')
+            list.append(...item.anchors.map(anchor => make('li', anchor)))
+            rubric.append(make('summary', '查看对比要点'), list)
+            panel.append(rubric)
+          }
+          const comparison = make('div', undefined, 'comparison')
+          for (const [side, answer] of item.answers.entries()) {
+            const { pages, replies } = answer.turns[i]
+            const delivery = make('section', undefined, 'delivery')
+            delivery.dataset.answerSide = side
+            const name = make('h3', `答案 ${sideNames[side]}`)
+            name.id = `answer-${i}-${side}`
+            delivery.setAttribute('aria-labelledby', name.id)
+            delivery.append(name)
+            pages.forEach((text, j) => delivery.append(details(`交付页面 ${j + 1}`, text, true)))
+            replies.forEach(html => {
+              const reply = make('div', undefined, 'reply')
+              reply.innerHTML = html
+              delivery.append(reply)
+            })
+            if (!pages.length && !replies.length) delivery.append(make('p', '本轮没有交付内容。', 'small'))
+            comparison.append(delivery)
+          }
+          panel.append(comparison)
+          return panel
+        }))
+        sync()
+        if (moveFocus) {
+          heading.focus({ preventScroll: true })
+          window.scrollTo(0, 0)
+        }
+      }
+      function go(at) {
+        if (!Number.isInteger(at) || at < 0 || at >= items.length) return
+        index = at
+        notice('')
+        save()
+        render(true)
+      }
+      function findPending() {
+        for (let offset = 1; offset <= items.length; offset++) {
+          const at = (index + offset) % items.length
+          if (!selected.has(items[at].id)) {
+            if (at !== index) go(at)
+            else notice('当前组仍未评。')
+            return
+          }
+        }
+        sync()
+        notice('已评完所有组，可以导出结果。')
+      }
+      $('prev').addEventListener('click', () => go(index - 1))
+      $('next').addEventListener('click', () => go(index + 1))
+      $('pending').addEventListener('click', findPending)
+      for (const button of voteButtons) button.addEventListener('click', event => {
+        if (event.detail > 1) return
+        const revised = selected.has(current().id)
+        selected.set(current().id, choice(button))
+        save()
+        if (revised) sync()
+        else findPending()
+      })
+      $('position').addEventListener('input', () => $('position').setCustomValidity(''))
+      $('jump').addEventListener('submit', event => {
+        event.preventDefault()
+        const at = Number($('position').value)
+        if (!Number.isInteger(at) || at < 1 || at > items.length) {
+          $('position').setCustomValidity(`请输入 1 到 ${items.length} 的序号。`)
+          $('position').reportValidity()
+        } else go(at - 1)
+      })
+      $('turns').addEventListener('click', event => {
+        const button = event.target.closest('button[data-quote]')
+        if (!button) return
+        const side = Number(button.closest('[data-answer-side]').dataset.answerSide)
+        const quote = current().answers[side].quotes[Number(button.dataset.quote)]
+        if (!quote) return
+        $('quote-title').textContent = `引文 ${Number(button.dataset.quote) + 1} · 原文`
+        $('quote-text').textContent = current().materials[quote.material].slice(quote.start, quote.end)
+        $('quote').showModal()
+      })
+      $('import').addEventListener('click', () => $('review-file').click())
+      $('review-file').addEventListener('change', async event => {
+        const file = event.target.files[0]
+        event.target.value = ''
+        if (!file) return
+        try {
+          const data = JSON.parse(await file.text())
+          if (data?.round !== round || !data.choices || Array.isArray(data.choices) || typeof data.choices !== 'object') throw Error()
+          const incoming = Object.entries(data.choices)
+          if (!incoming.length || !incoming.every(([id, value]) => validChoice(id, value))) throw Error()
+          let added = 0, conflicts = 0
+          for (const [id, value] of incoming) {
+            if (!selected.has(id)) { selected.set(id, value); added++ }
+            else if (selected.get(id) !== value) conflicts++
+          }
+          save()
+          sync()
+          notice(`新增 ${added} 组结果。${conflicts ? `保留了 ${conflicts} 组已有选择。` : ''}`)
+        } catch { notice(`无法导入，请选择从本页导出的 ${filename}。`) }
+      })
+      $('export').addEventListener('click', () => {
+        if (!selected.size) return
+        const choices = Object.fromEntries(items.filter(item => selected.has(item.id)).map(item => [item.id, selected.get(item.id)]))
+        const body = JSON.stringify({ round, choices }, null, 2) + '\n'
+        const href = URL.createObjectURL(new Blob([body], { type: 'application/json' }))
+        const link = Object.assign(make('a'), { href, download: filename })
+        document.body.append(link)
+        link.click()
+        link.remove()
+        setTimeout(() => URL.revokeObjectURL(href), 1000)
+        notice(`已导出 ${selected.size} / ${items.length} 组结果。`)
+      })
+      $('progress').max = items.length
+      $('total').textContent = `/ ${items.length} 组`
+      $('load-state').hidden = true
+      for (const id of ['file-actions', 'toolbar', 'work', 'vote-bar']) $(id).hidden = false
+      save()
+      render(false)
+      if (loadProblem && storage) notice('本地评审无法读取，可以重新导入已导出的结果。')
+    }
+  </script>
+</body>
+</html>

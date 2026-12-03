@@ -18,7 +18,7 @@ export class ChapterHost {
   readonly state: ChapterState
   constructor(private readonly db: Database.Database, private readonly epoch: string, private readonly bundle: (resource: string) => Bundle, private readonly record: (task: string, kind: string, payload: unknown) => string) { this.state = new ChapterState(db) }
 
-  map(task: string, viewId: string, expected: number): ChapterManifest {
+  map(task: string, viewId: string, expected: number, initialRequestId?: string): ChapterManifest {
     return this.db.transaction(() => {
       const view = this.db.prepare('SELECT v.* FROM views v JOIN surfaces s ON s.id=v.surface_id WHERE s.task_id=? AND v.id=?').get(task, viewId) as Row | undefined
       if (!view || view.revision !== expected) fail('VERSION_CONFLICT', 'Chapter mapping requires the current published View')
@@ -36,7 +36,8 @@ export class ChapterHost {
       const artifactRow = mapping ? this.db.prepare('SELECT payload_json FROM runner_artifacts WHERE task_id=? AND artifact_id=? AND artifact_revision=?').get(task, mapping.artifact_id, mapping.artifact_revision) as { payload_json: string } | undefined : undefined
       const artifact = artifactRow ? JSON.parse(artifactRow.payload_json) : null
       if (mapping && (!artifact || artifact.bundle_resource_id !== mapping.source_bundle_resource_id)) fail('CHAPTER_MAPPING_REQUIRED', 'The publication mapping lost its exact accepted source')
-      const source = artifact ?? this.db.prepare('SELECT request_id FROM runs WHERE id=? AND task_id=?').get(view.creator_run_id, task) as Row | undefined
+      const originalRun = this.db.prepare('SELECT request_id FROM runs WHERE id=? AND task_id=?').get(view.creator_run_id, task) as Row | undefined
+      const source = artifact ?? originalRun ?? (initialRequestId ? { request_id: initialRequestId } : undefined)
       if (!source?.request_id) fail('CHAPTER_MAPPING_REQUIRED', 'Select the original content goal before installing a chapter mapping')
       const goal = new RunnerWorkState(this.db, this.epoch).goal(source.request_id)
       if (goal.task_id !== task || goal.state !== 'active' || artifact && artifact.intent_revision !== goal.intent_revision) fail('CHAPTER_MAPPING_REQUIRED', 'The source content goal is no longer current')

@@ -1,13 +1,16 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
-import type { Snapshot, TaskMessage, TaskMessagePage, TaskMessageText } from '../../shared/types'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
+import type { LearningSource, Snapshot, TaskMessage, TaskMessagePage, TaskMessageText } from '../../shared/types'
+import { renderContentMarkup } from '../../shared/formatted-content'
+import '../../shared/formatted-content.css'
 import { hostRequest } from './ModelSettings'
+import { MaterialBinaryPreview } from './MaterialBinaryPreview'
 import { WorkspaceIcon } from './WorkspaceIcon'
-import type { FlowApproval } from './RunnerFlow'
+import type { FlowApproval } from './ExecutionFlow'
 
 /** The scroll container belongs to Agent, so queue notices and messages scroll together. */
 export function TaskReply({ snapshot, scroll, underMessage, unplaced, locateApproval }: {
   snapshot: Snapshot; scroll: RefObject<HTMLDivElement | null>
-  locateApproval?: FlowApproval
+  locateApproval?: FlowApproval | { messageId: string }
   underMessage?(message: TaskMessage, visible: ReadonlyMap<string, TaskMessage>): ReactNode
   unplaced?(visible: ReadonlyMap<string, TaskMessage>): ReactNode
 }) {
@@ -18,7 +21,7 @@ export function TaskReply({ snapshot, scroll, underMessage, unplaced, locateAppr
   const [error, setError] = useState(''), [retry, setRetry] = useState(0)
   const after = useRef<string | null>(null), loaded = useRef(false), mounted = useRef(false), readingOlder = useRef(false)
   const position = useRef<{ follow?: boolean; id?: string; offset?: number; jump?: string; approvalId?: string } | null>(null)
-  const located = useRef<FlowApproval | undefined>(undefined)
+  const located = useRef<typeof locateApproval>(undefined)
   const tail = useRef<HTMLDivElement>(null)
   const shown = useRef(new Map<string, HTMLElement>())
   const watermark = snapshot.records.at(-1)?.id
@@ -109,7 +112,7 @@ export function TaskReply({ snapshot, scroll, underMessage, unplaced, locateAppr
   useEffect(() => {
     if (!locateApproval || located.current === locateApproval || !ready || loading) return
     located.current = locateApproval
-    void history(locateApproval.messageId, locateApproval.approvalId)
+    void history(locateApproval.messageId, 'approvalId' in locateApproval ? locateApproval.approvalId : undefined)
   }, [locateApproval, ready, loading])
 
   const byId = new Map(items.map(item => [item.id, item]))
@@ -139,6 +142,12 @@ export function TaskReply({ snapshot, scroll, underMessage, unplaced, locateAppr
 function MessageText({ taskId, message }: { taskId: string; message: TaskMessage }) {
   const [result, setResult] = useState<TaskMessageText | null>(null)
   const [loading, setLoading] = useState(false), [error, setError] = useState(false)
+  const [source, setSource] = useState<{ key: string; value?: LearningSource; error?: true } | null>(null)
+  function openSource(key: string) {
+    setSource({ key })
+    void hostRequest<LearningSource>({ type: 'host.learning.source', task_id: taskId, message_id: message.id, source_key: key })
+      .then(value => setSource(current => current?.key === key ? { key, value } : current), () => setSource(current => current?.key === key ? { key, error: true } : current))
+  }
   async function read() {
     setLoading(true); setError(false)
     try {
@@ -148,8 +157,25 @@ function MessageText({ taskId, message }: { taskId: string; message: TaskMessage
     } catch { setError(true) }
     finally { setLoading(false) }
   }
+  const body = result?.text ?? message.text
+  const markup = useMemo(() => message.role === 'assistant' && message.kind !== 'message.assistant.partial'
+    ? renderContentMarkup(body, { sources: message.kind === 'harness.answer' ? message.sources ?? [] : undefined }) : null,
+  [body, message.kind, message.role, message.sources])
   return <>
-    <p className="task-reply-text">{result?.text ?? message.text}</p>
+    {markup === null ? <p className="task-reply-text">{body}</p> : <div className="task-reply-text task-reply-markup formatted-content"
+      dangerouslySetInnerHTML={{ __html: markup }} onClick={event => {
+        const target = event.target
+        if (!(target instanceof Element)) return
+        const key = target.closest('button[data-learning-source]')?.getAttribute('data-learning-source')
+        if (key) openSource(key)
+      }} />}
+    {source && <section className="notice" aria-label="引用原文">
+      <button type="button" onClick={() => setSource(null)}>关闭原文</button>
+      {source.error ? <p role="status">来源已失效或无法读取。</p> : source.value ? <>
+        <blockquote className="task-reply-text">{source.value.text}</blockquote>
+        {source.value.original_pdf && <MaterialBinaryPreview key={source.key} taskId={taskId} resourceId={source.value.original_pdf.resource_id} expectedVersion={source.value.original_pdf.version} name={source.value.label} mime="application/pdf" byteLength={source.value.original_pdf.byte_length} initialPage={source.value.original_pdf.page} />}
+      </> : <p role="status">正在读取引用…</p>}
+    </section>}
     {message.kind === 'message.assistant.partial' && <p className="task-reply-partial">回复未完成，已收到的文字保留。</p>}
     {(!result && message.truncated || !!result?.next_cursor) && <button type="button" className="conversation-reference" disabled={loading} onClick={() => void read()}>{loading ? '正在读取…' : error ? '读取失败，重试' : result ? '继续读取' : '展开原文'}</button>}
     {result && <button type="button" className="conversation-reference" disabled={loading} onClick={() => { setResult(null); setError(false) }}>收起原文</button>}

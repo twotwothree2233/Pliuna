@@ -34,10 +34,10 @@ type PdfPage = {
 type Document = { numPages: number; getPage(index: number): Promise<PdfPage> }
 type Loading = { promise: Promise<Document>; onPassword: () => void; destroy(): Promise<void> }
 
-export default function MaterialPdfPreview({ base64, name }: { base64: string; name: string }) {
+export default function MaterialPdfPreview({ base64, name, initialPage = 1 }: { base64: string; name: string; initialPage?: number }) {
   const [document, setDocument] = useState<Document | null>(null)
   const [error, setError] = useState('')
-  const [page, setPage] = useState(1)
+  const [page, setPage] = useState(initialPage)
   const [rendering, setRendering] = useState(true)
   const [pageError, setPageError] = useState(false)
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -93,6 +93,7 @@ export default function MaterialPdfPreview({ base64, name }: { base64: string; n
 
   if (error) return <p className="muted" role="status">{error}</p>
   if (!document) return <p className="record-caption" role="status">正在打开 PDF…</p>
+  if (page > document.numPages) return <p className="muted" role="status">原 PDF 中没有此页。</p>
   return <section className="material-pdf" aria-label="PDF 预览">
     <div className="material-format-tools">
       <button disabled={page <= 1 || rendering} onClick={() => { setRendering(true); setPage(page - 1) }}>上一页</button>

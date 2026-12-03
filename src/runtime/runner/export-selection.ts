@@ -18,7 +18,9 @@ export function freezeExportComposition(db: Database.Database, epoch: string, ta
   return db.transaction(() => {
     const work = new RunnerWorkState(db, epoch), artifacts = new RunnerArtifactState(db, work), composition = new RunnerCompositionState(db, work, artifacts), publications = new RunnerPublicationState(db)
     const scope = composition.scope(taskId)
-    const goals = work.contentPlans(taskId)
+    const goals = work.contentPlans(taskId).filter(goal => goal.requirements.length || !db.prepare(
+      "SELECT 1 FROM harness_runs WHERE task_id=? AND request_id=? AND engine='harness'"
+    ).get(taskId, goal.request_id))
     if (!scope && !goals.length) return undefined
     const surface = db.prepare('SELECT id,revision FROM surfaces WHERE task_id=?').get(taskId) as { id: string; revision: number } | undefined
     if (!surface) throw new ContractError('EXPORT_COMPOSITION_INVALID', 'Published Task Surface is unavailable')

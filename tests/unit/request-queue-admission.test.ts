@@ -4,6 +4,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { RequestQueue } from '../../src/runtime/request-queue'
 import { RUNNER_LIMITS } from '../../src/runtime/runner/limits'
 import { ContractError } from '../../src/shared/validation'
+import { HarnessKernel, type HarnessRun } from '../../src/runtime/harness/kernel'
+import { installHarnessSchema } from '../../src/runtime/harness/schema'
+import { learningVariant } from '../../src/runtime/learning/harness-variant'
+import { runtimeFeatures } from '../../src/runtime/features'
 
 const coreSql = readFileSync(new URL('../../src/shared/contracts/001-core.sql', import.meta.url), 'utf8')
 const runnerSql = readFileSync(new URL('../../src/shared/contracts/002-runner.sql', import.meta.url), 'utf8')
@@ -20,6 +24,7 @@ function deferred() {
 function setup(options: {
   preflight?: (task: string, resources: Record<string, any>[]) => Promise<void>
   canAdmit?: (task: string, request: string, db: Database.Database) => boolean
+  withIngress?: boolean
 } = {}) {
   const db = new Database(':memory:'); db.exec(coreSql); db.exec(runnerSql)
   db.prepare("INSERT INTO tasks(id,title,state,revision) VALUES ('task','Task','active',1)").run()
@@ -37,7 +42,19 @@ function setup(options: {
     return run
   })())
   const admit = options.canAdmit ? vi.fn((task: string, request: string) => options.canAdmit!(task, request, db)) : undefined
-  const queue = new RequestQueue(db, 'epoch', selection, validate, start, () => available, options.preflight, admit)
+  let pilot = false
+  if (options.withIngress) installHarnessSchema(db)
+  const kernel = new HarnessKernel(db, [learningVariant])
+  const pilotStart = vi.fn((run: HarnessRun) => {
+    db.prepare("UPDATE requests SET state='started' WHERE id=? AND state='queued'").run(run.requestId)
+    db.prepare("UPDATE harness_runs SET state='running' WHERE id=?").run(run.id)
+    return run.id
+  })
+  const queue = new RequestQueue(db, 'epoch', selection, validate, start, () => available, options.preflight, admit, options.withIngress ? (task, request, input) => {
+    const record = `message-${request}`
+    db.prepare("INSERT INTO records VALUES (?,?,(SELECT count(*)+1 FROM records WHERE task_id=?),'message.user',?,'time')").run(record, task, task, JSON.stringify({ text: input.text, request_id: request }))
+    return { user_record_id: record }
+  } : undefined, options.withIngress ? { kernel, variant: learningVariant.identity, pilot: () => pilot, start: pilotStart } : undefined)
   fixtures.push({ db, queue })
   const submit = (extra: Record<string, unknown> = {}) => queue.handle({ type: 'request.submit', task_id: 'task', text: 'original request', model_config_id: 'model', resource_ids: [], import_ids: [], ...extra })
   const status = (request: string) => queue.handle({ type: 'request.status', task_id: 'task', request_id: request })
@@ -51,8 +68,43 @@ function setup(options: {
     return id
   }
   const finish = (run: string) => db.prepare("UPDATE runs SET state='completed' WHERE id=?").run(run)
-  return { db, queue, submit, status, start, selection, validate, resource, materialImport, finish, admit, available: (value: boolean) => { available = value }, changeConfiguration: () => { revision++ } }
+  return { db, queue, submit, status, start, selection, validate, resource, materialImport, finish, admit, kernel, pilotStart, setPilot: (value: boolean) => { pilot = value }, available: (value: boolean) => { available = value }, changeConfiguration: () => { revision++ } }
 }
+
+it('binds each keyed send once, retaining its original engine after the switch changes', async () => {
+  expect(runtimeFeatures({}).learningHarness).toBeUndefined()
+  expect(runtimeFeatures({ PLIUNA_ENABLE_LEARNING_HARNESS: '1' }).learningHarness).toBe(true)
+  const s = setup({ withIngress: true, canAdmit: () => true })
+  s.available(false)
+  const legacy = s.submit({ request_key: 'client-a' })
+  s.setPilot(true)
+  expect(s.submit({ request_key: 'client-a' })).toEqual(legacy)
+  expect(() => s.submit({ request_key: 'client-a', text: 'different' })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_CONFLICT' }))
+  expect(() => s.submit({ request_key: 'client-a', model_config_id: 'different' })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_CONFLICT' }))
+  const pilot = s.submit({ request_key: 'client-b' })
+  const olderClient = s.submit({ text: 'client without a key' })
+  expect(s.kernel.byRequest('task', legacy.request_id)).toMatchObject({ engine: 'legacy', targetId: legacy.request_id, generation: 1 })
+  expect(s.kernel.byRequest('task', olderClient.request_id)).toBeUndefined()
+  expect(s.kernel.byRequest('task', pilot.request_id)).toMatchObject({ engine: 'harness', targetId: pilot.request_id, generation: 1, inputRecordId: `message-${pilot.request_id}` })
+  s.setPilot(false); s.available(true)
+  await vi.advanceTimersByTimeAsync(251)
+  expect(s.pilotStart).toHaveBeenCalledTimes(1)
+  expect(s.start.mock.calls.map(call => call[4])).toEqual([legacy.request_id, olderClient.request_id])
+  expect(s.submit({ request_key: 'client-b' })).toMatchObject({ request_id: pilot.request_id, run_id: pilot.run_id })
+  expect(s.db.prepare('SELECT count(*) n FROM records').get()).toEqual({ n: 3 })
+})
+
+it('keeps late results attached to their own persisted input and run', () => {
+  const s = setup({ withIngress: true, canAdmit: () => true }); s.setPilot(true)
+  const a = s.submit({ request_key: 'first', text: 'first question' }), b = s.submit({ request_key: 'second', text: 'second question' })
+  s.db.prepare("UPDATE harness_runs SET state='completed' WHERE id=?").run(b.run_id)
+  expect(s.status(a.request_id)).toMatchObject({ text: 'first question', run_id: a.run_id, run_state: 'running' })
+  expect(s.status(b.request_id)).toMatchObject({ text: 'second question', run_id: b.run_id, run_state: 'completed' })
+  s.db.prepare("UPDATE harness_runs SET state='failed' WHERE id=?").run(a.run_id)
+  expect(s.status(b.request_id)).toMatchObject({ run_id: b.run_id, run_state: 'completed' })
+  expect(s.submit({ request_key: 'first', text: 'first question' })).toMatchObject({ run_id: a.run_id, run_state: 'failed' })
+  expect(s.pilotStart).toHaveBeenCalledTimes(2)
+})
 
 it('lets a ready request pass an importing request without changing its original bindings', () => {
   const s = setup(), operation = s.materialImport(), a = s.submit({ text: 'wait for my material', import_ids: [operation] })

@@ -28,13 +28,13 @@ it('keeps partial status distinct from semantic completeness and describes field
   expect(sourceFieldLocations.find(row => row.label === '页索引')?.location).toContain('不是原 Call')
 })
 
-it('labels Run token totals as cumulative and unavailable usage as nonzero-unknown rather than a bill', () => {
-  for (const [accounting, label] of [['provider-usage', '服务 usage'], ['mixed', '混合估算与 usage'], ['estimated', '估算']]) {
+it('labels cumulative Run token totals with their source and does not count unreported usage as zero', () => {
+  for (const [accounting, label] of [['provider-usage', '服务报告'], ['mixed', '估算与服务报告'], ['estimated', '估算']]) {
     const html = renderToStaticMarkup(createElement(RunOutcome, { run: { id: 'run', state: 'completed', primary_reason: 'model_stop', budget_json: JSON.stringify({ model_requests: 3, tool_requests: 2, tokens: 49303, accounting }) } }))
     expect(html).toContain('累计 token 49303')
     expect(html).toContain(label)
-    expect(html).toContain('不是单次上下文长度或服务账单')
-    expect(html).toContain('未完成请求不视为零消耗')
+    expect(html).toContain('每次发送的历史均计入用量')
+    expect(html).toContain('未报告的用量不按零计算')
   }
 })
 

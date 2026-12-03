@@ -27,7 +27,13 @@ export interface PublishRunnerCompositionOptions { signal?: AbortSignal; reset_a
 export interface CompositionSurfacePrepared { op: PresentationSurfaceWrite['input']['operations'][number]; viewId: string; resourceId: string }
 export interface CompositionPublicationHooks {
   approvalOperations?: readonly ('content.delete' | 'content.move')[]
+  /** Content paths already provide a narrower fence than a whole View. */
+  contentScoped?: boolean
+  resumeApproval?: boolean
+  wait?<T>(phase: 'approval' | 'surface_host', pending: () => Promise<T>): Promise<T>
+  assess?: (approval: string, signal: AbortSignal) => Promise<void>
   check(): void
+  committing?(): void
   prepared(prepared: CompositionSurfacePrepared[]): void
   committed(recordId: string, revision: number): unknown
 }

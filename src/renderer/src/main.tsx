@@ -1,16 +1,20 @@
 import { applicationPreference } from '../../shared/branding'
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { flushSync } from 'react-dom'
+import { createPortal, flushSync } from 'react-dom'
 import type { HostRequest, Snapshot, Task, TaskListItem, View } from '../../shared/types'
 import { availableModels, hostRequest, type ModelState } from './ModelSettings'
 import { applySync } from './sync'
 import type { SyncCursor, SyncReply } from '../../runtime/sync'
 import { AgentPanel } from './AgentPanel'
-import { RunnerFlow, type FlowApproval, type FlowFocus } from './RunnerFlow'
+import { ExecutionFlow, type FlowNavigation, type FlowApproval } from './ExecutionFlow'
+import { PublishedFlowVersion, type PublishedFlowContent } from './PublishedFlowContent'
+import type { FlowApprovalSummary, FlowContentOperation, FlowDetail, FlowSummary, FlowTarget, FlowTodo } from '../../shared/execution-flow'
+import { ApprovalCard, approvalLabel } from './ApprovalCard'
+import { RunOutcome } from './RunOutcome'
 import { taskStatus, type RequestQueueState } from './task-status'
-import { TaskData, ExecutionHistory, AnswerHistory, viewTitle } from './TaskInspector'
-import { DialogFocus } from './Dialog'
+import { TaskData, ExecutionHistory, AnswerHistory, RecordBrowser, viewTitle } from './TaskInspector'
+import { AgentDialog, DialogFocus } from './Dialog'
 import { Materials } from './Materials'
 import { StorageStatus, type ReplicaRetirementStatus } from './StorageStatus'
 import { PluginSettings } from './PluginSettings'
@@ -25,10 +29,20 @@ import { readTextSize, applyTextSize, managedTextStyles, scaleManagedInlineText 
 import { managedThemeStyles, themeManagedInlineStyles } from './managed-theme'
 import { desktopPlatform, shortcutLabel } from './desktop-platform'
 import { ChapterEditor, type ChapterSourceRequest } from './ChapterEditor'
-import { ChapterPresentation, captureChapterPosition, restoreChapterPosition, type ChapterPosition } from './chapter-presentation'
+import { ChapterPresentation, captureChapterPosition, chapterElement, restoreChapterPosition, type ChapterPosition } from './chapter-presentation'
 import './style.css'
 
 const request = hostRequest
+type FlowPractice = Extract<FlowTodo, { kind: 'practice' }>
+type AnswerSubmission = Extract<HostRequest, { type: 'answer.submit' }> & { intent_key: string }
+const answerIntentStorage = (taskId: string, viewId: string) => `pliuna.answer-intent.${taskId}.${viewId}`
+function readAnswerIntent(taskId: string, viewId: string): AnswerSubmission | null {
+  try {
+    const value = JSON.parse(localStorage.getItem(answerIntentStorage(taskId, viewId)) ?? 'null')
+    if (value?.type === 'answer.submit' && value.task_id === taskId && value.view_id === viewId && typeof value.intent_key === 'string') return value
+  } catch { /* An unreadable local intent is never sent. */ }
+  return null
+}
 interface ViewEditor { taskId: string; hold(): () => void; save(token?: string): Promise<void> }
 type SurfaceActionPage = { metadata: { state: string; result?: string | null }; data: { result_data?: { code?: string; error?: { code?: string } }; text?: string }; representation?: string; truncated?: boolean; next_cursor?: string | null }
 async function surfaceOutcome(taskId: string, actionId: string): Promise<{ settled: boolean; error: string }> {
@@ -51,8 +65,35 @@ async function surfaceOutcome(taskId: string, actionId: string): Promise<{ settl
   const reason = code === 'RUNNER_OUTPUT_INCOMPLETE' ? '发布完整性校验未通过' : code === 'VERSION_CONFLICT' ? '正文或输入版本已变化' : result === 'cancelled' ? '原动作已取消' : '原动作未提交'
   return { settled: true, error: `替换未完成：${reason}${code ? `（${code}）` : ''}。当前正文和输入已保留。` }
 }
-function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDirty, onSubmission, register, onChapterResolve, sourceRequest, onSourceResolved }: { view: View; taskId: string; viewOffset: number; modelId: string; enabled: boolean; refresh: () => Promise<void>; onDirty: (id: string, dirty: boolean) => void; onSubmission: (id: string, pending: boolean) => void; register: (id: string, editor: ViewEditor | null) => void; onChapterResolve: () => void; sourceRequest?: ChapterSourceRequest; onSourceResolved(): void }) {
+const isReadingHandout = (view: View) => !view.presentation.error && view.bundle.state.compatibility_version === 'learning-content-v1' && !view.bundle.forms.length && !view.bundle.behaviors.length
+const handoutSections = (view: View) => view.chapter_manifest?.content_tree?.nodes.filter(node => node.kind === 'section' && node.tag !== 'h1' && node.title) ?? []
+
+function HandoutDirectory({ handouts }: { handouts: View[] }) {
+  const entries = handouts.map((view, index) => ({ view, title: viewTitle(view, index), sections: handoutSections(view) }))
+  if (!entries.length || entries.length === 1 && entries[0]!.sections.length <= 1) return null
+  return <nav className="content-directory" aria-label="章节目录">
+    <label htmlFor="handout-location">章节</label>
+    <select id="handout-location" value="" onChange={event => {
+      const [viewId, sectionId] = event.target.value.split('/')
+      const managed = document.getElementById(`content-${viewId}`)
+      const section = entries.find(entry => entry.view.id === viewId)?.sections.find(node => node.node_id === sectionId)
+      const host = managed?.querySelector('[data-managed-root]')?.shadowRoot?.querySelector<HTMLElement>('[data-view]')
+      const target = section && host ? chapterElement(host, section.selector) : managed
+      target?.scrollIntoView({ block: 'start' })
+    }}>
+      <option value="" disabled>定位到章节…</option>
+      {entries.length === 1 ? entries[0]!.sections.map(section => <option key={section.node_id} value={`${entries[0]!.view.id}/${section.node_id}`}>{section.title}</option>)
+        : entries.map(({ view, title, sections }) => <optgroup key={view.id} label={title}>
+          <option value={view.id}>{title}</option>
+          {sections.map(section => <option key={section.node_id} value={`${view.id}/${section.node_id}`}>{section.title}</option>)}
+        </optgroup>)}
+    </select>
+  </nav>
+}
+
+function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDirty, onSubmission, register, onChapterResolve, sourceRequest, onSourceResolved, scopeEditor, practice, onPracticeAccepted }: { practice?: FlowPractice; onPracticeAccepted(intent: string): void; view: View; taskId: string; viewOffset: number; modelId: string; enabled: boolean; refresh: () => Promise<void>; onDirty: (id: string, dirty: boolean) => void; onSubmission: (id: string, pending: boolean) => void; register: (id: string, editor: ViewEditor | null) => void; onChapterResolve: () => void; sourceRequest?: ChapterSourceRequest; onSourceResolved(): void; scopeEditor: HTMLElement | null }) {
   const root = useRef<HTMLDivElement>(null)
+  const practiceRef = useRef(practice); practiceRef.current = practice
   const content = useRef<HTMLDivElement | null>(null)
   const pending = useRef(new Map<string, unknown>())
   const revision = useRef(view.state_revision)
@@ -61,7 +102,10 @@ function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDi
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const [status, setStatus] = useState('已保存')
   const submitting = useRef(false)
-  const answerUnknown = useRef(false)
+  const [answerIntent, setAnswerIntent] = useState(() => readAnswerIntent(taskId, view.id))
+  const [answerAbsent, setAnswerAbsent] = useState(false)
+  const answerUnknown = useRef(answerIntent !== null)
+  const intentStorage = answerIntentStorage(taskId, view.id)
   const [resetCounter, setResetCounter] = useState(0)
   const resetDraft = useRef<View | null>(null)
   const renderedRevision = useRef(view.revision)
@@ -74,6 +118,30 @@ function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDi
   const currentManifest = useRef(view.chapter_manifest)
   currentManifest.current = view.chapter_manifest
   const checked = view.presentation
+  const handout = isReadingHandout(view)
+  const clearAnswerIntent = () => {
+    localStorage.removeItem(intentStorage)
+    answerUnknown.current = false
+    setAnswerIntent(null); setAnswerAbsent(false)
+    onSubmission(view.id, false)
+    content.current?.querySelectorAll('button').forEach(button => { button.disabled = false })
+    chapters.current?.applySubmissionGuards()
+  }
+  const acceptPractice = (intent: string) => {
+    if (practiceRef.current?.intent_key !== intent) return
+    practiceRef.current = undefined; onPracticeAccepted(intent)
+  }
+  const confirmAnswerIntent = async (intent: AnswerSubmission, retry = false) => {
+    if (submitting.current) return
+    submitting.current = true
+    try {
+      const result = await request<null | { answer_id: string }>({ ...intent, type: retry ? 'answer.submit' : 'answer.status' })
+      if (!result) { setAnswerAbsent(true); setStatus('宿主未收到原提交'); return }
+      acceptPractice(intent.intent_key); clearAnswerIntent(); setStatus('已同步保存状态 · 已找到原作答'); await refresh()
+    } catch (e) { setStatus(String(e)) }
+    finally { submitting.current = false }
+  }
+  useEffect(() => { if (answerUnknown.current) onSubmission(view.id, true) }, [view.id])
   async function save(token?: string): Promise<void> {
     clearTimeout(timer.current)
     if (saving.current) { await saving.current; if (pending.current.size) return save(token); return }
@@ -144,9 +212,16 @@ function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDi
         host.querySelectorAll('button').forEach(button => { button.disabled = true })
         try {
           await save()
-          await request({ type: 'answer.submit', task_id: taskId, view_id: view.id, view_revision: view.revision, expected_state_revision: revision.current, form_id: b.form_id })
-          setStatus('提交成功 · 已保存不可变答案'); await refresh()
-        } catch (e) { if (/UNKNOWN_RESULT|CONNECTION_LOST|OFFLINE/.test(String(e))) answerUnknown.current = true; setStatus(String(e)) }
+          const intent: AnswerSubmission = { type: 'answer.submit', task_id: taskId, view_id: view.id, view_revision: view.revision, expected_state_revision: revision.current, form_id: b.form_id, intent_key: practiceRef.current?.form_id === b.form_id && practiceRef.current?.revision === view.revision ? practiceRef.current.intent_key : crypto.randomUUID() }
+          localStorage.setItem(intentStorage, JSON.stringify(intent))
+          try { await request(intent) }
+          catch (e) {
+            if (/UNKNOWN_RESULT|CONNECTION_LOST|OFFLINE|network|fetch/i.test(String(e))) { answerUnknown.current = true; setAnswerIntent(intent) }
+            else clearAnswerIntent()
+            throw e
+          }
+          acceptPractice(intent.intent_key); clearAnswerIntent(); setStatus('提交成功 · 已保存不可变答案'); await refresh()
+        } catch (e) { setStatus(String(e)) }
         finally { submitting.current = false; if (!answerUnknown.current) onSubmission(view.id, false); host.querySelectorAll('button').forEach(button => { button.disabled = answerUnknown.current }); chapters.current?.applySubmissionGuards() }
       }
     }
@@ -162,6 +237,7 @@ function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDi
     document.addEventListener('focusin', trackFocus, true)
     if (position.current) { restoreChapterPosition(position.current, host, view.chapter_manifest); position.current = null }
     chapters.current.sync(view.chapter_manifest, view.chapter_updates)
+    if (answerUnknown.current) host.querySelectorAll('button').forEach(button => { button.disabled = true })
     register(view.id, { taskId, save, hold: () => {
       if (submitting.current || held.current || answerUnknown.current) throw new Error('答案提交或替换未确认，请先核对原结果；不会创建恢复点')
       clearTimeout(timer.current)
@@ -198,16 +274,22 @@ function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDi
       bindings.current?.sync(view.draft)
     }
   }, [view.state_revision])
-  return <article className="managed" id={`content-${view.id}`}><header className="view-meta"><span>内容 · v{view.revision}</span><span role="status">{checked.error ? '已阻止呈现' : status}</span></header>{checked.error && <p className="error" role="alert">{checked.error.message}（{checked.error.code}）</p>}{answerUnknown.current && <div className="error" role="alert">答案提交结果未知；禁止重复提交和创建恢复点。<button onClick={async () => {
-    try { await request({ type: 'task.snapshot', task_id: taskId, view_offset: viewOffset }); await refresh(); answerUnknown.current = false; onSubmission(view.id, false); content.current?.querySelectorAll('button').forEach(button => { button.disabled = false }); setStatus('已同步保存状态；请查看作答记录确认原答案，未自动重发') } catch (e) { setStatus(String(e)) }
-  }}>查询已保存作答状态</button></div>}{conflict.current && <div className="error"><button onClick={async () => {
+  const editor = !checked.error && <ChapterEditor taskId={taskId} view={view} modelId={modelId} enabled={enabled} save={save} stateRevision={() => revision.current} refresh={refresh} onDirty={onDirty} sourceRequest={sourceRequest} onSourceResolved={onSourceResolved} />
+  return <article className={handout ? 'managed managed-handout' : 'managed'} id={`content-${view.id}`}>
+    {!handout && <header className="view-meta"><span>内容 · v{view.revision}</span><span role="status">{checked.error ? '已阻止呈现' : status}</span></header>}{checked.error && <p className="error" role="alert">{checked.error.message}（{checked.error.code}）</p>}{answerIntent && <div className="error" role="alert">答案提交结果未知；请先核对原提交。<button onClick={() => void confirmAnswerIntent(answerIntent)}>查询已保存作答状态</button>{answerAbsent && <>
+    {answerIntent.view_revision === view.revision && answerIntent.expected_state_revision === view.state_revision && <button onClick={() => void confirmAnswerIntent(answerIntent, true)}>重发原提交</button>}
+    <button onClick={clearAnswerIntent}>结束核对，保留当前草稿</button>
+  </>}</div>}{conflict.current && <div className="error"><button onClick={async () => {
     if (!confirm('放弃本地未保存输入并重新加载已保存版本？')) return
     const next = await request<Snapshot>({ type: 'task.snapshot', task_id: taskId, view_offset: viewOffset })
     const remote = next.views.find(v => v.id === view.id)
     if (!remote || remote.revision !== view.revision) { setStatus('内容版本变化，请关闭此任务后重新打开'); return }
     pending.current.clear(); conflict.current = false; revision.current = remote.state_revision
     resetDraft.current = remote; onDirty(view.id, false); setResetCounter(n => n + 1); setStatus('已载入远端保存版本')
-  }}>放弃本地输入并重新加载</button><p>本地未保存值：{JSON.stringify([...pending.current])}</p></div>}<div className="view-boundary"><div ref={root} /></div>{!checked.error && <ChapterEditor taskId={taskId} view={view} modelId={modelId} enabled={enabled} save={save} stateRevision={() => revision.current} refresh={refresh} onDirty={onDirty} sourceRequest={sourceRequest} onSourceResolved={onSourceResolved} />}</article>
+  }}>放弃本地输入并重新加载</button><p>本地未保存值：{JSON.stringify([...pending.current])}</p></div>}
+    <div className="view-boundary"><div ref={root} data-managed-root="" /></div>
+    {handout ? sourceRequest && scopeEditor && createPortal(editor, scopeEditor) : editor}
+  </article>
 }
 const taskFilters = [['all', '全部'], ['review', '待确认'], ['running', '执行中'], ['archived', '已归档']] as const
 const taskTime = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' })
@@ -270,10 +352,18 @@ function App() {
   const [exportOpen, setExportOpen] = useState(false)
   const [modelId, setModelId] = useState('')
   const [filter, setFilter] = useState('')
-  const [tab, setTab] = useState<'surface' | 'data' | 'answers' | 'execution' | 'resources' | 'flow'>('surface')
+  const [tab, setTab] = useState<'surface' | 'data' | 'answers' | 'execution' | 'resources' | 'flow' | 'flow-content'>('surface')
+  const [scopeEditor, setScopeEditor] = useState<HTMLDivElement | null>(null)
   const flowKey = snapshot ? `${snapshot.task.id}:${snapshot.runtime_epoch}` : ''
-  const [flowFocus, setFlowFocus] = useState<{ key: string; target: FlowFocus } | null>(null)
+  const [flowFocus, setFlowFocus] = useState<{ task: string; target: FlowTarget } | null>(null)
   const [approvalTarget, setApprovalTarget] = useState<{ key: string; target: FlowApproval } | null>(null)
+  const [messageTarget, setMessageTarget] = useState<{ key: string; target: { messageId: string } } | null>(null)
+  const [queueTarget, setQueueTarget] = useState<{ key: string; id: string } | null>(null)
+  const [flowContent, setFlowContent] = useState<PublishedFlowContent | null>(null)
+  const [flowPractice, setFlowPractice] = useState<{ key: string; target: FlowPractice } | null>(null)
+  const [flowRecord, setFlowRecord] = useState<{ key: string; action: FlowNavigation; source: FlowSummary; approval?: FlowApprovalSummary; operation?: FlowContentOperation } | null>(null)
+  const [flowRecordPending, setFlowRecordPending] = useState(false)
+  const [flowRecordStatus, setFlowRecordStatus] = useState('')
   const [connected, setConnected] = useState(false)
   const [models, setModels] = useState<ModelState>({ models: [], approval: { mode: 'manual', model_id: '' } })
   const composerDrafts = useRef(new Map<string, string>())
@@ -322,11 +412,20 @@ function App() {
     releaseMaintenance()
   }
   async function synchronizeRestoredWorkspace() {
+    const flowTask = tab === 'flow' || tab === 'flow-content' ? selected.current : null
+    const focus = flowFocus?.task === flowTask ? flowFocus : null
     const unsent = [...composerDrafts.current.values(), text, title].filter(value => value.trim())
     setDetachedDrafts(old => [...new Set([...old, ...unsent])])
     composerDrafts.current.clear(); selected.current = null; generation.current++; taskQueryGeneration.current++; resetViewPage(0)
-    flushSync(() => { installSnapshot(null); setTaskQueue(null); setText(''); setTitle(''); setTab('surface') })
+    flushSync(() => { installSnapshot(null); setTaskQueue(null); setText(''); setTitle(''); setTab('surface'); setFlowFocus(null); setFlowRecord(null); setFlowContent(null); setFlowPractice(null) })
     dirty.current.clear(); submissions.current.clear(); await refresh(); await reloadModels()
+    if (flowTask) {
+      try {
+        const restored = await request<Snapshot>({ type: 'task.snapshot', task_id: flowTask, view_offset: 0 })
+        if (restored.task.id !== flowTask || restored.task_archived) return
+        selected.current = flowTask; installSnapshot(restored); setFlowFocus(focus); setTab('flow')
+      } catch { /* A task absent from the recovery point stays closed. */ }
+    }
   }
   async function restoreRecovery(point: { id: string; created_at: string; database_sha256: string; task_ids: string[]; schema_version: number; app_version: string }) {
     if ((dirty.current.has('material-text') || dirty.current.has('request-materials'))) throw new Error('请先保存材料文本、处理请求材料选择或查询未知提交，维护尚未开始');
@@ -586,7 +685,7 @@ function App() {
   function changeSelection(taskId: string | null, archived = false) {
     if (selected.current) composerDrafts.current.set(selected.current, latestComposerText.current)
     generation.current++; selected.current = taskId; openedFromArchive.current = archived; resetViewPage(0)
-    installSnapshot(null); setTaskQueue(null); setFlowFocus(null); setApprovalTarget(null); setText(taskId ? composerDrafts.current.get(taskId) ?? '' : ''); setTab('surface'); setError('')
+    installSnapshot(null); setTaskQueue(null); setFlowFocus(null); setApprovalTarget(null); setMessageTarget(null); setQueueTarget(null); setFlowRecord(null); setFlowContent(null); setFlowPractice(null); setText(taskId ? composerDrafts.current.get(taskId) ?? '' : ''); setTab('surface'); setError('')
     if (taskId) workspace.current?.showContent()
   }
   async function select(taskId: string) {
@@ -690,20 +789,101 @@ function App() {
   }, [snapshot, busy, settingsOpen])
   const filteredTasks = tasks.filter(t => t.title.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()))
   const currentScope = chapterScope?.task_id === snapshot?.task.id ? chapterScope : null
+  const handouts = snapshot?.views.filter(isReadingHandout) ?? []
+  const scopedHandout = handouts.some(view => view.id === currentScope?.view_id)
   function openChapterScope(source: ChapterSourceRequest): boolean {
     if (!snapshot || busy || !canLeave()) return false
     setChapterScope({ task_id: snapshot.task.id, ...(snapshot.views.length === 1 ? { view_id: snapshot.views[0]!.id } : {}), request: source })
     setTab('surface'); workspace.current?.showContent(); return true
   }
-  function openFlow(runId?: string) {
+  function rememberFlow(target: FlowTarget | null) {
+    if (selected.current) setFlowFocus(target ? { task: selected.current, target } : null)
+  }
+  function openFlow(target?: FlowTarget) {
     if (!canLeave()) return
-    setFlowFocus(runId ? { key: flowKey, target: { runId } } : null); setTab('flow'); workspace.current?.showContent()
+    rememberFlow(target ?? null); setTab('flow'); workspace.current?.showContent()
     requestAnimationFrame(() => document.getElementById('tab-flow')?.focus())
   }
-  function openFlowApproval(target: FlowApproval) {
-    setApprovalTarget({ key: flowKey, target })
-    workspace.current?.showAgent(false)
+  async function openFlowTarget(action: FlowNavigation, source: FlowSummary) {
+    if (!snapshot || !canLeave()) throw Error('Workspace busy')
+    const task_id = snapshot.task.id, epoch = snapshot.runtime_epoch, key = flowKey
+    const navigationGeneration = generation.current
+    const active = () => generation.current === navigationGeneration && selected.current === task_id && installedSnapshot.current?.runtime_epoch === epoch && navigator.onLine && !document.hidden
+    const assertActive = () => { if (!active()) throw Error('Workspace changed') }
+    assertActive()
+    const locator: FlowTarget = action.kind === 'approval' ? { kind: 'approval', id: action.id }
+      : action.kind === 'practice' ? { kind: 'wait', id: action.id }
+      : ['action','call','content','surface'].includes(action.kind) ? { kind: 'operation', id: action.id }
+      : action.kind === 'history' || action.kind === 'message' ? { kind: action.kind, id: action.id }
+      : { kind: 'request', id: source.request_id }
+    const check = await request<FlowDetail>({ type: 'host.execution.flow', task_id, mode: 'locate', target: locator })
+    assertActive()
+    if (check.runtime_epoch !== epoch || check.task_id !== task_id || check.request.request_id !== source.request_id) throw Error('Execution changed')
+    if (action.kind === 'approval') {
+      if (check.located_todo?.kind !== 'approval' || !check.approval_summary) throw Error('Approval changed')
+      if (installedSnapshot.current?.approvals.some(item => item.id === action.id && item.decision === 'pending' && item.validity === 'valid' && item.handling === 'awaiting_human')) {
+        setMessageTarget(null); setApprovalTarget({ key, target: { approvalId: action.id, messageId: source.message_id } }); workspace.current?.showAgent(false)
+      } else {
+        setFlowRecordStatus(''); setFlowRecord({ key, action, source: check.request, approval: check.approval_summary })
+      }
+    } else if (action.kind === 'message') {
+      setApprovalTarget(null); setMessageTarget({ key, target: { messageId: action.id } }); workspace.current?.showAgent(false)
+    } else if (action.kind === 'queue') {
+      if (check.request.first_todo?.kind !== 'queue' && !check.todo.items.some(item => item.kind === 'queue' && item.id === action.id)) throw Error('Queue changed')
+      setQueueTarget({ key, id: action.id }); workspace.current?.showAgent(false)
+    } else if (action.kind === 'practice') {
+      if (check.located_todo?.kind !== 'practice' || check.located_todo.intent_key !== action.intent_key) throw Error('Practice changed')
+      const next = await request<Snapshot>({ type: 'host.views.locate', task_id, view_id: action.view_id, revision: action.revision })
+      assertActive()
+      if (next.task.id !== task_id || next.runtime_epoch !== epoch) throw Error('Workspace changed')
+      installSnapshot(next); setFlowPractice({ key, target: action }); setTab('surface'); workspace.current?.showContent()
+    } else if (action.kind === 'history') {
+      const version = await request<PublishedFlowContent>({ type: 'host.learning.view', task_id, history_id: action.id, revision: action.version })
+      assertActive()
+      if (version.runtime_epoch !== epoch || version.task_id !== task_id || version.id !== action.id || version.revision !== action.version) throw Error('Version changed')
+      setFlowContent(version); setTab('flow-content'); workspace.current?.showContent()
+    } else if (action.kind === 'surface') {
+      workspace.current?.showAgent(false)
+      requestAnimationFrame(() => document.getElementById(`approval-${action.id}`)?.focus())
+    } else if (action.kind === 'pause' || action.kind === 'resume') {
+      if (!(action.kind === 'pause' ? check.request.can_pause : check.request.can_resume)) throw Error('Execution changed')
+      await request({ type: action.kind === 'pause' ? 'harness.pause' : 'harness.resume', task_id, run_id: action.id })
+    } else {
+      setFlowRecordStatus(''); setFlowRecord({ key, action, source: check.request, operation: check.content_operation })
+    }
   }
+  async function checkFlowRecord(decision?: 'approve' | 'deny') {
+    if (!snapshot || !flowRecord || flowRecordPending || flowRecord.key !== flowKey || !navigator.onLine) return
+    const { task: { id: task_id }, runtime_epoch } = snapshot, { key, action, source } = flowRecord
+    const navigationGeneration = generation.current
+    const active = () => generation.current === navigationGeneration && selected.current === task_id && installedSnapshot.current?.runtime_epoch === runtime_epoch && navigator.onLine && !document.hidden
+    setFlowRecordPending(true); setFlowRecordStatus('')
+    try {
+      const current = await request<FlowDetail>({ type: 'host.execution.flow', task_id, mode: 'locate', target: { kind: decision ? 'approval' : 'operation', id: action.id } })
+      if (!active() || current.runtime_epoch !== runtime_epoch || current.request.request_id !== source.request_id) return
+      if (decision && current.located_todo?.kind === 'approval') {
+        await request({ type: 'approval.decide', task_id, approval_id: action.id, decision })
+        if (active()) { setFlowRecord(null); await refresh() }
+      } else if (!decision && current.content_operation) {
+        setFlowRecord(old => old?.key === key && old.action.id === action.id ? { ...old, operation: current.content_operation } : old)
+      }
+    } catch (error) {
+      if (!active()) return
+      const code = (error as { code?: string }).code
+      if (['APPROVAL_EXPIRED', 'APPROVAL_INVALID', 'EXECUTION_FLOW_UNAVAILABLE'].includes(code ?? '')) {
+        setFlowRecordStatus(decision ? '该审批已处理、过期或失效。' : '该操作在当前工作区不可用。')
+        setFlowRecord(old => old?.key === key && old.action.id === action.id ? { ...old, approval: undefined, operation: undefined } : old)
+      } else setFlowRecordStatus('暂时无法读取原记录。')
+    } finally { setFlowRecordPending(false) }
+  }
+  useLayoutEffect(() => {
+    const practice = flowPractice?.key === flowKey ? flowPractice.target : null
+    if (tab !== 'surface' || !practice) return
+    const wrapper = document.getElementById(`content-${practice.view_id}`), shadow = wrapper?.querySelector('[data-managed-root]')?.shadowRoot
+    const view = snapshot?.views.find(view => view.id === practice.view_id), link = view?.bundle.behaviors.find(behavior => behavior.type === 'submit' && behavior.form_id === practice.form_id)
+    const button = link ? shadow?.getElementById(`v-${practice.view_id}-${link.element_id}`) : null
+    ;(button ?? wrapper)?.scrollIntoView({ block: 'nearest' }); button?.focus({ preventScroll: true })
+  }, [tab, flowPractice, flowKey])
   return <WorkspaceLayout ref={workspace} nativeMac={desktopPlatform() === 'darwin' && Boolean(window.pliuna) && window.pliuna.transport !== 'web'}
     taskInert={Boolean(snapshot && organization?.archiveTaskId === snapshot.task.id)} agentPending={reviewCount}
     header={<><b className="window-brand">Pliuna</b><PaneToggle side="left" /><div className="window-tools"><SettingsShortcut open={() => void settings()} /><PaneToggle side="right" pending={reviewCount} /></div></>}
@@ -734,19 +914,57 @@ function App() {
     {error && <div className="error" role="alert">{error}<button onClick={() => void Promise.all([refresh(), reloadModels()]).catch(e => setError(String(e)))}>重新查询状态</button></div>}
     {snapshot ? <><div className="workspace-tabs" role="tablist" aria-label="任务工作区">{([
       ['surface', '内容', 'doc'], ['resources', '材料', 'folder'], ['execution', '记录', 'clock'], ['flow', '执行流程', 'flow']
-    ] as const).map(([id, label, glyph]) => <button key={id} role="tab" id={`tab-${id}`} aria-selected={id === 'execution' ? ['execution', 'data', 'answers'].includes(tab) : tab === id} aria-controls="workspace-panel" onClick={() => { if (canLeave()) { setError(''); setFlowFocus(null); setTab(id) } }}><WorkspaceIcon name={glyph} />{label}</button>)}</div><div className="workspace-scroll" role="tabpanel" id="workspace-panel" aria-labelledby={`tab-${tab === 'answers' || tab === 'data' ? 'execution' : tab}`}>
+    ] as const).map(([id, label, glyph]) => <button key={id} role="tab" id={`tab-${id}`} aria-selected={id === 'execution' ? ['execution', 'data', 'answers'].includes(tab) : id === 'surface' ? ['surface','flow-content'].includes(tab) : tab === id} aria-controls="workspace-panel" onClick={() => { if (canLeave()) { setError(''); setFlowContent(null); setFlowPractice(null); setTab(id) } }}><WorkspaceIcon name={glyph} />{label}</button>)}</div><div className="workspace-scroll" role="tabpanel" id="workspace-panel" aria-labelledby={`tab-${tab === 'answers' || tab === 'data' ? 'execution' : tab === 'flow-content' ? 'surface' : tab}`}>
       {['execution', 'data', 'answers'].includes(tab) && <nav className="workspace-record-nav" aria-label="记录分类">{([
         ['execution', '执行记录'], ['data', '任务数据'], ['answers', '作答记录']
       ] as const).map(([id, label]) => <button key={id} aria-pressed={tab === id} onClick={() => { if (canLeave()) setTab(id) }}>{label}</button>)}</nav>}
-      {tab === 'surface' && currentScope && <section className="chapter-scope" aria-label="确认修改范围"><div><b>确认修改范围</b><p>{currentScope.view_id ? '在正文下选择要修改的章节，再继续原请求。' : '先选择原请求对应的内容。'}</p></div><div className="inline-actions"><label htmlFor="chapter-scope-view">内容<select id="chapter-scope-view" value={snapshot.views.some(view => view.id === currentScope.view_id) ? currentScope.view_id : ''} disabled={busy} onChange={event => { if (canLeave()) setChapterScope({ ...currentScope, view_id: event.target.value }) }}><option value="" disabled>选择本页内容…</option>{snapshot.views.map((view, index) => <option key={view.id} value={view.id}>{viewTitle(view, index)}</option>)}</select></label><button disabled={busy} onClick={() => { if (canLeave()) setChapterScope(null) }}>稍后处理</button></div></section>}
-      {tab === 'surface' && <div className="document">{snapshot.views.length > 1 && <nav className="content-directory" aria-label="内容目录"><label htmlFor="content-location">本页内容</label><select id="content-location" value="" onChange={event => { const target = document.getElementById(`content-${event.target.value}`); target?.scrollIntoView({ block: 'start', behavior: 'smooth' }) }}><option value="" disabled>定位到内容…</option>{snapshot.views.map((view, index) => <option key={view.id} value={view.id}>{viewTitle(view, index)}</option>)}</select></nav>}{snapshot.view_page && snapshot.view_page.total > 10 && <div className="inline-actions"><button disabled={busy || snapshot.view_page.offset === 0} onClick={() => void changeViewPage(snapshot.view_page!.offset - 10)}>上一页内容</button><span>第 {snapshot.view_page.offset + 1}–{Math.min(snapshot.view_page.offset + 10, snapshot.view_page.total)} 项 / 共 {snapshot.view_page.total} 项</span><button disabled={busy || snapshot.view_page.offset + 10 >= snapshot.view_page.total} onClick={() => void changeViewPage(snapshot.view_page!.offset + 10)}>下一页内容</button></div>}{(snapshot.surface.layout?.slots.flatMap(slot => slot.groups) ?? [{ id: 'default', type: 'column', views: snapshot.views.map(v => v.id) }]).map(group => <div key={group.id} className={'surface-group ' + (group.type === 'responsive_columns' ? 'surface-columns' : '')} style={{ ...(group.type === 'responsive_columns' && 'column_weights' in group && group.column_weights ? { '--surface-columns': group.column_weights.map(weight => `minmax(0,${weight}fr)`).join(' ') } : {}), gap: ({ none: 0, small: 8, medium: 16, large: 24 } as Record<string, number>)[group.gap ?? 'medium'], alignItems: group.align === 'start' ? 'start' : group.align === 'center' ? 'center' : 'stretch' }}>{group.views.map(viewId => { const v = snapshot.views.find(item => item.id === viewId); return v ? <ManagedView key={v.id} view={v} taskId={snapshot.task.id} viewOffset={snapshot.view_page?.offset ?? 0} modelId={modelId} enabled={!busy && snapshot.task.state === 'active'} refresh={refresh} onDirty={onDirty} onSubmission={onSubmission} register={registerEditor} onChapterResolve={() => workspace.current?.showAgent()} sourceRequest={currentScope?.view_id === v.id ? currentScope.request : undefined} onSourceResolved={() => setChapterScope(null)} /> : null })}</div>)}{!snapshot.views.length && <section className="empty-state"><h2>尚无已发布内容</h2><p>{run ? 'Agent 正在处理。排版后的内容发布后会显示在这里。' : '排版后的内容发布后会显示在这里。指令、回复和进度请在右侧 Agent 面板查看。'}</p><div className="inline-actions">{snapshot.task_data.total > 0 && <button onClick={() => setTab('data')}>查看任务数据</button>}<button onClick={() => { workspace.current?.showAgent() }}>打开 Agent 输入</button>{!modelId && <button className="primary" onClick={() => void settings('models')}>配置主模型</button>}</div></section>}</div>}
+      {tab === 'surface' && currentScope && <section className="chapter-scope" aria-label="确认修改范围">
+        <b>确认修改范围</b>
+        {!scopedHandout && <p>{currentScope.view_id ? '在正文下选择要修改的章节，再继续原请求。' : '先选择原请求对应的内容。'}</p>}
+        <div className="inline-actions"><label htmlFor="chapter-scope-view">内容<select id="chapter-scope-view" value={snapshot.views.some(view => view.id === currentScope.view_id) ? currentScope.view_id : ''} disabled={busy} onChange={event => { if (canLeave()) setChapterScope({ ...currentScope, view_id: event.target.value }) }}><option value="" disabled>选择本页内容…</option>{snapshot.views.map((view, index) => <option key={view.id} value={view.id}>{viewTitle(view, index)}</option>)}</select></label>{!scopedHandout && <button disabled={busy} onClick={() => { if (canLeave()) setChapterScope(null) }}>稍后处理</button>}</div>
+        {scopedHandout && <div ref={setScopeEditor} />}
+      </section>}
+      {tab === 'surface' && <div className="document">
+        {snapshot.views.length > 1 && handouts.length !== snapshot.views.length && <nav className="content-directory" aria-label="内容目录">
+          <label htmlFor="content-location">本页内容</label>
+          <select id="content-location" value="" onChange={event => document.getElementById(`content-${event.target.value}`)?.scrollIntoView({ block: 'start', behavior: 'smooth' })}>
+            <option value="" disabled>定位到内容…</option>
+            {snapshot.views.map((view, index) => <option key={view.id} value={view.id}>{viewTitle(view, index)}</option>)}
+          </select>
+        </nav>}
+        {snapshot.view_page && snapshot.view_page.total > 10 && <div className="inline-actions"><button disabled={busy || snapshot.view_page.offset === 0} onClick={() => void changeViewPage(snapshot.view_page!.offset - 10)}>上一页内容</button><span>第 {snapshot.view_page.offset + 1}–{Math.min(snapshot.view_page.offset + 10, snapshot.view_page.total)} 项 / 共 {snapshot.view_page.total} 项</span><button disabled={busy || snapshot.view_page.offset + 10 >= snapshot.view_page.total} onClick={() => void changeViewPage(snapshot.view_page!.offset + 10)}>下一页内容</button></div>}
+        <HandoutDirectory handouts={handouts} />
+        {(snapshot.surface.layout?.slots.flatMap(slot => slot.groups) ?? [{ id: 'default', type: 'column', views: snapshot.views.map(v => v.id) }]).map(group => <div key={group.id} className={'surface-group ' + (group.type === 'responsive_columns' ? 'surface-columns' : '')} style={{ ...(group.type === 'responsive_columns' && 'column_weights' in group && group.column_weights ? { '--surface-columns': group.column_weights.map(weight => `minmax(0,${weight}fr)`).join(' ') } : {}), gap: ({ none: 0, small: 8, medium: 16, large: 24 } as Record<string, number>)[group.gap ?? 'medium'], alignItems: group.align === 'start' ? 'start' : group.align === 'center' ? 'center' : 'stretch' }}>
+          {group.views.map(viewId => {
+            const view = snapshot.views.find(item => item.id === viewId)
+            if (!view) return null
+            return <ManagedView key={view.id} practice={flowPractice?.key === flowKey && flowPractice.target.view_id === view.id ? flowPractice.target : undefined} onPracticeAccepted={intent => setFlowPractice(old => old?.key === flowKey && old.target.intent_key === intent ? null : old)} view={view} taskId={snapshot.task.id} viewOffset={snapshot.view_page?.offset ?? 0} modelId={modelId} enabled={!busy && snapshot.task.state === 'active'} refresh={refresh} onDirty={onDirty} onSubmission={onSubmission} register={registerEditor} onChapterResolve={() => workspace.current?.showAgent()} sourceRequest={currentScope?.view_id === view.id ? currentScope.request : undefined} onSourceResolved={() => setChapterScope(null)} scopeEditor={scopeEditor} />
+          })}
+        </div>)}
+        {!snapshot.views.length && <section className="empty-state"><h2>尚无已发布内容</h2><p>{run ? 'Agent 正在处理。排版后的内容发布后会显示在这里。' : '排版后的内容发布后会显示在这里。指令、回复和进度请在右侧 Agent 面板查看。'}</p><div className="inline-actions">{snapshot.task_data.total > 0 && <button onClick={() => setTab('data')}>查看任务数据</button>}<button onClick={() => { workspace.current?.showAgent() }}>打开 Agent 输入</button>{!modelId && <button className="primary" onClick={() => void settings('models')}>配置主模型</button>}</div></section>}
+      </div>}
       {tab === 'resources' && <Materials key={snapshot.task.id} taskId={snapshot.task.id} active={snapshot.task.state==='active'} onDirty={onDirty} />}
       {tab === 'data' && <TaskData key={snapshot.task.id} snapshot={snapshot} />}
-      {tab === 'answers' && <AnswerHistory key={snapshot.task.id} snapshot={snapshot} continueDisabled={busy || Boolean(run) || !modelId || snapshot.task.state !== 'active'} onReturnToContent={() => { if (canLeave()) setTab('surface') }} onContinue={answerId => { if (!confirm(`基于当前选中的正式作答发送新请求？这会调用当前主模型，并产生一次新的运行。\n作答 ID：${answerId}`)) return; void act({ type: 'request.submit', task_id: snapshot.task.id, text: `请阅读已保存的正式作答（ID：${answerId}），继续本任务。`, model_config_id: modelId, resource_ids: [], import_ids: [] }) }} />}
-      {tab === 'flow' && <RunnerFlow key={flowKey} taskId={snapshot.task.id} epoch={snapshot.runtime_epoch} focus={flowFocus?.key === flowKey ? flowFocus.target : undefined} paused={settingsOpen || exportOpen || creating} onApproval={openFlowApproval} />}
+      {tab === 'answers' && <AnswerHistory key={snapshot.task.id} snapshot={snapshot} continueDisabled={busy || Boolean(run) || !modelId || snapshot.task.state !== 'active'} onReturnToContent={() => { if (canLeave()) setTab('surface') }} onContinue={answerId => {
+        const feedback = models.features?.learning_harness && modelId !== 'fixture'
+        if (!confirm(`将选中的正式作答发送给当前主模型？\n作答 ID：${answerId}`)) return
+        if (feedback) workspace.current?.showAgent()
+        void act({ type: 'request.submit', task_id: snapshot.task.id,
+          text: feedback ? '请根据原题和正式作答提供反馈。说明理由，并给出下一步练习建议。' : `请阅读已保存的正式作答（ID：${answerId}），继续本任务。`,
+          model_config_id: modelId, resource_ids: [], import_ids: [], ...(feedback ? { request_key: crypto.randomUUID(), learning_feedback: { answer_id: answerId } } : {}) })
+      }} />}
+      {tab === 'flow' && <ExecutionFlow key={flowKey} taskId={snapshot.task.id} epoch={snapshot.runtime_epoch} focus={flowFocus?.task === snapshot.task.id ? flowFocus.target : undefined} paused={settingsOpen || exportOpen || creating || flowRecord?.key === flowKey} onRemember={rememberFlow} onNavigate={openFlowTarget} />}
+      {tab === 'flow-content' && (flowContent?.task_id === snapshot.task.id && flowContent.runtime_epoch === snapshot.runtime_epoch ? <PublishedFlowVersion value={flowContent} onClose={() => { setFlowContent(null); setTab('flow') }} /> : <div className="execution-flow-history"><p role="status">该版本在当前工作区不可用。</p><button type="button" onClick={() => setTab('flow')}>返回执行流程</button></div>)}
+      {flowRecord?.key === flowKey && <AgentDialog title={flowRecord.action.kind === 'record' ? '原执行记录' : flowRecord.action.kind === 'approval' ? '待审批操作' : '原操作结果'} close={() => { if (!flowRecordPending) setFlowRecord(null) }}>
+        {flowRecord.action.kind === 'record' ? <RunOutcome taskId={snapshot.task.id} run={{ id: flowRecord.source.run_id, state: flowRecord.source.state, primary_reason: flowRecord.source.reason ?? null }} />
+          : flowRecord.action.kind === 'action' || flowRecord.action.kind === 'call' ? <RecordBrowser taskId={snapshot.task.id} kind={flowRecord.action.kind} label="原操作" initialId={flowRecord.action.id} followReferences={false} />
+          : flowRecord.approval ? <ApprovalCard id={flowRecord.action.id} label={approvalLabel({ summary: flowRecord.approval })} busy={flowRecordPending} proceed="批准" reject="拒绝" onProceed={() => void checkFlowRecord('approve')} onReject={() => void checkFlowRecord('deny')} />
+          : flowRecord.operation && <><p>操作编号：{flowRecord.operation.id}</p><p role="status">{({ committed: '已确认提交', not_applied: '未生效', cancelled: '已取消' } as Record<string, string>)[flowRecord.operation.state] ?? '原操作结果待核对。'}</p><button type="button" disabled={flowRecordPending} onClick={() => void checkFlowRecord()}>重新核对原操作</button></>}
+        {flowRecordStatus && <p role="status">{flowRecordStatus}</p>}
+      </AgentDialog>}
       {tab === 'execution' && <ExecutionHistory key={snapshot.task.id} snapshot={snapshot} />}
     </div></> : <div className="workspace-scroll"><section className="workspace-start"><header><span className="eyebrow">本地工作空间</span><h1>{tasks.length ? '选择任务' : '尚无任务'}</h1><p>{tasks.length ? '从左侧选择已有任务，或新建任务。打开任务不会自动运行 Agent。' : '先配置主模型，再创建任务并发送消息。内容、任务数据、作答和执行记录分别保存。'}</p></header><div className="start-actions"><button className="primary" onClick={newTask}>{tasks.length ? '新建任务' : '创建第一个任务'}</button><button onClick={() => void settings('models')}>配置模型与审批</button></div><dl className="workspace-readiness"><div><dt>主模型</dt><dd>{readyModels.length ? `${readyModels.length} 个已配置` : '未配置 · 不自动联网'}</dd></div><div><dt>审批</dt><dd>{models.approval.mode === 'manual' ? '手动批准具体动作' : '独立辅助审批'}</dd></div><div><dt>可用入口</dt><dd>任务内容 / 数据 / 材料 / 作答 / 请求与执行记录</dd></div><div><dt>计算能力</dt><dd>Monty · 通过工具发现可用性</dd></div></dl></section></div>}</>}
-    agent={<AgentPanel key={snapshot?.task.id ?? 'no-task'} snapshot={snapshot} run={run} approvalTarget={approvalTarget?.key === flowKey ? approvalTarget.target : undefined} modelId={modelId} models={models} busy={busy} text={text} setText={setText} composer={composer} onDirty={onDirty} onQueueChange={onQueueChange} onChapterScope={openChapterScope} onFlow={openFlow} refresh={async()=>{await refresh();await reloadModels()}} act={act} settings={() => void settings('models')} onConfirmSurface={update => void completeSurface(update, true)} onShowFlow={openFlow} onRecords={() => { if (canLeave()) { setTab('execution'); workspace.current?.showContent() } }} />}
+    agent={<AgentPanel key={flowKey || 'no-task'} snapshot={snapshot} run={run} approvalTarget={approvalTarget?.key === flowKey ? approvalTarget.target : undefined} messageTarget={messageTarget?.key === flowKey ? messageTarget.target : undefined} queueTarget={queueTarget?.key === flowKey ? queueTarget : undefined} modelId={modelId} models={models} busy={busy} text={text} setText={setText} composer={composer} onDirty={onDirty} onQueueChange={onQueueChange} onChapterScope={openChapterScope} onFlow={openFlow} refresh={async()=>{await refresh();await reloadModels()}} act={act} settings={() => void settings('models')} onConfirmSurface={update => void completeSurface(update, true)} onShowFlow={() => openFlow()} onRecords={() => { if (canLeave()) { setTab('execution'); workspace.current?.showContent() } }} />}
     footer={<><span className={connected ? 'online' : ''}>{connected ? '● 运行时已连接' : '○ 未连接运行时'}</span><span>本地运行</span><span>{snapshot ? `${snapshot.views.length} 个内容单元 · ${snapshot.task_data.total} 个数据对象 · ${snapshot.answer_total} 份作答` : `${tasks.length} 个本地任务`}</span></>}
   >
     {exportOpen && snapshot && <DialogFocus><ExportPanel snapshot={snapshot} close={() => setExportOpen(false)} /></DialogFocus>}

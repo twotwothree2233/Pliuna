@@ -107,6 +107,23 @@ it('checks asynchronous readers through the same file identity contract', async 
   const handle = await openRegularFile(target)
   try { expect(await handle.readFile('utf8')).toBe('async') } finally { await handle.close() }
 })
+it('keeps an async read valid while another file is published in the same directory', async () => {
+  const { root, target } = scene(); fs.writeFileSync(target, 'unchanged')
+  const stat = fs.promises.stat, folder = fs.realpathSync(root)
+  let published = false
+  vi.spyOn(fs.promises, 'stat').mockImplementation((async (...args: Parameters<typeof stat>) => {
+    const current = await Reflect.apply(stat, fs.promises, args)
+    if (args[0] === folder && !published) {
+      published = true
+      fs.writeFileSync(join(folder, 'another-page'), 'published')
+      fs.utimesSync(folder, new Date(0), new Date(0))
+    }
+    return current
+  }) as typeof stat)
+  const handle = await openRegularFile(target)
+  try { expect(await handle.readFile('utf8')).toBe('unchanged'); expect(published).toBe(true) }
+  finally { await handle.close() }
+})
 it('bounds reads and detects file growth during a read', () => {
   const { target } = scene(); fs.writeFileSync(target, 'old')
   expect(() => readRegularFileSync(target, 2)).toThrow('FILE_SIZE_LIMIT')

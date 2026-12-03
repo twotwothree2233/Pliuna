@@ -179,6 +179,10 @@ type: "run.cancel"
 task_id: string
 run_id: string
 } | {
+type: ("harness.pause" | "harness.resume")
+task_id: string
+run_id: string
+} | {
 type: "approval.decide"
 task_id: string
 approval_id: string
@@ -207,6 +211,15 @@ view_id: string
 view_revision: number
 expected_state_revision: number
 form_id: string
+intent_key?: string
+} | {
+type: "answer.status"
+task_id: string
+view_id: string
+view_revision: number
+expected_state_revision: number
+form_id: string
+intent_key: string
 } | {
 type: "sync.subscribe"
 task_id: string
@@ -455,6 +468,15 @@ operation_id: string
 code: ("IMPORT_SOURCE_UNAVAILABLE" | "IMPORT_SOURCE_CHANGED" | "IMPORT_TOO_LARGE" | "IMPORT_UNSAFE_SOURCE" | "IMPORT_TRANSFER_FAILED")
 } | {
 type: "request.submit"
+request_key?: string
+learning_feedback?: ({
+answer_id: string
+} | {
+view_id: string
+view_revision: number
+form_id: string
+intent_key: string
+})
 task_id: string
 text: string
 model_config_id: string

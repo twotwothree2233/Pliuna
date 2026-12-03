@@ -83,6 +83,14 @@ export class PluginDerivations {
     if (rows.length > 1) fail()
     return rows.length ? this.validate(task, JSON.parse(rows[0]!.payload_json)) : null
   }
+  pdfIndex(task: string, input: string, output?: string) {
+    const row = this.db.prepare(`SELECT payload_json FROM records WHERE task_id=? AND kind='material.derived'
+      AND json_extract(payload_json,'$.input.id')=? AND (? IS NULL OR json_extract(payload_json,'$.output.id')=?)
+      ORDER BY sequence DESC LIMIT 1`).get(task, input, output ?? null, output ?? null) as { payload_json: string } | undefined
+    if (!row) return null
+    const value = this.validate(task, JSON.parse(row.payload_json))
+    return { input: value.input as Identity, output: value.output as Identity, pages: value.pages as Proposal['pages'], partial: value.partial as boolean }
+  }
   navigation(task: string, output: string): Row | null {
     const value = this.forOutput(task, output)
     if (!value) return null

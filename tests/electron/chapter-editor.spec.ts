@@ -56,7 +56,7 @@ test.beforeAll(async () => {
       window.pliuna={platform:'linux',request:async request=>{h.requests.push(request);if(request.type==='request.list')return {ok:true,data:{items:[{request_id:source.request_id,state:'confirmation_required',code:'CHAPTER_SCOPE_REQUIRED',text:source.text,text_truncated:source.text_truncated,model_selection:{id:source.model_config_id},materials:[]}],next_before:null,summary:{pending:1,confirmation:1}}};return {ok:true,data:{items:[],next_cursor:null,next_before:null}}}};
       root.render(<RequestComposer taskId="task" active={true} text="" setText={()=>{}} modelId="newly-selected-model" models={{models:[],approval:{mode:'manual',model_id:''}}} busy={false} run={false} composer={{current:null}} onDirty={()=>{}} refresh={async()=>{}} queueOpen={false} setQueueOpen={()=>{}} onQueueChange={()=>{}} onChapterScope={source=>{h.scope=source;return true}}/>);
     };
-  `, resolveDir: process.cwd(), loader: 'tsx' }, bundle: true, write: false, platform: 'browser', format: 'iife', jsx: 'automatic' })).outputFiles[0]!.text
+  `, resolveDir: process.cwd(), loader: 'tsx' }, bundle: true, write: false, platform: 'browser', format: 'iife', jsx: 'automatic', loader: { '.css': 'empty' } })).outputFiles[0]!.text
   app = await electron.launch({ executablePath: createRequire(import.meta.url)('electron'), args: [entry], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '' } })
   page = await app.firstWindow()
   await page.addScriptTag({ content: script })

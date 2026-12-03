@@ -98,7 +98,7 @@ it('exports personal feedback only by explicit fragment and exact answer selecti
  expect(()=>call('export.prepare',{...selection,answer_ids:[]})).toThrow(expect.objectContaining({code:'EXPORT_PERSONAL_SELECTION_REQUIRED'}))
  job=call('export.prepare',{...selection,answer_ids:[answer.id]});expect(job.html).toContain('PERSONAL_FEEDBACK');expect(job.html).toContain('ORIGINAL_QUESTION');expect(job.html).toContain('SAVED_ANSWER');expect(job.html).not.toContain('CURRENT_LESSON');expect(job.html).not.toContain(answer.id);expect(job.html).not.toContain(answer.view_history_id)
  const control=new Database(join(root,'export-control.sqlite'));const snapshot=JSON.parse((control.prepare('SELECT manifest FROM export_jobs WHERE id=?').get(job.id) as any).manifest).snapshot;control.close()
- expect(snapshot).toMatchObject({version:1,answer_ids:[answer.id],views:[{view_id:view.id,fragments:[{id:'feedback',category:'feedback',personal_binding:{version:1,answer_id:answer.id,view_history_id:answer.view_history_id}}]}]})
+ expect(snapshot).toMatchObject({version:3,answer_ids:[answer.id],answers:[{answer_id:answer.id,history_id:answer.view_history_id}],views:[{view_id:view.id,fragments:[{id:'feedback',category:'feedback',personal_binding:{version:1,answer_id:answer.id,view_history_id:answer.view_history_id}}]}]})
  store.close();store=new RuntimeStore(root);expect(call('export.status',{operation_id:job.id})).toMatchObject({phase:'interrupted',pinned:true});call('export.cancel',{operation_id:job.id});expect(store.snapshot(task).answers[0]!.value).toEqual({response:'SAVED_ANSWER'})
 })
 it('rejects wrong answer history, foreign binding and malformed selectors without creating a snapshot',()=>{

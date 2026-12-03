@@ -11,6 +11,7 @@ export interface ToolCall { id: string; type: 'function'; function: { name: stri
 export interface ChatMessage { role: 'system' | 'user' | 'assistant' | 'tool'; content: string | null; tool_calls?: ToolCall[]; tool_call_id?: string }
 export interface ToolDefinition { type: 'function'; function: { name: string; description: string; parameters: unknown } }
 export interface Completion { request_link?: import('./request-evidence').RequestLink; text: string; calls: ToolCall[]; finish: 'stop' | 'tool_calls'; usage?: ProviderTokenUsage }
+export type ToolBatchPolicy = 'legacy' | 'individual-receipts'
 export interface ModelCandidate { id: string; context_tokens?: number; max_output_tokens?: number; conflicts: string[] }
 export interface ModelCatalogue { models: ModelCandidate[]; source: 'service'; fetched_at: string }
 export class ModelError extends Error {
@@ -95,7 +96,7 @@ export class ChatAdapter {
       throw new ModelError(signal.aborted ? 'MODEL_CANCELLED' : 'MODEL_NETWORK_ERROR')
     }
   }
-  async complete(config: ModelConfiguration, key: string, messages: ChatMessage[], tools: ToolDefinition[] | undefined, signal: AbortSignal, onText?: (text: string) => void, outputLimit = config.max_output_tokens): Promise<Completion> {
+  async complete(config: ModelConfiguration, key: string, messages: ChatMessage[], tools: ToolDefinition[] | undefined, signal: AbortSignal, onText?: (text: string) => void, outputLimit = config.max_output_tokens, toolBatch: ToolBatchPolicy = 'legacy'): Promise<Completion> {
     let partial = false, usage: Completion['usage'], upstream: ModelError | undefined
     const terminalDrain = new AbortController()
     let terminalTimer: ReturnType<typeof setTimeout> | undefined
@@ -195,8 +196,15 @@ export class ChatAdapter {
       if (signal.aborted) throw new ModelError('MODEL_CANCELLED', partial)
       if (upstream) throw upstream
       if (!done) throw new ModelError('MODEL_STREAM_MISSING_DONE', partial)
+      if (!finish && toolBatch === 'individual-receipts' && usage)
+        throw new ModelError('MODEL_STREAM_MISSING_FINISH', partial, false, usage)
       if (!finish || (finish === 'stop' && calls.size) || (finish === 'tool_calls' && !calls.size)) throw new ModelError('MODEL_STREAM_INVALID_FINISH', partial)
       const ordered = [...calls].sort(([a], [b]) => a - b)
+      if (toolBatch === 'individual-receipts') {
+        if (ordered.some(([index, call], position) => index !== position || !call.id || !/^[a-zA-Z0-9_-]{1,64}$/.test(call.function.name)))
+          throw new ModelError('INVALID_TOOL_CALL', true, false, usage)
+        return { text, calls: ordered.map(([, call]) => call), finish, usage }
+      }
       if (ordered.length && !tools?.length) {
         if (ordered.some(([index, call], position) => index !== position || !call.id)) throw new ModelError('INVALID_TOOL_CALL', true)
         const diagnostic = inputDiagnostic(diagnosticContext('model_result', 'model_result', 'resubmit_result'), [issue('UNEXPECTED_TOOL_CALL', '/tool_calls', 'A final response without tool calls', 'Return the required final result directly. Do not call any tool.')])

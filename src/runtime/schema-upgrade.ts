@@ -12,6 +12,8 @@ import type { RestoreJournal } from './restore-journal'
 import { installChapterSchema } from './runner/chapter-state'
 import { installContentTreeSchema } from './runner/content-tree-state'
 import { installProductionIdentitySchema } from './runner/production-identity'
+import { installHarnessSchema } from './harness/schema'
+import { installAnswerIntents } from './learning/answer-intents'
 
 export type BusinessSchema = 1 | 2
 const fail = (code: string, message: string): never => { throw new ContractError(code, message) }
@@ -33,6 +35,7 @@ export function hasV2Writes(db: Database.Database): boolean {
 export function purgeRunnerTask(db: Database.Database, task: string): void {
   if (!db.inTransaction) fail('TASK_DELETE_TRANSACTION', 'Runner history must be removed in the controlled Task deletion transaction')
   if (readBusinessSchema(db) === 1) return
+  db.prepare('DELETE FROM harness_runs WHERE task_id=?').run(task)
   for (const table of ['runner_production_submissions', 'runner_artifact_slots', 'runner_content_intent_relations', 'runner_content_tree_cursors', 'runner_content_tree_heads', 'runner_content_trees', 'runner_chapter_assemblies', 'runner_chapter_publication_evidence', 'runner_chapter_publications', 'runner_chapter_inheritance', 'runner_chapter_proposals', 'runner_chapter_intents', 'runner_content_scope_revisions', 'runner_chapter_updates', 'runner_chapter_heads', 'runner_chapter_manifests', 'runner_chapter_resources', 'runner_deliveries', 'runner_view_mappings', 'runner_manifests', 'runner_surface_history', 'runner_publications', 'runner_batches', 'runner_scopes', 'runner_index_cursors', 'runner_index_reads', 'runner_contribution_inventories', 'runner_work_outputs', 'runner_inventory_sources', 'runner_artifacts', 'runner_candidates', 'runner_artifact_owners', 'runner_outlines', 'runner_attempts', 'runner_work', 'runner_runs', 'runner_budget_reservations', 'runner_budgets', 'runner_content_removals', 'runner_content_plans', 'runner_consumptions', 'runner_inputs']) db.prepare(`DELETE FROM ${table} WHERE task_id=?`).run(task)
 }
 
@@ -65,11 +68,29 @@ export function assertCurrentBusinessFormat(db: Database.Database): void {
 
 function installBusinessExtensions(db: Database.Database): void {
   assertCurrentBusinessFormat(db)
-  installChapterSchema(db)
-  installContentTreeSchema(db)
-  installProductionIdentitySchema(db)
-  installTaskOrganization(db)
-  db.exec(workspaceQuerySql)
+  db.transaction(() => {
+    installChapterSchema(db)
+    installContentTreeSchema(db)
+    installProductionIdentitySchema(db)
+    installHarnessSchema(db)
+    installAnswerIntents(db)
+    installTaskOrganization(db)
+    db.exec(workspaceQuerySql)
+  }).immediate()
+}
+
+export function assertLearningPreflight(db: Database.Database): void {
+  assertCurrentBusinessFormat(db)
+  for (const table of ['harness_runs', 'harness_work', 'harness_delivery_receipts', 'learning_answer_intents', 'learning_feedback_receipts']) {
+    if (db.prepare(`PRAGMA foreign_key_check(${table})`).get()) fail('LEARNING_DB_PREFLIGHT', 'Learning execution references require reconciliation before accepting new work')
+  }
+  const invalid = db.prepare(`SELECT 1 FROM harness_runs h JOIN requests q ON q.id=h.request_id JOIN records r ON r.id=h.input_record_id
+    WHERE q.task_id<>h.task_id OR r.task_id<>h.task_id OR r.kind<>'message.user' OR json_extract(r.payload_json,'$.request_id') IS NOT h.request_id
+    UNION ALL SELECT 1 FROM learning_answer_intents i JOIN answers a ON a.id=i.answer_id JOIN view_history v ON v.id=a.view_history_id
+    WHERE a.task_id<>i.task_id OR v.task_id<>i.task_id OR a.form_id<>i.form_id OR v.view_id<>i.view_id OR v.view_revision<>i.view_revision
+    UNION ALL SELECT 1 FROM learning_feedback_receipts f JOIN answers a ON a.id=f.answer_id JOIN records m ON m.id=f.message_id JOIN requests q ON q.id=f.request_id
+    WHERE a.task_id<>f.task_id OR m.task_id<>f.task_id OR q.task_id<>f.task_id OR m.kind<>'harness.answer' LIMIT 1`).get()
+  if (invalid) fail('LEARNING_DB_PREFLIGHT', 'Learning records do not match their task and original version')
 }
 
 // Only a private candidate or a brand-new database may be passed here.
@@ -82,6 +103,8 @@ export function upgradeCandidate(db: Database.Database, previous: BusinessSchema
     installChapterSchema(db)
     installContentTreeSchema(db)
     installProductionIdentitySchema(db)
+    installHarnessSchema(db)
+    installAnswerIntents(db)
     db.prepare('UPDATE schema_version SET version=2,applied_at=? WHERE version=1').run(new Date().toISOString())
     installWriteEvidence(db, previous)
     installTaskOrganization(db)

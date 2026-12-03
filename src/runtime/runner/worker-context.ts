@@ -73,7 +73,7 @@ function validMessage(record: HistoryRecord, owner: ExecutionScope): ChatMessage
     const source = record.payload.conversation_source
     if (!source || typeof source !== 'object' || Array.isArray(source) || Object.keys(source).some(key => !['task_id', 'id', 'sequence', 'kind'].includes(key))
       || source.task_id !== owner.task_id || typeof source.id !== 'string' || !source.id || !sequence(source.sequence) || source.sequence < 1 || source.sequence >= record.sequence
-      || (message.role === 'user' ? !['message.user', 'runner.input.received'].includes(source.kind) : message.role === 'assistant' ? !['runner.answer', 'message.assistant', 'model.response', 'conversation.reply'].includes(source.kind) : true)
+      || (message.role === 'user' ? !['message.user', 'runner.input.received'].includes(source.kind) : message.role === 'assistant' ? !['runner.answer', 'message.assistant', 'model.response', 'conversation.reply', 'harness.answer'].includes(source.kind) : true)
       || typeof message.content !== 'string' || message.tool_calls !== undefined || message.tool_call_id !== undefined) invalid()
   } else if (record.kind === 'model.response') {
     if (message.role !== 'assistant' || message.content !== null && typeof message.content !== 'string' || message.tool_call_id !== undefined) invalid()

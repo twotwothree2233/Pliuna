@@ -40,6 +40,19 @@ const hints: Record<string, string> = {
   MODEL_CONTEXT_LENGTH_EXCEEDED: '服务明确拒绝上下文长度。安全压缩仍无法完成时停止，原记录及已提交结果保留。',
   CONTEXT_RECOVERY_NO_PROGRESS: '压缩后输入未缩小，已停止续接，避免重复超容请求。原记录及已提交结果保留。',
   MODEL_TOOL_NO_PROGRESS: '模型未能修正工具格式。本次执行已结束，已完成的成果保留，无需处理。',
+  HARNESS_TOOL_NO_PROGRESS: '模型未能纠正工具调用，本次执行已停止。已发布的内容保留。',
+  LEARNING_DELIVERY_PLAN_REQUIRED: '模型未提交交付计划。本次未发布正文，也未显示草稿。',
+  LEARNING_DELIVERY_PLAN_INVALID: '交付计划未通过校验，本次未开始生成正文。',
+  LEARNING_RETRY_ALREADY_PUBLISHED: '原任务已有页面发布。请指明要补做的页面。',
+  LEARNING_RETRY_IN_PROGRESS: '原任务仍在执行。请查看原任务的状态。',
+  LEARNING_RETRY_UNRESOLVED: '原任务的发布结果待核对，请先检查原任务。',
+  LEARNING_RETRY_UNAVAILABLE: '没有可沿用的发布计划。请说明要重做的内容。',
+  LEARNING_PUBLICATION_TOOL_REQUIRED: '模型把正文当成了聊天答复。未发布的正文没有显示在对话里。',
+  LEARNING_EDIT_RECEIPT_REQUIRED: '这次修改没有正式提交，原文仍可查看。',
+  LEARNING_MATH_INVALID: '模型未能修正公式语法。含有该公式的页面未发布，已发布的页面保留。',
+  LEARNING_PAGE_SOURCE_SELECTION: '模型未能为待发布页面选定有效的材料片段。该页面未发布。',
+  LEARNING_PAGE_SOURCE_MISSING: '待发布页面缺少指定材料的有效引用。该页面未发布。',
+  LEARNING_SOURCE_UNAVAILABLE: '模型引用的材料片段无法核验。该页面未发布。',
   MODEL_TOOL_REPLAY_LIMIT: '无法安全区分新操作与先前操作。本次执行已停止，已有成果保留，未重放操作。',
   INVALID_WORKER_RESULT: '模型未能提交有效结果。相关交付未完成，已完成的成果保留，无需处理。',
   INVALID_PRESENTATION_PLAN: '排版结果未通过检查。相关内容未发布，已发布的成果保留，无需处理。',
@@ -79,4 +92,9 @@ export function modelErrorMessage(error: unknown): string {
   if (hints[code]) return `${code} · ${hints[code]}`
   if (/^(INCOMPATIBLE_|INVALID_(STREAM|TOOL|USAGE)|UNEXPECTED_TOOL|MODEL_(OUTPUT|FRAME|STREAM))/.test(code)) return `${code} · 服务返回与当前协议不兼容或超过限额；保持关闭，不执行残缺工具，不显示原始服务正文。`
   return message
+}
+
+export function harnessBlockedNotice(code: string | null | undefined): string | undefined {
+  return code && (['HARNESS_TOOL_NO_PROGRESS', 'LEARNING_PUBLICATION_TOOL_REQUIRED', 'LEARNING_EDIT_RECEIPT_REQUIRED', 'LEARNING_MATH_INVALID', 'LEARNING_PAGE_SOURCE_SELECTION', 'LEARNING_PAGE_SOURCE_MISSING', 'LEARNING_SOURCE_UNAVAILABLE'].includes(code) || /^LEARNING_(?:DELIVERY_PLAN|RETRY)_/.test(code))
+    ? hints[code] : undefined
 }
