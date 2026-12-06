@@ -13,7 +13,8 @@ import { RpcError } from './rpc'
 import type { PluginDerivations } from './derivations'
 
 type Row = Record<string, any>
-export type CallSource = { run_id: string | null; action_id?: string; parent_call_id?: string; instance_id?: string; chain: string[]; signal: AbortSignal; owner?: ExecutionScope; harness?: Readonly<{ run_id: string; request_id: string; operation_key: string }>; valid(): void; authorize?(request: ModelRequest): void; accountTool?(operationId: string, phase: ToolAccountingPhase): void; approve(action: string, input: unknown, signal: AbortSignal): Promise<void>; checkApproval(action: string, input: unknown): void }
+export type CallSource = { run_id: string | null; action_id?: string; parent_call_id?: string; instance_id?: string; chain: string[]; signal: AbortSignal; owner?: ExecutionScope; harness?: Readonly<{ run_id: string; request_id: string; operation_key: string; work_id?: string }>; valid(): void; authorize?(request: ModelRequest): void; accountTool?(operationId: string, phase: ToolAccountingPhase): void; approve(action: string, input: unknown, signal: AbortSignal): Promise<void>; checkApproval(action: string, input: unknown): void }
+type PreparedCall = { approval: (action: string, input: unknown) => void } | { callId: string; actionId: string; operationKey: string }
 export type PluginCallResourceScope = { call_id: string; task_id: string; run_id: string | null; parent_call_id: string | null; instance_key: string; instance_id: string | null; owner?: ExecutionScope }
 type Active = { task: string; digest: string; source: CallSource; controller: AbortController; settled: Promise<void>; instance?: string; ended_reason?: string }
 const now = () => new Date().toISOString()
@@ -21,7 +22,7 @@ export class PluginCalls {
   private active = new Map<string, Active>()
   private closed = false
   constructor(private db: Database.Database, private epoch: string, private control: PluginControl, private directory: PluginDirectory, private processes: PluginProcesses, private references: (task: string, refs: unknown[]) => void, private record: (task: string, kind: string, payload: Row) => void, private commitUploads: (call: string) => Row[] = () => [], private settleUploads: (call: string, success: boolean) => void = () => {}, private saveOutput?: (task: string, call: string, instance: string, digest: string, global: boolean, bytes: Buffer) => Promise<void>, private derivations?: PluginDerivations) {}
-  async call(task: string, capabilityId: string, args: unknown, references: unknown[], source: CallSource, registered?: (id: string) => void): Promise<unknown> {
+  async call(task: string, capabilityId: string, args: unknown, references: unknown[], source: CallSource, registered?: (id: string) => void, prepared?: PreparedCall): Promise<unknown> {
     const owner = captureExecutionScope(source.owner, task)
     if (owner && owner.run_id !== source.run_id) throw new ContractError('RUNNER_OWNERSHIP_INVALID', 'Plugin call belongs to another Run')
     source = { ...source, ...(owner ? { owner } : {}) }
@@ -38,16 +39,41 @@ export class PluginCalls {
     checkSource()
     const instanceKey = resolved.digest + ':' + (copy.manifest.access_level === 'global' ? 'global' : task)
     if (source.chain.includes(instanceKey) || source.chain.length >= defaults.tool.nested_max_depth) throw new ContractError('PLUGIN_CALL_CYCLE', 'Nested calls cannot reenter an instance or exceed the source depth limit')
-    const id = randomUUID(), controller = new AbortController(), abort = () => controller.abort()
+    // The process key is derived from the trusted package and its access level.
+    // Lost plugin effects must not stall unrelated model or document work.
+    const checkScope = () => {
+      if (!source.harness) return
+      if (this.db.prepare(`SELECT 1 FROM cleanup_jobs WHERE owner_kind='plugin_instance' AND state!='done'
+        AND json_extract(detail_json,'$.instance_key')=? LIMIT 1`).get(instanceKey))
+        throw new ContractError('PLUGIN_CLEANUP_PENDING', 'Wait for cleanup of this plugin instance.')
+      if (resolved.capability.effect !== 'read' && this.db.prepare(`SELECT 1 FROM calls c
+        WHERE (c.execution='unknown' OR EXISTS (SELECT 1 FROM actions a WHERE a.call_id=c.id AND a.result='unknown'))
+        AND (json_extract(c.limits_json,'$.instance_key')=? OR
+          (json_extract(c.limits_json,'$.instance_key') IS NULL AND c.task_id=?))
+        AND json_extract(c.limits_json,'$.effect') IS NOT 'read' LIMIT 1`).get(instanceKey, task))
+        throw new ContractError('PLUGIN_OPERATION_PENDING', 'Reconcile the original write to this plugin before another write.')
+    }
+    checkScope()
+    const resume = prepared && 'callId' in prepared ? prepared : undefined
+    const id = resume?.callId ?? randomUUID(), controller = new AbortController(), abort = () => controller.abort()
     let settled!: () => void
     const entry: Active = { task, digest: resolved.digest, source: { ...source, chain: [...source.chain, instanceKey] }, controller, settled: new Promise(resolve => { settled = resolve }) }
     this.db.transaction(() => {
       source.accountTool?.(id, 'reserved')
-      this.db.prepare("INSERT INTO calls (id,task_id,run_id,parent_call_id,instance_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES (?,?,?,?,?,?,'registered','not_sent','pending',?,?,1,?)").run(id, task, source.run_id, source.parent_call_id ?? null, source.instance_id ?? null, capabilityId, JSON.stringify({ arguments: args, references }), JSON.stringify({ ...defaults, package_digest: resolved.digest, plugin_version: copy.manifest.version, runtime_epoch: this.epoch, chain: entry.source.chain, instance_key: instanceKey, ...(owner ? { owner } : {}), ...(source.harness ? { harness: source.harness, effect: resolved.capability.effect } : {}) }), now())
+      const input = JSON.stringify({ arguments: args, references })
+      if (!resume) this.db.prepare("INSERT INTO calls (id,task_id,run_id,parent_call_id,instance_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES (?,?,?,?,?,?,'registered','not_sent','pending',?,?,1,?)").run(id, task, source.run_id, source.parent_call_id ?? null, source.instance_id ?? null, capabilityId, input, JSON.stringify({ ...defaults, package_digest: resolved.digest, plugin_version: copy.manifest.version, runtime_epoch: this.epoch, chain: entry.source.chain, instance_key: instanceKey, ...(owner ? { owner } : {}), ...(source.harness ? { harness: source.harness, effect: resolved.capability.effect } : {}), ...(prepared && 'approval' in prepared && resolved.capability.effect !== 'read' ? { staged_approval: true } : {}) }), now())
+      else {
+        const original = this.db.prepare(`SELECT a.id,a.request_json FROM calls c JOIN actions a ON a.call_id=c.id AND a.task_id=c.task_id
+          WHERE c.id=? AND c.task_id=? AND c.capability_id=? AND c.input_json=? AND c.state='waiting' AND c.dispatch='not_sent' AND c.commit_valid=1
+          AND a.id=? AND a.commit_valid=1 AND json_extract(c.limits_json,'$.harness.run_id')=?`).get(id, task, capabilityId, input, resume.actionId, source.harness?.run_id) as Row | undefined
+        if (!original || this.active.has(id)) throw new ContractError('PLUGIN_OPERATION_PENDING', 'The original prepared call is not available for dispatch')
+        source.checkApproval(original.id, JSON.parse(original.request_json))
+        this.db.prepare("UPDATE calls SET state='registered',wait_reason=NULL,limits_json=json_set(limits_json,'$.harness.resume_key',?) WHERE id=?").run(resume.operationKey, id)
+      }
     })()
     source.signal.addEventListener('abort', abort, { once: true }); if (source.signal.aborted) abort()
     this.active.set(id, entry)
-    let action: string | null = source.action_id ?? null, committed = false, returned = false
+    let action: string | null = resume?.actionId ?? source.action_id ?? null, committed = false, returned = false
     const input = { type: 'plugin.invoke', call_id: id, capability: capabilityId, arguments: args, references, effect: resolved.capability.effect, package_digest: resolved.digest }
     if (action) this.db.prepare("UPDATE actions SET call_id=?,kind='invocation',request_json=? WHERE id=? AND state='registered' AND commit_valid=1").run(id, JSON.stringify(input), action)
     const valid = () => {
@@ -57,7 +83,7 @@ export class PluginCalls {
       if (!row?.commit_valid || row.state === 'ended') throw new ContractError('PLUGIN_SOURCE_INVALID', 'Original call has ended')
       if (action && resolved.capability.effect !== 'read' && row.dispatch === 'not_sent' && row.state === 'executing') source.checkApproval(action, input)
     }
-    const wall = setTimeout(() => { this.invalidate(id); controller.abort() }, defaults.tool.operation_timeout_ms); wall.unref?.()
+    const wall = setTimeout(() => { entry.ended_reason ??= 'PLUGIN_OPERATION_TIMEOUT'; this.invalidate(id); controller.abort() }, defaults.tool.operation_timeout_ms); wall.unref?.()
     let settlement: Promise<unknown> | undefined
     try {
       registered?.(id)
@@ -67,10 +93,15 @@ export class PluginCalls {
           this.db.prepare("INSERT INTO actions (id,task_id,run_id,call_id,kind,state,source_json,request_json,commit_valid,created_at) VALUES (?,?,?,?,'invocation','registered',?,?,1,?)").run(action, task, source.run_id, id, JSON.stringify({ type: source.run_id ? 'run' : 'plugin', id: source.run_id ?? source.instance_id, epoch: this.epoch, ...(owner ? { owner } : {}), ...(source.harness ? { harness: source.harness } : {}) }), JSON.stringify(input), now())
         }
         this.db.prepare("UPDATE calls SET state='waiting',wait_reason='approval' WHERE id=?").run(id)
-        await source.approve(action, input, controller.signal); valid()
+        if (prepared && 'approval' in prepared) {
+          prepared.approval(action, input)
+          return { state: 'awaiting_approval', operation_id: id, action_id: action }
+        }
+        if (!resume) await source.approve(action, input, controller.signal)
+        valid()
         source.checkApproval(action, input)
       }
-      valid(); this.references(task, references)
+      valid(); checkScope(); this.references(task, references)
       this.db.prepare("UPDATE calls SET state='executing',wait_reason=NULL WHERE id=?").run(id)
       source.accountTool?.(id, 'dispatched')
       return await this.processes.execute(copy, task, { call_id: id, capability: resolved.capability.id, arguments: args, references, signal: controller.signal, nested: !!source.parent_call_id, valid, started: instance => { entry.instance = instance; this.db.prepare('UPDATE calls SET instance_id=? WHERE id=?').run(instance, id) }, ended: reason => { entry.ended_reason = reason; this.invalidate(id); controller.abort() }, dispatch: state => {
@@ -114,8 +145,16 @@ export class PluginCalls {
       if (row.state === 'ended' && row.result_json) return JSON.parse(row.result_json)
       const execution = row.dispatch === 'not_sent' ? 'not_executed' : returned ? 'success' : controller.signal.aborted && (!entry.ended_reason || ['PLUGIN_PROCESS_REVOKED', 'PLUGIN_TASK_STOPPED', 'PLUGIN_HOST_CLOSED'].includes(entry.ended_reason)) ? 'cancelled' : error instanceof RpcError ? 'failure' : 'unknown'
       const delivery = returned || (error instanceof ContractError && error.code === 'PLUGIN_OUTPUT_INVALID') ? 'failed' : 'delivered'
-      const declaredCode = error instanceof RpcError && resolved.capability.errors.includes(error.message) ? error.message : null
-      const result = { request_type: 'call', operation_id: id, execution, delivery, truncated: false, error: { code: error instanceof ContractError ? error.code : declaredCode ?? 'PLUGIN_CALL_FAILED', message: 'Original call ended; inspect its recorded dispatch and result. No automatic replay.' } }
+      const declaredCode = error instanceof RpcError && /^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(error.message) && resolved.capability.errors.includes(error.message) ? error.message : undefined
+      const contract = error instanceof ContractError ? error : undefined
+      const termination = entry.ended_reason && !['PLUGIN_CALL_FAILED', 'PLUGIN_CALL_CANCELLED'].includes(entry.ended_reason) ? entry.ended_reason : undefined
+      const code = termination ?? contract?.code ?? declaredCode ?? 'PLUGIN_CALL_FAILED'
+      const description = code === 'PLUGIN_REQUEST_TIMEOUT' ? `The plugin exceeded its ${resolved.capability.timeout_ms} ms execution deadline.`
+        : code === 'PLUGIN_OPERATION_TIMEOUT' ? `The original plugin operation exceeded its ${defaults.tool.operation_timeout_ms} ms host deadline.`
+        : contract?.message ?? (declaredCode ? `The plugin reported the declared error ${declaredCode}.`
+          : error instanceof RpcError ? 'The plugin rejected the original call without a recognized error code.' : 'The plugin host could not deliver the result of the original call.')
+      const result = { request_type: 'call', operation_id: id, execution, dispatch: row.dispatch, delivery, truncated: false,
+        error: { code, message: description, ...(error instanceof RpcError ? { rpc_code: error.code } : {}), ...(contract?.diagnostic ? { diagnostic: contract.diagnostic } : {}) } }
       this.db.transaction(() => {
         this.db.prepare("UPDATE calls SET state='ended',execution=?,delivery=?,result_json=?,commit_valid=0,ended_at=? WHERE id=?").run(execution, delivery, JSON.stringify(result), now(), id)
         if (action) this.db.prepare("UPDATE actions SET state='ended',result=?,commit_valid=0,result_json=?,ended_at=? WHERE id=? AND state!='ended'").run(row.dispatch === 'not_sent' ? 'not_executed' : 'unknown', JSON.stringify(result), now(), action)

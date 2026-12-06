@@ -22,7 +22,8 @@ it.each(['baseline', 'frozen_old_application'] as const)('reopens a synthetic le
   const open = (pilot = false) => {
     const models = new ModelService(adapter)
     models.configure({ type: 'model.configure', configuration: { id: model, base_url: 'https://example.invalid/v1', wire_model_id: 'synthetic', context_tokens: 20000, max_output_tokens: 2000, compatibility_profile: 'chat-max-tokens' }, api_key: 'isolated', confirm_memory_only: true })
-    return new RuntimeStore(directory, models, runtimeFeatures({ ...(fixture === 'baseline' ? { PLIUNA_TEST_RUNNER: 'legacy' } : { PLIUNA_ALLOW_LEGACY_DATA_UPGRADE: '1' }), PLIUNA_ENABLE_LEARNING_HARNESS: pilot ? '1' : '0' }))
+    return new RuntimeStore(directory, models, runtimeFeatures({ ...(fixture === 'baseline' ? { PLIUNA_TEST_RUNNER: 'legacy' } : { PLIUNA_ALLOW_LEGACY_DATA_UPGRADE: '1' }),
+      ...(pilot ? { PLIUNA_LEARNING_ENTRY: 'agent-authority' } : { PLIUNA_ENABLE_LEARNING_HARNESS: '0', PLIUNA_ENABLE_LEARNING_MATERIAL_WORKSPACE: '0' }) }))
   }
   let store = fixture === 'baseline' ? open() : new FrozenLegacyStore(directory), completed = false
   try {
@@ -104,8 +105,9 @@ it.each(['baseline', 'frozen_old_application'] as const)('reopens a synthetic le
     store = open(true)
     expect(store.handle({ type: 'model.list' })).toMatchObject({ features: { learning_harness: true } })
     expect(historyIds()).toEqual(beforeHistory)
-    expect(snapshot().records.some(record => record.id === oldConversation)).toBe(true)
-    expect(snapshot().records).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'message.assistant' }), expect.objectContaining({ kind: 'answer.submitted' })]))
+    expect(call<{ items: { id: string }[] }>('host.messages.page').items.some(record => record.id === oldConversation)).toBe(true)
+    expect(snapshot().records).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'answer.submitted' })]))
+    expect(snapshot().runs.some(item => item.id === conversation)).toBe(false)
     expect(active().draft).toEqual({ response: practice.draft })
     expect(snapshot().answers).toMatchObject([{ id: answer.id, value: { response: practice.submitted } }])
     expect(call('material.list')).toMatchObject({ items: [{ ...(fixture === 'baseline' ? { removed: true } : {}), resource: { id: resource_id } }] })
@@ -123,14 +125,14 @@ it.each(['baseline', 'frozen_old_application'] as const)('reopens a synthetic le
       const newExercise = { ...exercise, html: `<article id="original">${exercise.html.replace(practice.question, '新版练习问题')}</article>`, export: [{ id: 'question', category: 'learning' as const, source: { type: 'element' as const, element_id: 'original' } }] }
       const complete = vi.spyOn(adapter, 'complete').mockResolvedValueOnce({ text: '', calls: [{ id: 'compat-read', type: 'function', function: { name: 'read_request_material', arguments: JSON.stringify({ resource_id }) } }], finish: 'tool_calls', usage: { prompt_tokens: 50, completion_tokens: 15 } })
         .mockResolvedValueOnce({ text: '', calls: [{ id: 'compat-new-exercise', type: 'function', function: { name: 'publish_learning_pages', arguments: JSON.stringify({ pages: [{ slot: 'page/a', bundle: newExercise, source_keys: ['S1.1'] }] }) } }], finish: 'tool_calls', usage: { prompt_tokens: 100, completion_tokens: 300 } })
-        .mockResolvedValueOnce({ text: '新版练习已发布。', calls: [], finish: 'stop', usage: { prompt_tokens: 120, completion_tokens: 10 } })
+        .mockResolvedValueOnce({ text: '', calls: [], finish: 'stop', usage: { prompt_tokens: 120, completion_tokens: 10 } })
       const { request_id } = call<{ request_id: string }>('request.submit', { request_key: randomUUID(), text: practice.prompt, model_config_id: model, resource_ids: [], import_ids: [] })
       await vi.waitFor(() => expect(call('request.status', { request_id }), JSON.stringify(complete.mock.calls[2]?.[2].filter(message => message.role === 'tool'))).toMatchObject({ engine: 'harness', run_state: 'completed', run_reason: null }))
       const newView = snapshot().views.find(entry => entry.bundle.html.includes('新版练习问题'))!
       const newKey = { view_id: newView.id, view_revision: newView.revision, expected_state_revision: newView.state_revision }
       const newDraft = call<{ state_revision: number }>('draft.save', { ...newKey, fields: [{ path: practice.field, value: 'new formal answer' }] })
       const newAnswer = call<{ answer_id: string }>('answer.submit', { ...newKey, expected_state_revision: newDraft.state_revision, form_id: practice.formId })
-      store.close(); store = open(false)
+      store.close(); store = open(true)
       expect(snapshot().answers.map(item => item.id)).toEqual([answer.id, newAnswer.answer_id])
       expect(snapshot().views.map(item => item.id)).toContain(newView.id)
       const after = call<{ html: string; id: string }>('export.prepare', { answer_ids: [newAnswer.answer_id], view_ids: [newView.id] })

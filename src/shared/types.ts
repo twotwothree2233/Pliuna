@@ -1,4 +1,9 @@
+import type { LearningPracticeRequest, LearningReadingRequest } from './learning-practice'
 import type { ExecutionFlowQuery } from './execution-flow'
+import type { LearningHelpRequest } from './learning-guidance'
+import type { LearningDeliveryKind, LearningMaterialFocus, LearningPresentationRequest } from './learning-presentation'
+import type { MaterialHelpPurpose } from './learning-guidance'
+import type { LearningContinuityRequest } from './learning-continuity'
 import type { Bundle, DeliveryRecord, ExecutionScope, IpcRequest, HostModelRequest, HostPluginRequest, RunnerRun } from './contracts.generated'
 export type { ArtifactCandidate, ArtifactIndex, ChapterDependency, ChapterInheritance, ChapterIntent, ChapterManifest, ChapterOwnership, ChapterProposal, ChapterPublication, ChapterRegion, ChapterReplacement, ChapterUpdate, CompositionBatch, CompositionScope, ConsumptionStage, ContentLineage, ContentNode, ContentOperation, ContentOperationPlan, ContentTree, ContributionInventory, ContributionInventoryRef, DeliveryQuery, DeliveryRecord, ExecutionAttempt, ExecutionScope, ContentPlan, InputEvent, LogicalWork, Outline, OutlineSection, OutcomeRequirement, PresentationPlan, PublicationEntry, PublicationManifest, RunnerRun, WorkDependency, WorkOutputDeclaration } from './contracts.generated'
 export interface Task { id: string; title: string; state: 'active' | 'stopping' | 'stopped' | 'deleting'; revision: number }
@@ -20,6 +25,12 @@ export interface TaskMessage {
   execution?: Run
   request_state?: MessageRequestState
   sources?: { key: string; label: string; page?: number }[]
+  learning_object_id?: string
+  delivery?: LearningDeliveryKind
+  learning_fragment?: true
+  learning_document_id?: string
+  learning_document_title?: string
+  learning_page?: { history_id: string; revision: number }
 }
 export interface MessageRequestState { id: string; state: string; code: string | null; format_blocked?: boolean; missing_requirement_ids?: string[] }
 export interface TaskMessagePage {
@@ -27,6 +38,15 @@ export interface TaskMessagePage {
 }
 export interface TaskMessageText { text: string; next_cursor: string | null }
 export type HostMessageRequest =
+  | LearningHelpRequest
+  | LearningPresentationRequest
+  | LearningPracticeRequest
+  | LearningReadingRequest
+  | LearningContinuityRequest
+  | { type: 'host.learning.materials'; task_id: string; before?: number; request_id?: string; material_id?: string }
+  | { type: 'host.learning.material.source'; task_id: string; material_id: string; source_key: string }
+  | { type: 'host.learning.material.help'; task_id: string; focus: LearningMaterialFocus; purpose?: MaterialHelpPurpose; model_config_id?: string; candidate_id?: string; operation_key?: string }
+  | { type: 'host.learning.request'; task_id: string; request_key: string }
   | { type: 'host.messages.page'; task_id: string; before?: string; after?: string }
   | { type: 'host.messages.read'; task_id: string; message_id: string; cursor?: string }
   | { type: 'host.learning.source'; task_id: string; message_id: string; source_key: string }

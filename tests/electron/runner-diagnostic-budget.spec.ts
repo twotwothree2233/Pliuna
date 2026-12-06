@@ -63,13 +63,12 @@ test('production exceeds the former request and token limits alongside a bounded
     complete(producer!, { content: 'BUDGET_REGRESSION_FINAL：正文在诊断并发时正常完成。' }, 'stop')
     producer = undefined
     await expect.poll(async () => (await call<RunnerProjection>({ type: 'host.runner.status', task_id: task })).goals[0]?.run?.state).toBe('completed')
-    await expect(agent.getByRole('region', { name: '任务回复' })).toContainText('BUDGET_REGRESSION_FINAL')
+    await expect(center.getByRole('region', { name: '任务对话', exact: true })).toContainText('BUDGET_REGRESSION_FINAL')
     await agent.getByRole('navigation', { name: 'Agent 视图' }).getByRole('button', { name: '执行记录', exact: true }).click()
-    await expect(agent.getByRole('region', { name: '各目标状态' })).toBeVisible()
-    await expect(agent.getByRole('region', { name: '各目标状态' })).not.toContainText('正在结束执行')
-    await expect(center).not.toContainText('BUDGET_REGRESSION_FINAL')
+    await expect(agent.getByRole('region', { name: '本次执行动态' })).toContainText('回复已保存')
+    await expect(agent.locator('.agent-status')).toHaveText('本次执行已完成')
+    await expect(agent).not.toContainText('BUDGET_REGRESSION_FINAL')
     await expect(center.locator('.task-reply, .runner-working-copy, .runner-goals')).toHaveCount(0)
-    await expect(center.getByRole('heading', { name: '尚无已发布内容', exact: true })).toBeVisible()
     await expect(center.locator('.managed')).toHaveCount(0)
     expect(errors).toEqual([])
   } finally {

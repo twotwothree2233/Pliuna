@@ -148,7 +148,8 @@ function originalMessage(row: ConversationRow, task: string): ChatMessage | null
     return { role: 'assistant', content: value.text }
   }
   if (row.kind === 'model.response') return containsProducerResult(value.message.content) ? null : { role: 'assistant', content: value.message.content }
-  if (row.kind === 'harness.answer') return { role: 'assistant', content: value.text }
+  if (row.kind === 'harness.answer') return { role: 'assistant', content: value.delivery === 'learning-material' && value.fragment_id
+    ? JSON.stringify({ published_material: value.fragment_id }) : value.text }
   if (row.kind === 'message.assistant' || row.kind === 'conversation.reply') return containsProducerResult(value.text) ? null : { role: 'assistant', content: value.text }
   return { role: 'user', content: JSON.stringify({ request: value.text, ...(value.materials ? { request_materials: value.materials } : {}),
     ...(value.resource_ids?.length ? { resource_ids: value.resource_ids } : {}), ...(value.import_ids?.length ? { import_ids: value.import_ids } : {}) }) }

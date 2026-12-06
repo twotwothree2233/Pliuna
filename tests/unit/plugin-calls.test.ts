@@ -26,6 +26,7 @@ rl.on('line',line=>{
  if(m.method!=='tools.execute')return;
  const value=m.params.arguments.value;
  let waitingError;const finish=value=>send({jsonrpc:'2.0',id:m.id,result:{value,...(waitingError?{waiting_error:waitingError}:{})}});
+ if(value&&value.declaredError){send({jsonrpc:'2.0',id:m.id,error:{code:-32017,message:'FIXTURE_CANNOT_OPEN',data:{text:'PRIVATE_RPC_DETAIL'}}});return}
  if(value&&value.delay){setTimeout(()=>finish('delayed'),value.delay);return}
  if(value&&value.early){request('actions.submit',{task_id:m.params.task_id,mutation:value.early},()=>finish('returned before approval'));return}
  if(value&&value.cross){request('objects.list',{task_id:value.cross,input:{kind:'task_data'}},r=>finish(r.result||{rpc_error:r.error}));return}
@@ -58,7 +59,7 @@ rl.on('line',line=>{
 async function plugin(effect = 'read', name = 'fixture.calls', global = false): Promise<{ digest: string; capability: string }> {
  const source=join(root,name);await mkdir(source)
  await writeFile(join(source,'backend.cjs'),backend)
- await writeFile(join(source,'tool.json'),JSON.stringify({id:'echo',description:'fixture',when_to_use:'tests',input_schema:{type:'object',required:['value']},output_schema:{type:'object',required:['value']},effect,timeout_ms:2000,errors:[],examples:[]}))
+ await writeFile(join(source,'tool.json'),JSON.stringify({id:'echo',description:'fixture',when_to_use:'tests',input_schema:{type:'object',required:['value']},output_schema:{type:'object',required:['value']},effect,timeout_ms:2000,errors:['FIXTURE_CANNOT_OPEN'],examples:[]}))
  await writeFile(join(source,'manifest.json'),JSON.stringify({manifest_version:'0.1',protocol_version:'0.1',id:name,version:'1.0.0',access_level:global?'global':'task',contributes:[{id:'echo',kind:'tool',entry:'tool.json',description:'fixture'}],backend:{command:process.versions.electron ? 'node' : process.execPath,args:['backend.cjs'],entry:'backend.cjs'}}))
  const p=await call('plugin.internal.install',{source});await call('plugin.trust',{digest:p.digest,confirm_local_code:true,confirm_cross_task:global})
  const plan=await call('plugin.plan',{task_id:task,digest:p.digest});await call('plugin.enable',{task_id:task,digest:p.digest,fingerprint:plan.fingerprint,confirm_cross_task:global})
@@ -213,13 +214,16 @@ const harnessText = (text: string): Completion => ({ text, calls: [], finish: 's
 const harnessInvoke = (id: string, capability: string, value: unknown, references: unknown[] = []): Completion => ({
  ...harnessText(''), finish: 'tool_calls', calls: [{ id, type: 'function', function: { name: 'invoke_plugin', arguments: JSON.stringify({ capability, arguments: { value }, references }) } }],
 })
+const harnessTool = (id: string, name: string, fields: Record<string, unknown>): Completion => ({
+ ...harnessText(''), finish: 'tool_calls', calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(fields) } }],
+})
 function harnessModel() {
  store.models.configure({ type: 'model.configure', configuration: { id: 'learning-model', base_url: 'https://example.invalid/v1', wire_model_id: 'fixture',
   context_tokens: 16000, max_output_tokens: 512, compatibility_profile: 'chat-max-tokens' }, api_key: 'fixture', confirm_memory_only: true })
  return vi.spyOn(adapter, 'complete')
 }
 function harnessRequest(text: string, resources: string[] = []) {
- const run = call('request.submit', { task_id: task, request_key: crypto.randomUUID(), text, model_config_id: 'learning-model', resource_ids: resources, import_ids: [] })
+ const run = call('request.submit', { task_id: task, request_key: crypto.randomUUID(), text, model_config_id: 'learning-model', resource_ids: resources, import_ids: [], learning_workspace: { delivery: 'material' } })
  return { id: run.run_id as string, status: () => call('request.status', { task_id: task, request_id: run.request_id }).run_state }
 }
 function material(id: string) {
@@ -255,12 +259,45 @@ it('confines a real harness plugin to its declared materials and task', async ()
  expect(db.prepare('SELECT count(*) total FROM calls').get()).toEqual({ total: 4 })
 })
 
-it.each(['approve', 'expire', 'revoke', 'cancel'] as const)('holds plugin dispatch until approval and handles %s', async decision => {
+it('gives the model the declared plugin failure and the original operation to inspect without another invocation', async () => {
+ const p = await plugin(), model = harnessModel()
+ let operation_id: string
+ model.mockResolvedValueOnce(harnessInvoke('failed-plugin', p.capability, { declaredError: true }, []))
+  .mockImplementationOnce(async (_config, _key, messages) => {
+   const reply = JSON.parse(messages.find(message => message.tool_call_id === 'failed-plugin')!.content!)
+   expect(reply).toMatchObject({ status: 'failed', code: 'FIXTURE_CANNOT_OPEN', message: expect.stringContaining('FIXTURE_CANNOT_OPEN'),
+    details: { operation_id: expect.any(String), dispatch: 'sent', execution: 'failure', rpc_code: -32017 } })
+   expect(JSON.stringify(messages)).not.toContain('PRIVATE_RPC_DETAIL')
+   operation_id = reply.details.operation_id
+   return harnessTool('failure-status', 'plugin_status', { operation_id })
+  }).mockImplementationOnce(async (_config, _key, messages) => {
+   expect(JSON.parse(messages.find(message => message.tool_call_id === 'failure-status')!.content!)).toMatchObject({ status: 'ok', data: {
+    operation_id, dispatch: 'sent', execution: 'failure', error: { code: 'FIXTURE_CANNOT_OPEN', rpc_code: -32017 },
+   } })
+   expect(JSON.stringify(messages)).not.toContain('PRIVATE_RPC_DETAIL')
+   return harnessText('')
+  })
+ const request = harnessRequest('Inspect the plugin failure.')
+ await vi.waitFor(async () => {
+  for (const { value } of model.mock.results) await value
+  expect(request.status()).toBe('completed')
+ })
+ expect(db.prepare('SELECT id FROM calls').pluck().all()).toEqual([operation_id!])
+})
+
+it.each(['approve', 'expire', 'revoke', 'disable', 'cancel'] as const)('holds plugin dispatch until approval and handles %s', async decision => {
  const p = await plugin('task-write'), model = harnessModel()
- model.mockImplementation(async (_lease, _task, messages) => messages.at(-1)?.role === 'tool' ? harnessText('Follow-up') :
-  messages.at(-1)?.content === 'Unrelated foreground question' ? harnessText('Available') : harnessInvoke('plugin-write', p.capability, 'application'))
+ model.mockImplementation(async (_lease, _task, messages) => {
+  const last = messages.at(-1)
+  if (last?.tool_call_id === 'plugin-write' || last?.tool_call_id === 'park-plugin') {
+   const { operation_id } = JSON.parse(last.content!).data
+   return last.tool_call_id === 'plugin-write' ? harnessTool('park-plugin', 'await_plugin_approval', { operation_id }) : harnessTool('execute-plugin', 'continue_plugin', { operation_id })
+  }
+  if (last?.role === 'tool') return harnessText('')
+  return last?.content === 'Unrelated foreground question' ? harnessTool('available', 'deliver_learning_reply', { delivery: 'coordination', text: 'Available', finish: true }) : harnessInvoke('plugin-write', p.capability, 'application')
+ })
  const request = harnessRequest('Write with approval'), a = await approval()
- expect(request.status()).toBe('waiting')
+ await vi.waitFor(() => expect(request.status()).toBe('waiting'))
  const origin = (call('host.messages.page', { task_id: task }) as TaskMessagePage).items.find(message => message.role === 'user' && message.text === 'Write with approval')
  expect(a).toMatchObject({ run_id: request.id, message_ids: [origin?.id] })
  const original = db.prepare('SELECT limits_json FROM calls WHERE dispatch=\'not_sent\'').get() as { limits_json: string }
@@ -274,6 +311,9 @@ it.each(['approve', 'expire', 'revoke', 'cancel'] as const)('holds plugin dispat
  } else if (decision === 'revoke') {
   await call('plugin.revoke', { digest: p.digest })
   expect(() => call('approval.decide', { task_id: task, approval_id: a.id, decision: 'approve' })).toThrow()
+ } else if (decision === 'disable') {
+  await call('plugin.disable', { digest: p.digest, task_id: task })
+  expect(() => call('approval.decide', { task_id: task, approval_id: a.id, decision: 'approve' })).toThrow()
  } else if (decision === 'cancel') {
   call('run.cancel', { task_id: task, run_id: request.id })
   expect(() => call('approval.decide', { task_id: task, approval_id: a.id, decision: 'approve' })).toThrow()
@@ -283,8 +323,9 @@ it.each(['approve', 'expire', 'revoke', 'cancel'] as const)('holds plugin dispat
  if (decision === 'cancel') expect(request.status()).toBe('cancelled')
  else {
   await vi.waitFor(() => expect(request.status()).toBe('completed'))
-  const output = model.mock.calls.at(-1)![2].find(message => message.role === 'tool')!
-  expect(JSON.parse(output.content!)).toMatchObject({ status: decision === 'approve' ? 'ok' : 'failed' })
+  const output = model.mock.calls.at(-1)![2].find(message => message.tool_call_id === 'execute-plugin')!
+  expect(JSON.parse(output.content!)).toMatchObject(decision === 'approve' ? { status: 'ok' }
+   : { status: 'ok', data: { state: 'not_executed' } })
  }
  const messages = (call('host.messages.page', { task_id: task }) as TaskMessagePage).items
  expect(call('host.run.results', { task_id: task, run_id: request.id, offset: 0 }).items).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'call', state: 'ended' })]))
@@ -298,16 +339,24 @@ it('uses assisted approval on its original action and counts its input and outpu
  await store.models.test('learning-model', 'approval')
  model.mockClear()
  call('approval.configure', { mode: 'assisted', model_id: 'learning-model', confirm_external_processing: true })
- model.mockResolvedValueOnce(harnessInvoke('assisted-write', p.capability, 'lesson note'))
-  .mockResolvedValueOnce(harnessText(JSON.stringify({ decision: 'approve', reason: 'User asked to store this lesson note.' })))
-  .mockResolvedValueOnce(harnessText('Lesson note stored'))
+ model.mockImplementation(async (_lease, _key, messages, tools) => {
+  if (!tools) return harnessText(JSON.stringify({ decision: 'approve', reason: 'User asked to store this lesson note.' }))
+  const last = messages.at(-1)
+  if (last?.tool_call_id === 'assisted-write' || last?.tool_call_id === 'await-assisted') {
+   const { operation_id } = JSON.parse(last.content!).data
+   return last.tool_call_id === 'assisted-write' ? harnessTool('await-assisted', 'await_plugin_approval', { operation_id }) : harnessTool('continue-assisted', 'continue_plugin', { operation_id })
+  }
+  return last?.role === 'tool' ? harnessText('') : harnessInvoke('assisted-write', p.capability, 'lesson note')
+ })
  const request = harnessRequest('Save a lesson note')
  await vi.waitFor(() => expect(request.status()).toBe('completed'))
- expect(model).toHaveBeenCalledTimes(3)
- expect(model.mock.calls[1]![3]).toBeUndefined()
+ expect(model).toHaveBeenCalledTimes(5)
+ expect(model.mock.calls.filter(args => args[3] === undefined)).toHaveLength(1)
  expect(store.snapshot(task).approvals[0]).toMatchObject({ mode: 'assisted', decision: 'approve', evaluation: { decided_by: 'model' } })
  expect(db.prepare("SELECT dispatch,execution FROM calls").get()).toEqual({ dispatch: 'sent', execution: 'success' })
- expect(db.prepare('SELECT sum(input_tokens) input,sum(output_tokens) output FROM harness_attempts WHERE run_id=?').get(request.id)).toEqual({ input: 60, output: 15 })
+ expect(db.prepare('SELECT sum(input_tokens) input,sum(output_tokens) output FROM harness_attempts WHERE run_id=?').get(request.id)).toEqual({ input: 80, output: 20 })
+ expect(db.prepare(`SELECT count(*) FROM records WHERE kind='model.request.accounting'
+   AND json_extract(payload_json,'$.run_id')=? AND json_extract(payload_json,'$.phase')='completed'`).pluck().get(request.id)).toBe(5)
 })
 it('startup preserves dispatched unknown facts without replaying calls',async()=>{
  const id=crypto.randomUUID();db.prepare("INSERT INTO calls (id,task_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES (?,?,'historical','executing','sent','pending','{}','{}',1,'now')").run(id,task)

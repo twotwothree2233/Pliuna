@@ -41,10 +41,10 @@ async function freePort() {
 
 const chooseTask = (page: Page, title: string) => page.locator('.task-row').filter({ hasText: title }).click()
 async function openFromMessage(page: Page, text: string) {
-  const chat = page.getByRole('region', { name: '任务对话', exact: true })
+  const chat = page.getByRole('region', { name: '请求执行', exact: true })
   if (!(await chat.isVisible())) await page.getByRole('button', { name: '打开Agent 栏' }).click()
-  await expect(chat.getByRole('article', { name: '你的消息' }).first()).toBeVisible()
-  const message = chat.getByRole('article', { name: '你的消息' }).filter({ hasText: text })
+  await expect(chat.getByRole('article', { name: '学习请求' }).first()).toBeVisible()
+  const message = chat.getByRole('article', { name: '学习请求' }).filter({ hasText: text })
   const older = chat.getByRole('button', { name: '加载更早消息' })
   for (let i = 0; i < 3 && !(await message.isVisible()) && await older.isVisible(); i++) {
     await older.click()
@@ -270,9 +270,9 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
     await expect(record).toBeVisible()
     await record.getByRole('button', { name: '关闭弹窗' }).click()
     await row(web, b.request_id).getByRole('button', { name: '原消息', exact: true }).click()
-    await expect(web.getByRole('article', { name: '你的消息' }).filter({ hasText: second })).toBeFocused()
+    await expect(web.getByRole('article', { name: '学习请求' }).filter({ hasText: second })).toBeFocused()
     await row(web, b.request_id).getByRole('button', { name: '查看正式回复' }).click()
-    await expect(web.getByRole('article', { name: 'Agent的消息' }).filter({ hasText: '第二条正式回复' })).toBeFocused()
+    await expect(web.getByRole('main').getByRole('article', { name: 'Agent的消息' }).filter({ hasText: '第二条正式回复' })).toBeFocused()
     expect(errors).toEqual([])
     await openFromMessage(desktop, '置于较后的完成请求 12')
     await expect(expander(desktop, missing.request_id)).toHaveAttribute('aria-expanded', 'true')

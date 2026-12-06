@@ -14,9 +14,10 @@ export const learningRouteKey = 'learning-delivery-route'
 export const learningPlanTool = 'plan_learning_delivery'
 export const learningDirectReply = 'deliver_learning_reply'
 export type LearningEditTarget = { document_id: string; version: string; block_ids: string[] }
-export type LearningEdit = { documentId: string; version: string; targets: string[]; scope: string[] }
+export type LearningEdit = { documentId: string; version: string; targets: string[]; scope: string[]; material?: true }
 export type LearningRoute = { operation: string } & (
   { mode: 'dialogue' } | { mode: 'edit'; edit: LearningEdit } |
+  { mode: 'material'; title: string; units: string[] } |
   { mode: 'publication'; plan: LearningPublication; originalRequestId?: string } | { mode: 'blocked'; reason: string }
 )
 
@@ -32,10 +33,13 @@ function pageSlot(index: number): string {
 
 const positive = { type: 'integer', minimum: 1 }
 const materialKey = { type: 'string', pattern: '^M[1-9][0-9]*$' }
-export const learningPlanDefinition = (canEdit: boolean): HarnessTool['definition'] => ({ type: 'function', function: {
-  name: learningPlanTool, description: `Call alone. Choose publication for new artifacts, retry_previous for a failed publication, or dialogue to continue with extra tools.${canEdit ? ' Choose edit for a requested change to identified blocks.' : ''} No artifact body.`,
+export const learningPlanDefinition = (canEdit: boolean, workspace?: 'material' | 'sidebar', focused = false): HarnessTool['definition'] => ({ type: 'function', function: {
+  name: learningPlanTool, description: workspace
+    ? `Call alone. Choose dialogue for a follow-up that does not need a material edit.${canEdit ? ` Choose edit if the learner’s request calls for changing existing material. Use exact IDs from the content tools.${focused ? ' Omit edit_target only to edit the referenced paragraph.' : ''}` : ''} To deliver an answer or ask a question now, use deliver_learning_reply.`
+    : `Call alone. Choose publication for new artifacts, retry_previous for a failed publication, or dialogue to continue with extra tools.${canEdit ? ' Choose edit for a requested change to identified blocks.' : ''} No artifact body.`,
   parameters: { type: 'object', additionalProperties: false, required: ['mode'], properties: {
-    mode: { enum: ['dialogue', 'publication', 'retry_previous', ...(canEdit ? ['edit'] : [])] },
+    mode: { enum: ['dialogue', ...(!workspace ? ['publication', 'retry_previous'] : []), ...(canEdit ? ['edit'] : [])] },
+    ...(!workspace ? {
     groups: { type: 'array', minItems: 1, items: { type: 'object', additionalProperties: false, required: ['kind'], properties: {
       kind: { enum: ['page', 'exercise'] },
       page_count: { ...positive, description: 'Independent artifacts. Omit for one.' },
@@ -45,6 +49,7 @@ export const learningPlanDefinition = (canEdit: boolean): HarnessTool['definitio
     atomic: { type: 'boolean', description: 'True if all requested pages must become visible together.' },
     custom_bundle: { type: 'boolean', description: 'Set true only when the request needs custom HTML/SVG layout or controls beyond a standard answer form. Markdown, formulas and a submittable answer use the standard tools.' },
     summary: { type: 'object', additionalProperties: false, description: 'Include for a requested chat recap after publication. Omit for a publication-only request. Use {} if no point count is given.', properties: { points: positive } },
+    } : {}),
     ...(canEdit ? { edit_target: { type: 'object', additionalProperties: false, required: ['document_id', 'version', 'block_ids'], properties: {
       document_id: { type: 'string', minLength: 1 }, version: { type: 'string', minLength: 1 },
       block_ids: { type: 'array', minItems: 1, uniqueItems: true, items: { type: 'string', minLength: 1 }, description: 'Exact block IDs from the content tools. Include an insertion or move destination parent if needed. Ask if the intended target is unclear.' },
@@ -52,12 +57,12 @@ export const learningPlanDefinition = (canEdit: boolean): HarnessTool['definitio
   } },
 } })
 
-export function validatePlanMode(input: Readonly<Record<string, unknown>>): void {
+export function validatePlanMode(input: Readonly<Record<string, unknown>>, focused = false): void {
   if (input.mode === 'publication' && !input.groups) bad('/groups', 'Specify the artifacts to publish.')
   if (input.mode !== 'publication') for (const field of ['groups', 'atomic', 'custom_bundle', 'summary']) {
     if (field in input) bad(`/${field}`, 'Use this field only for publication.')
   }
-  if (input.mode === 'edit' && !input.edit_target) bad('/edit_target', 'Provide the document, version and exact target blocks.')
+  if (input.mode === 'edit' && !input.edit_target && !focused) bad('/edit_target', 'Provide the document, version and exact target blocks.')
   if (input.mode !== 'edit' && 'edit_target' in input) bad('/edit_target', 'Use this field only for an edit.')
 }
 

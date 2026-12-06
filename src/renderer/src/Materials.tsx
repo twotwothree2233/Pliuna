@@ -1,3 +1,4 @@
+import type { MaterialPosition } from '../../shared/learning-guidance'
 import { useEffect, useRef, useState } from 'react'
 import { DialogFocus } from './Dialog'
 import { hostRequest } from './ModelSettings'
@@ -20,7 +21,7 @@ type Page = { items: Item[]; next_before: number | null }
 const labels = { waiting: '等待中', importing: '导入中', success: '已导入', failed: '失败', cancelled: '已取消' }
 const inProgress = (item: Item) => item.state === 'waiting' || item.state === 'importing'
 
-export function Materials({ taskId, active, onDirty }: { taskId: string; active: boolean; onDirty: (id: string, dirty: boolean) => void }) {
+export function Materials({ taskId, active, onDirty, onGuide }: { taskId: string; active: boolean; onGuide?(position: MaterialPosition): void; onDirty: (id: string, dirty: boolean) => void }) {
   const [recent, setRecent] = useState<Page | null>(null), [older, setOlder] = useState<Page | null>(null)
   const [view, setView] = useState<'materials' | 'history'>('materials')
   const [version, setVersion] = useState(0), [error, setError] = useState(''), [listError, setListError] = useState('')
@@ -161,7 +162,7 @@ export function Materials({ taskId, active, onDirty }: { taskId: string; active:
       <button aria-pressed={view === 'history'} onClick={() => setView('history')}>导入记录{pendingCount > 0 && <span className="material-counter">{pendingCount} 项导入中</span>}{failedCount > 0 && <span className="material-counter is-failed">{failedCount} 项失败</span>}</button>
     </nav>
     <div hidden={view !== 'materials'}>
-      <RecordBrowser taskId={taskId} kind="resource" label="全部资源" materials={{ version, onRefresh: showRecent }} />
+      <RecordBrowser taskId={taskId} kind="resource" label="全部资源" onGuide={active ? onGuide : undefined} materials={{ version, onRefresh: showRecent }} />
     </div>
     {view === 'history' && <section className="material-import-history" aria-label="导入操作">
       <div className="material-history-tools"><span>{older ? '更早记录' : '最近导入'}</span><button disabled={paging} onClick={showRecent}>{older ? '返回最近导入' : '刷新导入结果'}</button></div>
@@ -190,7 +191,7 @@ export function Materials({ taskId, active, onDirty }: { taskId: string; active:
     </section>}
     <details className="record-help materials-help"><summary>导入与使用说明</summary>
       <p>每批最多导入 50 项。单文件上限 256 MiB，粘贴文本上限 256 KiB。导入只保存材料，不会启动 Agent 或解析文件。</p>
-      <p>发送请求时默认使用当前任务已导入和正在导入的材料。可在 Agent 输入框旁调整本次范围。</p>
+      <p>普通学习请求默认使用本任务的资料，正在导入的会等到导入完成。可在输入框旁手动选择资料。</p>
     </details>
   </section>
 }

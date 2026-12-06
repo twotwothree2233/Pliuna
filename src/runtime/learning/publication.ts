@@ -71,8 +71,10 @@ export type LearningPublicationHost = {
   check(task: string, bundle: Bundle): void
   read(bundleId: string): Bundle
   publish(run: HarnessRun, operation: string, expected: number, candidates: PageCandidate[], recheck: () => void,
-    confirm: (pages: PublishedLearningPages) => void, signal: AbortSignal): PublishedLearningPages
+    confirm: (pages: PublishedLearningPages) => void, signal: AbortSignal, direct?: boolean): PublishedLearningPages
 }
+export const deliveryKey = { type: 'string', pattern: '^[a-zA-Z0-9_/-]{1,100}$' }
+export const artifactSlot = (key: unknown) => `artifact:${String(key)}`
 type PublishedLearningVersions = {
   official_page_versions: { slot: string; history_id: string; version: number; excerpt: string; excerpt_truncated: boolean; citations?: string[] }[]
   pending_slots: string[]
@@ -159,8 +161,11 @@ export function reconcileLearningPublication(db: Database.Database, run: Harness
     AND json_extract(source_json,'$.harness.run_id')=? AND json_extract(source_json,'$.harness.operation_key')=?`).get(run.taskId, run.id, operationKey) as { state: string; result: string; result_json: string } | undefined
   if (!action) return { confirmed: false }
   if (action.result === 'success') return { confirmed: true, result: JSON.parse(action.result_json).learning }
-  if (action.state === 'ended' && ['not_executed', 'failure', 'cancelled'].includes(action.result))
+  if (action.state === 'ended' && ['not_executed', 'failure', 'cancelled'].includes(action.result)) {
+    const error = action.result_json && JSON.parse(action.result_json)
+    if (error?.code && error.message) throw new ContractError(error.code, error.message, error.suggestion, error.diagnostic)
     throw new ContractError('LEARNING_PUBLICATION_INTERRUPTED', 'The original action did not publish a page. Recheck the slots before a new submission.')
+  }
   throw new ContractError('HARNESS_OPERATION_UNKNOWN', 'Query the original page publication before taking any further action.')
 }
 
@@ -190,6 +195,121 @@ function contentBundle({ title, body_markdown, paragraphs = [], question }: Lear
       { type: 'submit', element_id: 'exercise-submit', form_id: 'exercise' }],
     export: [{ id: 'learning-content', category: 'learning', source: { type: 'element', element_id: 'learning-content' } }],
   }
+}
+
+/** Shares the managed view commit path without planning or binding source quotas. */
+export function workspacePageTools(args: {
+  db: Database.Database; kernel: HarnessKernel; run: HarnessRun; work: HarnessWork; host: LearningPublicationHost;
+  sourceRefs(): ReadonlyMap<string, SourceRef>; checkSources(sources: SourceRef[]): void;
+  availableResource(id: string): boolean;
+}): HarnessTool[] {
+  const { db, kernel, run, work, host } = args, task = run.taskId
+  const key = (operation: string) => `${work.id}:${operation}`
+  const source_keys = { type: 'array', uniqueItems: true, items: { type: 'string', pattern: '^(?:S[0-9]+\\.[0-9]+|\\[\\[S[0-9]+\\.[0-9]+\\]\\])$' } }
+  const text = { type: 'string', pattern: '\\S' }
+  const checkResources = (bundle: Bundle) => {
+    for (const ref of bundle.references) if (ref.target.kind !== 'resource' || !args.availableResource(ref.target.id))
+      throw new ContractError('CONTENT_ACCESS_DENIED', 'The page uses a resource outside the current material grants.')
+  }
+  const commitment = (slot: unknown) => {
+    const id = artifactSlot(slot), receipt = kernel.delivery(run, id)
+    const page = receipt && db.prepare(`SELECT id,view_id,view_revision,bundle_resource_id,evidence_snapshot_json FROM view_history
+      WHERE task_id=? AND id=? AND view_revision=?`).get(task, receipt.businessRef, receipt.businessVersion) as
+      { id: string; view_id: string; view_revision: number; bundle_resource_id: string; evidence_snapshot_json: string } | undefined
+    if (!page) throw new ContractError('LEARNING_PAGE_NOT_PUBLISHED', 'Choose a confirmed page key.')
+    args.checkSources(JSON.parse(page.evidence_snapshot_json).learning_sources ?? [])
+    const bundle = host.read(page.bundle_resource_id)
+    checkResources(bundle)
+    if (bundle.export.some(fragment => ['answer', 'feedback', 'mixed_personal'].includes(fragment.category)))
+      throw new ContractError('CONTENT_ACCESS_DENIED', 'Personal results cannot be read through this tool.')
+    return { ...page, bundle }
+  }
+  const validatePages = (output: unknown) => {
+    for (const page of (output as PublishedLearningPages | undefined)?.pages ?? []) {
+      const live = commitment(page.slot)
+      if (live.id !== page.history_id || live.view_revision !== page.view_revision) throw new ContractError('LEARNING_PAGE_NOT_PUBLISHED', 'The saved publication is no longer available.')
+    }
+  }
+  const tool = (name: string, description: string, properties: object, required: string[]): HarnessTool['definition'] => ({ type: 'function',
+    function: { name, description, parameters: { type: 'object', additionalProperties: false, properties, required } } })
+  const commitTool: HarnessTool = {
+    definition: tool('declare_learning_deliveries', 'Optionally record or revise unconfirmed deliverables and their explicit dependencies. This does not publish anything.', {
+      items: { type: 'array', minItems: 1, items: { type: 'object', additionalProperties: false, required: ['key', 'required'],
+        properties: { key: deliveryKey, required: { type: 'boolean' }, needs: { type: 'array', items: deliveryKey, uniqueItems: true } } } },
+    }, ['items']),
+    refreshResult: true,
+    reconcile: operation => {
+      const saved = kernel.binding(run, `artifact-commitments:${key(operation)}`)
+      return saved ? { confirmed: true, result: saved } : { confirmed: false }
+    },
+    run: (input, _signal, scope) => kernel.bind(run, `artifact-commitments:${key(scope.operationKey)}`, () => {
+      scope.valid()
+      const items = input.items as { key: string; required: boolean; needs?: string[] }[]
+      if (new Set(items.map(item => item.key)).size !== items.length) throw new ContractError('HARNESS_DELIVERY_INVALID', 'Use each commitment key once.')
+      kernel.declareDelivery(run, work, items.map(item => ({ ...item, key: artifactSlot(item.key), needs: item.needs?.map(artifactSlot) })), true)
+      return { keys: items.map(item => item.key) }
+    }),
+  }
+  return [commitTool, {
+    definition: tool(publishTool, 'Publish one managed page, or an entire group in one transaction. Choose stable page keys. No plan or source count is required.', {
+      expected_surface_revision: { type: 'integer', minimum: 0 }, pages: { type: 'array', minItems: 1, items: { oneOf: [
+        { type: 'object', additionalProperties: false, required: ['slot', 'bundle'], properties: { slot: deliveryKey, bundle: managedPageInput, source_keys } },
+        { type: 'object', additionalProperties: false, required: ['slot', 'title'], anyOf: [{ required: ['body_markdown'] }, { required: ['question'] }],
+          properties: { slot: deliveryKey, title: text, body_markdown: text, question: text, source_keys } },
+      ] } },
+    }, ['pages']),
+    refreshResult: true,
+    reconcile: operation => reconcileLearningPublication(db, run, publishTool, key(operation)) ?? { confirmed: false },
+    validateReplay: (_input, output) => validatePages(output),
+    run(input, signal, scope) {
+      scope.valid()
+      const current = db.prepare('SELECT revision FROM surfaces WHERE task_id=?').pluck().get(task) as number
+      if (input.expected_surface_revision !== undefined && input.expected_surface_revision !== current)
+        throw structuredError('VERSION_CONFLICT', diagnostic, [{ ...issue('VERSION_CONFLICT', '/expected_surface_revision', `Current layout revision ${current}`,
+          'No page was published by this call. If the page is still needed, use the current revision or omit this optional parameter.'), observed: Number(input.expected_surface_revision),
+          repair: { op: 'replace', value: current } }])
+      const raw = input.pages as (LearningContent & { bundle?: unknown })[], refs = args.sourceRefs()
+      if (new Set(raw.map(item => item.slot)).size !== raw.length) bad('LEARNING_PUBLICATION_SLOT', '/pages', 'Use unique page keys.')
+      const pages = raw.map((item, index): PageCandidate => {
+        if (kernel.delivery(run, artifactSlot(item.slot))) bad('LEARNING_PUBLICATION_SLOT', `/pages/${index}/slot`, 'This page is already confirmed.')
+        const sources = normalizeSourceKeys(item.source_keys ?? []).map(ref => refs.get(ref) ?? bad('LEARNING_SOURCE_UNAVAILABLE', `/pages/${index}/source_keys`, 'Read the intended source or omit that citation.'))
+        const path = `/pages/${index}/bundle`
+        try {
+          const bundle = validateProducerBundle(item.bundle ?? contentBundle(item, index), { ...diagnostic, path: pointer => path + pointer })
+          checkResources(bundle)
+          host.check(task, bundle)
+          return { slot: item.slot, bundle, sources }
+        } catch (error) { return publicationValidation(error, path) }
+      })
+      const attempt = scope.attemptId
+      if (!attempt) throw new ContractError('HARNESS_LEASE_EXPIRED', 'Publication requires a live attempt.')
+      const eligible = () => scope.valid()
+      const candidates = db.transaction(() => {
+        kernel.declareDelivery(run, work, pages.filter(page => !kernel.hasDeliverySlot(run, artifactSlot(page.slot)))
+          .map(page => ({ key: artifactSlot(page.slot), required: false })))
+        return pages.map(page => kernel.candidate(run, work, artifactSlot(page.slot), attempt, page, eligible))
+      }).immediate()
+      return host.publish(run, key(scope.operationKey), Number(input.expected_surface_revision ?? current), pages,
+        () => { eligible(); args.checkSources(pages.flatMap(page => page.sources)); for (const page of pages) checkResources(page.bundle) }, result => {
+          for (const [index, candidate] of candidates.entries()) {
+            const page = result.pages[index]!
+            kernel.confirm(run, work, candidate, eligible, () => ({ ref: page.history_id, version: page.view_revision }))
+          }
+        }, signal, true)
+    },
+  }, {
+    definition: tool(publishedPageReader, 'Read a confirmed page of this request by key. Continue using next_offset.', { slot: deliveryKey, offset: { type: 'integer', minimum: 0 } }, ['slot']),
+    interruptibleRead: true, refreshResult: true,
+    validateReplay: input => { commitment(input.slot) },
+    run: (input, _signal, scope) => {
+      scope.valid()
+      const page = commitment(input.slot), offset = Number(input.offset ?? 0)
+      if (offset > page.bundle.html.length) throw new ContractError('LEARNING_PAGE_RANGE', 'Use the returned next_offset.')
+      const html = excerptPrefix(page.bundle.html.slice(offset), 4000), end = offset + html.length
+      return { slot: input.slot, history_id: page.id, view_id: page.view_id, view_revision: page.view_revision, html,
+        next_offset: end < page.bundle.html.length ? end : null }
+    },
+  }]
 }
 
 export function learningPageTools(args: {

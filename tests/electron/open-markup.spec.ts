@@ -48,6 +48,9 @@ test('open HTML/CSS remains isolated, interactive, exportable and restart-safe',
     await expect(view.getByText('Local details', { exact: true })).toHaveClass(/highlight/)
     expect(await view.locator('[id$="-details"]').evaluate(el => ({radius:getComputedStyle(el).borderRadius,shadow:getComputedStyle(el).boxShadow,before:getComputedStyle(el,'::before').content}))).toMatchObject({radius:'7px',before:'"DECORATION"'})
     await expect(view.getByRole('status')).toHaveText('已保存')
+    // The control updates optimistically; the initial saved label can remain
+    // visible until the debounced draft write starts.
+    await expect.poll(async () => (await call({ type: 'task.snapshot', task_id: task.id })).views[0]?.draft.visible).toBe(true)
     const snapshotBefore = await call({ type: 'task.snapshot', task_id: task.id })
     const job = await call({ type: 'export.prepare', task_id: task.id, answer_ids: [] })
     await expect.poll(async () => (await call({ type: 'export.status', task_id: task.id, operation_id: job.id })).phase).toBe('preview')

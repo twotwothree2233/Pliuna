@@ -4,16 +4,14 @@ import type { ModelRequest } from '../../shared/contracts.generated'
 import { materialRemoved } from '../material-removals'
 
 export class LearningToolGrant {
-  private readonly materials: Set<string>
   private readonly capabilities: Set<string>
 
-  constructor(private readonly db: Database.Database, private readonly task: string, materials: readonly string[], capabilities: readonly string[]) {
-    this.materials = new Set(materials)
+  constructor(private readonly db: Database.Database, private readonly task: string, private readonly materials: readonly string[] | (() => readonly string[]), capabilities: readonly string[]) {
     this.capabilities = new Set(capabilities)
   }
 
   material(task: string, id: string): void {
-    if (task !== this.task || !this.materials.has(id) || !this.db.prepare(`SELECT 1 FROM task_resources t JOIN tasks k ON k.id=t.task_id
+    if (task !== this.task || !(typeof this.materials === 'function' ? this.materials() : this.materials).includes(id) || !this.db.prepare(`SELECT 1 FROM task_resources t JOIN tasks k ON k.id=t.task_id
       WHERE t.task_id=? AND t.resource_id=? AND k.state='active' AND NOT ${materialRemoved('t.task_id', 't.resource_id')}`).get(task, id))
       throw new ContractError('HARNESS_SCOPE_DENIED', 'Use a currently authorized material bound to this request')
   }

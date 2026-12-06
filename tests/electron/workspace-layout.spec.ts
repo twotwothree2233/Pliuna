@@ -97,10 +97,10 @@ test('resizes real workspace, closes panes completely and retains task input acr
       expect(grown.clientHeight).toBeLessThanOrEqual(280)
       expect(grown.scrollHeight).toBeGreaterThan(grown.clientHeight)
       expect(grown.scrollWidth).toBeLessThanOrEqual(grown.clientWidth + 1)
-      const [pane, actions, button] = await Promise.all([page.locator('#pane-right').boundingBox(), actionRow.boundingBox(), send.boundingBox()])
+      const [pane, actions, button] = await Promise.all([page.getByRole('main').boundingBox(), actionRow.boundingBox(), send.boundingBox()])
       expect(actions!.y + actions!.height).toBeLessThanOrEqual(pane!.y + pane!.height)
       expect(button!.x + button!.width).toBeLessThanOrEqual(actions!.x + actions!.width + 1)
-      expect(await actionRow.locator('.composer-usage').isVisible()).toBe(true)
+      await expect(actionRow.locator('.composer-usage')).toHaveCount(0)
     }
     await checkLongDraft()
     const docStart = process.platform === 'darwin' ? 'Meta+ArrowUp' : 'Control+Home'
@@ -121,6 +121,10 @@ test('resizes real workspace, closes panes completely and retains task input acr
     await mobile.getByRole('button', { name: 'Agent', exact: true }).click()
     await expect(page.locator('#pane-right')).toBeVisible()
     await expect(page.getByRole('main')).toBeHidden()
+    await expect(page.locator('#pane-right').locator('.composer-usage')).toBeVisible()
+    await expect(input).toBeHidden()
+    await mobile.getByRole('button', { name: '内容', exact: true }).click()
+    await expect(input).toBeVisible()
     await expect(input).toHaveValue(longDraft)
     await expect(input).toHaveAttribute('data-retained-editor', 'yes')
     expect(await metrics()).toMatchObject({ start: 3, end: 17 })

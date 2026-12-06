@@ -1,3 +1,4 @@
+import type { MaterialPosition } from '../../shared/learning-guidance'
 import { type ReactNode, Fragment, useEffect, useRef, useState } from 'react'
 import type { Snapshot, View } from '../../shared/types'
 import { hostRequest } from './ModelSettings'
@@ -5,6 +6,7 @@ import { modelErrorMessage } from './model-errors'
 import { RunOutcome } from './RunOutcome'
 import { ContentReader } from './ContentReader'
 import { isPlainTextMaterial, MaterialTextPreview } from './MaterialTextPreview'
+import { LearningMaterialHelp } from './LearningMaterialHelp'
 import { MaterialBinaryPreview } from './MaterialBinaryPreview'
 import { binaryPreviewType } from '../../shared/material-formats'
 import { WorkspaceIcon } from './WorkspaceIcon'
@@ -16,7 +18,7 @@ type Kind = Extract<ModelRequest, { type: 'list' }>['input']['kind']
 type Item = { id: string; display_name?: string; revision?: number; state?: string; result?: string; decision?: string; kind?: string; created_at?: string; media_type?: string; byte_length?: number }
 type DerivedResults = { items: { resource_id: string; call_id: string; partial: boolean; plugin_version: string }[]; truncated: boolean }
 type ReadResult = { data: unknown; metadata?: { provenance?: Provenance | null; derived_results?: DerivedResults }; representation?: string; next_cursor: string | null; truncated: boolean; content_version?: string }
-export function RecordBrowser({ taskId, kind, label, initialId, initialRevision, followReferences = true, onComplete, onReturnToContent, onContinue, continueDisabled = false, answers, materials }: { taskId: string; kind: Kind; label: string; initialId?: string; initialRevision?: number; followReferences?: boolean; onComplete?(id: string): void; onReturnToContent?(): void; onContinue?(id: string): void; continueDisabled?: boolean; answers?: Snapshot['answers']; materials?: { version: number; onRefresh(): void } }) {
+export function RecordBrowser({ taskId, kind, label, initialId, initialRevision, followReferences = true, onComplete, onReturnToContent, onContinue, continueDisabled = false, answers, materials, onGuide }: { onGuide?(position: MaterialPosition): void; taskId: string; kind: Kind; label: string; initialId?: string; initialRevision?: number; followReferences?: boolean; onComplete?(id: string): void; onReturnToContent?(): void; onContinue?(id: string): void; continueDisabled?: boolean; answers?: Snapshot['answers']; materials?: { version: number; onRefresh(): void } }) {
   const [items, setItems] = useState<Item[]>([]), [cursor, setCursor] = useState<string | null>(null)
   const [selection, setSelection] = useState<Item | null>(null), [detail, setDetail] = useState(''), [readCursor, setReadCursor] = useState<string | null>(null)
   const [error, setError] = useState(''), [busy, setBusy] = useState(false)
@@ -117,11 +119,12 @@ export function RecordBrowser({ taskId, kind, label, initialId, initialRevision,
         <button aria-pressed={detailTab === 'source'} disabled={busy} onClick={() => { if ((textMaterial || binaryPreview) && !detail) void read(selection, false, 'source'); else setDetailTab('source') }}>来源与记录</button>
       </nav>
       <div className="material-preview-body" hidden={detailTab !== 'value'}>
-        {textMaterial ? <MaterialTextPreview key={selection.id} taskId={taskId} resourceId={selection.id} name={selection.display_name} />
-          : binaryPreview && selection.byte_length !== undefined ? <MaterialBinaryPreview key={selection.id} taskId={taskId} resourceId={selection.id} name={selection.display_name!} mime={binaryPreview} byteLength={selection.byte_length} />
+        {textMaterial ? <MaterialTextPreview key={selection.id} taskId={taskId} resourceId={selection.id} name={selection.display_name} onGuide={onGuide} />
+          : binaryPreview && selection.byte_length !== undefined ? <MaterialBinaryPreview key={selection.id} taskId={taskId} resourceId={selection.id} name={selection.display_name!} mime={binaryPreview} byteLength={selection.byte_length} onGuide={onGuide} />
           : busy ? <p role="status" className="record-caption">正在读取正文…</p>
           : parsed?.content?.type === 'json' ? <RecordValue value={parsed.content.value} />
           : !error && <p className="muted">此文件暂不支持正文预览。</p>}
+        {detailTab === 'value' && onGuide && <LearningMaterialHelp key={selection.id} taskId={taskId} resourceId={selection.id} revision={materials.version} />}
       </div>
       {detailTab === 'source' && <>
         <RecordValue value={{ 格式: selection.media_type ?? '未知', 大小: selection.byte_length === undefined ? '未知' : formatBytes(selection.byte_length), 保存时间: formatTime(selection.created_at), 资源身份: selection.id }} />

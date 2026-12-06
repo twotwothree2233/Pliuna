@@ -126,7 +126,14 @@ test('a fixed first batch publishes while unrelated indexes continue arriving', 
       for (const approval of (await snapshot()).approvals.filter(item => item.decision === 'pending' && item.validity === 'valid')) {
         await call({ type: 'approval.decide', task_id: task, approval_id: approval.id, decision: 'approve' })
       }
-      for (const update of (await snapshot()).surface_updates) await call({ type: 'surface.respond', task_id: task, action_id: update.action_id, proceed: true, confirm_discard: false })
+      for (const update of (await snapshot()).surface_updates) {
+        try { await call({ type: 'surface.respond', task_id: task, action_id: update.action_id, proceed: true, confirm_discard: false }) }
+        catch (error) {
+          // A pending check can disappear as another batch advances between snapshot and response.
+          if (!(error instanceof Error) || !error.message.endsWith('Error: SOURCE_INVALID') ||
+            (await snapshot()).surface_updates.some(current => current.action_id === update.action_id)) throw error
+        }
+      }
       return snapshot()
     }
     await submit(0)

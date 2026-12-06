@@ -17,8 +17,11 @@ type Cursor = { kind: 'list'; offset: number; refs: ReturnType<typeof documentRe
   | { kind: 'read'; offset: number; documentId: string; version: string; blockId: string; bytes: number; operationKey?: string }
 export type ReadEvidence = { documentId: string; version: string; block: BlockMetadata }
 type Operation = { principal: string; input: ContentSubmission; dependencies: ContentDependencies; outcome: ContentOutcome }
-type ContentExecution = { operationKey: string; signal: AbortSignal; valid(): void; wait?: NonNullable<ContentIntent['wait']>; review?: ContentIntent['review'] }
+type ContentExecution = { operationKey: string; signal: AbortSignal; attemptId?: string; valid(): void; wait?: NonNullable<ContentIntent['wait']>; review?: ContentIntent['review'] }
+type ContentWriteOptions = { operations: readonly ContentSubmission['edits'][number]['type'][]; bodySchema: object; encodeBody(value: unknown): string }
 const recompile = () => new ContractError('CONTENT_RECOMPILE', 'Content candidate needs the latest version')
+const unknownOutcome = (operationId: string, reason?: string) => ({ operationId, state: 'unknown' as const, code: 'HARNESS_OPERATION_UNKNOWN',
+  message: `${reason ?? 'The host could not confirm whether this edit applied.'} Check this operationId with content_status before deciding whether to submit another edit.` })
 const key = { type: 'string', minLength: 1, maxLength: 200 }
 const positive = (maximum: number) => ({ type: 'integer', minimum: 1, maximum })
 const query = { type: 'string' }
@@ -29,7 +32,7 @@ export const contentArgs = (properties: object, required: readonly string[] = []
 
 export class ContentService {
   readonly index: ContentIndex
-  private readonly adapters: ReadonlyMap<string, ContentAdapter>
+  private readonly adapters: Map<string, ContentAdapter>
   constructor(protected readonly db: Database.Database, adapters: readonly ContentAdapter[]) {
     this.index = new ContentIndex(db)
     this.adapters = new Map(adapters.map(adapter => [adapter.id, adapter]))
@@ -45,8 +48,18 @@ export class ContentService {
       CREATE INDEX IF NOT EXISTS harness_content_pending ON harness_content_operations(task_id,document_id,state);`)
   }
 
+  addAdapter(adapter: ContentAdapter): void {
+    if (this.adapters.has(adapter.id)) contentError('CONTENT_REGISTRATION_INVALID', 'The content adapter is already registered')
+    this.adapters.set(adapter.id, adapter)
+  }
+
   protected adapter(snapshot: ContentSnapshot): ContentAdapter {
     return this.adapters.get(snapshot.adapter) ?? changed()
+  }
+
+  private capabilities(snapshot: ContentSnapshot): ContentSnapshot {
+    const operations = this.adapters.get(snapshot.adapter)?.operations?.(snapshot)
+    return operations ? { ...snapshot, operations } : snapshot
   }
 
   protected snapshot(authority: ContentAuthority, documentId: string, version?: string): ContentSnapshot {
@@ -54,7 +67,7 @@ export class ContentService {
     const address = { taskId: authority.taskId, documentId }
     if (!authority.allows('discover', address) || !this.index.get(address)) return denied()
     if (version !== undefined && !this.index.get(address, version)) authority.retainVersion?.(address, version)
-    return this.index.get(address, version) ?? changed()
+    return this.capabilities(this.index.get(address, version) ?? changed())
   }
 
   private cursor<T extends Cursor['kind']>(authority: ContentAuthority, id: string, kind: T): Extract<Cursor, { kind: T }> {
@@ -83,7 +96,7 @@ export class ContentService {
     while (offset < from.refs.length && items.length < from.limit) {
       const ref = from.refs[offset++]!, address = { taskId: authority.taskId, documentId: ref.documentId }
       if (!authority.allows('discover', address) || !this.index.get(address)) continue
-      const snapshot = this.index.get(address, ref.version)
+      const saved = this.index.get(address, ref.version), snapshot = saved && this.capabilities(saved)
       if (snapshot) items.push({ ...ref, title: clip(snapshot.title), rootId: snapshot.rootId,
         operations: authority.allows('write', address) ? snapshot.operations : [],
         ...(snapshot.operations.length && authority.canPlanEdit?.(snapshot) ? { planEditOperations: snapshot.operations } : {}) })
@@ -97,7 +110,7 @@ export class ContentService {
     const documentId = saved?.documentId ?? input.documentId ?? invalidCursor()
     const snapshot = this.snapshot(authority, documentId, saved?.version ?? input.version), graph = contentBlocks(snapshot)
     const parentId = saved?.parentId ?? input.parentId ?? snapshot.rootId, parent = graph.byId.get(parentId)
-    if (!parent || !authority.allows('read', snapshot, parent)) return denied()
+    if (!parent || !this.canReadPath(authority, snapshot, graph, parent)) return denied()
     const q = saved?.query ?? input.query, limit = saved?.limit ?? input.limit ?? defaults.list.default_items, offset = saved?.offset ?? 0
     const visible = (block: BlockMetadata) => {
       for (let current: BlockMetadata | undefined = block; current && current.id !== parentId; current = graph.byId.get(current.parentId ?? ''))
@@ -114,9 +127,15 @@ export class ContentService {
       ? { kind: 'find', documentId, version: snapshot.version, parentId, query: q, offset: offset + limit, limit } : null) }
   }
 
+  private canReadPath(authority: ContentAuthority, snapshot: ContentSnapshot, graph: ReturnType<typeof contentBlocks>, block: BlockMetadata): boolean {
+    for (let node: BlockMetadata | undefined = block; node; node = node.parentId === null ? undefined : graph.byId.get(node.parentId))
+      if (!authority.allows('read', snapshot, node)) return false
+    return true
+  }
+
   protected readable(authority: ContentAuthority, snapshot: ContentSnapshot, blockId: string): BlockMetadata {
     const graph = contentBlocks(snapshot), nodes = graph.subtree(blockId)
-    if (!nodes.length || nodes.some(node => !authority.allows('read', snapshot, node))) return denied()
+    if (!nodes.length || !this.canReadPath(authority, snapshot, graph, nodes[0]!) || nodes.some(node => !authority.allows('read', snapshot, node))) return denied()
     return nodes[0]!
   }
 
@@ -195,6 +214,12 @@ export class ContentService {
     const snapshot = this.snapshot(authority, operation.input.documentId, operation.input.version)
     this.writable(authority, snapshot, operation.input)
     if (operation.dependencies.reads.some(block => !authority.allows('read', snapshot, block))) return denied()
+    if (operation.outcome.state === 'committed') {
+      const result = this.snapshot(authority, operation.outcome.document.documentId, operation.outcome.document.version)
+      const updated = new Set(operation.input.edits.flatMap(edit => 'blockId' in edit ? [edit.blockId] : []))
+      if (result.blocks.some(block => (updated.has(block.id) || block.id.startsWith(`revision-${operation.outcome.operationId}-`)) &&
+        !authority.allows('read', result, block))) return denied()
+    }
     return operation
   }
 
@@ -228,7 +253,7 @@ export class ContentService {
     if (proof === 'not_applied') return this.setOutcome(taskId, { operationId: outcome.operationId, state: 'not_applied', code: 'CONTENT_NOT_APPLIED', message: 'The original operation did not apply' })
     if (proof !== 'unknown' && this.index.get(address, proof.version) && proof.businessRef)
       return this.setOutcome(taskId, { operationId: outcome.operationId, state: 'committed', document: { documentId: input.documentId, version: proof.version }, businessRef: proof.businessRef })
-    return outcome.state === 'unknown' ? outcome : this.setOutcome(taskId, { operationId: outcome.operationId, state: 'unknown' })
+    return outcome.state === 'unknown' && outcome.code ? outcome : this.setOutcome(taskId, unknownOutcome(outcome.operationId))
   }
 
   private checkPending(current: ContentSnapshot, own: string, dependencies: ContentDependencies): void {
@@ -254,22 +279,26 @@ export class ContentService {
       contentError('CONTENT_OPERATION_PENDING', 'The original content operation must be reconciled before replacing the document')
   }
 
-  async submit(authority: ContentAuthority, input: ContentSubmission, execution: ContentExecution, replayId?: string): Promise<ContentOutcome> {
+  async submit(authority: ContentAuthority, input: ContentSubmission, execution: ContentExecution, replayId?: string, inferTargets = false): Promise<ContentOutcome> {
     let qualify = execution.valid
     const guard = () => { execution.signal.throwIfAborted(); qualify(); authority.valid() }
     guard()
-    if (!input.edits.length || !input.readRefs.length) contentError('CONTENT_READ_REQUIRED', 'Supply edits and complete baseline reads')
+    if (!input.edits.length || !inferTargets && !input.readRefs.length) contentError('CONTENT_READ_REQUIRED', 'Supply edits and complete baseline reads')
     const baseline = this.snapshot(authority, input.documentId, input.version)
-    this.writable(authority, baseline, input)
+    if (!authority.allows('write', baseline)) return denied()
+    if (!inferTargets) this.writable(authority, baseline, input)
     const adapter = this.adapter(baseline)
     if (!adapter.commit && !adapter.publish) return denied()
-    const saved = replayId ? this.authorizeOperation(authority, this.operation(authority.taskId, replayId)) : this.byKey(authority, execution.operationKey)
+    const original = replayId ? this.operation(authority.taskId, replayId) : this.byKey(authority, execution.operationKey)
+    const saved = replayId || original ? this.authorizeOperation(authority, original) : null
     if (saved && !isDeepStrictEqual(saved.input, input)) contentError('CONTENT_OPERATION_REUSED', 'The original operation retains its exact input')
     if (replayId && saved) return this.reconcile(saved, authority.taskId)
     if (saved && !['registered', 'awaiting_approval'].includes(saved.outcome.state)) return this.reconcile(saved, authority.taskId)
     const operationId = saved?.outcome.operationId ?? randomUUID()
     const evidence = input.readRefs.map(ref => this.evidence(authority, ref))
-    const dependencies = saved?.dependencies ?? editDependencies(baseline, input.edits, evidence)
+    const dependencies = saved?.dependencies ?? editDependencies(baseline, input.edits, evidence, inferTargets)
+    if (inferTargets) this.writable(authority, baseline, input)
+    if (dependencies.reads.some(block => !authority.allows('read', baseline, block))) return denied()
     if (!saved) this.db.prepare('INSERT INTO harness_content_operations VALUES (?,?,?,?,?,?,?,?,?)').run(operationId,
       authority.taskId, input.documentId, authority.principal, execution.operationKey, JSON.stringify(input), JSON.stringify(dependencies), JSON.stringify({ operationId, state: 'registered' }), 'registered')
     if (this.inFlight.has(operationId)) return this.status(authority, operationId)
@@ -296,7 +325,7 @@ export class ContentService {
         return answer
       }
       for (;;) {
-        const intent: ContentIntent = { operationId, principal: authority.principal, submission: input, baseline, current, signal: execution.signal, valid: guard, wait, review: execution.review }
+        const intent: ContentIntent = { operationId, principal: authority.principal, submission: input, baseline, current, signal: execution.signal, attemptId: execution.attemptId, dependencies: dependencies.reads, valid: guard, wait, review: execution.review }
         if (adapter.publish) {
           const ready = () => {
             if (currentVersion().version !== intent.current.version) throw recompile()
@@ -319,7 +348,7 @@ export class ContentService {
           }
           const outcome = this.operation(authority.taskId, operationId)?.outcome
           if (outcome?.state === 'committed') return outcome
-          return this.setOutcome(authority.taskId, { operationId, state: 'unknown' })
+          return this.setOutcome(authority.taskId, unknownOutcome(operationId))
         }
         const candidate = await adapter.prepare?.(intent)
         const result = this.db.transaction(() => {
@@ -335,11 +364,15 @@ export class ContentService {
       const saved = this.operation(authority.taskId, operationId)?.outcome
       if (saved?.state === 'committed' || saved?.state === 'unknown') return saved
       if (execution.signal.reason instanceof ContractError && execution.signal.reason.code === 'HARNESS_HOST_INTERRUPTED') throw execution.signal.reason
-      if (error instanceof ContractError && error.code === 'HARNESS_OPERATION_UNKNOWN') return this.setOutcome(authority.taskId, { operationId, state: 'unknown' })
+      if (error instanceof ContractError && error.code === 'HARNESS_OPERATION_UNKNOWN') return this.setOutcome(authority.taskId, unknownOutcome(operationId, error.message))
       if (execution.signal.aborted || error instanceof ContractError && ['HARNESS_LEASE_EXPIRED', 'HARNESS_LEASE_INVALID', 'HARNESS_RUN_FENCED'].includes(error.code))
-        return this.setOutcome(authority.taskId, { operationId, state: 'cancelled' })
+        return this.setOutcome(authority.taskId, { operationId, state: 'cancelled',
+          ...(error instanceof ContractError ? { code: error.code, message: error.message } : { code: 'CONTENT_EDIT_CANCELLED', message: 'The content operation was cancelled.' }) })
       return this.setOutcome(authority.taskId, { operationId, state: 'not_applied', code: error instanceof ContractError ? error.code : 'CONTENT_COMMIT_FAILED',
-        message: error instanceof ContractError ? error.message : 'The content change was not committed', ...(error instanceof ContentConflict ? { locations: error.locations } : {}) })
+        message: error instanceof ContractError ? error.message : 'The content change was not committed', ...(error instanceof ContentConflict ? { locations: error.locations }
+          : error instanceof ContractError && error.diagnostic?.issues.length ? { locations: error.diagnostic.issues.map(issue => issue.path) } : {}),
+        ...(error instanceof ContractError && error.diagnostic ? { diagnostic: error.diagnostic } : {}),
+        ...(error instanceof ContractError && error.suggestion ? { suggestion: error.suggestion } : {}) })
     } finally { this.inFlight.delete(operationId) }
   }
 
@@ -354,16 +387,24 @@ export class ContentService {
     return this.setOutcome(current.taskId, { operationId, state: 'committed', document: documentRef(snapshot), businessRef: result.businessRef })
   }
 
-  writeTools(authority: ContentAuthority): HarnessTool[] {
+  writeTools(authority: ContentAuthority, bodyDescription?: string, options?: ContentWriteOptions): HarnessTool[] {
     const edit = (type: string, fields: object, required: string[]) => contentArgs({ type: { const: type }, ...fields }, ['type', ...required])
-    const body = { type: 'string' }, placement = { parentId: key, position: { enum: ['before','after','start','end'] }, anchorId: key }
+    const body = { ...(options?.bodySchema ?? { type: 'string' }), ...(bodyDescription ? { description: bodyDescription } : {}) }, placement = { parentId: key, position: { enum: ['before','after','start','end'] }, anchorId: key }
+    const variants = { replace: edit('replace', { blockId: key, body }, ['blockId', 'body']), remove: edit('remove', { blockId: key }, ['blockId']),
+      insert: edit('insert', { body, ...placement }, ['body', 'parentId', 'position']), move: edit('move', { blockId: key, ...placement }, ['blockId', 'parentId', 'position']) }
+    const target = (value: Readonly<Record<string, unknown>>) => typeof value.documentId === 'string' && !value.cursor ? `document:${value.documentId}` : undefined
     return [{
-      definition: contentTool('content_submit', 'Submit a new authorized single-document edit. Read the target blocks completely first and include their readRef values. The host assigns the operation ID. Only committed means applied.',
+      definition: contentTool('content_submit', options ? 'Edit one document at the given version and return its new version on success. For before/after, use an anchor and its parent; for start/end, use the parent alone. Optional readRefs track additional dependencies. Only committed means applied.'
+        : 'Submit a new authorized single-document edit. Read the target blocks completely first and include their readRef values. The host assigns the operation ID. Only committed means applied.',
         contentArgs({ documentId: key, version: key, readRefs: { type: 'array', items: key, minItems: 1, uniqueItems: true },
-          edits: { type: 'array', minItems: 1, items: { oneOf: [edit('replace', { blockId: key, body }, ['blockId', 'body']),
-            edit('remove', { blockId: key }, ['blockId']), edit('insert', { body, ...placement }, ['body', 'parentId', 'position']),
-            edit('move', { blockId: key, ...placement }, ['blockId', 'parentId', 'position'])] } } }, ['documentId', 'version', 'readRefs', 'edits'])),
-      run: (value, signal, scope) => this.submit(authority, value as ContentSubmission, this.toolExecution(scope, signal)),
+          edits: { type: 'array', minItems: 1, items: { oneOf: options ? options.operations.map(type => variants[type]) : Object.values(variants) } },
+        }, ['documentId', 'version', ...(!options ? ['readRefs'] : []), 'edits'])),
+      ...(options ? { parallelTarget: target, refreshResult: true } : {}),
+      run: (value, signal, scope) => {
+        const input = value as ContentSubmission
+        const normalized = options ? { ...input, readRefs: input.readRefs ?? [], edits: input.edits.map(item => 'body' in item ? { ...item, body: options.encodeBody(item.body) } : item) } : input
+        return this.submit(authority, normalized, this.toolExecution(scope, signal), undefined, !!options)
+      },
       validateReplay: (_input, previous) => { if (previous) this.status(authority, (previous as ContentOutcome).operationId); else authority.valid() },
       refreshReplay: (_input, previous) => this.status(authority, (previous as ContentOutcome).operationId),
       reconcile: key => this.reconcileKey(authority, key)
@@ -375,11 +416,12 @@ export class ContentService {
   }
 
   private toolExecution(scope: ToolScope, signal: AbortSignal): ContentExecution {
-    return { operationKey: scope.operationKey, signal, valid: scope.valid, review: scope.review,
+    return { operationKey: scope.operationKey, signal, attemptId: scope.attemptId, valid: scope.valid, review: scope.review,
       wait: (subject, pending) => scope.wait({ kind: 'approval', subject }, () => pending(scope.waitingValid)) }
   }
 
   readTools(authority: ContentAuthority): HarnessTool[] {
+    const target = (value: Readonly<Record<string, unknown>>) => typeof value.documentId === 'string' && !value.cursor ? `document:${value.documentId}` : undefined
     return [{
       definition: contentTool('content_list', `List accessible structured documents, without body text.${authority.canPlanEdit ? ' planEditOperations lists changes that can be planned for later approval.' : ''}`, contentArgs({ cursor: key, limit: positive(defaults.list.max_items) })),
       interruptibleRead: true, run: (input, _signal, scope) => { scope.valid(); return this.list(authority, input) },
@@ -392,22 +434,22 @@ export class ContentService {
     }, {
       definition: contentTool('content_find', 'Find exact block IDs by heading or locator. Omit query to list children. Start with a documentId from content_list, or continue with nextCursor.',
         { ...contentArgs({ documentId: key, version: key, parentId: key, query, cursor: key, limit: positive(defaults.list.max_items) }), anyOf: [{ required: ['documentId'] }, { required: ['cursor'] }] }),
-      interruptibleRead: true, run: (input, _signal, scope) => { scope.valid(); return this.find(authority, input) },
+      interruptibleRead: true, parallelTarget: target, run: (input, _signal, scope) => { scope.valid(); return this.find(authority, input) },
       validateReplay: (input, previous) => {
         authority.valid(); if (input.cursor) this.cursor(authority, input.cursor as string, 'find')
         const result = previous as ReturnType<ContentService['find']> | undefined
         if (!result) return
         const snapshot = this.snapshot(authority, result.document.documentId, result.document.version), graph = contentBlocks(snapshot)
-        for (const item of result.items) for (let id: string | null = item.blockId; id !== null;) {
-          const node = graph.byId.get(id)
-          if (!node || !authority.allows('read', snapshot, node)) return denied()
-          id = node.parentId
+        for (const item of result.items) {
+          const node = graph.byId.get(item.blockId)
+          if (!node || !this.canReadPath(authority, snapshot, graph, node)) return denied()
+          if (item.hasChildren && !(graph.children.get(node.id) ?? []).some(child => authority.allows('read', snapshot, child))) return denied()
         }
       }
     }, {
       definition: contentTool('content_read', 'Read one block or subtree. Start with documentId and a blockId from content_find, or continue with nextCursor. A complete read returns the edit baseline.',
         { ...contentArgs({ documentId: key, version: key, blockId: key, bytes: { type: 'integer', minimum: 6, maximum: defaults.read.content_max_chars }, cursor: key }), anyOf: [{ required: ['documentId', 'blockId'] }, { required: ['cursor'] }] }),
-      interruptibleRead: true, run: (input, _signal, scope) => { scope.valid(); return this.read(authority, input, scope.operationKey) },
+      interruptibleRead: true, parallelTarget: target, run: (input, _signal, scope) => { scope.valid(); return this.read(authority, input, scope.operationKey) },
       validateReplay: (input, previous) => {
         authority.valid(); if (input.cursor) this.cursor(authority, input.cursor as string, 'read')
         const result = previous as ReturnType<ContentService['read']> | undefined

@@ -48,7 +48,7 @@ test('loading earlier messages and receiving a late reply preserve the reading p
     }
     await page.reload()
     await page.getByRole('button', { name: new RegExp(title) }).click()
-    const chat = page.getByRole('region', { name: '任务对话', exact: true }), scroll = page.locator('[data-agent-view=chat]')
+    const chat = page.getByRole('region', { name: '任务对话', exact: true }), scroll = page.locator('#learning-panel')
     const older = chat.getByRole('button', { name: '加载更早消息' })
     await expect(older).toBeVisible()
     const firstRow = chat.getByRole('article', { name: '你的消息' }).filter({ hasText: first })
@@ -71,7 +71,9 @@ test('loading earlier messages and receiving a late reply preserve the reading p
     expect(activity.items.at(-1)).toMatchObject({ id: pageData.items.at(-1)?.id, type: 'reply' })
     await chat.getByRole('button', { name: `回复：${first}`, exact: true }).click()
     await expect(firstRow).toBeFocused()
-    await firstRow.getByRole('button', { name: '执行详情' }).click()
+    const requests = page.getByRole('region', { name: '请求执行' })
+    await requests.getByRole('button', { name: '加载更早消息' }).click()
+    await requests.getByRole('article', { name: '学习请求' }).filter({ hasText: first }).getByRole('button', { name: '执行详情' }).click()
     const details = page.getByRole('dialog', { name: '本次请求详情' })
     await details.getByRole('button', { name: '用量', exact: true }).click()
     await details.getByRole('button', { name: '查询单次请求用量' }).click()
@@ -88,10 +90,12 @@ test('loading earlier messages and receiving a late reply preserve the reading p
     await expect(flow.getByText('这个任务还没有执行记录。')).toBeVisible()
     await expect(flow.locator('[data-flow-request]')).toHaveCount(0)
     await expect(usage).toHaveAttribute('title', originalUsage)
+    await expect(chat).toBeHidden()
+    await page.getByRole('tab', { name: '学习', exact: true }).click()
     await expect(chat).toContainText(late)
   } finally { pending?.destroy(); await app.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }
 })
-test('Agent sidebar keeps replies on the right and input fixed at the bottom', async () => {
+test('the learning workspace owns replies and input while the sidebar tracks execution', async () => {
   test.setTimeout(90000)
   const pendingResponse: { current: Parameters<typeof textStream>[0] | null } = { current: null }
   const server = await modelServer(({ body }, res) => {
@@ -108,7 +112,7 @@ test('Agent sidebar keeps replies on the right and input fixed at the bottom', a
     page.on('pageerror', error => errors.push(error.message))
     await page.setViewportSize({ width: 1440, height: 960 })
     const agent = page.locator('#pane-right'), center = page.getByRole('main')
-    const reply = agent.getByRole('region', { name: '任务对话', exact: true })
+    const reply = center.getByRole('region', { name: '任务对话', exact: true })
     const call = async (request: any): Promise<any> => page.evaluate(async request => { const response = await window.pliuna.request(request); if (!response.ok) throw Error(response.error.code); return response.data }, request)
     await configureModel(page, { id: 'conversation-main', url: server.url, key: 'isolated-agent-key', model: 'wire-model', context: 100000, output: 2048 })
     await call({ type: 'model.test', model_id: 'conversation-main', role: 'main', confirm_cost: true })
@@ -117,7 +121,7 @@ test('Agent sidebar keeps replies on the right and input fixed at the bottom', a
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
     const task = (await call({ type: 'host.tasks' }))[0].id
     const input = page.getByLabel('想从哪里开始？'), send = page.getByRole('button', { name: '发送消息', exact: true })
-    await expect(page.locator('.agent-ready')).toContainText('发送你的第一个请求')
+    await expect(page.locator('.agent-ready')).toContainText('暂无执行记录')
     await expect(page.locator('.agent-state-scroll .run-outcome')).toHaveCount(0)
     await expect(page.getByRole('region', { name: '请求队列', exact: true })).toHaveCount(0)
     await input.fill('中文组合输入')
@@ -132,19 +136,18 @@ test('Agent sidebar keeps replies on the right and input fixed at the bottom', a
     await expect(reply.getByRole('article', { name: '你的消息' })).toContainText('中文组合输入')
     await agent.getByRole('button', { name: '执行记录', exact: true }).click()
     await expect(agent.getByRole('button', { name: '查看执行流程' })).toBeVisible()
-    await agent.getByRole('button', { name: '对话', exact: true }).click()
+    await agent.getByRole('button', { name: '请求', exact: true }).click()
     await expect(reply.getByRole('article', { name: 'Agent的消息' })).toBeVisible()
-    await expect(center).not.toContainText('中文回复：原子性')
+    await expect(agent).not.toContainText('中文回复：原子性')
     await expect(center.locator('.task-reply, .runner-working-copy, .runner-goals')).toHaveCount(0)
-    await expect(center.getByRole('heading', { name: '尚无已发布内容', exact: true })).toBeVisible()
     await expect(center.locator('.managed')).toHaveCount(0)
     expect(await page.locator('.agent .message,.agent pre,.agent code').count()).toBe(0)
     const geometry = await page.evaluate(() => {
-      const status = document.querySelector('.agent-status')!, heading = document.querySelector('.agent-activity-strip')!, composer = document.querySelector('.agent-composer')!, agent = document.querySelector('.agent')!
-      return { sameRow: status.parentElement === heading, headingHeight: heading.getBoundingClientRect().height, composerBottom: composer.getBoundingClientRect().bottom, agentBottom: agent.getBoundingClientRect().bottom, agentWidth: agent.getBoundingClientRect().width }
+      const status = document.querySelector('.agent-status')!, heading = document.querySelector('.agent-activity-strip')!, composer = document.querySelector('.learning-input')!, workspace = document.querySelector('#main-workspace')!, agent = document.querySelector('.agent')!
+      return { sameRow: status.parentElement === heading, headingHeight: heading.getBoundingClientRect().height, composerBottom: composer.getBoundingClientRect().bottom, workspaceBottom: workspace.getBoundingClientRect().bottom, agentWidth: agent.getBoundingClientRect().width }
     })
     expect(geometry.sameRow).toBe(true)
-    expect(geometry.composerBottom).toBeCloseTo(geometry.agentBottom, 0)
+    expect(geometry.composerBottom).toBeCloseTo(geometry.workspaceBottom, 0)
     expect(geometry.agentWidth).toBeCloseTo(278, 0)
     expect(await page.locator('.agent-state-scroll:not([hidden])').innerText()).not.toContain('本次执行已完成')
     await input.fill('打开工具后保留的中文草稿')
@@ -221,9 +224,8 @@ test('Agent sidebar keeps replies on the right and input fixed at the bottom', a
     expect((await call({ type: 'task.snapshot', task_id: task })).records.findLast((record: any) => record.kind === 'message.assistant').payload.truncated).toBe(true)
     expect(await page.evaluate(() => (window as any).AGENT_EXECUTED)).toBeUndefined()
     await expect(reply).toContainText('中文解释')
-    await expect(center).not.toContainText('中文解释')
+    await expect(agent).not.toContainText('中文解释')
     await expect(center.locator('.task-reply, .runner-working-copy, .runner-goals')).toHaveCount(0)
-    await expect(center.getByRole('heading', { name: '尚无已发布内容', exact: true })).toBeVisible()
     await page.screenshot({ path: test.info().outputPath('pliuna-agent-status-implemented.png') })
     for (const theme of ['graphite', 'paper', 'midnight', 'dusk', 'moss', 'blueprint']) {
       await chooseTheme(page, theme)
@@ -232,10 +234,12 @@ test('Agent sidebar keeps replies on the right and input fixed at the bottom', a
         await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
         if (await page.locator('#pane-right').isHidden()) await page.getByRole('navigation', { name: '工作区视图' }).getByRole('button', { name: 'Agent', exact: true }).click()
         await expect(page.locator('#pane-right')).toBeVisible()
+        await expect(agent).not.toContainText('长回复末尾')
+        if (width <= 900) await page.getByRole('navigation', { name: '工作区视图' }).getByRole('button', { name: '内容', exact: true }).click()
         await expect(reply).toContainText('长回复末尾')
         await expect(center.locator('.task-reply, .runner-working-copy, .runner-goals')).toHaveCount(0)
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
-        expect(await page.locator('.agent').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
+        expect(await center.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
         await expect(send).toBeVisible()
       }
       await page.setViewportSize({ width: 1440, height: 960 }); await expect(page.locator('#pane-right')).toBeVisible()
@@ -245,7 +249,7 @@ test('Agent sidebar keeps replies on the right and input fixed at the bottom', a
       await page.evaluate(value => { document.documentElement.style.setProperty('--text-scale', String(Number(value)/100)) }, size)
       await page.setViewportSize({ width: 1440, height: 960 })
       expect(await page.locator('.agent').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
-      const bounds = await page.locator('.agent').boundingBox(), box = await page.locator('.agent-composer').boundingBox()
+      const bounds = await center.boundingBox(), box = await page.locator('.learning-input').boundingBox()
       expect(box!.y + box!.height).toBeCloseTo(bounds!.y + bounds!.height, 0)
       await expect(send).toBeVisible()
     }
@@ -329,7 +333,7 @@ test('Agent activity follows this request and actual tool outcomes instead of a 
     await page.getByRole('button', { name: '＋ 新建任务', exact: true }).click()
     await page.getByLabel('任务名称').fill('另一个任务')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
-    await expect(page.locator('.agent-ready')).toContainText('发送你的第一个请求')
+    await expect(page.locator('.agent-ready')).toContainText('暂无执行记录')
     await expect(dynamic).toHaveCount(0)
     expect(errors).toEqual([])
   } finally { await app.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }
@@ -385,8 +389,8 @@ test('approval stays on its originating message while another Run is stopped', a
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
     const task = (await call<{ id: string }[]>({ type: 'host.tasks' }))[0]!.id
     const snapshot = () => call<Snapshot>({ type: 'task.snapshot', task_id: task })
-    const chat = page.getByRole('region', { name: '任务对话', exact: true })
-    const row = (text: string) => chat.getByRole('article', { name: '你的消息' }).filter({ hasText: text })
+    const chat = page.getByRole('region', { name: '请求执行', exact: true })
+    const row = (text: string) => chat.getByRole('article', { name: '学习请求' }).filter({ hasText: text })
     const send = async (text: string) => {
       await page.getByLabel('想从哪里开始？').fill(text)
       await page.getByRole('button', { name: '发送消息', exact: true }).click()

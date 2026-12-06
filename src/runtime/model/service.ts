@@ -20,7 +20,7 @@ import { capacityPlan } from './capacity'
 export type ConnectionTest = { status: 'connected' } | { status: 'failed'; code: string }
 interface Configuration { config: ModelConfiguration; key: string; channel: string; roles: Set<'main' | 'approval' | 'compaction'>; locks: number; revision: number; remembered?: boolean; credentialMissing?: boolean; connectionTest?: ConnectionTest }
 type ModelLane = 'foreground' | 'background'
-interface Job { task: string; channel: string; lane: ModelLane; signal: AbortSignal; run: () => Promise<unknown>; resolve: (v: any) => void; reject: (e: unknown) => void; abort: () => void }
+interface Job { task: string; channel: string; lane: ModelLane; parallelChannel: boolean; signal: AbortSignal; run: () => Promise<unknown>; resolve: (v: any) => void; reject: (e: unknown) => void; abort: () => void }
 export class ModelScheduler {
   private active = 0
   private activeBackground = 0
@@ -29,20 +29,23 @@ export class ModelScheduler {
   private pending: Job[] = []
   private taskOrder: string[] = []
   private lastTask: string | undefined
-  schedule<T>(task: string, channel: string, signal: AbortSignal, run: () => Promise<T>, lane: ModelLane = 'foreground'): Promise<T> {
+  schedule<T>(task: string, channel: string, signal: AbortSignal, run: () => Promise<T>, lane: ModelLane = 'foreground', parallelChannel = false): Promise<T> {
     if (signal.aborted) return Promise.reject(new ModelError('MODEL_CANCELLED'))
     if (this.pending.length >= defaults.queues.model_pending_app) return Promise.reject(new ModelError('MODEL_QUEUE_FULL'))
     return new Promise<T>((resolve, reject) => {
-      const job: Job = { task, channel, lane, signal, run, resolve, reject, abort: () => { const index = this.pending.indexOf(job); if (index >= 0) { this.pending.splice(index, 1); reject(new ModelError('MODEL_CANCELLED')); this.pump() } } }
+      const job: Job = { task, channel, lane, parallelChannel, signal, run, resolve, reject, abort: () => { const index = this.pending.indexOf(job); if (index >= 0) { this.pending.splice(index, 1); reject(new ModelError('MODEL_CANCELLED')); this.pump() } } }
       if (!this.taskOrder.includes(task)) this.taskOrder.push(task)
       this.pending.push(job); signal.addEventListener('abort', job.abort, { once: true }); this.pump()
     })
   }
   private pump(): void {
     while (this.active < defaults.queues.model_active_app) {
-      const eligible = (j: Job) => !j.signal.aborted && (this.channels.get(j.channel) ?? 0) < defaults.queues.model_active_channel
-        && (j.lane === 'foreground' || this.activeBackground < Math.max(1, defaults.queues.model_active_app - 1)
-          && (this.backgroundChannels.get(j.channel) ?? 0) < Math.max(1, defaults.queues.model_active_channel - 1))
+      const eligible = (j: Job) => {
+        const channelSlots = defaults.queues.model_active_channel + Number(j.parallelChannel)
+        return !j.signal.aborted && (this.channels.get(j.channel) ?? 0) < channelSlots
+          && (j.lane === 'foreground' || this.activeBackground < Math.max(1, defaults.queues.model_active_app - 1)
+            && (this.backgroundChannels.get(j.channel) ?? 0) < Math.max(1, channelSlots - 1))
+      }
       this.taskOrder = this.taskOrder.filter(task => task === this.lastTask || this.pending.some(job => job.task === task))
       let index = -1
       const start = this.lastTask === undefined ? 0 : this.taskOrder.indexOf(this.lastTask) + 1
@@ -78,7 +81,7 @@ export class ModelScheduler {
     }
   }
 }
-export interface ModelLease { id: string; revision: number; config: ModelConfiguration; release: () => void; lane?: ModelLane; accounting?: (event: RequestAccounting) => void; evidence?: (event: RequestEvidence) => string; owner?: ExecutionScope }
+export interface ModelLease { id: string; revision: number; config: ModelConfiguration; release: () => void; lane?: ModelLane; parallelChannel?: boolean; accounting?: (event: RequestAccounting) => void; evidence?: (event: RequestEvidence) => string; owner?: ExecutionScope }
 function restoredConfiguration(value: unknown): unknown {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return value
   const configuration = value as Record<string, unknown>, limits = configuration.limits
@@ -374,7 +377,7 @@ export class ModelService {
         onStart?.(); record('dispatched'); dispatched = true
         return toolBatch === undefined ? this.adapter.complete(lease.config, entry.key, messages, tools, inner, onText, outputLimit)
           : this.adapter.complete(lease.config, entry.key, messages, tools, inner, onText, outputLimit, toolBatch)
-      }, lease.lane)
+      }, lease.lane, lease.parallelChannel)
       record('completed', result.usage ?? null)
       return evidenceId ? { ...result, request_link: { request_id: requestId, evidence_event_id: evidenceId } } : result
     } catch (error) {
@@ -387,7 +390,7 @@ export class ModelService {
       throw error
     }
   }
-  private async send<T>(entry: Configuration, task: string, signal: AbortSignal, run: (signal: AbortSignal) => Promise<T>, lane?: ModelLane): Promise<T> {
+  private async send<T>(entry: Configuration, task: string, signal: AbortSignal, run: (signal: AbortSignal) => Promise<T>, lane?: ModelLane, parallelChannel?: boolean): Promise<T> {
     const combined = AbortSignal.any([signal, this.lifetime.signal])
     return this.scheduler.schedule(task, entry.channel, combined, async () => {
       const controller = new AbortController(), abort = () => controller.abort()
@@ -403,7 +406,7 @@ export class ModelService {
         throw new ModelError('MODEL_TIMEOUT', modelError?.partial, false, modelError?.usage)
       }
       finally { clear(); combined.removeEventListener('abort', abort); this.allControllers.delete(controller) }
-    }, lane)
+    }, lane, parallelChannel)
   }
   async discover(id: string, operationId?: string, metadata = false): Promise<unknown> {
     this.idle()

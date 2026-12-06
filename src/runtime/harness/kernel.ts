@@ -1,6 +1,7 @@
 import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
-import { ContractError } from '../../shared/validation'
+import { ContractError, structuredError } from '../../shared/validation'
+import { diagnosticContext, issue } from '../../shared/input-diagnostic'
 import type { CallReceipt } from './model-turn'
 
 export type VariantIdentity = Readonly<{ id: string; version: number }>
@@ -9,6 +10,8 @@ export type WorkState = 'ready' | 'running' | 'waiting' | 'completed' | 'blocked
 export type Lane = 'foreground' | 'background'
 export type Engine = 'legacy' | 'harness'
 export type WorkSpec = Readonly<{ key: string; kind: string; lane: Lane }>
+export type DelegatedWork = WorkSpec & Readonly<{ instruction: string; grants: readonly string[]; needs?: readonly string[] }>
+export type WorkRegistration = Readonly<{ parentId: string; instruction: string; grants: readonly string[]; needs: readonly string[] }>
 export type HarnessInput = Readonly<{ taskId: string; requestId: string; inputRecordId: string }>
 export type HarnessRun = Readonly<HarnessInput & {
   id: string; requestKey: string; engine: Engine; targetId: string; generation: number;
@@ -24,11 +27,11 @@ export type ConfirmedDelivery = Readonly<{ slot: string; candidateId: string; bu
 /** Variant policy runs in the host. Only work identities and references cross into storage. */
 export interface HarnessVariant {
   readonly identity: VariantIdentity
-  initialWork(input: HarnessInput): readonly WorkSpec[]
+  initialWork(input: HarnessInput, entry?: string): readonly WorkSpec[]
   initialDelivery?(input: HarnessInput): readonly DeliverySlot[]
 }
 
-export type Admission = HarnessInput & { requestKey: string; engine: Engine; targetId: string; generation: number; variant: VariantIdentity }
+export type Admission = HarnessInput & { requestKey: string; engine: Engine; targetId: string; generation: number; variant: VariantIdentity; entry?: string }
 const runFields = `id,task_id AS taskId,request_id AS requestId,input_record_id AS inputRecordId,request_key AS requestKey,
   engine,target_id AS targetId,generation,variant_id AS variantId,variant_version AS variantVersion,
   state,reason,created_at AS createdAt`
@@ -81,7 +84,7 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
         WHERE q.id=? AND q.task_id=? AND r.id=? AND t.state='active'`).get(input.requestId, input.taskId, input.inputRecordId))
         fail('HARNESS_INPUT_INVALID', 'Run requires an accepted request and record from the active task')
       const variant = this.variant(input.variant)
-      const work = input.engine === 'harness' ? variant.initialWork({ taskId: input.taskId, requestId: input.requestId, inputRecordId: input.inputRecordId }) : []
+      const work = input.engine === 'harness' ? variant.initialWork({ taskId: input.taskId, requestId: input.requestId, inputRecordId: input.inputRecordId }, input.entry) : []
       if ((input.engine === 'harness' && work.length === 0) || new Set(work.map(item => item.key)).size !== work.length ||
         work.some(item => !validKey(item.key) || !validKey(item.kind) || !['foreground', 'background'].includes(item.lane)))
         fail('HARNESS_WORK_INVALID', 'Variant must provide valid and distinct work identities')
@@ -89,6 +92,11 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
       this.db.prepare(`INSERT INTO harness_runs (id,task_id,request_id,input_record_id,request_key,engine,target_id,generation,variant_id,variant_version,state,created_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,'queued',?)`).run(id, input.taskId, input.requestId, input.inputRecordId, input.requestKey, input.engine,
         input.targetId, input.generation, input.variant.id, input.variant.version, at)
+      if (input.engine === 'harness') {
+        const superseded = this.db.prepare(`SELECT id FROM harness_runs WHERE task_id=? AND target_id=? AND generation<?
+          AND engine='harness' AND state IN ('queued','running','waiting')`).pluck().all(input.taskId, input.targetId, input.generation) as string[]
+        for (const previous of superseded) this.cancel(input.taskId, previous, 'HARNESS_GENERATION_SUPERSEDED')
+      }
       const insert = this.db.prepare("INSERT INTO harness_work (id,run_id,work_key,kind,lane,state) VALUES (?,?,?,?,?,'ready')")
       for (const item of work) insert.run(randomUUID(), id, item.key, item.kind, item.lane)
       this.db.prepare("INSERT INTO harness_events(run_id,kind,ref_id,created_at) VALUES (?,'run.accepted',?,?)").run(id, input.inputRecordId, at)
@@ -99,6 +107,194 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
   work(taskId: string, runId: string): HarnessWork[] {
     this.run(taskId, runId)
     return this.db.prepare('SELECT id,run_id AS runId,work_key AS key,kind,lane,state FROM harness_work WHERE run_id=? ORDER BY rowid').all(runId) as HarnessWork[]
+  }
+
+  workRegistration(run: HarnessRun, work: HarnessWork, liveGrants: ReadonlySet<string>): WorkRegistration | undefined {
+    this.run(run.taskId, run.id)
+    const row = this.db.prepare(`SELECT i.parent_id AS parentId,i.instruction,i.grants_json FROM harness_work_inputs i
+      JOIN harness_work w ON w.id=i.work_id WHERE w.run_id=? AND w.id=?`).get(run.id, work.id) as { parentId: string; instruction: string; grants_json: string } | undefined
+    if (!row) return undefined
+    const needs = this.db.prepare(`SELECT w.work_key FROM harness_work_dependencies d JOIN harness_work w ON w.id=d.dependency_id
+      WHERE d.work_id=? ORDER BY w.work_key`).pluck().all(work.id) as string[]
+    return { parentId: row.parentId, instruction: row.instruction, grants: (JSON.parse(row.grants_json) as string[]).filter(grant => liveGrants.has(grant)), needs }
+  }
+
+  registerWork(run: HarnessRun, parent: HarnessWork, submissions: readonly DelegatedWork[], liveGrants: ReadonlySet<string>, valid: () => void): HarnessWork[] {
+    return this.db.transaction(() => {
+      valid(); this.guard(run, parent)
+      const rights = this.workRegistration(run, parent, liveGrants)?.grants ?? [...liveGrants]
+      const parentGrants = new Set(rights)
+      if (!submissions.length || new Set(submissions.map(item => item.key)).size !== submissions.length || submissions.some(item =>
+        !validKey(item.key) || !validKey(item.kind) || !['foreground', 'background'].includes(item.lane) || !item.instruction.trim() ||
+        item.needs?.some(key => !validKey(key)) || item.grants.some(grant => !validKey(grant))))
+        fail('HARNESS_WORK_INVALID', 'Provide distinct stable work keys, permissions, and explicit instructions')
+      const rejectRegistration = (code: string, path: string, expected: string, fix: string): never => {
+        throw structuredError(code, diagnosticContext('register_work', 'operation_input', 'resubmit_tool_call'), [issue(code, path, expected, fix)])
+      }
+      for (const [index, item] of submissions.entries()) for (const [slot, grant] of item.grants.entries()) if (!parentGrants.has(grant))
+        rejectRegistration('HARNESS_WORK_ACCESS_DENIED', `/items/${index}/grants/${slot}`, 'A grant currently delegable by this work', 'Use a grant from delegable_grants or remove this entry.')
+      const existing = new Map(this.work(run.taskId, run.id).map(item => [item.key, item]))
+      const pending = new Map(submissions.map((item, index) => [item.key, { item, index }]))
+      const done = new Set<string>(), active = new Set<string>()
+      const visit = (key: string, path: string) => {
+        if (done.has(key)) return
+        if (active.has(key)) rejectRegistration('HARNESS_WORK_DEPENDENCY_INVALID', path, 'An acyclic dependency', 'Remove or change this dependency to break the cycle.')
+        const child = pending.get(key)
+        if (!child) {
+          if (!existing.has(key)) rejectRegistration('HARNESS_WORK_DEPENDENCY_INVALID', path, 'A work key in this request or registration batch', 'Use an existing or newly registered key, or remove this dependency.')
+          return
+        }
+        active.add(key)
+        for (const [slot, dependency] of (child.item.needs ?? []).entries()) visit(dependency, `/items/${child.index}/needs/${slot}`)
+        active.delete(key); done.add(key)
+      }
+      for (const [index, submission] of submissions.entries()) visit(submission.key, `/items/${index}/key`)
+      // Admission capacity is independent of the number of live model slots.
+      const count = [...existing.values()].filter(item => ['ready', 'running', 'waiting'].includes(item.state)).length
+      const additions = submissions.filter(item => !existing.has(item.key)).length
+      if (count + additions > 128) rejectRegistration('HARNESS_WORK_QUEUE_FULL', '/items', `${128 - count} additional work items currently fit`, 'Submit fewer new items or wait for current work to finish.')
+      const registered: HarnessWork[] = []
+      for (const [index, item] of submissions.entries()) {
+        const grants = [...new Set(item.grants)].sort(), needs = [...new Set(item.needs)].sort(), current = existing.get(item.key)
+        if (current) {
+          const before = this.workRegistration(run, current, liveGrants)
+          if (before?.parentId !== parent.id || current.kind !== item.kind || current.lane !== item.lane || before.instruction !== item.instruction ||
+            JSON.stringify(before.grants) !== JSON.stringify(grants) || JSON.stringify(before.needs) !== JSON.stringify(needs))
+            rejectRegistration('HARNESS_WORK_CONFLICT', `/items/${index}/key`, 'An unused key or the exact existing work definition', 'Use a new key for different work, or query the existing work with work_status.')
+          registered.push(current); continue
+        }
+        const id = randomUUID()
+        this.db.prepare("INSERT INTO harness_work (id,run_id,work_key,kind,lane,state) VALUES (?,?,?,?,?,'ready')").run(id, run.id, item.key, item.kind, item.lane)
+        this.db.prepare('INSERT INTO harness_work_inputs VALUES (?,?,?,?)').run(id, parent.id, item.instruction, JSON.stringify(grants))
+        const created: HarnessWork = { id, runId: run.id, key: item.key, kind: item.kind, lane: item.lane, state: 'ready' }
+        existing.set(item.key, created); registered.push(created)
+        this.event(run.id, 'work.queued', id)
+      }
+      for (const item of submissions) for (const dependency of new Set(item.needs))
+        this.db.prepare('INSERT OR IGNORE INTO harness_work_dependencies VALUES (?,?)').run(existing.get(item.key)!.id, existing.get(dependency)!.id)
+      this.blockFailedDependencies(run)
+      const fresh = new Map(this.work(run.taskId, run.id).map(item => [item.id, item]))
+      return registered.map(item => fresh.get(item.id)!)
+    }).immediate()
+  }
+
+  readyWork(run: HarnessRun): HarnessWork[] {
+    this.run(run.taskId, run.id)
+    return this.db.prepare(`SELECT w.id,w.run_id AS runId,w.work_key AS key,w.kind,w.lane,w.state FROM harness_work w
+      WHERE w.run_id=? AND w.state='ready' AND NOT EXISTS (SELECT 1 FROM harness_work_dependencies d
+        JOIN harness_work p ON p.id=d.dependency_id WHERE d.work_id=w.id AND p.state!='completed') ORDER BY w.rowid`).all(run.id) as HarnessWork[]
+  }
+
+  dependsOn(run: HarnessRun, selected: HarnessWork, dependency: HarnessWork): boolean {
+    this.run(run.taskId, run.id)
+    if (selected.runId !== run.id || dependency.runId !== run.id) return false
+    return !!this.db.prepare(`WITH RECURSIVE ancestors(id) AS (
+        SELECT dependency_id FROM harness_work_dependencies WHERE work_id=?
+        UNION SELECT d.dependency_id FROM harness_work_dependencies d JOIN ancestors a ON a.id=d.work_id
+      ) SELECT 1 FROM ancestors WHERE id=?`).get(selected.id, dependency.id)
+  }
+
+  declareWorkWait(run: HarnessRun, work: HarnessWork, dependency: HarnessWork, operationKey: string): void {
+    this.db.transaction(() => {
+      this.guard(run, work)
+      if (dependency.runId !== run.id || dependency.id === work.id || !validKey(operationKey)) fail('HARNESS_WORK_DEPENDENCY_INVALID', 'A wait requires an independent work item in this request')
+      const cyclic = this.db.prepare(`WITH RECURSIVE reachable(id) AS (
+        SELECT ? UNION SELECT d.dependency_id FROM harness_work_dependencies d JOIN reachable p ON p.id=d.work_id
+        UNION SELECT a.dependency_id FROM harness_work_awaits a JOIN reachable p ON p.id=a.work_id
+          JOIN harness_work dep ON dep.id=a.dependency_id WHERE dep.state IN ('ready','running','waiting')
+      ) SELECT 1 FROM reachable WHERE id=?`).get(dependency.id, work.id)
+      if (cyclic) fail('HARNESS_WORK_DEPENDENCY_INVALID', 'Waiting for that item would form a cycle')
+      this.db.prepare('INSERT OR IGNORE INTO harness_work_awaits VALUES (?,?,?)').run(work.id, dependency.id, operationKey)
+      if (!this.db.prepare('SELECT 1 FROM harness_work_awaits WHERE work_id=? AND operation_key=? AND dependency_id=?').get(work.id, operationKey, dependency.id))
+        fail('HARNESS_OPERATION_CONFLICT', 'The operation already waits for another item')
+    }).immediate()
+  }
+
+  workWaitKey(run: HarnessRun, work: HarnessWork, operationKey: string): string | undefined {
+    this.run(run.taskId, run.id)
+    return this.db.prepare(`SELECT d.work_key FROM harness_work_awaits a JOIN harness_work d ON d.id=a.dependency_id
+      WHERE a.work_id=? AND a.operation_key=? AND d.run_id=?`).pluck().get(work.id, operationKey, run.id) as string | undefined
+  }
+
+  parkOnWork(run: HarnessRun, work: HarnessWork, round: number): boolean {
+    return this.db.transaction(() => {
+      this.guard(run, work)
+      if (!this.db.prepare(`SELECT 1 FROM harness_work_awaits a JOIN harness_work d ON d.id=a.dependency_id
+        WHERE a.work_id=? AND d.state IN ('ready','running','waiting')`).get(work.id)) return false
+      this.park(run, work, { kind: 'harness.work', subject: `${work.id}:${round}` })
+      return true
+    }).immediate()
+  }
+
+  declareInputWait(run: HarnessRun, work: HarnessWork, operation: string, key: WaitKey): void {
+    this.db.transaction(() => {
+      this.guard(run, work)
+      if (!validKey(key.kind) || !validKey(key.subject)) fail('HARNESS_WAIT_INVALID', 'Waiting requires an exact input identity')
+      this.db.prepare('INSERT OR IGNORE INTO harness_input_awaits VALUES (?,?,?,?)').run(work.id, operation, key.kind, key.subject)
+      const saved = this.inputWait(run, work, operation)
+      if (saved?.kind !== key.kind || saved.subject !== key.subject) fail('HARNESS_EVENT_CONFLICT', 'The original wait names a different input')
+    }).immediate()
+  }
+
+  inputWait(run: HarnessRun, work: HarnessWork, operation: string): WaitKey | undefined {
+    this.guard(run, work)
+    return this.db.prepare('SELECT kind,subject FROM harness_input_awaits WHERE work_id=? AND operation_key=?').get(work.id, operation) as WaitKey | undefined
+  }
+
+  parkOnInputs(run: HarnessRun, work: HarnessWork, round: number, ready: (key: WaitKey) => boolean): boolean {
+    return this.db.transaction(() => {
+      this.guard(run, work)
+      const declared = this.db.prepare('SELECT kind,subject FROM harness_input_awaits WHERE work_id=?').all(work.id) as WaitKey[]
+      if (declared.every(ready)) return false
+      this.park(run, work, { kind: 'harness.input', subject: `${work.id}:${round}` })
+      return true
+    }).immediate()
+  }
+
+  wakeInputWaits(ready: (owner: HarnessInput, key: WaitKey) => boolean, task?: string): void {
+    this.db.transaction(() => {
+      const waits = this.db.prepare(`SELECT h.id,w.id AS workId,r.id AS runId,r.task_id AS taskId,r.request_id AS requestId,r.input_record_id AS inputRecordId
+        FROM harness_waits h JOIN harness_work w ON w.id=h.work_id JOIN harness_runs r ON r.id=w.run_id JOIN tasks t ON t.id=r.task_id
+        WHERE h.kind='harness.input' AND h.state='open' AND w.state='waiting' AND r.state IN ('running','waiting')
+        AND r.reason IS NOT 'paused' AND t.state='active' AND (? IS NULL OR r.task_id=?)
+        AND NOT EXISTS (SELECT 1 FROM harness_runs n WHERE n.task_id=r.task_id AND n.target_id=r.target_id AND n.generation>r.generation)`)
+        .all(task ?? null, task ?? null) as (HarnessInput & { id: string; workId: string; runId: string })[]
+      for (const wait of waits) {
+        const keys = this.db.prepare('SELECT kind,subject FROM harness_input_awaits WHERE work_id=?').all(wait.workId) as WaitKey[]
+        if (!keys.every(key => ready(wait, key))) continue
+        if (!this.db.prepare("UPDATE harness_waits SET state='resolved' WHERE id=? AND state='open'").run(wait.id).changes) continue
+        this.db.prepare("UPDATE harness_work SET state='ready' WHERE id=? AND state='waiting'").run(wait.workId)
+        const run = this.run(wait.taskId, wait.runId)
+        if (!this.db.prepare("SELECT 1 FROM harness_work WHERE run_id=? AND state='running'").get(run.id)) {
+          this.db.prepare("UPDATE harness_runs SET state='queued',reason=NULL WHERE id=?").run(run.id)
+          this.db.prepare("UPDATE requests SET state='queued' WHERE id=? AND state='started'").run(run.requestId)
+        } else this.refreshLive(run)
+        this.event(run.id, 'wait.resolved', wait.id)
+      }
+    }).immediate()
+  }
+
+  private wakeWorkWaits(run: HarnessRun): void {
+    const rows = this.db.prepare(`SELECT h.id,h.work_id FROM harness_waits h JOIN harness_work w ON w.id=h.work_id
+      WHERE w.run_id=? AND w.state='waiting' AND h.kind='harness.work' AND h.state='open'
+        AND NOT EXISTS (SELECT 1 FROM harness_work_awaits a JOIN harness_work d ON d.id=a.dependency_id
+          WHERE a.work_id=w.id AND d.state IN ('ready','running','waiting'))`).all(run.id) as { id: string; work_id: string }[]
+    for (const row of rows) {
+      this.db.prepare("UPDATE harness_waits SET state='resolved' WHERE id=?").run(row.id)
+      this.db.prepare("UPDATE harness_work SET state='ready' WHERE id=?").run(row.work_id)
+      this.event(run.id, 'wait.resolved', row.id)
+    }
+  }
+
+  private blockFailedDependencies(run: HarnessRun): void {
+    const changes = this.db.prepare(`WITH RECURSIVE blocked(id) AS (
+        SELECT id FROM harness_work WHERE run_id=? AND state IN ('failed','blocked','cancelled')
+        UNION SELECT d.work_id FROM harness_work_dependencies d JOIN blocked b ON b.id=d.dependency_id
+      ) UPDATE harness_work SET state='blocked' WHERE state='ready' AND id IN (SELECT id FROM blocked) RETURNING id`).pluck().all(run.id) as string[]
+    for (const id of changes) {
+      this.bind(run, `work-error:${id}`, () => ({ code: 'HARNESS_WORK_DEPENDENCY_FAILED', message: 'A prerequisite failed, was blocked, or was cancelled. This work did not start.' }))
+      this.event(run.id, 'work.dependency_failed', id)
+    }
   }
 
   events(taskId: string, runId: string, after = 0): HarnessEvent[] {
@@ -122,7 +318,7 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
       const available = this.db.prepare(`SELECT 1 FROM tasks t JOIN requests q ON q.task_id=t.id
         WHERE t.id=? AND t.state='active' AND q.id=? AND q.state=? AND NOT EXISTS (SELECT 1 FROM harness_runs h WHERE h.task_id=t.id AND h.target_id=? AND h.generation>?)`).get(run.taskId, accepted.requestId, accepted.state === 'queued' ? 'queued' : 'started', accepted.targetId, accepted.generation)
       if (!available || !['queued','running','waiting'].includes(accepted.state) || accepted.reason === 'paused' || accepted.engine !== 'harness') fail('HARNESS_RUN_INACTIVE', 'Request is not ready to start')
-      const work = this.work(run.taskId, run.id).find(item => item.state === 'ready' && (workKey === undefined || item.key === workKey))
+      const work = this.readyWork(run).find(item => workKey === undefined || item.key === workKey)
         ?? fail('HARNESS_WORK_INVALID', 'Run has no ready work')
       setup?.()
       this.db.prepare("UPDATE requests SET state='started' WHERE id=?").run(accepted.requestId)
@@ -145,8 +341,10 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
     this.db.transaction(() => {
       this.guard(run, work)
       if (!validKey(key.kind) || !validKey(key.subject)) fail('HARNESS_WAIT_INVALID', 'Waiting requires an exact event identity')
-      const id = randomUUID()
-      this.db.prepare("INSERT INTO harness_waits VALUES (?,?,?,?,'open')").run(id, work.id, key.kind, key.subject)
+      const previous = this.db.prepare('SELECT id,state FROM harness_waits WHERE work_id=? AND kind=? AND subject=?').get(work.id, key.kind, key.subject) as { id: string; state: string } | undefined
+      const id = previous?.id ?? randomUUID()
+      if (previous?.state === 'closed') this.db.prepare("UPDATE harness_waits SET state='open' WHERE id=? AND state='closed'").run(id)
+      else this.db.prepare("INSERT INTO harness_waits VALUES (?,?,?,?,'open')").run(id, work.id, key.kind, key.subject)
       release?.()
       this.db.prepare("UPDATE harness_work SET state='waiting' WHERE id=?").run(work.id)
       this.refreshLive(run)
@@ -229,7 +427,7 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
     return saved && JSON.parse(saved.body_json) as T | undefined
   }
 
-  queueNextWork(run: HarnessRun, work: HarnessWork, next: WorkSpec): void {
+  queueNextWork(run: HarnessRun, work: HarnessWork, next: WorkSpec, checkpoint?: unknown): void {
     this.db.transaction(() => {
       this.guard(run, work)
       if (!validKey(next.key) || !validKey(next.kind) || !['foreground', 'background'].includes(next.lane) ||
@@ -238,8 +436,10 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
         fail('HARNESS_WORK_INVALID', 'Only settled work can queue a distinct successor')
       this.db.prepare("UPDATE harness_work SET state='completed' WHERE id=?").run(work.id)
       this.db.prepare('DELETE FROM harness_checkpoints WHERE work_id=?').run(work.id)
+      const id = randomUUID()
       this.db.prepare("INSERT INTO harness_work (id,run_id,work_key,kind,lane,state) VALUES (?,?,?,?,?,'ready')")
-        .run(randomUUID(), run.id, next.key, next.kind, next.lane)
+        .run(id, run.id, next.key, next.kind, next.lane)
+      if (checkpoint !== undefined) this.db.prepare('INSERT INTO harness_checkpoints VALUES (?,1,?)').run(id, JSON.stringify(checkpoint))
       this.requeue(run.id, run.requestId, 'work.queued')
     }).immediate()
   }
@@ -249,13 +449,15 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
       this.guard(run, work)
       if (this.db.prepare(`INSERT INTO harness_call_receipts(work_id,round,ordinal,call_id,tool,status,code) VALUES (?,?,?,?,?,?,?)
         ON CONFLICT(work_id,round,ordinal) DO NOTHING`).run(work.id, round, ordinal, receipt.callId, receipt.tool, receipt.status, receipt.code ?? null).changes) {
+        this.db.prepare('UPDATE harness_operation_state SET state=? WHERE work_id=? AND operation_key=?').run(
+          receipt.pendingEffect || receipt.code === 'HARNESS_OPERATION_UNKNOWN' ? 'unknown' : ['ok', 'reused'].includes(receipt.status) ? 'confirmed' : 'failed', work.id, `${round}:${ordinal}`)
         if (checkpoint !== undefined) this.checkpoint(run, work, checkpoint)
         this.event(run.id, 'call.settled', `${work.id}:${round}:${ordinal}`)
       }
     }).immediate()
   }
 
-  declareDelivery(run: HarnessRun, work: HarnessWork, slots: readonly DeliverySlot[]): void {
+  declareDelivery(run: HarnessRun, work: HarnessWork, slots: readonly DeliverySlot[], revise = false): void {
     this.db.transaction(() => {
       this.guard(run, work)
       const graph = new Map<string, string[]>((this.db.prepare('SELECT slot_key,prerequisites_json FROM harness_slots WHERE run_id=?').all(run.id) as { slot_key: string; prerequisites_json: string }[])
@@ -263,6 +465,10 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
       for (const slot of slots) {
         const needs = [...new Set(slot.needs)].sort()
         if (!validKey(slot.key) || needs.some(key => !validKey(key))) fail('HARNESS_DELIVERY_INVALID', 'Delivery slots require stable keys')
+        if (revise && !this.receipt(run.id, slot.key)) {
+          this.db.prepare(`UPDATE harness_slots SET required=?,prerequisites_json=? WHERE run_id=? AND slot_key=?`)
+            .run(Number(slot.required), JSON.stringify(needs), run.id, slot.key)
+        }
         this.db.prepare(`INSERT INTO harness_slots VALUES (?,?,?,?) ON CONFLICT(run_id,slot_key) DO NOTHING`).run(run.id, slot.key, Number(slot.required), JSON.stringify(needs))
         const saved = this.db.prepare('SELECT required,prerequisites_json FROM harness_slots WHERE run_id=? AND slot_key=?').get(run.id, slot.key) as { required: number; prerequisites_json: string }
         if (saved.required !== Number(slot.required) || saved.prerequisites_json !== JSON.stringify(needs)) fail('HARNESS_DELIVERY_SLOT_CONFLICT', 'Delivery requirements changed under the same slot key')
@@ -278,6 +484,11 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
       }
       for (const key of graph.keys()) visit(key)
     }).immediate()
+  }
+
+  hasDeliverySlot(run: HarnessRun, slot: string): boolean {
+    this.run(run.taskId, run.id)
+    return !!this.db.prepare('SELECT 1 FROM harness_slots WHERE run_id=? AND slot_key=?').get(run.id, slot)
   }
 
   candidate(run: HarnessRun, work: HarnessWork, slot: string, attemptId: string, body: unknown, eligible: (attemptId: string) => void): Candidate {
@@ -331,13 +542,30 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
       WHERE s.run_id=? AND s.required=1 AND d.candidate_id IS NULL ORDER BY s.rowid`).all(run.id) as { slot_key: string }[]).map(row => row.slot_key)
   }
 
-  prepareOperation(run: HarnessRun, work: HarnessWork, key: string, tool: string): void {
+  prepareOperation(run: HarnessRun, work: HarnessWork, key: string, tool: string, input?: string): void {
     this.db.transaction(() => {
       this.guard(run, work)
-      this.db.prepare('INSERT INTO harness_operations VALUES (?,?,?) ON CONFLICT(work_id,operation_key) DO NOTHING').run(work.id, key, tool)
+      const fresh = this.db.prepare('INSERT INTO harness_operations VALUES (?,?,?) ON CONFLICT(work_id,operation_key) DO NOTHING').run(work.id, key, tool).changes > 0
       const row = this.db.prepare('SELECT tool FROM harness_operations WHERE work_id=? AND operation_key=?').get(work.id, key) as { tool: string }
       if (row.tool !== tool) fail('HARNESS_OPERATION_CONFLICT', 'Operation identity cannot move to a different tool')
+      if (input !== undefined) {
+        this.db.prepare('INSERT INTO harness_operation_state VALUES (?,?,?,?) ON CONFLICT(work_id,operation_key) DO NOTHING')
+          .run(work.id, key, input, fresh ? 'prepared' : 'dispatched')
+        if (this.db.prepare('SELECT input FROM harness_operation_state WHERE work_id=? AND operation_key=?').pluck().get(work.id, key) !== input)
+          fail('HARNESS_OPERATION_CONFLICT', 'The original operation has different parameters')
+      }
     }).immediate()
+  }
+
+  operationState(run: HarnessRun, work: HarnessWork, key: string) {
+    this.guard(run, work)
+    return this.db.prepare('SELECT state FROM harness_operation_state WHERE work_id=? AND operation_key=?').pluck().get(work.id, key) as
+      'prepared' | 'dispatched' | 'confirmed' | 'failed' | 'unknown' | undefined
+  }
+
+  dispatchOperation(run: HarnessRun, work: HarnessWork, key: string): void {
+    this.guard(run, work)
+    this.db.prepare("UPDATE harness_operation_state SET state='dispatched' WHERE work_id=? AND operation_key=? AND state='prepared'").run(work.id, key)
   }
 
   reconcileOperation<T>(run: HarnessRun, work: HarnessWork, key: string, lookup: (id: string) => T): T {
@@ -347,11 +575,15 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
     return lookup(key)
   }
 
-  finish(run: HarnessRun, work: HarnessWork, outcome: { state: 'completed' } | { state: 'failed' | 'blocked'; reason: string }): void {
+  finish(run: HarnessRun, work: HarnessWork, outcome: { state: 'completed' } | { state: 'failed' | 'blocked'; reason: string; message?: string }, preserveCheckpoint = false): void {
     this.db.transaction(() => {
       this.guard(run, work)
       this.db.prepare('UPDATE harness_work SET state=? WHERE id=?').run(outcome.state, work.id)
-      this.db.prepare('DELETE FROM harness_checkpoints WHERE work_id=?').run(work.id)
+      if (outcome.state !== 'completed') this.bind(run, `work-error:${work.id}`, () => ({ code: outcome.reason, ...(outcome.message ? { message: outcome.message } : {}) }))
+      if (!preserveCheckpoint) this.db.prepare('DELETE FROM harness_checkpoints WHERE work_id=?').run(work.id)
+      this.event(run.id, 'work.ended', work.id)
+      this.blockFailedDependencies(run)
+      this.wakeWorkWaits(run)
       if (this.refreshLive(run)) return
       const missing = this.missing(run), delivered = this.db.prepare('SELECT 1 FROM harness_delivery_receipts WHERE run_id=?').get(run.id)
       const failed = this.db.prepare("SELECT state FROM harness_work WHERE run_id=? AND state IN ('failed','blocked') ORDER BY state='failed' DESC LIMIT 1").get(run.id) as { state: 'failed' | 'blocked' } | undefined
@@ -408,33 +640,46 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
     }).immediate()
   }
 
-  restore(epoch: string, interruptWaitKinds: readonly string[] = []): void {
+  restore(epoch: string, interruptWaitKinds: readonly string[] = [], installed?: VariantIdentity): void {
     this.db.transaction(() => {
-      const live = this.db.prepare(`SELECT h.id,h.task_id,h.request_id,h.state,h.reason,t.state AS task_state FROM harness_runs h JOIN tasks t ON t.id=h.task_id
-        WHERE h.engine='harness' AND h.state IN ('queued','running','waiting')`).all() as { id: string; task_id: string; request_id: string; state: string; reason: string | null; task_state: string }[]
+      const live = this.db.prepare(`SELECT h.id,h.task_id,h.request_id,h.state,h.reason,h.variant_id,h.variant_version,t.state AS task_state,
+        EXISTS(SELECT 1 FROM harness_runs n WHERE n.task_id=h.task_id AND n.target_id=h.target_id AND n.generation>h.generation) AS superseded
+        FROM harness_runs h JOIN tasks t ON t.id=h.task_id
+        WHERE h.engine='harness' AND h.state IN ('queued','running','waiting')`).all() as { id: string; task_id: string; request_id: string; state: string; reason: string | null; task_state: string; superseded: number; variant_id: string; variant_version: number }[]
       for (const run of live) {
+        if (installed && (run.variant_id !== installed.id || run.variant_version !== installed.version)) {
+          // Revoke authority without deleting the original checkpoints or effect records.
+          this.fence(run.id)
+          this.db.prepare("UPDATE harness_runs SET state='cancelled',reason='HARNESS_PROTOCOL_RETIRED' WHERE id=?").run(run.id)
+          this.db.prepare("UPDATE harness_work SET state='cancelled' WHERE run_id=? AND state IN ('ready','running','waiting')").run(run.id)
+          this.db.prepare("UPDATE requests SET state='cancelled' WHERE id=? AND state IN ('queued','confirmation_required')").run(run.request_id)
+          this.event(run.id, 'run.ended')
+          continue
+        }
         if (run.task_state !== 'active') { this.cancel(run.task_id, run.id, 'TASK_STOPPED'); continue }
+        if (run.superseded) { this.cancel(run.task_id, run.id, 'HARNESS_GENERATION_SUPERSEDED'); continue }
         this.db.prepare("UPDATE requests SET input_json=json_set(input_json,'$.epoch',?) WHERE id=?").run(epoch, run.request_id)
         this.fenceAttempts(run.id)
         if (run.state === 'queued' || run.state === 'waiting' && !interruptWaitKinds.includes(run.reason ?? '')) continue
-        this.fence(run.id)
-        this.requeue(run.id, run.request_id, 'run.recovered')
+        this.fence(run.id, true)
+        this.requeue(run.id, run.request_id, 'run.recovered', true)
       }
     }).immediate()
   }
 
-  private fence(runId: string): void {
+  private fence(runId: string, preserveWorkWaits = false): void {
     this.fenceAttempts(runId)
-    this.db.prepare("UPDATE harness_waits SET state='closed' WHERE work_id IN (SELECT id FROM harness_work WHERE run_id=?) AND state='open'").run(runId)
+    this.db.prepare("UPDATE harness_waits SET state='closed' WHERE work_id IN (SELECT id FROM harness_work WHERE run_id=?) AND state='open' AND (?=0 OR kind NOT IN ('harness.work','harness.input'))").run(runId, Number(preserveWorkWaits))
   }
 
   private fenceAttempts(runId: string): void {
     this.db.prepare("UPDATE harness_attempts SET state='expired',expires_at=min(expires_at,?) WHERE run_id=? AND state='active'").run(this.clock(), runId)
   }
 
-  private requeue(runId: string, requestId: string, event: string): void {
+  private requeue(runId: string, requestId: string, event: string, preserveWorkWaits = false): void {
     this.db.prepare("UPDATE harness_runs SET state='queued',reason=NULL WHERE id=?").run(runId)
-    this.db.prepare("UPDATE harness_work SET state='ready' WHERE run_id=? AND state IN ('running','waiting')").run(runId)
+    this.db.prepare(`UPDATE harness_work SET state='ready' WHERE run_id=? AND state IN ('running','waiting')
+      AND (?=0 OR NOT EXISTS(SELECT 1 FROM harness_waits WHERE work_id=harness_work.id AND state='open' AND kind IN ('harness.work','harness.input')))`).run(runId, Number(preserveWorkWaits))
     this.db.prepare("UPDATE requests SET state='queued' WHERE id=? AND state='started'").run(requestId)
     this.event(runId, event)
   }

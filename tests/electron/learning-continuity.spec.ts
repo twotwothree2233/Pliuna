@@ -1,0 +1,184 @@
+import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { HostRequest, HostResponse, Snapshot, TaskMessagePage } from '../../src/shared/types'
+import type { LearningContinuityReceipt, LearningContinuityView } from '../../src/shared/learning-continuity'
+import type { GuidanceState } from '../../src/shared/learning-guidance'
+import { learningPlanStream, modelServer, textStream, toolStream } from '../helpers/model-server'
+
+test('learning actions recover once after a lost Web receipt and a host restart', async () => {
+  test.setTimeout(90_000)
+  const root = await mkdtemp(join(tmpdir(), 'pliuna-continuity-'))
+  const topic = '为什么基准在原点？', added = '另一个对象：测量距离。', excerpt = '测量从零点开始。'
+  const hint = '检查刻度的起点。', original = '原点是约定的基准位置。', secret = '隐藏解法不会投影到原题之外。'
+  const transfer = '地图上的码头标为零。往东两格的位置怎么记？说明你的选择。'
+  const attempt = '在码头右侧两格。', attemptFeedback = '你从同一基准开始计数。'
+  const formalPrompt = '生成可提交的原题。', question = '用自己的话解释计数的基准。', response = '从选定的零点计数。', draftOnly = '仅保存为草稿的内容。'
+  const formalFeedback = '这条反馈对应正式提交的基准题。'
+  const feedbackInputs: unknown[] = []
+  const upstream = await modelServer(({ body }, res) => {
+    const entries = body.messages as { role: string; content?: string }[], wire = JSON.stringify(entries)
+    const last = entries.filter(item => item.role === 'user').at(-1)?.content
+    if (wire.includes('Prepare only the named optional help')) {
+      const target = entries.map(message => { try { return JSON.parse(message.content ?? '').learning_target } catch { return undefined } }).find(Boolean)
+      return textStream(res, target === 'transfer' ? transfer : target === 'hint' ? hint : secret)
+    }
+    if (last === topic) return toolStream(res, 'deliver_learning_reply', { text: original, optional_help: ['solution'] })
+    if (last === attempt) return toolStream(res, 'deliver_learning_reply', { text: attemptFeedback, attempt_result: 'correct' })
+    if (last === added) return toolStream(res, 'deliver_learning_reply', { text: '用单位比较距离。' })
+    const publishing = last === formalPrompt || body.tools?.some((tool: { function: { name: string } }) => tool.function.name === 'publish_learning_content')
+    if (learningPlanStream(body, res, () => publishing ? { mode: 'publication', groups: [{ kind: 'exercise' }] } : { mode: 'dialogue' })) return
+    if (publishing) return toolStream(res, 'publish_learning_content', { pages: [{ slot: 'page/a', title: '基准练习', paragraphs: ['请先自己作答。'], question, source_keys: [] }] })
+    for (const message of entries) {
+      try { const data = JSON.parse(message.content ?? '') as { frozen_question?: unknown }; if (data.frozen_question) feedbackInputs.push(data) } catch { /* Ordinary text. */ }
+    }
+    return textStream(res, formalFeedback)
+  })
+  let app: ElectronApplication | undefined, page!: Page, task = '', port = '0'
+  const model = 'lean-continuity-fixture'
+  async function start() {
+    app = await electron.launch({ executablePath: createRequire(import.meta.url)('electron'), args: ['.'], env: {
+      ...process.env, PLIUNA_TEST_DATA: root, PLIUNA_WEB: '1', PLIUNA_WEB_PORT: port, PLIUNA_ENABLE_LEARNING_HARNESS: '1', ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '',
+    } })
+    page = await app.firstWindow()
+    await expect(page).toHaveURL(/^http:\/\/127\.0\.0\.1:\d+\//u)
+    port = new URL(page.url()).port
+    await page.setViewportSize({ width: 1400, height: 900 })
+    await call({ type: 'model.configure', configuration: { id: model, base_url: upstream.url, wire_model_id: model, compatibility_profile: 'chat-max-tokens', context_tokens: 24000, max_output_tokens: 2400 }, api_key: 'isolated', confirm_memory_only: true })
+  }
+  const send = (request: HostRequest) => page.evaluate(input => window.pliuna.request(input), request)
+  async function call<T = unknown>(request: HostRequest): Promise<T> {
+    const result = await send(request)
+    if (!result.ok) throw Error(`${result.error.code}: ${result.error.message}`)
+    return result.data as T
+  }
+  const submit = (text: string, fields?: Partial<Extract<HostRequest, { type: 'request.submit' }>>) => call<{ request_id: string; run_id: string }>({ type: 'request.submit', task_id: task, text,
+    request_key: randomUUID(), model_config_id: model, import_ids: [], resource_ids: [], ...fields })
+  const state = (request_id: string) => call<{ run_state: string; run_reason: string | null }>({ type: 'request.status', task_id: task, request_id })
+  const history = () => call<LearningContinuityView>({ type: 'host.learning.continuity', task_id: task, action: 'view' })
+  const content = () => page.getByRole('main').getByRole('region', { name: '任务对话', exact: true })
+  const panel = () => page.getByRole('main').locator('details.learning-continuity')
+  const openPanel = () => panel().locator('summary').click()
+  const dueNow = () => call<GuidanceState>({ type: 'host.learning.guidance', task_id: task })
+  const messages = () => call<TaskMessagePage>({ type: 'host.messages.page', task_id: task })
+  async function dropAfterCommit(matches: (request: any) => boolean) {
+    const capture: { input?: HostRequest; result?: HostResponse } = {}
+    await page.route('**/_pliuna/request', async route => {
+      const input = route.request().postDataJSON()
+      if (capture.input || !matches(input)) return route.continue()
+      capture.input = input
+      capture.result = await (await route.fetch()).json()
+      await route.abort('connectionreset')
+    })
+    return capture
+  }
+
+  try {
+    await start()
+    await page!.getByRole('button', { name: '创建第一个任务', exact: true }).click()
+    await page!.getByLabel('任务名称').fill('接续与回执验收')
+    await page!.getByRole('button', { name: '创建任务', exact: true }).click()
+    task = (await call<{ id: string }[]>({ type: 'host.tasks' }))[0]!.id
+    const built = await submit(formalPrompt)
+    await expect.poll(() => state(built.request_id)).toMatchObject({ run_state: 'completed', run_reason: null })
+    await page.getByRole('tab', { name: '学习', exact: true }).click()
+    const { views: [view] } = await call<Snapshot>({ type: 'task.snapshot', task_id: task })
+    const form = view!.bundle.forms[0]!, identity = { view_id: view!.id, view_revision: view!.revision, form_id: form.id, intent_key: randomUUID() }
+    const { items: [{ operation_id }] } = await call<{ items: [{ operation_id: string }] }>({ type: 'material.text', task_id: task, display_name: '计数材料.txt', text: `引言。${excerpt}其他内容。` })
+    const imported = () => call<{ state: string; resource: { id: string; sha256: string } }>({ type: 'material.status', task_id: task, operation_id })
+    await expect.poll(async () => (await imported()).state).toBe('success')
+    const { id: resource_id, sha256: version } = (await imported()).resource
+    const begin = await submit(topic, { learning_guidance: { kind: 'new', mode: 'explain', source: { resource_id, version, start: Buffer.byteLength('引言。'), end: Buffer.byteLength(`引言。${excerpt}`) } } })
+    await expect.poll(async () => (await state(begin.request_id)).run_state).toBe('completed')
+    const object_id = (await dueNow()).id
+    await expect(content()).toContainText(original)
+    await expect.poll(async () => (await dueNow()).help.solution?.state).toBe('ready')
+    await expect(content()).not.toContainText(secret)
+    expect((await history()).reviews).toEqual([])
+    await content().getByRole('button', { name: '保存续学点', exact: true }).click()
+    await content().getByLabel('续学备注').fill('从零点继续')
+    await content().getByRole('button', { name: '确认保存', exact: true }).click()
+    await expect.poll(async () => (await history()).resume?.note).toBe('从零点继续')
+    const newQuestion = content().getByRole('button', { name: '试一道新题', exact: true })
+    await newQuestion.click()
+    await expect(content()).toContainText(transfer)
+    await expect(content()).not.toContainText(secret)
+    await content().getByRole('button', { name: '返回原解释' }).click()
+    await expect(content()).not.toContainText(transfer)
+    await content().getByRole('button', { name: '查看新题' }).click()
+    const discardedAttempt = await dropAfterCommit(input => input.type === 'request.submit' && input.learning_guidance?.attempt === 'transfer')
+    await content().getByRole('button', { name: '提交新题尝试' }).click()
+    await content().getByLabel('这次尝试').fill(attempt)
+    await content().getByLabel('选择的方法（可选）').fill('零点作为参考')
+    await content().getByRole('button', { name: '发送并获取反馈' }).click()
+    await content().getByRole('button', { name: '核对原尝试' }).click()
+    await expect(content()).toContainText('已找到原尝试。')
+    expect(discardedAttempt.result?.ok).toBe(true)
+    await expect.poll(async () => (await history()).facts[0]).toMatchObject({ kind: 'transfer', response: attempt, help: [], feedback_id: expect.any(String), result: 'correct' })
+
+    const lostPlan = await dropAfterCommit(input => input.type === 'host.learning.continuity' && input.action === 'review.schedule')
+    await content().getByRole('button', { name: '安排复习' }).click()
+    await content().getByLabel('复习主题').fill('复习零点')
+    await content().getByLabel('复习时间').fill('2024-01-01T09:00')
+    await content().getByRole('button', { name: '确认保存', exact: true }).click()
+    await expect.poll(() => lostPlan.result?.ok).toBe(true)
+    expect((await history()).reviews).toMatchObject([{ object_id, status: 'due', revision: 1 }])
+    await content().getByRole('button', { name: '停止本题辅导' }).click()
+    await expect.poll(async () => (await history()).reviews.length).toBe(1)
+    const changed = await submit(added, { learning_guidance: { kind: 'new', mode: 'explain' } })
+    await expect.poll(async () => (await state(changed.request_id)).run_state).toBe('completed')
+
+    const draft = (text: string, expected_state_revision: number) => call<{ state_revision: number }>({ type: 'draft.save', task_id: task,
+      view_id: identity.view_id, view_revision: identity.view_revision, expected_state_revision, fields: [{ path: form.fields[0]!, value: text }] })
+    const firstDraft = await draft(draftOnly, view!.state_revision)
+    const parked = await submit('等我正式提交，然后只反馈原题。', { learning_feedback: identity })
+    await expect.poll(async () => (await state(parked.request_id)).run_state).toBe('waiting')
+    expect(feedbackInputs).toHaveLength(0)
+    await app!.close(); await start()
+    if (!(await page.getByRole('tab', { name: '学习', exact: true }).isVisible())) await page.getByRole('button', { name: /接续与回执验收/ }).click()
+    await page.getByRole('tab', { name: '学习', exact: true }).click()
+    await openPanel()
+    await panel().getByRole('button', { name: '核对原操作' }).click()
+    await expect(panel()).toContainText('原操作已确认。')
+    await expect(panel().getByText('复习零点', { exact: true })).toHaveCount(1)
+    await panel().getByRole('button', { name: '先回忆' }).click()
+    await expect(panel()).not.toContainText(original)
+    await panel().getByLabel('先回忆，再对照').fill('看刻度的零点。')
+    await panel().getByRole('button', { name: '记录回忆并对照' }).click()
+    await expect(panel()).toContainText(original)
+    await panel().getByRole('button', { name: '回到续学点' }).click()
+    await expect(panel()).not.toHaveAttribute('open')
+    await expect(content().getByRole('region', { name: '续学原文' })).toContainText(excerpt)
+    await expect(content().getByRole('region', { name: '续学原文' })).not.toContainText('引言。')
+    await expect.poll(async () => (await dueNow()).id).toBe(object_id)
+    await expect.poll(async () => (await state(parked.request_id)).run_state).toBe('waiting')
+
+    const secondDraft = await draft(response, firstDraft.state_revision)
+    const answer = { type: 'answer.submit' as const, task_id: task, ...identity, expected_state_revision: secondDraft.state_revision }
+    const lostAnswer = await dropAfterCommit(input => input.type === 'answer.submit')
+    expect(await send(answer)).toMatchObject({ ok: false, error: { code: 'CONNECTION_LOST' } })
+    expect(lostAnswer.result?.ok).toBe(true)
+    const confirmed = await call({ ...answer, type: 'answer.status' })
+    expect(await call(answer)).toEqual(confirmed)
+    await expect.poll(async () => (await state(parked.request_id)).run_state).toBe('completed')
+    await expect(content()).toContainText(formalFeedback)
+    await expect(page.locator('#pane-right')).not.toContainText(formalFeedback)
+    expect(feedbackInputs).toEqual([expect.objectContaining({ submitted_answer: { response }, frozen_question: expect.objectContaining({ view_revision: view!.revision, html: expect.stringContaining(question) }) })])
+    expect(JSON.stringify(feedbackInputs)).not.toContain(draftOnly)
+    expect((await messages()).items.filter(item => item.request_id === parked.request_id && item.role === 'assistant')).toHaveLength(1)
+    expect((await call<Snapshot>({ type: 'task.snapshot', task_id: task })).answer_total).toBe(1)
+    const prior = (await history()).reviews[0]!
+    const move = { type: 'host.learning.continuity' as const, task_id: task, action: 'review.reschedule' as const, operation_key: randomUUID(), plan_id: prior.id, revision: 1, due_at: Date.now() + 60_000 }
+    const moved = await call<LearningContinuityReceipt>(move)
+    expect(await call(move)).toEqual(moved)
+    expect(await send({ type: 'host.learning.continuity', task_id: task, action: 'review.open', plan_id: prior.id, revision: 1, mode: 'direct' })).toMatchObject({ ok: false, error: { code: 'LEARNING_REVIEW_CHANGED' } })
+    await call({ type: 'host.learning.continuity', task_id: task, action: 'review.cancel', plan_id: prior.id, revision: 2, operation_key: randomUUID() })
+    await call({ type: 'material.delete', task_id: task, resource_id, confirm: true })
+    await expect.poll(async () => (await history()).resume?.available).toBe(false)
+    expect((await history()).reviews).toMatchObject([{ revision: 3, status: 'cancelled', available: false }])
+    expect((await history()).facts.map(fact => fact.kind).sort()).toEqual(['formal', 'recall', 'transfer'])
+  } finally { await app?.close().catch(() => {}); await upstream.close(); await rm(root, { recursive: true, force: true }) }
+})

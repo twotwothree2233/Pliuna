@@ -1,0 +1,24 @@
+import type { GuidanceState } from './learning-guidance'
+import type { MaterialExercise, MaterialQuestion } from './learning-presentation'
+
+export type PublicExercise = Omit<MaterialExercise, 'rubric' | 'solution'>
+export type ReadingAnchor = { document_id: string; block_id: string }
+export type PracticeResponse = { choice: number } | { text: string }
+export type PracticeReceipt = { answer_id: string; question: MaterialQuestion; response: PracticeResponse }
+export type PracticeState = {
+  question: PublicExercise; current: boolean; history: number[]; help: GuidanceState | null; review_object?: string
+  draft: { revision: number; response: PracticeResponse } | null
+  attempts: { intent_key: string; kind: 'formal' | 'formative'; response: PracticeResponse; state: string; request_id?: string; feedback?: string; answer_id?: string }[]
+}
+export type LearningPracticeRequest = { type: 'host.learning.practice'; task_id: string; question: MaterialQuestion } & (
+  | { action: 'view' | 'stop' | 'review' }
+  | { action: 'transfer.open'; candidate_id: string }
+  | { action: 'draft'; response: PracticeResponse; expected_revision: number }
+  | { action: 'submit'; intent_key: string; response: PracticeResponse }
+  | { action: 'receipt'; intent_key: string }
+  | { action: 'help'; purpose: 'hint' | 'solution' | 'transfer'; model_config_id: string; prepare?: true; candidate_id?: string; operation_key?: string }
+)
+export type LearningReadingRequest = { type: 'host.learning.reading'; task_id: string } & (
+  | { action: 'view' }
+  | { action: 'save'; anchor: ReadingAnchor }
+)

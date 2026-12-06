@@ -3807,12 +3807,99 @@
             "type": {
               "const": "request.submit"
             },
+            "learning_workspace": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["delivery"],
+              "properties": {
+                "delivery": { "enum": ["material", "sidebar"] },
+                "clarification_id": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" },
+                "focus": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["document_id", "version", "block_id"],
+                  "properties": {
+                    "document_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "version": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "block_id": { "type": "string", "minLength": 1, "maxLength": 200 }
+                  }
+                }
+              }
+            },
             "request_key": {
               "type": "string",
               "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
             },
+            "learning_guidance": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind", "mode"],
+                  "properties": {
+                    "kind": { "const": "new" },
+                    "mode": { "enum": ["direct", "explain", "example", "hint"] },
+                    "source": {
+                      "type": "object", "additionalProperties": false,
+                      "required": ["resource_id", "version", "start", "end"],
+                      "properties": {
+                        "resource_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                        "version": { "type": "string", "minLength": 1, "maxLength": 200 },
+                        "start": { "type": "integer", "minimum": 0 },
+                        "end": { "type": "integer", "minimum": 1 },
+                        "pdf": {
+                          "type": "object", "additionalProperties": false,
+                          "required": ["page", "derived_resource_id", "derived_version"],
+                          "properties": {
+                            "page": { "type": "integer", "minimum": 1 },
+                            "derived_resource_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                            "derived_version": { "type": "string", "minLength": 1, "maxLength": 200 }
+                          }
+                        }
+                      }
+                    },
+                    "question": {
+                      "type": "object", "additionalProperties": false,
+                      "required": ["view_id", "revision", "form_id"],
+                      "properties": {
+                        "view_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                        "revision": { "type": "integer", "minimum": 1 },
+                        "form_id": { "type": "string", "minLength": 1, "maxLength": 200 }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["kind", "object_id"],
+                  "properties": {
+                    "kind": { "const": "continue" },
+                    "object_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "mode": { "enum": ["direct", "explain", "example", "hint"] },
+                    "attempt": { "enum": ["chat", "transfer"] },
+                    "method": { "type": "string", "minLength": 1, "maxLength": 2000 }
+                  }
+                }
+              ]
+            },
             "learning_feedback": {
               "oneOf": [
+                {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["material_question", "intent_key"],
+                  "properties": {
+                    "material_question": {
+                      "type": "object", "additionalProperties": false,
+                      "required": ["document_id", "block_id", "question_revision"],
+                      "properties": {
+                        "document_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                        "block_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                        "question_revision": { "type": "integer", "minimum": 1 }
+                      }
+                    },
+                    "intent_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" },
+                    "formative": { "const": true }
+                  }
+                },
                 {
                   "type": "object",
                   "properties": { "answer_id": { "type": "string", "minLength": 1, "maxLength": 200 } },
@@ -3838,7 +3925,6 @@
             },
             "text": {
               "type": "string",
-              "minLength": 1,
               "maxLength": 262144
             },
             "model_config_id": {

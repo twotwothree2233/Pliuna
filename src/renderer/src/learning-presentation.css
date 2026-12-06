@@ -1,0 +1,52 @@
+.learning-presentation, .learning-medium, .learning-frames { min-width: 0; }
+.learning-presentation > div + div { margin-block-start: .8em; }
+.learning-presentation > div:first-child > div > :first-child { margin-block-start: 0; }
+.learning-medium { padding-block: .65rem; margin-block: .45rem; border-block: 1px solid var(--line, currentColor); }
+.learning-medium .inline-actions { flex-wrap: wrap; }
+.learning-presentation figure { margin: .8rem 0; }
+.learning-presentation figcaption, .learning-presentation caption { text-align: start; font-weight: 600; padding-block-end: .45rem; }
+.learning-presentation img, .learning-presentation audio { max-inline-size: 100%; }
+.learning-table-scroll { margin-block: .7rem; overflow-x: auto; }
+.learning-frames svg { display: block; inline-size: min(100%, 18rem); }
+.learning-frames svg g { transform-origin: 120px 20px; }
+.learning-frame-motion g { transition: transform .68s ease-in-out; }
+@media (prefers-reduced-motion: reduce) { .learning-frame-motion g { transition: none; } }
+.learning-count-bar { display: flex; gap: .2rem; }
+.learning-count-bar span { flex-basis: 0; min-inline-size: 1.5rem; text-align: center; padding: .28rem; border: 1px solid currentColor; border-radius: .25rem; font-variant-numeric: tabular-nums; }
+.learning-medium button[aria-pressed="true"] { border-color: currentColor; font-weight: 600; }
+.learning-continuity { padding: .65rem var(--agent-content-inset, 1rem); }
+.learning-continuity summary { width: fit-content; cursor: pointer; }
+.learning-continuity-body { display: grid; gap: .7rem; margin-block-start: .7rem; }
+.learning-continuity h4 { margin-block: .65rem .3rem; }
+.learning-continuity .inline-actions, .learning-practice-actions .inline-actions { flex-wrap: wrap; }
+.learning-review-list { margin: 0; padding: 0; list-style: none; }
+.learning-review-list li + li, .learning-practice-actions { border-block-start: 1px solid var(--line, currentColor); margin-block-start: .6rem; padding-block-start: .6rem; }
+.learning-review-list p { margin: .35rem 0; overflow-wrap: anywhere; }
+.learning-review-open, .learning-practice-form { margin-block: .6rem; }
+.learning-review-open label, .learning-practice-form label { display: grid; gap: .3rem; margin-block-end: .4rem; }
+.learning-review-open textarea, .learning-practice-form textarea { width: 100%; resize: vertical; }
+
+.learning-input.agent-learning-input { padding-inline: 14px; background: var(--panel, var(--bg)); }
+.agent .agent-learning-input .learning-composer-form { max-height:none; overflow:visible; }
+.agent-learning-input .composer-key-hint { display: none; }
+.agent-learning-input .composer-materials { flex-wrap: wrap; }
+.agent-dialog-content .composer-delivery { display: flex; gap: 8px; align-items: center; font-size: calc(12px * var(--text-scale)); }
+.agent-learning-input .composer-options { font-size:calc(11px * var(--text-scale)); white-space:nowrap; }
+.material-document { min-width: 0; scroll-margin-top: 16px; }
+.material-document + .material-document { margin-top: 40px; padding-top: 24px; border-top: 1px solid var(--line); }
+.material-document > h2 { margin: 0 0 16px; line-height: 1.35; overflow-wrap: anywhere; }
+.learning-block { scroll-margin-block-start: 1rem; }
+.material-follow-up, .material-extras > summary { color: var(--muted); font-size: .85em; margin-block: .3em; }
+.material-extras > summary { width: fit-content; cursor: pointer; }
+.content-directory select { max-inline-size: 100%; }
+.material-exercise { margin-block: .9rem 1.3rem; padding-block: .65rem; border-block: 1px solid var(--line); }
+.material-exercise h4 { margin-block: .25rem .6rem; }
+.material-exercise fieldset { border: 0; padding: 0; margin: .4rem 0; }
+.material-exercise fieldset label { display: flex; align-items: baseline; gap: .5rem; margin-block: .3rem; }
+.material-exercise .inline-actions, .material-answer-pane .inline-actions { flex-wrap: wrap; }
+.material-exercise details { margin-block-start: .6rem; }
+.material-exercise summary { cursor: pointer; width: fit-content; }
+.material-exercise-attempt { margin-block: .7rem; padding-block-start: .45rem; border-block-start: 1px solid var(--line); overflow-wrap: anywhere; }
+.material-exercise-attempt > p, .material-answer-pane > p { margin-block: .35rem; white-space: pre-wrap; }
+.material-question-history { display: flex; align-items: center; gap: .5rem; font-size: .9em; }
+.material-answer-pane textarea { inline-size: 100%; resize: vertical; }

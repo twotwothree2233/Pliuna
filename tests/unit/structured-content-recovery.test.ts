@@ -54,7 +54,7 @@ it('keeps uncertainty scoped and checks the original key without re-dispatching 
       return { input, invoke: () => service.submit(authority, input, { operationKey: key, signal: new AbortController().signal, valid() {} }) }
     }
     const original = attempt('first', 'uncertain', 'owner', 'original'), result = await original.invoke()
-    expect(result.state).toBe('unknown')
+    expect(result).toMatchObject({ state: 'unknown', code: 'HARNESS_OPERATION_UNKNOWN', message: expect.stringContaining('content_status') })
     const reopened = new ContentService(db, [adapter])
     expect(reopened.status(owner, result.operationId)).toEqual(result)
     expect(() => reopened.assertWholeDocumentAvailable('task', 'notes')).toThrow(expect.objectContaining({ code: 'CONTENT_OPERATION_PENDING' }))

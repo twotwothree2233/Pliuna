@@ -5,6 +5,10 @@ import { parseFragment } from 'parse5'
 
 const [deckA, deckB, crosswalkPath, output, ...args] = process.argv.slice(2)
 const summaryOnly = args.includes('--summary')
+const materialLoop = args.find(arg => /^--material-loop-v[1-5]$/u.test(arg))
+const guidance = args.includes('--guidance') || !!materialLoop
+const [currentVariant, newVariant] = guidance ? ['baseline', 'candidate'] : ['legacy', 'harness']
+const [currentLabel, newLabel] = guidance ? ['冻结构建', '候选构建'] : ['旧实现', '新底座']
 const key = process.env.PLIUNA_REVIEW_GATEWAY_KEY
 const base = 'http://127.0.0.1:3425/v1'
 if (!deckA || !deckB || !crosswalkPath || !output || (!summaryOnly && !key))
@@ -15,7 +19,7 @@ const judges = [
   { name: 'deepseek-v4.1-flash', deck: 'a', aliases: ['deepseek-v4.1-flash'] },
   { name: 'gpt-6-luna', deck: 'b', aliases: ['gpt-6-luna'] }
 ]
-const protocol = 'learning-pair-v1'
+const protocol = materialLoop ? `learning-material-loop-holdout-${materialLoop.split('-').at(-1)}` : guidance ? 'learning-guidance-holdout-v1' : 'learning-pair-v1'
 const ledger = join(output, 'ballots.jsonl')
 const tally = () => ({ new: 0, current: 0, tie: 0 })
 const system = `你是独立盲评员。根据同一题目比较答案 A 和 B，选出更能满足用户要求的一方。
@@ -38,7 +42,7 @@ const layout = new Map()
 for (const item of decks.a) {
   const [a, b] = item.answers.map(answer => privateMap.get(answer.id) ?? [])
   const second = byPair.b.get(item.id)
-  if (!a[0] || a[0] !== b[0] || !a[1] || a[1] !== b[1] || [a[2], b[2]].sort().join('/') !== 'harness/legacy'
+  if (!a[0] || a[0] !== b[0] || !a[1] || a[1] !== b[1] || [a[2], b[2]].sort().join('/') !== [currentVariant, newVariant].sort().join('/')
     || !second || second.answers.some((answer, i) => answer.id !== item.answers[1 - i].id) || layout.has(item.id)) throw Error('Invalid frozen pairing')
   layout.set(item.id, { run: a[0], scenario: a[1] })
 }
@@ -55,7 +59,7 @@ function htmlText(html) {
 }
 function prompt(item) {
   function answerText(answer) {
-    return { 交付: answer.turns.map(({ pages, replies }) => ({ 页面文本: pages, 聊天答复: replies.map(htmlText) })),
+    return { 交付: answer.turns.map(({ pages, replies, practiceSubmission }) => ({ 页面文本: pages, 聊天答复: replies.map(htmlText), ...(practiceSubmission ? { 实测: '该题已成功提交一次自由文本作答' } : {}) })),
       可打开的引文: answer.quotes.map(({ material, start, end }, i) => ({ 编号: i + 1, 原段: item.materials[material].slice(start, end) })) }
   }
   return JSON.stringify({ 题目与回合顺序: item.turns, 题目附件: item.materials, 对比要点: item.anchors,
@@ -164,7 +168,7 @@ function netPreference(selections, vote) {
   return { point, interval: [bootstrap[124], bootstrap[4874]] }
 }
 
-const vote = row => !row.chosen ? 'tie' : privateMap.get(row.chosen)[2] === 'harness' ? 'new' : 'current'
+const vote = row => !row.chosen ? 'tie' : privateMap.get(row.chosen)[2] === newVariant ? 'new' : 'current'
 
 function summary() {
   const rows = judges.map(judge => {
@@ -220,7 +224,7 @@ async function writeReport() {
   const status = fullCoverage ? '三个模型均完成。' : '三模型盲评尚未完成，下方只汇总已取得的票。'
   const pp = x => `${x >= 0 ? '+' : ''}${(x * 100).toFixed(1)}`
   const effect = r => r.point == null ? '—' : `${pp(r.point)}${r.interval ? ` [${r.interval.map(pp).join(', ')}]` : ''}`
-  const md = `# 辅学双答案模型盲评\n\n${status}\n\n同一批 ${pairs} 组。每票独立生成，只看题目、匿名答案和可见证据。两份评审稿的 A/B 顺序相反。原始票以匿名 ID 保存，汇总时才用原始对照表解盲。\n\n`
+  const md = (`# 辅学双答案模型盲评\n\n${status}\n\n同一批 ${pairs} 组。每票独立生成，只看题目、匿名答案和可见证据。两份评审稿的 A/B 顺序相反。原始票以匿名 ID 保存，汇总时才用原始对照表解盲。\n\n`
     + '| 评审模型 | 有效票 | 新底座胜 | 旧实现胜 | 差不多 | 净偏好（百分点） | 请求 | 输入 token | 输出 token | 未回报用量 |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
     + rows.map(r => `| ${r.judge} | ${r.valid}/${pairs} | ${r.totals.new} | ${r.totals.current} | ${r.totals.tie} | ${effect(r.netPreference)} | ${r.attempts} | ${r.input} | ${r.output} | ${r.usageMissing} |`).join('\n') + '\n'
     + rows.filter(r => !r.route).map(r => `\n- ${r.judge}：${r.availability}。`).join('')
@@ -232,7 +236,8 @@ async function writeReport() {
     + Object.entries(votes.byScenario).map(([scenario, r]) => `| ${scenario} | ${r.new} | ${r.current} | ${r.tie} | ${r.unresolved} | ${r.insufficient} |`).join('\n')
     + '\n\n| 评审模型 | 场景 | 新底座 | 旧实现 | 差不多 |\n| --- | --- | ---: | ---: | ---: |\n'
     + rows.flatMap(r => Object.entries(r.byScenario).map(([scenario, t]) => `| ${r.judge} | ${scenario} | ${t.new} | ${t.current} | ${t.tie} |`)).join('\n')
-    + '\n\n[分歧记录](disagreements.json)包含逐组选择和简要理由。偏好票衡量可见交付的相对质量。原验收的分维度通过率仍需单独判定。\n'
+    + '\n\n[分歧记录](disagreements.json)包含逐组选择和简要理由。偏好票衡量可见交付的相对质量。原验收的分维度通过率仍需单独判定。\n')
+    .replaceAll('新底座', newLabel).replaceAll('旧实现', currentLabel)
   const asJson = data => JSON.stringify(data, null, 2) + '\n'
   const files = [['summary.json', asJson(result)], ['模型盲评报告.md', md], ['disagreements.json', asJson(disagreements)]]
   for (const judge of judges) {

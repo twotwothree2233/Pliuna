@@ -150,7 +150,7 @@ for (const mode of ['planned publication', 'wrapped valid', 'malformed', 'repeat
     await app.evaluate(({ BrowserWindow }, url) => { const window = new BrowserWindow({ show: false, width: 1440, height: 960, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } }); void window.loadURL(url) }, url)
     page = await browserWindow
     page.on('pageerror', error => pageErrors.push(error.message))
-    const center = page.getByRole('main'), agent = page.locator('#pane-right'), replies = agent.getByRole('region', { name: '任务对话', exact: true })
+    const center = page.getByRole('main'), agent = page.locator('#pane-right'), replies = center.getByRole('region', { name: '任务对话', exact: true }), requests = agent.getByRole('region', { name: '请求执行', exact: true })
     await expect(page.getByRole('button', { name: '创建第一个任务', exact: true })).toBeVisible()
     await configureModel(page, { id: 'routing-main', url: server.url, key: 'isolated-routing-key', model: 'routing-wire', context: 100000, output: 4096 })
     await call({ type: 'model.test', model_id: 'routing-main', role: 'main', confirm_cost: true })
@@ -173,7 +173,6 @@ for (const mode of ['planned publication', 'wrapped valid', 'malformed', 'repeat
       expect(bundleWrites).toBe(1); expect(producedResults).toBe(1); expect(rejectionFeedbackReceived).toBe(true)
       await expect(replies).toContainText(unresolvedReply)
       await expect(replies).not.toContainText('任务已完成')
-      await expect(center.getByRole('heading', { name: '尚无已发布内容', exact: true })).toBeVisible()
     } else if (malformed || repeatedInvalidTool) {
       await expect.poll(async () => (await snapshot()).runs.some(run => run.state === 'failed'), { timeout: 15000 }).toBe(true)
       const failed = await snapshot()
@@ -193,7 +192,6 @@ for (const mode of ['planned publication', 'wrapped valid', 'malformed', 'repeat
         expect(rejectionFeedbackReceived).toBe(true)
         await expect(page.getByLabel('想从哪里开始？')).toBeEnabled()
       }
-      await expect(center.getByRole('heading', { name: '尚无已发布内容', exact: true })).toBeVisible()
       await expect(replies).not.toContainText(prefix)
       await expect(replies).not.toContainText('bundle_resource_id')
       await expect(replies).not.toContainText(reply)
@@ -204,13 +202,14 @@ for (const mode of ['planned publication', 'wrapped valid', 'malformed', 'repeat
         return (await snapshot()).views.length
       }, { timeout: 30000, intervals: [100, 200, 500] }).toBe(1)
       await expect(center.getByRole('heading', { name: 'BANDIT_PUBLISHED_LECTURE', exact: true })).toBeVisible()
-      await expect(replies).toContainText('内容已发布。')
+      await expect(requests).toContainText('内容已发布。')
+      await center.getByRole('tab', { name: '学习', exact: true }).click()
       if (planned) await expect(replies).not.toContainText(reply)
       else await expect(replies).toContainText(reply)
       await expect(replies).not.toContainText(prefix)
       await expect(replies).not.toContainText('bundle_resource_id')
       await expect(replies).not.toContainText(createdResource!)
-      await expect(center).not.toContainText(reply)
+      await expect(agent).not.toContainText(reply)
       const published = await snapshot()
       expect(published.views[0]?.bundle).toMatchObject({ html: bundle.html, css: bundle.css })
       if (planned) {

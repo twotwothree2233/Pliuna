@@ -19,6 +19,7 @@ export type FlowTodo =
   | { kind: 'practice'; id: string; view_id: string; revision: number; form_id: string; intent_key: string }
   | { kind: 'queue'; id: string }
   | { kind: 'surface'; id: string }
+  | { kind: 'clarification'; id: string }
 export type FlowResult = { kind: 'message'; id: string; version: number } | { kind: 'history'; id: string; view_id: string; version: number }
 export type FlowDelivery = { id: string; label?: string; required: boolean; confirmed: boolean; result?: FlowResult }
 export type FlowDependency = { id: string; slot: string; needs: string }

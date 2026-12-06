@@ -3,8 +3,9 @@ import { basename } from 'node:path'
 import MarkdownIt from 'markdown-it'
 
 const [input, pairingFile, output, ...extra] = process.argv.slice(2)
+const globalBalance = extra.length === 1 && extra[0] === '--balance-global'
 const round = input && /^blind-([ab])\.json$/u.exec(basename(input))?.[1]
-if (!round || !pairingFile || !output || extra.length || !output.endsWith('.html')) {
+if (!round || !pairingFile || !output || (extra.length && !globalBalance) || !output.endsWith('.html')) {
   console.error('Usage: node scripts/build-learning-blind-review.mjs path/to/blind-a.json path/to/private-crosswalk.json path/to/盲评.html')
   process.exit(1)
 }
@@ -36,7 +37,7 @@ markdown.renderer.rules.code_inline = (tokens, i, _options, env) => `<code>${ren
 function project(item) {
   const { id, inputs, anchors, answers } = item
   if (!/^[0-9a-f]{20}$/u.test(id) || typeof inputs?.initial !== 'string' || !Array.isArray(inputs.materials)
-    || !Array.isArray(anchors) || anchors.length !== 3 || !anchors.every(a => typeof a === 'string' && a.trim())
+    || !Array.isArray(anchors) || !anchors.length || !anchors.every(a => typeof a === 'string' && a.trim())
     || !Array.isArray(answers)) throw Error('Invalid blind review sample')
   const turns = [{ title: '初始题目', prompt: inputs.initial, turn: 'initial' }]
   if (typeof inputs.followup === 'string') turns.push({ title: '追问', prompt: inputs.followup, turn: 'followup' })
@@ -51,6 +52,7 @@ function project(item) {
   for (const turn of turns) {
     const delivery = answers.find(answer => answer.turn === turn.turn)
     delete turn.turn
+    if (delivery?.practiceSubmission === true) turn.practiceSubmission = true
     turn.pages = (delivery?.pages ?? []).filter(text => text.trim()).map(text =>
       neutralText(text, labels).replace(rawQuote, '［引文］'))
     turn.replies = (delivery?.replies ?? []).filter(reply => reply.text.trim()).map(reply => {
@@ -69,7 +71,7 @@ function project(item) {
   }
   return {
     question: { anchors, materials, turns: turns.map(({ title, prompt }) => ({ title, prompt })) },
-    answer: { id, turns: turns.map(({ pages, replies }) => ({ pages, replies })), quotes }
+    answer: { id, turns: turns.map(({ pages, replies, practiceSubmission }) => ({ pages, replies, ...(practiceSubmission ? { practiceSubmission } : {}) })), quotes }
   }
 }
 
@@ -103,8 +105,8 @@ const prepared = [...groups.values()].map(({ scenario, rows: group }) => {
 })
 // The original anonymous IDs are random. Rank by those IDs to balance positions
 // per scenario without a visible pattern or changing the sides on a rebuild.
-for (const scenario of new Set(prepared.map(pair => pair.scenario))) {
-  const sorted = prepared.filter(pair => pair.scenario === scenario).map(pair => pair.item)
+for (const scenario of globalBalance ? [null] : new Set(prepared.map(pair => pair.scenario))) {
+  const sorted = prepared.filter(pair => scenario === null || pair.scenario === scenario).map(pair => pair.item)
     .sort((a, b) => a.id.localeCompare(b.id))
   sorted.forEach((item, i) => {
     if ((i < sorted.length / 2) === (round === 'a')) item.answers.reverse()

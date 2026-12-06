@@ -60,7 +60,7 @@ test('generated handouts render in Web without editing controls in the reading l
     const task_id = (await call<{ id: string }[]>({ type: 'host.tasks' }))[0]!.id
     const send = (text: string) => call<{ request_id: string }>({ type: 'request.submit', task_id, request_key: randomUUID(), text, model_config_id: model, resource_ids: [], import_ids: [] })
     const status = (request_id: string) => call<{ run_state: string; run_reason: string }>({ type: 'request.status', task_id, request_id })
-    const panel = page.getByRole('region', { name: '任务对话', exact: true })
+    const panel = page.locator('#pane-right').getByRole('region', { name: '请求执行', exact: true })
     const original = await send('请把这一课整理进内容区，让我之后能打开查阅。')
     await expect.poll(() => status(original.request_id)).toMatchObject({ run_state: 'blocked', run_reason: 'LEARNING_PUBLICATION_TOOL_REQUIRED' })
     await expect(panel).not.toContainText(draft)
@@ -245,7 +245,7 @@ test('two learning pages remain readable and exportable in the desktop legacy en
     await call({ type: 'approval.decide', task_id: task, approval_id: legacyApproval.id, decision: 'approve' })
     await expect.poll(async () => (await concurrentStatus()).state).toBe('succeeded')
     targets.length = 0
-    const scroll = page.locator('.workspace-scroll[role=tabpanel]')
+    const scroll = page.getByRole('tabpanel', { name: '内容', exact: true })
     await page.getByLabel('第 1 页笔记').focus()
     const position = await scroll.evaluate(element => element.scrollTop)
     expect(position).toBeGreaterThan(0)

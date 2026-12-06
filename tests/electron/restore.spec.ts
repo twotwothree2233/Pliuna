@@ -52,7 +52,22 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
       await page.getByLabel('你的想法').evaluate(element => { const input = element as HTMLTextAreaElement; input.value = '保留冲突输入'; input.dispatchEvent(new Event('input', { bubbles: true })); Array.from(document.querySelectorAll('button')).find(b => b.textContent === '恢复此点的旧数据')!.click() })
       await expect(panel.getByRole('alert')).toContainText('VERSION_CONFLICT'); expect((await inspect()).journal.operations).toHaveLength(0)
       await expect(page.getByLabel('你的想法')).toHaveValue('保留冲突输入')
-      await panel.getByRole('button', { name: /^返回工作台/ }).click(); page.once('dialog', d => d.accept()); await page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }).click()
+      await panel.getByRole('button', { name: /^返回工作台/ }).click()
+      const discard = page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true })
+      await expect(discard).toBeEnabled()
+      // Limit the confirmation stub to this click; Electron's native dialog can race CDP teardown.
+      const confirmation = await discard.evaluate((button: HTMLButtonElement) => {
+        const confirm = window.confirm
+        let message: string | undefined
+        try {
+          window.confirm = value => { message = value; return true }
+          button.click()
+          return message
+        } finally { window.confirm = confirm }
+      })
+      expect(confirmation).toBe('放弃本地未保存输入并重新加载已保存版本？')
+      await expect(page.getByLabel('你的想法')).toHaveValue('恢复点之后的草稿')
+      await expect(discard).toHaveCount(0)
     } else {
       let confirmation = ''
       page.once('dialog', async dialog => { confirmation = dialog.message(); if (scenario === 'cancel') await dialog.dismiss(); else await dialog.accept() })

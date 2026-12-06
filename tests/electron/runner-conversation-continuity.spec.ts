@@ -125,7 +125,7 @@ test('default Runner continues the user conversation across messages and app res
       let first: number | null = null, completed: number | null = null
       try {
         await page.getByRole('button', { name: '发送消息', exact: true }).click()
-        await expect(page.locator('#pane-right').getByRole('region', { name: '任务对话', exact: true })).toContainText(reply)
+        await expect(page.getByRole('main').getByRole('region', { name: '任务对话', exact: true })).toContainText(reply)
         first = Math.round(performance.now() - started)
         await expect.poll(async () => (await snapshot()).runs.filter(run => run.state === 'completed').length).toBe(count)
         completed = Math.round(performance.now() - started)
@@ -140,8 +140,7 @@ test('default Runner continues the user conversation across messages and app res
       }
       expect(measurements.at(-1)).toMatchObject({ model_requests: 1, host_format_rejections: 0,
         host_runs: [{ state: 'completed', requests: [{ model_id: config.id, phase: 'completed', usage, error: null, dispatched: true }] }] })
-      await expect(page.getByRole('main')).not.toContainText(reply)
-      await expect(page.getByRole('main').getByRole('heading', { name: '尚无已发布内容', exact: true })).toBeVisible()
+      await expect(page.locator('#pane-right')).not.toContainText(reply)
       await expect(page.getByRole('main').locator('.managed, .task-reply, .runner-working-copy, .runner-goals')).toHaveCount(0)
       const current = await snapshot()
       expect(current.views).toHaveLength(0)
@@ -158,7 +157,7 @@ test('default Runner continues the user conversation across messages and app res
     expect((await snapshot()).runner?.goals).toHaveLength(0)
     await app.close(); app = await launch(); await observePage()
     await page.getByRole('button', { name: /连续对话验收/ }).click()
-    await expect(page.locator('#pane-right').getByRole('region', { name: '任务对话', exact: true })).toContainText(secondReply)
+    await expect(page.getByRole('main').getByRole('region', { name: '任务对话', exact: true })).toContainText(secondReply)
     expect(captured).toHaveLength(2)
     await enableModel()
     await send(restoredInput, finalReply, 3)

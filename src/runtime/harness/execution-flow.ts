@@ -45,6 +45,11 @@ const practice = `${openWaits} JOIN surfaces ps ON ps.task_id=h.task_id JOIN vie
   WHERE w.run_id=h.id AND x.kind='learning.answer' AND x.subject=(h.generation || ':' || ${practiceFields.intent})
   AND json_type(q.input_json,'$.learning_feedback.form_id')='text'
   AND NOT EXISTS(SELECT 1 FROM learning_answer_intents i WHERE i.task_id=h.task_id AND i.intent_key=${practiceFields.intent})`
+const clarification = `${openWaits} JOIN harness_input_awaits i ON i.work_id=w.id AND i.kind='learning.clarification'
+  JOIN records question ON question.id=i.subject AND question.task_id=h.task_id AND question.kind='harness.answer'
+  WHERE w.run_id=h.id AND x.kind='harness.input' AND h.reason IS NOT 'paused'
+  AND NOT EXISTS(SELECT 1 FROM records reply WHERE reply.task_id=h.task_id AND reply.kind='message.user'
+    AND json_extract(reply.payload_json,'$.clarification_id')=question.id)`
 const queueConfirmation = `q.state='confirmation_required' AND json_extract(q.input_json,'$.epoch')=@epoch`
 const surfaceConfirmation = `${ownsAction} AND a.state='waiting' AND a.wait_reason='surface_host' AND a.commit_valid=1
   AND EXISTS (SELECT 1 FROM json_each(@surface) s WHERE s.value=a.id)`
@@ -58,7 +63,7 @@ const classified = `
     SELECT h.id,h.created_at, CASE
       WHEN (${current}) AND ((${queueConfirmation})
         OR EXISTS (SELECT 1 FROM actions a JOIN approvals p ON p.action_id=a.id WHERE ${validApproval} AND p.handling='awaiting_human')
-        OR EXISTS (SELECT 1 FROM ${practice}) OR EXISTS (SELECT 1 FROM actions a WHERE ${surfaceConfirmation})) THEN 'attention'
+        OR EXISTS (SELECT 1 FROM ${practice}) OR EXISTS (SELECT 1 FROM ${clarification}) OR EXISTS (SELECT 1 FROM actions a WHERE ${surfaceConfirmation})) THEN 'attention'
       WHEN h.state IN ('queued','running','waiting') AND q.state NOT IN ('cancelled','rejected')
         OR EXISTS (SELECT 1 FROM actions a WHERE ${unknownAction}) OR EXISTS (SELECT 1 FROM calls c WHERE ${unknownCall})
         OR EXISTS (SELECT 1 FROM harness_content_operations o WHERE ${unknownContent}) THEN 'active'
@@ -79,7 +84,7 @@ const targets: Record<FlowTarget['kind'], string> = {
 // UI metadata is optional; other variants still use the same ownership and receipt checks.
 const phases = new Map(Object.entries({ publication: '准备学习内容', 'practice-feedback': '反馈练习' }))
 const labels = new Map(Object.entries({ reply: '答复', summary: '总结', 'practice-feedback': '练习反馈' }))
-const label = (slot: string) => labels.get(slot) ?? (slot.startsWith('page/') ? `内容 ${slot.slice(5)}` : undefined)
+const label = (slot: string) => labels.get(slot) ?? (slot.startsWith('artifact:') ? `内容 ${slot.slice(9)}` : /^(page|unit)\//.test(slot) ? `内容 ${slot.slice(5)}` : slot.startsWith('edit/') ? '正文更新' : undefined)
 const safeCode = (value: string | null) => value && /^[a-z0-9_.-]{1,100}$/i.test(value) ? value : undefined
 
 // The cursor stores immutable sort keys, never the status or rank of an item.
@@ -114,7 +119,9 @@ const todos = `
   UNION ALL SELECT h.id,a.rowid,a.id,'surface',NULL,NULL,NULL,NULL,NULL,NULL FROM ${admitted} JOIN actions a ON (${surfaceConfirmation})
     WHERE ${owned} AND h.id IN (SELECT value FROM json_each(@ids)) AND (${current})
   UNION ALL SELECT h.id,x.rowid,x.id,'practice',NULL,NULL,${practiceFields.view},${practiceFields.revision},${practiceFields.form},${practiceFields.intent}
-    FROM ${admitted} CROSS JOIN ${practice} AND ${owned} AND h.id IN (SELECT value FROM json_each(@ids)) AND (${current})`
+    FROM ${admitted} CROSS JOIN ${practice} AND ${owned} AND h.id IN (SELECT value FROM json_each(@ids)) AND (${current})
+  UNION ALL SELECT h.id,question.sequence,question.id,'clarification',NULL,NULL,NULL,NULL,NULL,NULL
+    FROM ${admitted} CROSS JOIN ${clarification} AND ${owned} AND h.id IN (SELECT value FROM json_each(@ids)) AND (${current})`
 type TodoRow = FlowTodo & { owner: string; at: number; id: string }
 function todo(row: TodoRow): FlowTodo {
   switch (row.kind) {
@@ -137,15 +144,17 @@ const deliveries = `SELECT s.run_id owner,s.rowid at,s.slot_key id,s.required,
   LEFT JOIN harness_delivery_receipts d ON d.run_id=s.run_id AND d.slot_key=s.slot_key
   LEFT JOIN harness_candidates candidate ON candidate.id=d.candidate_id AND candidate.run_id=h.id AND candidate.slot_key=s.slot_key
     AND EXISTS(SELECT 1 FROM harness_work w WHERE w.id=candidate.work_id AND w.run_id=h.id)
-  LEFT JOIN records m ON candidate.id IS NOT NULL AND s.slot_key IN ('reply','summary','practice-feedback') AND d.business_version=1
-    AND m.id=d.business_ref AND m.task_id=h.task_id AND m.kind='harness.answer'
+  LEFT JOIN records m ON candidate.id IS NOT NULL AND m.id=d.business_ref AND m.task_id=h.task_id AND m.kind='harness.answer'
+    AND ((d.business_version=1 AND (s.slot_key IN ('reply','summary','practice-feedback') OR s.slot_key LIKE 'artifact:%' OR s.slot_key='edit/'||json_extract(m.payload_json,'$.revision_operation_id')
+      OR (s.slot_key LIKE 'reply:%' AND d.candidate_id=candidate.id AND substr(s.slot_key,7,length(candidate.work_id)+1)=candidate.work_id||':')))
+      OR (s.slot_key='unit/'||d.business_version AND json_extract(m.payload_json,'$.delivery')='learning-material'))
     AND json_extract(m.payload_json,'$.request_id')=h.request_id AND json_extract(m.payload_json,'$.run_id')=h.id AND json_extract(m.payload_json,'$.reply_to')=h.input_record_id
-  LEFT JOIN view_history v ON candidate.id IS NOT NULL AND s.slot_key LIKE 'page/%' AND v.id=d.business_ref
+  LEFT JOIN view_history v ON candidate.id IS NOT NULL AND (s.slot_key LIKE 'page/%' OR s.slot_key LIKE 'artifact:%') AND v.id=d.business_ref
     AND v.task_id=h.task_id AND v.view_revision=d.business_version
     AND EXISTS (SELECT 1 FROM actions a JOIN json_each(a.result_json,'$.learning.pages') j
       WHERE a.task_id=h.task_id AND json_extract(a.source_json,'$.type')='learning.publication'
         AND json_extract(a.source_json,'$.harness.run_id')=h.id AND json_extract(a.source_json,'$.harness.request_id')=h.request_id
-        AND a.result='success' AND json_extract(j.value,'$.slot')=s.slot_key AND json_extract(j.value,'$.history_id')=v.id
+        AND a.result='success' AND (json_extract(j.value,'$.slot')=s.slot_key OR 'artifact:'||json_extract(j.value,'$.slot')=s.slot_key) AND json_extract(j.value,'$.history_id')=v.id
         AND json_extract(j.value,'$.view_id')=v.view_id AND json_extract(j.value,'$.view_revision')=v.view_revision)
   WHERE s.run_id IN (SELECT value FROM json_each(@ids))`
 type DeliveryRow = { id: string; at: number; required: number; confirmed: number; message_id: string | null; history_id: string | null; view_id: string | null; version: number }
@@ -231,7 +240,7 @@ export function executionFlow(db: Database.Database, query: ExecutionFlowQuery, 
       return page(rows, total, detailSize, scope, !!token && !cursor, project)
     }
     const target = query.target
-    const located = target.kind === 'approval' || target.kind === 'wait' || target.kind === 'operation'
+    const located = target.kind === 'approval' || target.kind === 'wait' || target.kind === 'operation' || target.kind === 'message'
       ? (db.prepare(`SELECT * FROM (${todos}) WHERE id=@id`).get({ ...bound, id: target.id }) as TodoRow | undefined) : undefined
     const approval = located?.kind === 'approval' ? db.prepare(`SELECT json_extract(request_json,'$.type') type,
       substr(coalesce(json_extract(source_json,'$.edit_target_label'),json_extract(request_json,'$.capability'),json_extract(request_json,'$.id')),1,160) target,

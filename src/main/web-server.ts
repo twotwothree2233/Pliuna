@@ -97,7 +97,7 @@ export async function startLocalWebServer(options: LocalWebOptions): Promise<Loc
         response.end(request.method === 'HEAD' ? undefined : script); return
       }
       if (path === '/' || path === '/index.html') {
-        response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         response.writeHead(200, { 'Content-Type': types['.html']! })
         response.end(request.method === 'HEAD' ? undefined : index); return
       }

@@ -30,6 +30,31 @@ export function installHarnessSchema(db: Database.Database): void {
       state TEXT NOT NULL CHECK(state IN ('ready','running','waiting','completed','blocked','failed','cancelled')),
       UNIQUE(run_id, work_key)
     );
+    CREATE TABLE IF NOT EXISTS harness_work_inputs (
+      work_id TEXT PRIMARY KEY REFERENCES harness_work(id) ON DELETE CASCADE,
+      parent_id TEXT NOT NULL REFERENCES harness_work(id),
+      instruction TEXT NOT NULL,
+      grants_json TEXT NOT NULL CHECK(json_valid(grants_json))
+    );
+    CREATE TABLE IF NOT EXISTS harness_work_dependencies (
+      work_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
+      dependency_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
+      PRIMARY KEY(work_id,dependency_id)
+    );
+    CREATE INDEX IF NOT EXISTS harness_work_dependants ON harness_work_dependencies(dependency_id);
+    CREATE TABLE IF NOT EXISTS harness_work_awaits (
+      work_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
+      dependency_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
+      operation_key TEXT NOT NULL,
+      PRIMARY KEY(work_id,operation_key)
+    );
+    CREATE TABLE IF NOT EXISTS harness_input_awaits (
+      work_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
+      operation_key TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      PRIMARY KEY(work_id,operation_key)
+    );
     CREATE TABLE IF NOT EXISTS harness_events (
       cursor INTEGER PRIMARY KEY AUTOINCREMENT,
       run_id TEXT NOT NULL REFERENCES harness_runs(id) ON DELETE CASCADE,
@@ -40,6 +65,12 @@ export function installHarnessSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS harness_events_by_run ON harness_events(run_id, cursor);
     CREATE INDEX IF NOT EXISTS harness_runs_by_engine ON harness_runs(engine, state, task_id);
     CREATE INDEX IF NOT EXISTS harness_work_by_lane ON harness_work(state, lane, run_id);
+    CREATE TABLE IF NOT EXISTS harness_query_cursors (
+      id TEXT PRIMARY KEY,
+      work_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      body TEXT NOT NULL CHECK(json_valid(body))
+    );
     CREATE TABLE IF NOT EXISTS harness_call_receipts (
       work_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
       round INTEGER NOT NULL CHECK(round >= 1),
@@ -71,7 +102,8 @@ export function installHarnessSchema(db: Database.Database): void {
       settled_at INTEGER,
       CHECK((input_tokens IS NULL)=(output_tokens IS NULL))
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS harness_attempt_active_work ON harness_attempts(work_id) WHERE state='active';
+    DROP INDEX IF EXISTS harness_attempt_active_work;
+    CREATE UNIQUE INDEX IF NOT EXISTS harness_attempt_active_model_work ON harness_attempts(work_id) WHERE state='active' AND resource='model';
     CREATE INDEX IF NOT EXISTS harness_attempt_active_resource ON harness_attempts(resource,lane,expires_at) WHERE state='active';
     CREATE INDEX IF NOT EXISTS harness_attempt_usage ON harness_attempts(run_id);
     CREATE TABLE IF NOT EXISTS harness_checkpoints (
@@ -135,6 +167,14 @@ export function installHarnessSchema(db: Database.Database): void {
       operation_key TEXT NOT NULL,
       tool TEXT NOT NULL,
       PRIMARY KEY(work_id,operation_key)
+    );
+    CREATE TABLE IF NOT EXISTS harness_operation_state (
+      work_id TEXT NOT NULL,
+      operation_key TEXT NOT NULL,
+      input TEXT NOT NULL,
+      state TEXT NOT NULL CHECK(state IN ('prepared','dispatched','confirmed','failed','unknown')),
+      PRIMARY KEY(work_id,operation_key),
+      FOREIGN KEY(work_id,operation_key) REFERENCES harness_operations(work_id,operation_key) ON DELETE CASCADE
     );
     CREATE UNIQUE INDEX IF NOT EXISTS harness_plugin_operation ON calls(
       task_id,json_extract(limits_json,'$.harness.run_id'),json_extract(limits_json,'$.harness.operation_key'))

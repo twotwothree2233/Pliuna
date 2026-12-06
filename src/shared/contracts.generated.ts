@@ -468,8 +468,51 @@ operation_id: string
 code: ("IMPORT_SOURCE_UNAVAILABLE" | "IMPORT_SOURCE_CHANGED" | "IMPORT_TOO_LARGE" | "IMPORT_UNSAFE_SOURCE" | "IMPORT_TRANSFER_FAILED")
 } | {
 type: "request.submit"
+learning_workspace?: {
+delivery: ("material" | "sidebar")
+clarification_id?: string
+focus?: {
+document_id: string
+version: string
+block_id: string
+}
+}
 request_key?: string
+learning_guidance?: ({
+kind: "new"
+mode: ("direct" | "explain" | "example" | "hint")
+source?: {
+resource_id: string
+version: string
+start: number
+end: number
+pdf?: {
+page: number
+derived_resource_id: string
+derived_version: string
+}
+}
+question?: {
+view_id: string
+revision: number
+form_id: string
+}
+} | {
+kind: "continue"
+object_id: string
+mode?: ("direct" | "explain" | "example" | "hint")
+attempt?: ("chat" | "transfer")
+method?: string
+})
 learning_feedback?: ({
+material_question: {
+document_id: string
+block_id: string
+question_revision: number
+}
+intent_key: string
+formative?: true
+} | {
 answer_id: string
 } | {
 view_id: string

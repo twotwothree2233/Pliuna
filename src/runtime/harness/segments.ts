@@ -7,13 +7,13 @@ export type SegmentResource = 'model' | 'tool'
 export type TokenUsage = Readonly<{ input: number; output: number }>
 type Capacity = Readonly<Record<SegmentResource, { total: number; foregroundReserve: number }>>
 type Attempt = Readonly<{ id: string; runId: string; workId: string; outputLimit?: number; expiresAt: number; reviewing: boolean }>
-type Claim = Readonly<{ resource: SegmentResource; leaseMs: number; estimatedInput: number; maxOutput?: number; reviewing?: boolean }>
+type Claim = Readonly<{ resource: SegmentResource; leaseMs: number; estimatedInput: number; maxOutput?: number; reviewing?: boolean; independentRead?: boolean }>
 type Usage = { input: number; output: number; reserved: number; unknown: number; unknownAttempts: number }
 type Pending = { run: HarnessRun; work: HarnessWork; data: Claim; signal: AbortSignal; resolve(attempt: Attempt): void; reject(error: unknown): void; onAbort(): void }
 const numberAtLeast = (value: number, min: number) => Number.isSafeInteger(value) && value >= min
 const fail = (code: string, message: string): never => { throw new ContractError(code, message) }
 const capacity: Capacity = { model: { total: 4, foregroundReserve: 1 }, tool: { total: 16, foregroundReserve: 2 } }
-type SegmentOptions = { capacity?: Capacity; enforceTokenBudget?: boolean }
+type SegmentOptions = { capacity?: Capacity }
 
 export class SegmentLedger {
   private readonly pending: Pending[] = []
@@ -22,13 +22,6 @@ export class SegmentLedger {
   private lastRun: Partial<Record<SegmentResource, string>> = {}
   constructor(private readonly db: Database.Database, private readonly kernel: HarnessKernel, private readonly clock = Date.now,
     private readonly options: SegmentOptions = {}) {}
-
-  install(run: HarnessRun, maxTokens: number): void {
-    if (!this.db.inTransaction || !numberAtLeast(maxTokens, 1)) fail('HARNESS_BUDGET_INVALID', 'Install a positive token limit in the admission transaction')
-    this.db.prepare('INSERT INTO harness_budgets(run_id,token_limit) VALUES (?,?) ON CONFLICT(run_id) DO NOTHING').run(run.id, maxTokens)
-    const saved = this.db.prepare('SELECT token_limit FROM harness_budgets WHERE run_id=?').get(run.id) as { token_limit: number }
-    if (saved.token_limit !== maxTokens) fail('HARNESS_BUDGET_CONFLICT', 'A run cannot change its frozen token limit')
-  }
 
   usage(runId: string): Usage {
     return this.db.prepare(`SELECT COALESCE(sum(input_tokens),0) input,COALESCE(sum(output_tokens),0) output,
@@ -45,21 +38,12 @@ export class SegmentLedger {
       this.kernel.guard(run, work, data.reviewing === true)
       const now = this.clock()
       this.db.prepare("UPDATE harness_attempts SET state='expired' WHERE state='active' AND expires_at<=?").run(now)
-      if (this.db.prepare("SELECT 1 FROM harness_attempts WHERE work_id=? AND state='active'").get(work.id)) return null
+      if (this.db.prepare("SELECT 1 FROM harness_attempts WHERE work_id=? AND state='active' AND (?=0 OR resource!='tool')").get(work.id, Number(data.resource === 'tool' && data.independentRead === true))) return null
       const lane = (this.db.prepare('SELECT lane FROM harness_work WHERE id=?').get(work.id) as { lane: Lane }).lane
       const live = this.db.prepare("SELECT count(*) total,COALESCE(sum(lane='background'),0) background FROM harness_attempts WHERE resource=? AND state='active'").get(data.resource) as { total: number; background: number }
       const slots = (this.options.capacity ?? capacity)[data.resource]
       if (live.total >= slots.total || lane === 'background' && live.background >= slots.total - slots.foregroundReserve) return null
-      let outputLimit = data.maxOutput
-      if (data.resource === 'model' && this.options.enforceTokenBudget !== false) {
-        const budget = this.db.prepare('SELECT token_limit FROM harness_budgets WHERE run_id=?').get(run.id) as { token_limit: number } | undefined
-        if (budget) {
-          const used = this.usage(run.id)
-          const remaining = budget.token_limit - used.input - used.output - used.reserved - used.unknown - data.estimatedInput
-          outputLimit = Math.min(outputLimit ?? remaining, remaining)
-          if (outputLimit < 1) return fail('HARNESS_TOKEN_LIMIT', 'Token budget cannot cover another model turn')
-        }
-      }
+      const outputLimit = data.maxOutput
       const id = randomUUID(), expiresAt = now + data.leaseMs
       this.db.prepare(`INSERT INTO harness_attempts (id,work_id,run_id,resource,lane,state,expires_at,reserved_input,reserved_output)
         VALUES (?,?,?,?,?,'active',?,?,?)`).run(id, work.id, run.id, data.resource, lane, expiresAt, data.estimatedInput, outputLimit ?? 0)

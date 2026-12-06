@@ -620,24 +620,23 @@ summary { cursor:pointer; line-height:1.8 }
 .agent-menu{position:absolute;right:0;top:30px;width:190px;z-index:8;background:var(--panel);border:1px solid var(--line-strong);border-radius:var(--radius-xs);padding:5px}
 .agent-menu button{display:block;width:100%;text-align:left;border:0;background:transparent;padding:11px;font-size:calc(11px * var(--text-scale))}
 .agent-menu button:hover{background:var(--hover)}
-.agent .agent-composer{display:flex;flex-direction:column;max-height:44%;overflow:visible;padding:12px 14px 14px;gap:8px;background:var(--panel)}
+.learning-input{flex:none;border-top:1px solid var(--line);background:var(--bg);padding-inline:var(--content-inset)}
+.learning-input .learning-composer-form{display:flex;flex-direction:column;max-width:var(--reading);margin-inline:auto;padding:10px 0 14px;gap:8px;border:0}
+.learning-input-note{max-width:var(--reading);margin:8px auto 0;color:var(--muted);font-size:calc(12px * var(--text-scale))}
 .composer-input{display:flex;flex-direction:column;min-height:0;container-type:inline-size;padding:10px 8px 8px;background:var(--bg);border:1px solid var(--line);border-radius:var(--radius-md);min-width:0}
 .composer-input:focus-within{border-color:var(--accent)}
-.agent .composer-input textarea{display:block;field-sizing:content;padding:0;min-height:2lh;max-height:min(280px,34dvh);border:0;background:transparent;resize:none;outline:none;box-shadow:none;line-height:1.9;caret-color:var(--accent);white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin}
-.agent .composer-input textarea::placeholder{color:var(--muted)}
+.composer-input textarea{display:block;field-sizing:content;padding:0;min-height:2lh;max-height:min(220px,25dvh);border:0;background:transparent;resize:none;outline:none;box-shadow:none;line-height:1.65;caret-color:var(--accent);white-space:pre-wrap;overflow-wrap:anywhere;overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;font-size:calc(14px * var(--text-scale))}
+.composer-input textarea::placeholder{color:var(--muted)}
 .composer-input-actions{display:flex;flex:none;align-items:center;gap:4px;margin-top:8px}
 .composer-input-actions small{color:var(--muted);font-size:calc(9px * var(--text-scale))}
 .composer-key-hint{display:none;white-space:nowrap}
 @container (min-width: 328px){.composer-input:focus-within .composer-key-hint{display:block}}
 .composer-input-actions>.primary{margin-left:auto;flex:none;padding:6px 8px;white-space:nowrap}
-.composer-input-actions>.composer-stop,.composer-input-actions>.composer-usage{border:0;background:transparent;color:var(--muted)}
-.composer-input-actions>.composer-stop{flex:none;padding:5px 3px;min-width:23px}
-.composer-input-actions>.composer-usage{display:inline-flex;align-items:center;min-width:0;gap:3px;padding:5px 2px;white-space:nowrap;font-size:calc(9px * var(--text-scale));font-variant-numeric:tabular-nums}
+.composer-usage{display:inline-flex;align-items:center;min-width:0;gap:4px;padding:5px 2px;border:0;background:transparent;color:var(--muted);white-space:nowrap;font-size:calc(10px * var(--text-scale));font-variant-numeric:tabular-nums}
 .composer-usage>span:first-child{min-width:0;overflow:hidden;text-overflow:ellipsis}
 @container (max-width: 252px){
   .composer-input-actions{gap:3px}
   .composer-input-actions>.primary{padding-inline:6px}
-  .composer-input-actions:has(.composer-stop) .composer-send-label{display:none}
 }
 @container (max-width: 224px){
   .composer-input-actions .composer-send-label{display:none}
@@ -737,6 +736,8 @@ summary { cursor:pointer; line-height:1.8 }
 .agent-heading { min-height:54px; height:auto; padding:9px 15px }
 .agent-heading>b { font-size:calc(14px * var(--text-scale)) }
 .agent-actions { min-width:0; gap:4px }
+.agent-heading .agent-status { font-size:calc(12px * var(--text-scale)) }
+.agent-header-queue { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; border:0; background:transparent; padding:4px 6px; color:var(--accent); font-size:calc(12px * var(--text-scale)) }
 .agent-tabs { display:flex; padding:2px; gap:3px; background:var(--block); border-radius:var(--radius-xs) }
 .agent-tabs button { padding:4px 6px; white-space:nowrap; border-color:transparent; color:var(--muted); font-size:calc(11px * var(--text-scale)) }
 .agent-tabs button[aria-pressed=true] { background:var(--bg); border-color:var(--line); color:var(--fg) }
@@ -760,7 +761,34 @@ summary { cursor:pointer; line-height:1.8 }
 .agent-message header>span { display:grid; place-items:center; width:24px; height:24px; background:var(--sel); color:var(--accent); border-radius:var(--radius-xs) }
 .agent-state-scroll .task-reply { margin:0; padding:0; border:0 }
 .agent-message .task-reply-text { margin-top:8px }
-.agent .agent-composer { padding:10px 15px 15px }
+.agent-message .agent-request-excerpt { color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.agent-learning-thread { padding:14px }
+.agent-learning-thread .agent-message { padding:0 0 12px }
+.agent-learning-thread .agent-message+.agent-message { padding-top:12px }
+.agent-learning-thread .agent-message[data-linked] { border-top:0; padding-top:0; padding-inline-start:12px }
+.agent-learning-thread .agent-message[data-author=user] > header { color:var(--muted) }
+.agent-learning-thread .agent-message .agent-request-excerpt { display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; white-space:pre-wrap; color:var(--fg); margin-top:4px; line-height:1.6 }
+.agent-learning-thread .conversation-actions button,.agent-receipt-link { background:transparent; border-color:transparent; color:var(--accent); text-align:left; padding:3px 0 }
+.agent-receipt-link { display:inline-flex; align-items:center; gap:6px; max-width:100%; font-size:inherit }
+.agent-receipt-link > span { min-width:0; overflow-wrap:anywhere }
+.agent-learning-thread .conversation-actions button:hover,.agent-receipt-link:hover { text-decoration:underline }
+.agent-response-preview { display:-webkit-box; -webkit-line-clamp:3; -webkit-box-orient:vertical; overflow:hidden }
+.agent-response:has(details[open]) .agent-response-preview { display:none }
+.agent-response summary { color:var(--accent); font-size:calc(11px * var(--text-scale)); cursor:pointer; margin-top:6px }
+.learning-scroll { overflow-anchor:none }
+.learning-reading { max-width:calc(var(--reading) + (2 * var(--content-inset))); margin-inline:auto; padding:20px var(--content-inset) 32px }
+.learning-reading > .learning-continuity { margin:0 0 18px; padding-inline:0; font-size:calc(12px * var(--text-scale)) }
+.learning-turn { min-width:0; padding-block:12px 22px }
+.learning-turn + .learning-turn { border-top:1px solid var(--line) }
+.learning-turn > header { display:flex; align-items:center; gap:8px; margin-bottom:8px; color:var(--muted); font-size:calc(12px * var(--text-scale)) }
+.learning-turn > header .workspace-glyph { display:block; color:var(--accent) }
+.learning-turn > .task-reply-text { margin:0; font-family:var(--read-font); font-size:calc(15px * var(--text-scale)); line-height:1.8; color:var(--fg) }
+.learning-turn[data-author=user] > .task-reply-text { font-family:var(--font-ui); font-size:calc(13px * var(--text-scale)) }
+.learning-turn .learning-help { font:calc(14px * var(--text-scale))/1.75 var(--read-font); color:var(--fg) }
+.learning-turn .learning-help button { font-size:calc(12px * var(--text-scale)) }
+.learning-turn .learning-help > .inline-actions:first-child { margin-top:0 }
+.learning-reply-pending { margin:10px 0 0; color:var(--muted); font-size:calc(12px * var(--text-scale)) }
+.learning-empty { padding-block:14px 20px }
 .application-settings { inset:0; grid-template:52px minmax(0,1fr)/200px minmax(0,1fr); border:0 }
 .settings-toolbar { grid-column:1/-1; height:auto; min-height:52px; padding:6px 18px; background:var(--title-bg); color:var(--fg); font-size:calc(14px * var(--text-scale)) }
 .settings-toolbar button { display:flex; align-items:center; gap:8px; min-height:36px; padding:5px 10px; background:var(--bg); border:1px solid var(--line); font-size:calc(12px * var(--text-scale)) }

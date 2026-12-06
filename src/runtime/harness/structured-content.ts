@@ -22,12 +22,13 @@ export type ContentSubmission = Readonly<{
 }>
 export type ContentReceipt = Readonly<{ operationId: string; document: DocumentRef; businessRef: string }>
 export type ContentOutcome =
-  | { operationId: string; state: 'registered' | 'awaiting_approval' | 'committing' | 'unknown' | 'cancelled' }
-  | { operationId: string; state: 'not_applied'; code: string; message: string; locations?: readonly string[] }
+  | { operationId: string; state: 'registered' | 'awaiting_approval' | 'committing' | 'unknown' | 'cancelled'; code?: string; message?: string }
+  | { operationId: string; state: 'not_applied'; code: string; message: string; locations?: readonly string[]; suggestion?: string; diagnostic?: import('../../shared/input-diagnostic').InputDiagnostic }
   | ({ state: 'committed' } & ContentReceipt)
 export type ContentIntent = Readonly<{
   operationId: string; principal: string; submission: ContentSubmission; baseline: ContentSnapshot;
-  current: ContentSnapshot; signal: AbortSignal; valid(): void;
+  current: ContentSnapshot; signal: AbortSignal; attemptId?: string; valid(): void;
+  dependencies?: readonly BlockMetadata[];
   /** Suspend execution without holding a write transaction. */
   wait?<T>(subject: string, pending: (waitingValid: () => void) => Promise<T>): Promise<T>
   review?: import('./model-turn').ToolScope['review']
@@ -42,6 +43,8 @@ export type ContentAuthority = Readonly<{
 }>
 export interface ContentAdapter {
   readonly id: string
+  /** Add supported edit verbs for historical snapshots without replacing their version. */
+  operations?(snapshot: ContentSnapshot): ContentSnapshot['operations']
   /** One complete requested fragment. The common reader handles pagination. */
   read(snapshot: ContentSnapshot, block: BlockMetadata): { format: string; body: string }
   /** Validate body, build a candidate, and optionally await business approval. */

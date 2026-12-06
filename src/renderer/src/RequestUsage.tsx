@@ -54,15 +54,16 @@ const tokens = new Intl.NumberFormat('zh-CN')
 const compactTokens = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 })
 const percent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 })
 
-export function TaskUsageAction({ taskId, epoch }: { taskId: string; epoch: string }) {
+export function TaskUsageAction({ taskId, epoch, closeDialog }: { taskId: string; epoch: string; closeDialog?(): void }) {
   const key = JSON.stringify([taskId, epoch])
+  const dialogOnly = !!closeDialog
   const control = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
   const [result, setResult] = useState<{ key: string; usage: TaskUsageSummary | null } | null>(null)
   useEffect(() => {
     let stale = false, pending = false
     async function refresh() {
-      if (stale || pending || document.hidden || !control.current?.getClientRects().length) return
+      if (stale || pending || document.hidden || !dialogOnly && !control.current?.getClientRects().length) return
       pending = true
       try {
         const usage = await hostRequest<TaskUsageSummary>({ type: 'host.task.usage', task_id: taskId })
@@ -75,7 +76,7 @@ export function TaskUsageAction({ taskId, epoch }: { taskId: string; epoch: stri
     void refresh()
     const timer = setInterval(refresh, 1000)
     return () => { stale = true; clearInterval(timer) }
-  }, [key, taskId])
+  }, [key, taskId, dialogOnly])
 
   const current = result?.key === key ? result : null
   const usage = current?.usage
@@ -88,10 +89,10 @@ export function TaskUsageAction({ taskId, epoch }: { taskId: string; epoch: stri
   const label = `任务模型用量：${partial ? '部分 ' : ''}Token ${tokenText}，缓存命中率 ${cache}`
   const missing = !current ? '正在查询用量。' : !usage ? '暂时无法读取此任务的用量。' : !usage.reported_requests ? '此任务暂无实报 Token。' : ''
   return <>
-    <button ref={control} type="button" className="composer-usage" aria-label={label} title={missing || label} aria-haspopup="dialog" onClick={() => setOpen(true)}>
+    {!dialogOnly && <button ref={control} type="button" className="composer-usage" aria-label={label} title={missing || label} aria-haspopup="dialog" onClick={() => setOpen(true)}>
       <span>Token {displayTotal}{partial && ' 部分'}</span><span aria-hidden="true">·</span><span>缓存 {cache}</span>
-    </button>
-    {open && <AgentDialog title="任务模型用量" close={() => setOpen(false)}>
+    </button>}
+    {(open || dialogOnly) && <AgentDialog title="任务模型用量" close={closeDialog ?? (() => setOpen(false))}>
       {missing ? <p>{missing}</p> : <dl className="agent-usage-facts">
         <div><dt>{partial ? '已上报 Token 小计' : '累计 Token'}</dt><dd>{tokenText}</dd></div>
         <div><dt>输入 / 输出</dt><dd>{tokens.format(usage!.input_tokens)} / {tokens.format(usage!.output_tokens)}</dd></div>

@@ -22,6 +22,10 @@ export class ToolBatchError extends ModelError {
     super(code, true, false, usage, legacy, diagnostic)
   }
 }
+export const rejectedToolBatch = (code: string, path: string, expected: string, usage?: Completion['usage']): ToolBatchError =>
+  new ToolBatchError(code, usage, undefined, inputDiagnostic(diagnosticContext('assistant.tool_calls', 'tool_batch', 'resubmit_tool_batch'), [
+    { ...issue(code, path, expected, 'No call in this batch was executed. Send fresh, individually identifiable calls for the work still needed, or answer without tools.'), document: 'tool_batch' },
+  ]), [])
 const invalidHostResponse = (contract: string, problem: InputIssue): ModelError => new ModelError('INCOMPATIBLE_RESPONSE', false, false, undefined, undefined, inputDiagnostic(diagnosticContext(contract, 'host_response', 'stop'), [problem]))
 function contextOverflow(error: unknown): boolean {
   if (!object(error)) return false
@@ -160,9 +164,12 @@ export class ChatAdapter {
           if (!Array.isArray(delta.tool_calls) || finish) throw new ModelError('UNEXPECTED_TOOL_CALL', partial)
           for (const [deltaIndex, part] of delta.tool_calls.entries()) {
             partial = true
-            const reject = (code: string, path: string, expected: string): never => { throw new ModelError(code, true, false, usage, undefined, inputDiagnostic(diagnosticContext('assistant.tool_calls', 'tool_batch', 'stop'), [
-              { ...issue('INVALID_TOOL_CALL', path, expected, 'No call was executed. Stop this incomplete or untrusted provider batch.'), document: 'tool_batch' }
-            ])) }
+            const reject = (code: string, path: string, expected: string): never => {
+              if (toolBatch === 'individual-receipts') throw rejectedToolBatch(code, path, expected, usage)
+              throw new ModelError(code, true, false, usage, undefined, inputDiagnostic(diagnosticContext('assistant.tool_calls', 'tool_batch', 'stop'), [
+                { ...issue('INVALID_TOOL_CALL', path, expected, 'No call was executed. Stop this incomplete or untrusted provider batch.'), document: 'tool_batch' }
+              ]))
+            }
             if (!object(part) || !Number.isInteger(part.index) || part.index < 0 || part.index >= defaults.model.tool_calls) reject('INVALID_TOOL_DELTA', `/tool_calls/${deltaIndex}/index`, `A tool index from 0 through ${defaults.model.tool_calls - 1}`)
             const path = `/tool_calls/${part.index}`
             let call = calls.get(part.index)
@@ -201,8 +208,12 @@ export class ChatAdapter {
       if (!finish || (finish === 'stop' && calls.size) || (finish === 'tool_calls' && !calls.size)) throw new ModelError('MODEL_STREAM_INVALID_FINISH', partial)
       const ordered = [...calls].sort(([a], [b]) => a - b)
       if (toolBatch === 'individual-receipts') {
-        if (ordered.some(([index, call], position) => index !== position || !call.id || !/^[a-zA-Z0-9_-]{1,64}$/.test(call.function.name)))
-          throw new ModelError('INVALID_TOOL_CALL', true, false, usage)
+        for (const [position, [index, call]] of ordered.entries()) {
+          const path = `/tool_calls/${position}`
+          if (index !== position) throw rejectedToolBatch('INVALID_TOOL_CALL', `${path}/index`, `The next sequential index ${position}`, usage)
+          if (!call.id) throw rejectedToolBatch('INVALID_TOOL_CALL', `${path}/id`, 'A nonempty unique call ID', usage)
+          if (!/^[a-zA-Z0-9_-]{1,64}$/.test(call.function.name)) throw rejectedToolBatch('INVALID_TOOL_CALL', `${path}/function/name`, 'An offered tool name using letters, digits, underscores or hyphens', usage)
+        }
         return { text, calls: ordered.map(([, call]) => call), finish, usage }
       }
       if (ordered.length && !tools?.length) {

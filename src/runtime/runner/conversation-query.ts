@@ -4,6 +4,7 @@ import { ContractError } from '../../shared/validation'
 import { conversationRecordKinds, type ConversationResult } from './conversation'
 import { runnerFailureReason } from './failure-reason'
 import { harnessRunProjection } from '../harness/projection'
+import { materialRemoved } from '../material-removals'
 
 interface Cursors { read(binding: string, cursor: string): unknown; write(binding: string, value: unknown): string }
 export interface BoundConversationDependency { message_id: string; request_id: string; result_id: string }
@@ -12,6 +13,7 @@ const payload = `CASE WHEN json_valid(r.payload_json) THEN r.payload_json ELSE '
 const field = (key: string) => `json_extract(${payload},'$.${key}')`
 const text = `CAST(CASE r.kind WHEN 'model.response' THEN ${field('message.content')} ELSE ${field('text')} END AS BLOB)`
 const user = "r.kind IN ('message.user','runner.input.received')"
+const materialDocument = `CASE WHEN r.kind='harness.answer' AND ${field('delivery')}='learning-material' THEN ${field('fragment_id')} END`
 const productionReceipt = `EXISTS (SELECT 1 FROM runner_work_outputs o
   JOIN runner_work w ON w.task_id=o.task_id AND w.work_id=o.work_id
   JOIN records result ON result.task_id=o.task_id AND result.id=json_extract(o.payload_json,'$.result_ref.id')
@@ -71,8 +73,8 @@ const replyTo = `CASE WHEN NOT (${user}) THEN (SELECT origin.id FROM records ori
   AND origin.id=CASE WHEN r.kind='runner.answer' THEN COALESCE(${chapterInput},${originalInput})
   ELSE COALESCE(${field('reply_to')},${queuedInput},(SELECT CASE WHEN count(*)=1 THEN min(u.id) END FROM records u
     WHERE u.task_id=r.task_id AND u.sequence<r.sequence AND u.kind='message.user' AND json_extract(u.payload_json,'$.run_id')=${run})) END) END`
-const referencedMessage = `(SELECT origin.id FROM records origin WHERE r.kind='conversation.reply'
-  AND origin.task_id=r.task_id AND origin.sequence<r.sequence AND origin.id=${field('reference_message_id')}
+const referencedMessage = `(SELECT origin.id FROM records origin WHERE (r.kind='conversation.reply' OR r.kind='message.user')
+  AND origin.task_id=r.task_id AND origin.sequence<r.sequence AND origin.id=CASE WHEN r.kind='message.user' THEN ${field('clarification_id')} ELSE ${field('reference_message_id')} END
   AND EXISTS (SELECT 1 FROM records r WHERE r.id=origin.id AND ${visible}))`
 const fail = (code: string, message: string): never => { throw new ContractError(code, message) }
 const sequence = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -108,25 +110,37 @@ export function learningSourceReference(db: Database.Database, task: string, mes
   return JSON.parse(row.ref) as SourceRef
 }
 
-export function readLearningHistory(db: Database.Database, task: string, through: number, input: { message_id?: string; query?: string; offset?: number }) {
+const liveHistory = `EXISTS (SELECT 1 FROM tasks k WHERE k.id=r.task_id AND k.state='active') AND NOT EXISTS (
+  SELECT 1 FROM json_each(${payload},'$.sources') s WHERE json_extract(s.value,'$.task_id') IS NOT r.task_id OR NOT EXISTS (
+    SELECT 1 FROM task_resources t JOIN resources m ON m.id=t.resource_id WHERE t.task_id=r.task_id
+    AND m.id=json_extract(s.value,'$.resource_id') AND m.sha256=json_extract(s.value,'$.version')
+    AND NOT ${materialRemoved('t.task_id', 'm.id')}) OR (json_type(s.value,'$.pdf') IS NOT NULL AND NOT EXISTS (
+    SELECT 1 FROM task_resources t JOIN resources m ON m.id=t.resource_id WHERE t.task_id=r.task_id
+    AND m.id=json_extract(s.value,'$.pdf.derived_resource_id') AND m.sha256=json_extract(s.value,'$.pdf.derived_version')
+    AND NOT ${materialRemoved('t.task_id', 'm.id')})))`
+
+export type HistorySelection = { message_id?: string; query?: string; offset?: number }
+export function readLearningHistory(db: Database.Database, task: string, through: number, input: HistorySelection, current?: { before?: number }) {
   const { message_id, query, offset = 0 } = input
   const anchor = Math.min(lastSequence(db, task), through)
   if (!message_id) {
-    if (!query?.trim()) return fail('LEARNING_HISTORY_QUERY', 'Search for a non-blank term from the prior conversation.')
-    const items = db.prepare(`SELECT r.id AS message_id,CASE WHEN ${user} THEN 'user' ELSE 'assistant' END role,
+    if (!current && !query?.trim()) return fail('LEARNING_HISTORY_QUERY', 'Search for a non-blank term from the prior conversation.')
+    const items = db.prepare(`SELECT r.id AS message_id,r.sequence,CASE WHEN ${user} THEN 'user' ELSE 'assistant' END role,
       substr(CAST(${text} AS TEXT),1,180) excerpt FROM records r
-      WHERE r.task_id=@task AND r.sequence<=@through AND ${visible} AND instr(lower(CAST(${text} AS TEXT)),lower(@query))>0
-      ORDER BY r.sequence DESC LIMIT 6 OFFSET @offset`).all({ task, through: anchor, query, offset })
-    return { items: items.slice(0, 5), next_offset: items.length > 5 ? offset + 5 : null }
+      WHERE r.task_id=@task AND r.sequence<=@through AND r.sequence<@before AND ${visible} ${current ? `AND ${liveHistory}` : ''}
+      AND (@query='' OR instr(lower(CAST(${text} AS TEXT)),lower(@query))>0)
+      ORDER BY r.sequence DESC LIMIT 6 OFFSET @offset`).all({ task, through: anchor, before: current?.before ?? Number.MAX_SAFE_INTEGER, query: query ?? '', offset }) as { sequence: number; message_id: string; role: string; excerpt: string }[]
+    return { items: items.slice(0, 5).map(({ sequence: _sequence, ...item }) => item), next_offset: items.length > 5 ? offset + 5 : null,
+      ...(current ? { next_before: items.length > 5 ? items[4]!.sequence : null } : {}) }
   }
   const row = db.prepare(`SELECT substr(${text},@offset+1,2048) part,length(${text}) bytes,CASE WHEN ${user} THEN 'user' ELSE 'assistant' END role,
     (SELECT json_group_array(json_object('source_key',json_extract(s.value,'$.key'),'resource_id',json_extract(s.value,'$.resource_id'),'page',json_extract(s.value,'$.pdf.page')))
      FROM json_each(${payload},'$.sources') s JOIN task_resources t ON t.task_id=@task AND t.resource_id=json_extract(s.value,'$.resource_id')
      JOIN resources m ON m.id=t.resource_id AND m.sha256=json_extract(s.value,'$.version')
      WHERE json_extract(s.value,'$.task_id')=@task AND NOT EXISTS (SELECT 1 FROM records removed WHERE removed.task_id=@task AND removed.kind='material.removed' AND json_extract(removed.payload_json,'$.resource_id')=t.resource_id)) sources
-    FROM records r WHERE r.task_id=@task AND r.id=@message_id AND r.sequence<=@through AND ${visible}`).get({ task, through: anchor, message_id, offset }) as { part: Buffer; bytes: number; role: string; sources: string } | undefined
-  if (!row || offset > row.bytes || offset > 0 && row.part[0] !== undefined && (row.part[0] & 0xc0) === 0x80) return fail('LEARNING_HISTORY_UNAVAILABLE', 'Use a prior message and its returned continuation offset.')
-  const part = decode(row.part, offset + row.part.length < row.bytes), next = offset + part.size
+    FROM records r WHERE r.task_id=@task AND r.id=@message_id AND r.sequence<=@through AND ${visible} ${current ? `AND ${liveHistory}` : ''}`).get({ task, through: anchor, message_id, offset }) as { part: Buffer | null; bytes: number; role: string; sources: string } | undefined
+  if (!row || offset > row.bytes || offset > 0 && row.part?.[0] !== undefined && (row.part[0] & 0xc0) === 0x80) return fail('LEARNING_HISTORY_UNAVAILABLE', 'Use a prior message and its returned continuation offset.')
+  const bytes = row.part ?? Buffer.alloc(0), part = decode(bytes, offset + bytes.length < row.bytes), next = offset + part.size
   return { message_id, role: row.role, text: part.text, sources: JSON.parse(row.sources), next_offset: next < row.bytes ? next : null }
 }
 
@@ -251,11 +265,18 @@ export function conversationPage(db: Database.Database, task: string, cursors: C
       low = position
     }
     const forward = after !== undefined
-    type Row = Omit<TaskMessage, 'text' | 'truncated'> & { preview: Buffer; bytes: number }
+    type Row = Omit<TaskMessage, 'text' | 'truncated' | 'learning_page'> & { preview: Buffer; bytes: number; learning_history_id?: string; learning_history_revision?: number }
     const rows = db.prepare(`SELECT r.id,r.sequence,r.created_at,r.kind,CASE WHEN ${user} THEN 'user' ELSE 'assistant' END AS role,
       ${request} AS request_id,${run} AS run_id,${replyTo} AS reply_to,${referencedMessage} AS reference_message_id,
+      COALESCE(${field('learning_object_id')}, (SELECT json_extract(q.input_json,'$.learning_guidance.object_id') FROM requests q WHERE q.task_id=r.task_id AND q.id=${request})) AS learning_object_id,
+      CASE WHEN r.kind='harness.answer' THEN ${field('delivery')} END AS delivery,
+      ${materialDocument} AS learning_document_id,l.title AS learning_document_title,
+      CASE WHEN r.kind='conversation.delivery' THEN ${field('learning_page.history_id')} END AS learning_history_id,
+      CASE WHEN r.kind='conversation.delivery' THEN ${field('learning_page.revision')} END AS learning_history_revision,
+      CASE WHEN r.kind='harness.answer' AND ${field('fragment_id')} IS NOT NULL THEN 1 END AS learning_fragment,
       COALESCE(substr(${text},1,${previewBytes}),X'') AS preview,length(${text}) AS bytes
-      FROM records r WHERE r.task_id=@task AND r.sequence>@low AND r.sequence<=@high AND ${visible}
+      FROM records r LEFT JOIN learning_material_releases l ON l.task_id=r.task_id AND l.document_id=${materialDocument}
+      WHERE r.task_id=@task AND r.sequence>@low AND r.sequence<=@high AND ${visible}
       ORDER BY r.sequence ${forward ? 'ASC' : 'DESC'} LIMIT ${pageSize + 1}`).all({ task, low, high, through }) as Row[]
     const items: TaskMessage[] = []
     const executions = db.prepare(`SELECT c.id,c.state,c.primary_reason,c.wait_reason FROM runs c WHERE c.task_id=@task AND (
@@ -266,14 +287,17 @@ export function conversationPage(db: Database.Database, task: string, cursors: C
       FROM records r,json_each(${payload},'$.sources') s JOIN task_resources t ON t.task_id=r.task_id AND t.resource_id=json_extract(s.value,'$.resource_id')
       JOIN resources m ON m.id=t.resource_id AND m.sha256=json_extract(s.value,'$.version') WHERE r.task_id=? AND r.id=? AND r.task_id=json_extract(s.value,'$.task_id') ORDER BY s.key`)
     let bytes = 0
-    for (const { preview, bytes: fullSize, ...row } of rows.slice(0, pageSize)) {
+    for (const { preview, bytes: fullSize, learning_object_id, delivery, learning_fragment, learning_document_id, learning_document_title, learning_history_id, learning_history_revision, ...row } of rows.slice(0, pageSize)) {
       const truncated = fullSize > preview.length
       const harness = harnessRunProjection(db, task, row.run_id, row.role === 'user' ? row.id : null)
       const execution = harness ?? executions.get({ task, run: row.run_id, role: row.role, message: row.id, request: row.request_id }) as Run | undefined
       if (!harness && execution?.state === 'failed') execution.primary_reason = runnerFailureReason(db, task, execution.id, execution.primary_reason)
       const request_state = row.role === 'user' && row.request_id ? requestState.get(task, row.request_id) as MessageRequestState | undefined : undefined
       const sources = row.kind === 'harness.answer' ? (sourceLabels.all(task, row.id) as { key: string; label: string; page: number | null }[]).map(item => ({ key: item.key, label: item.label, ...(item.page !== null ? { page: item.page } : {}) })) : []
-      const item = { ...row, ...(harness ? { run_id: harness.id } : {}), text: decode(preview, truncated).text, truncated, ...(execution ? { execution } : {}), ...(request_state ? { request_state } : {}), ...(sources.length ? { sources } : {}) }
+      const item = { ...row, ...(learning_object_id ? { learning_object_id } : {}), ...(delivery ? { delivery } : {}), ...(learning_fragment ? { learning_fragment: true as const } : {}), ...(learning_document_id ? { learning_document_id } : {}),
+        ...(learning_document_title ? { learning_document_title } : {}),
+        ...(learning_history_id && learning_history_revision ? { learning_page: { history_id: learning_history_id, revision: learning_history_revision } } : {}),
+        ...(harness ? { run_id: harness.id } : {}), text: decode(preview, truncated).text, truncated, ...(execution ? { execution } : {}), ...(request_state ? { request_state } : {}), ...(sources.length ? { sources } : {}) }
       const size = Buffer.byteLength(JSON.stringify(item))
       if (items.length && bytes + size > pageBytes) break
       bytes += size; items.push(item)

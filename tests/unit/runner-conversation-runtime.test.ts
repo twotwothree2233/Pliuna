@@ -48,7 +48,8 @@ function setup(options: { directory?: string; task?: string; productionRuns?: 1 
   const sent: ChatMessage[][] = [], request = models.request.bind(models)
   vi.spyOn(models, 'request').mockImplementation((...args) => { sent.push(structuredClone(args[2])); return request(...args) })
   const directory = options.directory ?? mkdtempSync(join(tmpdir(), 'pliuna-conversation-runtime-'))
-  const store = new RuntimeStore(directory, models, options.releaseProfile ? runtimeFeatures({}) : { viewReplacement: true, runner: { productionRuns: options.productionRuns ?? 2, collator: 'rule', diagnostics: false, conversationRouting: options.conversationRouting } })
+  // These fixtures exercise the frozen Runner path and its own approval view.
+  const store = new RuntimeStore(directory, models, options.releaseProfile ? runtimeFeatures({ PLIUNA_ENABLE_LEARNING_MATERIAL_WORKSPACE: '0' }) : { viewReplacement: true, runner: { productionRuns: options.productionRuns ?? 2, collator: 'rule', diagnostics: false, conversationRouting: options.conversationRouting } })
   stores.push(store)
   const internal = store as unknown as {
     db: Database.Database

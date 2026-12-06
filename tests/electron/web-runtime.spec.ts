@@ -60,7 +60,7 @@ test('desktop and Web share task history when launched together', async () => {
     expect(fromDesktop).toMatchObject({ ok: true, data: { items: (await web(messages)).data.items } })
 
     const row = (page: Page) => page.locator('.task-row').filter({ hasText: 'Web 与桌面共用任务' })
-    const draft = desktop.locator('.agent-composer textarea')
+    const draft = desktop.locator('.learning-composer-form textarea')
     await row(desktop).click()
     await draft.fill('跨端归档前未发送的草稿')
     const webWindow = app.waitForEvent('window')
@@ -80,7 +80,7 @@ test('desktop and Web share task history when launched together', async () => {
     expect(await web({ type: 'task.create', title: '等待归档的草稿' })).toMatchObject({ ok: true })
     await browser.reload()
     const pendingRow = browser.locator('.task-row').filter({ hasText: '等待归档的草稿' })
-    const webDraft = browser.locator('.agent-composer textarea')
+    const webDraft = browser.locator('.learning-composer-form textarea')
     await pendingRow.click()
     await webDraft.fill('归档前的文字')
     await browser.evaluate(() => {
@@ -88,7 +88,7 @@ test('desktop and Web share task history when launched together', async () => {
       window.fetch = async (input, init) => {
         if (input === '/_pliuna/request' && typeof init?.body === 'string' && JSON.parse(init.body).type === 'host.task.organize') {
           // Deliver a final edit in the same event turn, before the workspace becomes inert.
-          const draft = document.querySelector<HTMLTextAreaElement>('.agent-composer textarea')!
+          const draft = document.querySelector<HTMLTextAreaElement>('.learning-composer-form textarea')!
           draft.setRangeText('归档开始时收到的文字', 0, draft.value.length)
           draft.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText' }))
           document.body.dataset.archivePending = 'true'
@@ -193,11 +193,10 @@ test('Web mode serves a browser bridge and continues a real Task conversation', 
     const send = async (text: string, reply: string, count: number) => {
       await page.getByLabel('想从哪里开始？').fill(text)
       await page.getByRole('button', { name: '发送消息', exact: true }).click()
-      await expect(page.locator('#pane-right').getByRole('region', { name: '任务对话', exact: true })).toContainText(reply)
+      await expect(page.getByRole('main').getByRole('region', { name: '任务对话', exact: true })).toContainText(reply)
       await expect.poll(async () => (await snapshot()).runs.filter(run => run.state === 'completed').length).toBe(count)
       await expect(badge).toHaveText('就绪')
-      await expect(page.getByRole('main')).not.toContainText(reply)
-      await expect(page.getByRole('main').getByRole('heading', { name: '尚无已发布内容', exact: true })).toBeVisible()
+      await expect(page.locator('#pane-right')).not.toContainText(reply)
       expect((await snapshot()).views).toHaveLength(0)
     }
     await page.getByLabel('想从哪里开始？').fill(firstInput)
@@ -230,7 +229,7 @@ test('Web mode serves a browser bridge and continues a real Task conversation', 
     await expect(badge).toHaveText('就绪')
     await expect(taskRow(firstTitle).locator('.task-phase')).toHaveText('就绪')
     await taskRow(firstTitle).click()
-    await expect(page.locator('#pane-right').getByRole('region', { name: '任务对话', exact: true })).toContainText(firstReply)
+    await expect(page.getByRole('main').getByRole('region', { name: '任务对话', exact: true })).toContainText(firstReply)
     await expect(badge).toHaveText('就绪')
     await expect(taskRow(firstTitle).locator('.task-phase')).toHaveText('就绪')
     await flowTab.click()
@@ -381,8 +380,9 @@ test('Web mode corrects an invalid managed resource in the same Worker before pu
     const center = page.getByRole('main')
     await expect(center.getByRole('heading', { name: 'RAW_DRAFT_RECOVERED', exact: true })).toBeVisible()
     await expect(center.getByRole('textbox', { name: '学习次数', exact: true })).toHaveValue('0')
-    await expect(page.locator('#pane-right').getByRole('region', { name: '任务对话', exact: true })).toContainText('内容已发布。')
-    await expect(page.locator('#pane-right').getByRole('region', { name: '任务对话', exact: true })).toContainText(reply)
+    await expect(page.locator('#pane-right').getByRole('region', { name: '请求执行', exact: true })).toContainText('内容已发布。')
+    await page.getByRole('tab', { name: '学习', exact: true }).click()
+    await expect(page.getByRole('main').getByRole('region', { name: '任务对话', exact: true })).toContainText(reply)
     await expect.poll(async () => (await snapshot()).runner?.scope?.state).toBe('complete')
     const published = await snapshot()
     expect(published.runner?.scope).toMatchObject({ state: 'complete', published_count: 1 })

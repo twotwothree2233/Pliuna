@@ -126,7 +126,9 @@ test('real resources reach the working copy through bounded model Collators whil
     await page.setViewportSize({ width: 1440, height: 960 })
     const agent = page.locator('#pane-right'), center = page.getByRole('main')
     const workingCopy = agent.getByRole('region', { name: '当前成稿状态' })
-    const reply = agent.getByRole('region', { name: '任务对话' })
+    const reply = agent.getByRole('region', { name: '请求执行' })
+    const learning = center.getByRole('region', { name: '任务对话' })
+    const learningTab = center.getByRole('tab', { name: '学习', exact: true })
     const call = async <T,>(request: HostRequest): Promise<T> => page.evaluate(async request => {
       const response = await window.pliuna.request(request)
       if (!response.ok) throw Error(response.error.code)
@@ -146,11 +148,11 @@ test('real resources reach the working copy through bounded model Collators whil
     expect((await call<RunnerProjection>({ type: 'host.runner.status', task_id: task })).goals).toHaveLength(2)
     const flowTab = page.getByRole('tab', { name: '执行流程', exact: true }), contentTab = page.getByRole('tab', { name: /^内容/ })
     const graph = page.getByRole('region', { name: '执行流程', exact: true })
-    const message = (name: string) => reply.getByRole('article', { name: '你的消息' }).filter({ hasText: name })
+    const message = (name: string) => reply.getByRole('article', { name: '学习请求' }).filter({ hasText: name })
     await page.emulateMedia({ reducedMotion: 'no-preference' })
     const agentTabs = agent.getByRole('navigation', { name: 'Agent 视图' })
     const agentRecords = () => agentTabs.getByRole('button', { name: '执行记录', exact: true }).click()
-    const agentChat = () => agentTabs.getByRole('button', { name: '对话', exact: true }).click()
+    const agentChat = () => agentTabs.getByRole('button', { name: '请求', exact: true }).click()
     await flowTab.click()
     await expect(graph.getByText('这个任务还没有执行记录。')).toBeVisible()
     await page.setViewportSize({ width: 575, height: 760 })
@@ -169,9 +171,7 @@ test('real resources reach the working copy through bounded model Collators whil
         for (const approval of current.approvals.filter(approval => approval.decision === 'pending' && approval.validity === 'valid' && (!actionId || approval.action_id === actionId))) {
           await call({ type: 'approval.decide', task_id: task, approval_id: approval.id, decision: 'approve' })
         }
-        for (const update of (await snapshot()).surface_updates.filter(update => !actionId || update.action_id === actionId)) {
-          await call({ type: 'surface.respond', task_id: task, action_id: update.action_id, proceed: true, confirm_discard: false })
-        }
+        // The open workspace applies non-discard updates. A second commit from the test races the renderer.
         return (await snapshot()).views.length
       }, { timeout: 30000, intervals: [100, 200, 500] }).toBe(count)
       return snapshot()
@@ -187,8 +187,10 @@ test('real resources reach the working copy through bounded model Collators whil
     await expect(workingCopy).toContainText('渐进工作版')
     await agentChat()
     await expect(reply).toContainText('内容已发布。')
-    await expect(reply).toContainText('ALPHA_FINAL_ANSWER')
-    await expect(center).not.toContainText('ALPHA_FINAL_ANSWER')
+    await expect(reply).not.toContainText('ALPHA_FINAL_ANSWER')
+    await learningTab.click()
+    await expect(learning).toContainText('ALPHA_FINAL_ANSWER')
+    await contentTab.click()
     await expect(center.locator('.task-reply, .runner-working-copy, .runner-goals')).toHaveCount(0)
     expect(first.runner?.scope).toMatchObject({ required_content_count: 2, published_count: 1 })
     expect(first.runner!.scope!.unresolved_count).toBeGreaterThan(0)
@@ -213,8 +215,10 @@ test('real resources reach the working copy through bounded model Collators whil
     await expect(workingCopy).toContainText('当前成稿已完整')
     await agentChat()
     await expect(reply).toContainText('内容已发布。')
-    await expect(reply).toContainText('BETA_FINAL_ANSWER')
-    await expect(center).not.toContainText('BETA_FINAL_ANSWER')
+    await expect(reply).not.toContainText('BETA_FINAL_ANSWER')
+    await learningTab.click()
+    await expect(learning).toContainText('BETA_FINAL_ANSWER')
+    await contentTab.click()
     await expect(center.locator('.task-reply, .runner-working-copy, .runner-goals')).toHaveCount(0)
     expect(complete.surface.id).toBe(first.surface.id)
     expect(complete.surface.revision).toBeGreaterThan(first.surface.revision)

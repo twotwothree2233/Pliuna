@@ -72,8 +72,8 @@ function setup(options: {
 }
 
 it('binds each keyed send once, retaining its original engine after the switch changes', async () => {
-  expect(runtimeFeatures({}).learningHarness).toBeUndefined()
-  expect(runtimeFeatures({ PLIUNA_ENABLE_LEARNING_HARNESS: '1' }).learningHarness).toBe(true)
+  expect(runtimeFeatures({}).learningHarness).toBe(true)
+  expect(runtimeFeatures({ PLIUNA_ENABLE_LEARNING_HARNESS: '0' }).learningHarness).toBeUndefined()
   const s = setup({ withIngress: true, canAdmit: () => true })
   s.available(false)
   const legacy = s.submit({ request_key: 'client-a' })
@@ -113,6 +113,35 @@ it('lets a ready request pass an importing request without changing its original
   expect(a.state).toBe('queued'); expect(b.state).toBe('started')
   expect(s.db.prepare('SELECT input_json,config_selection_json FROM requests WHERE id=?').get(a.request_id)).toEqual(original)
   expect(s.start).toHaveBeenCalledWith('task', 'independent ready goal', 'model', [{ kind: 'resource', id: ready }], b.request_id)
+})
+
+it('starts workspace requests without waiting for imports or freezing the library', async () => {
+  const s = setup({ withIngress: true, canAdmit: () => true })
+  s.setPilot(true)
+  const workspace = { learning_workspace: { delivery: 'material' } }
+  expect(() => s.submit({ ...workspace, request_key: 'empty', text: '' })).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }))
+  const finish = (operation: string, id: string) => s.db.prepare("UPDATE actions SET state='ended',result='success',result_json=? WHERE id=?")
+    .run(JSON.stringify({ resource: { id, display_name: id } }), operation)
+  const saved = s.resource('saved', 3)
+  finish(s.materialImport('saved-operation'), saved)
+  const pending = s.materialImport('pending-operation')
+  const input = { ...workspace, request_key: 'waiting-for-sources' }
+  const accepted = s.submit(input)
+  expect(accepted).toMatchObject({ state: 'started', materials: [] })
+  expect(s.pilotStart.mock.calls).toHaveLength(1)
+  const explicit = s.submit({ ...workspace, request_key: 'explicit', resource_ids: [saved] })
+  expect(explicit).toMatchObject({ state: 'started', materials: [{ id: saved, state: 'success' }] })
+  const importing = s.submit({ ...workspace, request_key: 'importing', import_ids: [pending] })
+  expect(importing).toMatchObject({ state: 'started', materials: [{ operation_id: pending, state: 'waiting' }] })
+  const failed = s.submit({ ...workspace, request_key: 'failed', import_ids: [s.materialImport('failed-import', true)] })
+  expect(failed).toMatchObject({ state: 'started', materials: [{ operation_id: 'failed-import', state: 'failed' }] })
+  s.db.prepare("INSERT INTO records VALUES ('removed','task',99,'material.removed',?,'time')").run(JSON.stringify({ resource_id: saved }))
+  finish(pending, s.resource('finished-pending', 3))
+  await vi.advanceTimersByTimeAsync(251)
+  expect(s.submit(input)).toMatchObject({ request_id: accepted.request_id, state: 'started', materials: [] })
+  expect(s.status(importing.request_id)).toMatchObject({ state: 'started', materials: [{ id: 'finished-pending', state: 'success' }] })
+  expect(s.status(explicit.request_id)).toMatchObject({ state: 'started', materials: [{ id: saved, state: 'removed' }] })
+  expect(s.pilotStart).toHaveBeenCalledTimes(4)
 })
 
 it('holds large-material verification per request and rechecks single-Run admission after it resolves', async () => {

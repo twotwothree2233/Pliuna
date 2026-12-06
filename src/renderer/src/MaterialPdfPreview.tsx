@@ -34,7 +34,8 @@ type PdfPage = {
 type Document = { numPages: number; getPage(index: number): Promise<PdfPage> }
 type Loading = { promise: Promise<Document>; onPassword: () => void; destroy(): Promise<void> }
 
-export default function MaterialPdfPreview({ base64, name, initialPage = 1 }: { base64: string; name: string; initialPage?: number }) {
+export default function MaterialPdfPreview({ base64, name, initialPage = 1, onGuide }: { base64: string; name: string; initialPage?: number; onGuide?(page: number): Promise<void> }) {
+  const [guideMessage, setGuideMessage] = useState('')
   const [document, setDocument] = useState<Document | null>(null)
   const [error, setError] = useState('')
   const [page, setPage] = useState(initialPage)
@@ -99,7 +100,9 @@ export default function MaterialPdfPreview({ base64, name, initialPage = 1 }: { 
       <button disabled={page <= 1 || rendering} onClick={() => { setRendering(true); setPage(page - 1) }}>上一页</button>
       <span aria-live="polite">第 {page} 页 / 共 {document.numPages} 页</span>
       <button disabled={page >= document.numPages || rendering} onClick={() => { setRendering(true); setPage(page + 1) }}>下一页</button>
+      {onGuide && <button disabled={rendering} onClick={() => { setGuideMessage(''); void onGuide(page).catch(() => setGuideMessage('此页暂无可用文字索引。请先提取 PDF 文本。')) }}>就此页提问</button>}
     </div>
+    {guideMessage && <p role="status">{guideMessage}</p>}
     {rendering && <p className="record-caption" role="status">正在渲染页面…</p>}
     {pageError && <p className="muted" role="status">无法显示此页。</p>}
     <canvas ref={canvas} hidden={rendering || pageError} role="img" aria-label={`${name}，第 ${page} 页`} />

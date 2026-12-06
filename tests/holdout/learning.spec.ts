@@ -1,6 +1,6 @@
 import { _electron as electron, expect, test, type ElectronApplication } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -10,18 +10,26 @@ import type { FlowDetail } from '../../src/shared/execution-flow'
 import type { HostRequest, LearningSource, RunActivity, RunUsageSummary, Snapshot, TaskMessagePage, TaskMessageText } from '../../src/shared/types'
 import { holdoutRevisionV3, learningHoldoutV3 } from './learning-cases-v3'
 import { developmentCases } from '../fixtures/learning-harness/prompt-development-cases'
+import type { LearningEvaluationCase } from '../helpers/learning-evaluation-case'
 
 const baseline = process.env.PLIUNA_HOLDOUT_BASELINE
 const candidate = process.env.PLIUNA_HOLDOUT_CANDIDATE
 const key = process.env.PLIUNA_REVIEW_GATEWAY_KEY
-const live = process.env.PLIUNA_LEARNING_HOLDOUT === '1'
+const guidance = process.env.PLIUNA_LEARNING_HOLDOUT === 'guidance'
+const live = process.env.PLIUNA_LEARNING_HOLDOUT === '1' || guidance
 const development = process.env.PLIUNA_LEARNING_HOLDOUT === 'development'
 const devCase = development ? process.env.PLIUNA_HOLDOUT_DEV_CASE : undefined
 const devRelay = development ? process.env.PLIUNA_HOLDOUT_DEV_RELAY : undefined
+const guidanceCases = guidance ? JSON.parse(await readFile(new URL('./guidance/cases.json', import.meta.url), 'utf8')) as {
+  id: string; material?: { name: string; text: string }; turns: string[]; anchors: string[]
+}[] : []
 if (devCase && !developmentCases.some(item => item.id === devCase)) throw Error('Unknown prompt development case')
 if (devRelay && !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/v1$/.test(devRelay)) throw Error('The development relay must use loopback')
 const suite = development ? { revision: 'learning-development-v1', scenarios: developmentCases.filter(item => !devCase || item.id === devCase) }
-  : { revision: holdoutRevisionV3, scenarios: learningHoldoutV3 }
+  : guidance ? { revision: 'learning-guidance-holdout-v1', scenarios: guidanceCases.map((item): LearningEvaluationCase => ({
+    id: item.id, anchors: item.anchors, materials: item.material ? [item.material] : [],
+    turns: item.turns.map((text, i) => ({ text, ...(item.id === 'G01-Q01' && i === 0 ? { referencedMaterial: 0 } : {}) })),
+  })) } : { revision: holdoutRevisionV3, scenarios: learningHoldoutV3 }
 const model = process.env.PLIUNA_HOLDOUT_MODEL ?? 'gettokens/deepseek-v4.1-flash'
 const base = devRelay ?? 'http://127.0.0.1:3425/v1'
 const terminal = new Set(['completed', 'partial', 'blocked', 'failed', 'cancelled', 'interrupted'])

@@ -1,12 +1,14 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
 import { binaryPreviewChunk, binaryPreviewLimit } from '../../shared/material-formats'
 import { hostRequest } from './ModelSettings'
+import type { MaterialPosition } from '../../shared/learning-guidance'
 
 const MaterialPdfPreview = lazy(() => import('./MaterialPdfPreview'))
 type Chunk = { base64: string; mime: string; offset: number; next_offset: number | null; byte_length: number; content_version: string }
 
-export function MaterialBinaryPreview({ taskId, resourceId, name, mime, byteLength, expectedVersion, initialPage }: { taskId: string; resourceId: string; name: string; mime: string; byteLength: number; expectedVersion?: string; initialPage?: number }) {
+export function MaterialBinaryPreview({ taskId, resourceId, name, mime, byteLength, expectedVersion, initialPage, onGuide }: { taskId: string; resourceId: string; name: string; mime: string; byteLength: number; expectedVersion?: string; initialPage?: number; onGuide?(value: MaterialPosition): void }) {
   const [payload, setPayload] = useState('')
+  const [version, setVersion] = useState<string>()
   const [error, setError] = useState('')
   const [attempt, setAttempt] = useState(0)
   const tooLarge = byteLength > binaryPreviewLimit
@@ -28,7 +30,7 @@ export function MaterialBinaryPreview({ taskId, resourceId, name, mime, byteLeng
         version = part.content_version
         pieces.push(part.base64)
       }
-      if (active) setPayload(pieces.join(''))
+      if (active) { setPayload(pieces.join('')); setVersion(version) }
     }
     void load().catch((reason: { code?: string }) => {
       if (active) setError(reason.code === 'UNSUPPORTED_REPRESENTATION' ? '文件内容与格式不符。' : '无法读取文件预览。')
@@ -41,6 +43,7 @@ export function MaterialBinaryPreview({ taskId, resourceId, name, mime, byteLeng
   if (error) return <p className="error" role="alert">{error} <button onClick={() => { setPayload(''); setError(''); setAttempt(value => value + 1) }}>重试</button></p>
   const loading = <p className="record-caption" role="status">正在加载预览…</p>
   if (!payload) return loading
-  if (mime === 'application/pdf') return <Suspense fallback={loading}><MaterialPdfPreview base64={payload} name={name} initialPage={initialPage} /></Suspense>
+  if (mime === 'application/pdf') return <Suspense fallback={loading}><MaterialPdfPreview base64={payload} name={name} initialPage={initialPage}
+    onGuide={onGuide && version ? async page => onGuide(await hostRequest<MaterialPosition>({ type: 'host.learning.page', task_id: taskId, resource_id: resourceId, version, page })) : undefined} /></Suspense>
   return <img className="material-image" alt={name} src={`data:${mime};base64,${payload}`} onError={() => setError('无法解码此图片。')} />
 }

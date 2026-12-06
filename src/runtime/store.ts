@@ -1,3 +1,4 @@
+import { validPractice } from './learning/material-practice'
 import { newTestIdentityEncoding } from './file-format'
 import { assertDirectorySync } from '../platform/files'
 import { MontyCalls } from './monty/calls'
@@ -8,9 +9,12 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { assertLearningPreflight, openBusinessDatabase, prepareBusinessDatabase, purgeRunnerTask } from './schema-upgrade'
-import { productionRunsPerTask } from './features'
+import { productionRunsPerTask, type RuntimeFeatures } from './features'
 import { LearningHarnessRuntime, usablePluginResult } from './learning/harness-runtime'
-import { learningVariant } from './learning/harness-variant'
+import { encodeLearningEditBody, learningBlockInput, learningMaterialEdits } from './learning/presentation'
+import { authorityLearningVariant, learningVariant } from './learning/harness-variant'
+import { helpPurposes, materialHelpPurposes, type HelpPurpose } from '../shared/learning-guidance'
+import type { LearningMaterialFocus } from '../shared/learning-presentation'
 import { StructuredHandouts, contentEdits, handoutOperation } from './learning/structured-handout'
 import type { ContentAdapter, ContentAuthority } from './harness/structured-content'
 import { contentBlocks } from './harness/content-index'
@@ -21,7 +25,7 @@ import { learningRouteKey, type LearningEdit, type LearningEditTarget } from './
 import { answerReceipt, saveAnswerReceipt } from './learning/answer-intents'
 import { exportLearningFeedback, verifyLearningFeedback, wakeLearningFeedback } from './learning/practice'
 import type { HarnessRun } from './harness/kernel'
-import type { HarnessTool, ReviewRequest } from './harness/model-turn'
+import type { HarnessTool, ReviewRequest, ToolScope } from './harness/model-turn'
 import { harnessCursor, harnessEvents, harnessTaskProjection } from './harness/projection'
 import { executionFlow, parseExecutionFlow } from './harness/execution-flow'
 import Ajv2020 from 'ajv/dist/2020.js'
@@ -207,6 +211,7 @@ export class RuntimeStore {
   private pluginDrafts!: PluginDrafts
   private derivations!: PluginDerivations
   private pluginInvocationSources = new Map<string, Pick<PluginActionContext, 'valid'>>()
+  private stagedPluginAssessments = new Map<string, AbortController>()
   private learningPublicationSources = new Map<string, { task: string; valid(): void }>()
   private pluginIndependentCalls = new Map<string, { task: string; context: PluginActionContext; controller: AbortController }>()
   private pluginChildOwners = new Map<string, string>()
@@ -248,7 +253,7 @@ export class RuntimeStore {
   private approvalWaiters = new Map<string, { resolve: () => void; timer: ReturnType<typeof setTimeout> }>()
   private surfaceWaiters = new Map<string, { taskId: string; runId: string | null; context?: ExecutionActionContext; request: SurfaceWrite; reset: boolean; expires: string; check(): void; resolve: (proceed: boolean | ContractError) => void; timer: ReturnType<typeof setTimeout> }>()
   private surfaceCompletions = new Map<string, { promise: Promise<void>; resolve(): void }>()
-  constructor(directory: string, readonly models = new ModelService(), private features: { viewReplacement: boolean; monty?: boolean; learningHarness?: boolean; structuredContent?: boolean; legacyDataUpgrade?: boolean; runner?: { productionRuns: 1 | 2; collator?: 'rule' | 'model'; diagnostics?: boolean; conversationRouting?: boolean } } = { viewReplacement: false }, private exportRunner?: ExportRunner, private appRuntime?: string, checkRunner: CheckRunner = backgroundCheck) {
+  constructor(directory: string, readonly models = new ModelService(), private features: RuntimeFeatures = { viewReplacement: false }, private exportRunner?: ExportRunner, private appRuntime?: string, checkRunner: CheckRunner = backgroundCheck) {
     this.exportChecks = new ExportChecks(checkRunner)
     this.root = directory
     mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -261,7 +266,7 @@ export class RuntimeStore {
     this.journal = new RestoreJournal(directory, createEncoding)
     this.journal.selected()
     this.exports = new ExportControl(directory, true, true, this.journal.identityEncoding)
-    const currentFormatOnly = !!this.features.runner?.conversationRouting && !this.features.legacyDataUpgrade
+    const currentFormatOnly = !!(this.features.agentAuthority || this.features.runner?.conversationRouting) && !this.features.legacyDataUpgrade
     this.db = prepareBusinessDatabase(directory, this.journal, () => this.plugins.list(), currentFormatOnly)
     this.storage = new StorageLifecycle(this.db, this.root, this.epoch, (action, task) => this.storageOwner(action, task))
     this.recovery = new RecoveryManager(this.db, this.root, () => this.executionBusy(), held => this.storage.pause(held), () => ({ models: this.models.recoverySettings(), approval: { mode: this.approvalMode, model_id: this.approvalModel }, features: { ...this.features } }), this.journal, file => this.rebindDatabase(file), () => this.plugins.list(), () => this.pluginProcesses.stopForRebind(), currentFormatOnly)
@@ -272,9 +277,13 @@ export class RuntimeStore {
     if ((this.recovery.status() as Row).phase !== 'blocked') this.db.transaction(() => {
       new RunnerHostRecovery(this.db, this.epoch).recover()
       this.db.prepare("UPDATE runs SET state=COALESCE(intended_terminal,'interrupted'), primary_reason=COALESCE(primary_reason,'runtime_restart'), commit_valid=0,ended_at=? WHERE state IN ('running','waiting')").run(now())
-      this.db.prepare("UPDATE calls SET state='ended',commit_valid=0,execution=COALESCE(execution,CASE WHEN dispatch='not_sent' THEN 'not_executed' ELSE 'unknown' END),ended_at=? WHERE state!='ended'").run(now())
-      this.db.prepare("UPDATE actions SET state='ended',result=COALESCE(result,CASE WHEN state IN ('registered','waiting') AND NOT EXISTS (SELECT 1 FROM calls c WHERE c.id=actions.call_id AND c.dispatch!='not_sent') THEN 'not_executed' ELSE 'unknown' END),commit_valid=0,ended_at=? WHERE state!='ended'").run(now())
-      this.db.prepare("UPDATE approvals SET validity='revoked' WHERE validity='valid'").run()
+      this.db.prepare(`UPDATE calls SET state='ended',commit_valid=0,execution=COALESCE(execution,CASE WHEN dispatch='not_sent'
+        AND NOT (json_extract(limits_json,'$.staged_approval') IS 1 AND state='executing') THEN 'not_executed' ELSE 'unknown' END),ended_at=?
+        WHERE state!='ended' AND NOT (json_extract(limits_json,'$.staged_approval') IS 1 AND state='waiting' AND wait_reason='approval' AND dispatch='not_sent'
+        AND EXISTS(SELECT 1 FROM actions a JOIN approvals p ON p.action_id=a.id WHERE a.call_id=calls.id AND a.state='waiting'
+          AND a.commit_valid=1 AND p.validity='valid' AND p.decision IN ('pending','approve') AND p.expires_at>?))`).run(now(), now())
+      this.db.prepare("UPDATE actions SET state='ended',result=COALESCE(result,CASE WHEN state IN ('registered','waiting') AND NOT EXISTS (SELECT 1 FROM calls c WHERE c.id=actions.call_id AND (c.dispatch!='not_sent' OR c.execution='unknown')) THEN 'not_executed' ELSE 'unknown' END),commit_valid=0,ended_at=? WHERE state!='ended' AND NOT EXISTS(SELECT 1 FROM calls c WHERE c.id=actions.call_id AND c.state='waiting' AND json_extract(c.limits_json,'$.staged_approval') IS 1)").run(now())
+      this.db.prepare("UPDATE approvals SET validity='revoked' WHERE validity='valid' AND NOT EXISTS(SELECT 1 FROM actions a JOIN calls c ON c.id=a.call_id WHERE a.id=approvals.action_id AND c.state='waiting' AND json_extract(c.limits_json,'$.staged_approval') IS 1)").run()
       this.db.prepare("UPDATE requests SET state='cancelled' WHERE state IN ('queued','confirmation_required') AND NOT EXISTS (SELECT 1 FROM harness_runs h WHERE h.request_id=requests.id AND h.engine='harness')").run()
       this.db.prepare("UPDATE tasks SET state='stopped' WHERE state='stopping'").run()
     })()
@@ -283,7 +292,11 @@ export class RuntimeStore {
     if ((this.recovery.status() as Row).phase !== 'blocked') for (const task of this.db.prepare("SELECT id FROM tasks WHERE state='deleting'").all() as Row[]) { this.recovery.invalidateForDelete(task.id); this.purge(task.id) }
     this.initializeRequests()
     this.initializePlugins()
-    if (this.learningStorageReady) this.learningHarness.kernel.restore(this.epoch, ['approval'])
+    if (this.learningStorageReady) {
+      this.learningHarness.kernel.restore(this.epoch, ['approval'], this.features.agentAuthority ? authorityLearningVariant.identity : undefined)
+      this.restoreStagedPluginApprovals()
+      this.learningHarness.wakeInputWaits()
+    }
     if ((this.recovery.status() as Row).phase !== 'blocked' && !(this.storage.status() as Row).maintenance_error) this.journal.markStartupVerified(this.db)
     this.queries = new ObjectQueries(this.db, row => ({ id: row.id, revision: row.revision, state_revision: row.state_revision, bundle: this.bundle(row.bundle_resource_id), draft: JSON.parse(row.draft_json) }), objectId => {
       const definitions: Record<string, unknown> = { task_data: { create: coreSchema.$defs.data_value, replace: coreSchema.$defs.write.oneOf[2], remove: coreSchema.$defs.write.oneOf[3], references: 'Same-task resource IDs without revision or task_data IDs with exact expected_revision. No automatic following or recursive expansion. All incoming business references, including stale/self references, block removal; explicitly unlink first. Removal always needs an independent approval.' }, surface: { create: coreSchema.$defs.bundle, update: coreSchema.$defs.write.oneOf[0], state_transition: coreSchema.$defs.state_transition, bundle_input: 'Inline bundle or same-task immutable application/json/application/vnd.pliuna.bundle+json resource; original capacity and full managed validation apply. Resource source is rechecked at commit; approvals bind original request plus resolved content and exact source fingerprint.', personal_export: 'New answer/feedback/mixed_personal export fragments require personal_binding version:1 with an existing same-task answer_id and its exact original view_history_id. Do not bind draft input as an answer.' }, view: coreSchema.$defs.bundle, view_history: { readonly: true, evidence: 'Immutable declared task_data revisions, direct immutable resources only; no recursive following. Saved evidence is not verified truth.', max_sources: defaults.evidence.max_sources, snapshot_bytes: defaults.evidence.snapshot_bytes }, resource: { create: coreSchema.$defs.write.oneOf[4], immutable: true, inline_bytes: defaults.resource.inline_bytes, references: 'task_data may reference same-task immutable resource IDs; no expected_revision on resource targets' } }
@@ -586,8 +599,8 @@ export class RuntimeStore {
       case 'plugin.trust': await this.plugins.grant(request.digest, { local_code: request.confirm_local_code, cross_task: request.confirm_cross_task }); break
       case 'plugin.enable': this.task(request.task_id); await this.plugins.enable(request.task_id, request.digest, request.choices ?? [], request.fingerprint, request.confirm_cross_task, idle); break
       case 'plugin.workflow': this.task(request.task_id); this.plugins.selectWorkflow(request.task_id, request.selection, idle); break
-      case 'plugin.disable': this.plugins.disable(request.digest, request.task_id); this.pluginDrafts.revoke(request.digest); for (const pending of this.pluginIndependentCalls.values()) { try { pending.context.valid() } catch { pending.controller.abort() } }; this.pluginCalls.revoke(); this.pluginActions.check(); this.pluginUploads.check(); this.pluginProcesses.revoke(request.digest, request.task_id); this.pluginProcesses.reconcile((task, digest) => this.plugins.available(task, digest)); break
-      case 'plugin.revoke': this.plugins.revoke(request.digest); this.pluginDrafts.revoke(request.digest); for (const pending of this.pluginIndependentCalls.values()) { try { pending.context.valid() } catch { pending.controller.abort() } }; this.pluginCalls.revoke(); this.pluginActions.check(); this.pluginUploads.check(); this.pluginProcesses.revoke(request.digest); this.pluginProcesses.reconcile((task, digest) => this.plugins.available(task, digest)); break
+      case 'plugin.disable': this.plugins.disable(request.digest, request.task_id); this.settleUnavailableStagedPluginApprovals(); this.pluginDrafts.revoke(request.digest); for (const pending of this.pluginIndependentCalls.values()) { try { pending.context.valid() } catch { pending.controller.abort() } }; this.pluginCalls.revoke(); this.pluginActions.check(); this.pluginUploads.check(); this.pluginProcesses.revoke(request.digest, request.task_id); this.pluginProcesses.reconcile((task, digest) => this.plugins.available(task, digest)); break
+      case 'plugin.revoke': this.plugins.revoke(request.digest); this.settleUnavailableStagedPluginApprovals(); this.pluginDrafts.revoke(request.digest); for (const pending of this.pluginIndependentCalls.values()) { try { pending.context.valid() } catch { pending.controller.abort() } }; this.pluginCalls.revoke(); this.pluginActions.check(); this.pluginUploads.check(); this.pluginProcesses.revoke(request.digest); this.pluginProcesses.reconcile((task, digest) => this.plugins.available(task, digest)); break
       default: fail('PLUGIN_HOST_ONLY', 'Select a plugin directory through the native host picker')
     }
     this.requests.invalidateConfiguration(); return { updated: true }
@@ -601,16 +614,17 @@ export class RuntimeStore {
     this.learningPreflight = !!this.features.learningHarness && this.learningStorageReady
     this.handouts = new StructuredHandouts(this.db, resource => this.bundle(resource),
       (intent, callbacks) => this.publishHandoutChange(intent, callbacks), (task, payload) => { this.record(task, 'content.read.metrics', payload) })
-    if (this.learningStorageReady) this.handouts.service.reconcileInterrupted()
     const materials = new LearningMaterials(this.db, this.root, row => this.journal.assertResource(row), (task, pdf, output) => this.derivations.pdfIndex(task, pdf, output))
     const publication: LearningPublicationHost = {
       check: (task, bundle) => { checkPersonalBindings(this.db, task, bundle, true); this.checkedBundle(task, bundle, 'learning-preflight') },
       read: resource => this.bundle(resource),
-      publish: (run, operation, expected, pages, recheck, confirm, signal) => this.publishLearningPages(run, operation, expected, pages, recheck, confirm, signal),
+      publish: (run, operation, expected, pages, recheck, confirm, signal, direct) => this.publishLearningPages(run, operation, expected, pages, recheck, confirm, signal, direct),
     }
     this.learningHarness = new LearningHarnessRuntime(this.db, this.models, (task, kind, payload) => this.record(task, kind, payload),
-      (run, materials, stage, edit) => [...this.learningContentTools(run, stage, edit), ...(stage === 'delivery' ? this.learningPluginTools(run, materials) : [])],
-      (run, target) => this.bindLearningEdit(run, target), materials, publication)
+      (run, materials, stage, edit, focus, materialWrite, delegated) => [...this.learningContentTools(run, stage, edit, focus, materialWrite, delegated), ...(stage !== 'planning' && !delegated ? this.learningPluginTools(run, materials, stage === 'workspace') : [])],
+      (run, target) => this.bindLearningEdit(run, target), materials, publication, this.features.prepareLearningHelp !== false)
+    this.learningHarness.registerContentAdapter(this.handouts.service)
+    if (this.learningStorageReady) this.handouts.service.reconcileInterrupted()
     this.requests = new RequestQueue(this.db, this.epoch, config => this.requestSelection(config), (task, resource) => this.requestMaterial(task, resource), (task, text, config, attachments, request) => this.startQueuedRequest(task, text, config, attachments, request), () => !this.closing && !this.closed && (this.recovery.status() as Row).phase === 'idle', async (task, resources) => {
       for (const resource of resources) {
         this.acceptWork()
@@ -624,18 +638,45 @@ export class RuntimeStore {
     }, (task, request) => this.requestAdmissionAvailable(task, request), (task, request, input) => {
       if (!this.features.runner && !input.client_selection) return {}
       const conversation = captureConversation(this.db, task)
-      const record = this.record(task, 'message.user', { text: input.text, request_id: request, resource_ids: input.resource_ids, import_ids: input.import_ids })
-      return { conversation, user_record_id: record }
+      if (input.learning_feedback?.material_question) {
+        this.learningHarness.practice.accept(task, input.learning_feedback, request, input.text)
+        return { conversation, user_record_id: this.record(task, 'learning.practice.input', { request_id: request, learning_feedback: input.learning_feedback }) }
+      }
+      const record = this.record(task, 'message.user', { text: input.text, request_id: request, resource_ids: input.resource_ids, import_ids: input.import_ids,
+        ...(input.learning_workspace?.clarification_id ? { clarification_id: input.learning_workspace.clarification_id } : {}),
+        ...(input.learning_workspace ? { learning_workspace: input.learning_workspace } : {}), ...(input.learning_guidance ? { learning_object_id: input.learning_guidance.object_id } : {}) })
+      if (input.learning_guidance?.attempt) this.learningHarness.continuity.attempt(task, request, input.learning_guidance, input.text, input.learning_guidance.method)
+      const preference = !input.learning_guidance && this.learningPreflight && this.learningHarness.continuity.preference(task)
+      return { conversation, user_record_id: record, ...(preference ? { learning_preference: preference } : {}) }
     }, {
-      kernel: this.learningHarness.kernel, variant: learningVariant.identity,
-      pilot: model => this.learningPreflight && model !== 'fixture',
-      feedback: (model, task, binding) => {
-        if (!this.learningPreflight || model === 'fixture') fail('LEARNING_FEEDBACK_UNAVAILABLE', 'Learning feedback is unavailable for new requests.')
+      kernel: this.learningHarness.kernel, variant: this.features.agentAuthority ? authorityLearningVariant.identity : learningVariant.identity,
+      ...(this.features.agentAuthority ? { sole: true, preflight: () => this.assertAuthorityPreflight() } : {}),
+      pilot: model => this.learningPreflight && (this.features.agentAuthority || model !== 'fixture'),
+      guidance: (task, request, text, selection, independent) => this.learningHarness.guidance.bind(task, request, text, selection, undefined, independent),
+      feedback: (model, task, binding, text) => {
+        if (!this.learningPreflight || !this.features.agentAuthority && model === 'fixture') fail('LEARNING_FEEDBACK_UNAVAILABLE', 'Learning feedback is unavailable for new requests.')
+        if ('material_question' in binding) return this.learningHarness.practice.verify(task, binding, text)
         return verifyLearningFeedback(this.db, task, binding, resource => this.bundle(resource))
       },
       start: (run, config, attachments) => this.learningHarness.start(run, config, attachments.map(item => ({ id: item.id }))),
     })
+    this.learningHarness.enqueueHelp = (task, ...input) => this.requests.enqueuePreparation(task, ...input, payload => this.record(task, 'learning.help.input', payload))
+    this.learningHarness.workEnded = (run, workId) => this.revokeStagedPluginApprovals(run.taskId, run.id, workId)
     if (this.closing) this.requests.close()
+  }
+  private assertAuthorityPreflight(): void {
+    if (!this.learningPreflight) fail('LEARNING_DB_PREFLIGHT', 'Resolve the storage preflight before accepting learning work')
+    // A dispatched legacy plugin may have an effect beyond the task. Keep
+    // its original call for reconciliation without replaying it.
+    if (this.db.prepare(`SELECT 1 FROM calls c WHERE c.execution='unknown'
+      AND json_extract(c.limits_json,'$.package_digest') IS NOT NULL AND json_extract(c.limits_json,'$.effect') IS NOT 'read'
+      AND NOT EXISTS (SELECT 1 FROM harness_runs h WHERE h.id=json_extract(c.limits_json,'$.harness.run_id')
+        AND h.task_id=c.task_id AND h.variant_id=? AND h.variant_version=?) LIMIT 1`)
+      .get(authorityLearningVariant.identity.id, authorityLearningVariant.identity.version))
+      fail('LEARNING_CUTOVER_UNRESOLVED', 'Reconcile the original plugin call before accepting learning work')
+  }
+  private assertLegacyExecution(): void {
+    if (this.features.agentAuthority) fail('UNSUPPORTED_OPERATION', 'Submit a message through request.submit')
   }
   private currentLearningDocument(task: string, documentId: string) {
     return this.db.prepare(`SELECT 1 FROM views v JOIN surfaces s ON s.id=v.surface_id
@@ -661,34 +702,58 @@ export class RuntimeStore {
     return { documentId, version: doc.version, targets: target.block_ids, scope: [...new Set(target.block_ids.flatMap(id => graph.subtree(id).map(block => block.id)))] }
   }
 
-  private learningContentTools(run: HarnessRun, stage: 'planning' | 'delivery', edit?: LearningEdit): HarnessTool[] {
+  private learningContentTools(run: HarnessRun, stage: 'planning' | 'delivery' | 'workspace', edit?: LearningEdit, focus?: LearningMaterialFocus, materialWrite = false, delegated?: { workId: string; grants(): readonly string[] }): HarnessTool[] {
     type ContentGrant = { reads: string[]; write?: string | null; scope?: string[] | null }
     const key = 'structured-content-grant', task = run.taskId, service = this.handouts.service
+    const dynamic = stage === 'workspace'
     const existing = this.learningHarness.kernel.binding<ContentGrant>(run, key)
     if (!existing && this.features.structuredContent === false) return []
-    const grant = existing ?? this.learningHarness.kernel.bind<ContentGrant>(run, key, () => {
-      const views = this.db.prepare('SELECT v.id,v.revision FROM views v JOIN surfaces s ON s.id=v.surface_id WHERE s.task_id=? ORDER BY v.rowid').all(task) as { id: string; revision: number }[]
+    const grant = dynamic ? { reads: [] } : existing ?? this.learningHarness.kernel.bind<ContentGrant>(run, key, () => {
+    const views = this.db.prepare('SELECT v.id,v.revision FROM views v JOIN surfaces s ON s.id=v.surface_id WHERE s.task_id=? ORDER BY v.rowid').all(task) as { id: string; revision: number }[]
       for (const view of views) this.registerHandout(task, view.id, view.revision)
-      return { reads: views.filter(view => this.currentLearningDocument(task, view.id)).map(view => view.id) }
+      const workspace = this.db.prepare(`SELECT json_extract(input_json,'$.learning_workspace.delivery') FROM requests WHERE task_id=? AND id=?`).pluck().get(task, run.requestId)
+      return { reads: [...(workspace === 'material' ? this.learningHarness.presentation.documentIds(task) : workspace === 'sidebar' && focus ? [focus.document_id] : []),
+        ...views.filter(view => this.currentLearningDocument(task, view.id)).map(view => view.id)] }
     })
-    if (!grant.reads.length) return []
+    if (!dynamic && !grant.reads.length) return []
     // A recovered, already accepted edit can retain its original grant.
     const write = stage === 'delivery' ? edit?.documentId ?? grant.write : undefined, scope = edit?.scope ?? grant.scope
     const authority: ContentAuthority = {
-      taskId: task, principal: run.id, valid: () => {
+      taskId: task, principal: delegated?.workId ?? run.id, valid: () => {
         if (this.task(task).state !== 'active') fail('CONTENT_ACCESS_DENIED', 'The task no longer accepts content work')
       },
-      ...(stage === 'planning' && this.features.viewReplacement && this.features.structuredContent !== false ? {
-        canPlanEdit: doc => grant.reads.includes(doc.documentId) && this.handouts.service.index.get(doc)?.version === doc.version && !!this.currentLearningDocument(task, doc.documentId),
+      ...(stage === 'planning' ? {
+        canPlanEdit: doc => grant.reads.includes(doc.documentId) && this.handouts.service.index.get(doc)?.version === doc.version &&
+          (this.learningHarness.presentation.isMaterial(task, doc.documentId) ? this.learningHarness.canReadMaterial(task, doc.documentId) : !!this.features.viewReplacement && !!this.currentLearningDocument(task, doc.documentId)),
       } : {}),
-      retainVersion: (doc, version) => this.handouts.retainVersion(this.handouts.history(doc, version)),
+      retainVersion: (doc, version) => { if (!this.learningHarness.presentation.isMaterial(task, doc.documentId)) this.handouts.retainVersion(this.handouts.history(doc, version)) },
       allows: (action, doc, block) => {
-        if (!grant.reads.includes(doc.documentId) || !this.currentLearningDocument(task, doc.documentId)) return false
+        if (!dynamic && !grant.reads.includes(doc.documentId)) return false
+        if (delegated) {
+          const rights = delegated.grants()
+          if (!rights.includes(`content:${action}:${doc.documentId}`)) return false
+        }
+        if (this.learningHarness.presentation.isMaterial(task, doc.documentId)) {
+          if (action === 'discover' || !block) {
+            if (!this.learningHarness.canReadMaterial(task, doc.documentId)) return false
+          } else if (!this.learningHarness.canReadMaterialBlock(task, doc.documentId, block)) return false
+          if (action !== 'write') return true
+          if (stage === 'workspace') return materialWrite
+          return write === doc.documentId && !!edit?.material && (!block || block.parentId === null || !!scope?.includes(block.id))
+        }
+        if (!this.currentLearningDocument(task, doc.documentId)) return false
         if (action !== 'write') return true
         return this.features.viewReplacement && write === doc.documentId && block?.kind !== 'document' && (!block || !scope || scope.includes(block.id))
       },
     }
-    return [...service.readTools(authority), ...(write && this.features.viewReplacement ? service.writeTools(authority) : [])]
+    const reads = service.readTools(authority).map(tool => dynamic ? { ...tool, refreshResult: true } : tool)
+    if (dynamic && materialWrite) {
+      return [...reads, ...service.writeTools(authority, 'Markdown text, one structured learning block, or an array of blocks.', {
+        operations: learningMaterialEdits, bodySchema: { anyOf: [{ type: 'string' }, learningBlockInput, { type: 'array', items: learningBlockInput, minItems: 1 }] }, encodeBody: encodeLearningEditBody,
+      })]
+    }
+    return [...reads, ...(write && (edit?.material || this.features.viewReplacement) ? service.writeTools(authority, edit?.material
+      ? 'A JSON string encoding a learning block or an ordered array. Markdown: {"kind":"markdown","text":"..."}. For visuals preserve or use the typed learning block format from content_read.' : undefined) : [])]
   }
 
   private registerHandout(task: string, documentId: string, revision: number, manifest?: ChapterManifest): void {
@@ -788,12 +853,12 @@ export class RuntimeStore {
     } finally { this.learningPublicationSources.delete(action) }
   }
 
-  private learningPluginTools(run: HarnessRun, materials: readonly { id: string }[]): HarnessTool[] {
+  private learningPluginTools(run: HarnessRun, materials: () => readonly string[], workspace: boolean): HarnessTool[] {
     const task = run.taskId
     const available = () => this.pluginDirectory.discovery(task).filter(item => typeof item.id === 'string' && item.id.startsWith('plugin:'))
     const grants = this.learningHarness.kernel.bind(run, 'plugins', () => available().map(item => item.id as string))
     if (!grants.length) return []
-    const grant = new LearningToolGrant(this.db, task, materials.map(item => item.id), grants)
+    const grant = new LearningToolGrant(this.db, task, materials, grants)
     const contract = (name: string, description: string, parameters: object): HarnessTool['definition'] => ({ type: 'function', function: { name, description, parameters } })
     const capability = { type: 'string', pattern: '^plugin:[a-f0-9]{64}:[a-f0-9]{32}$' }
     const checkCapability = (id: string) => {
@@ -806,63 +871,244 @@ export class RuntimeStore {
       return request
     }
     const selection = this.one('SELECT config_selection_json FROM requests WHERE id=? AND task_id=?', run.requestId, task)
+    const saved = JSON.parse(selection.config_selection_json)
+    const lookup = (id: string, work?: string, key?: string, resumed = false) => this.db.prepare(`SELECT c.*,a.id AS action_id,a.source_json,p.id AS approval_id,
+      p.decision,p.validity,p.expires_at FROM calls c LEFT JOIN actions a ON a.call_id=c.id AND a.task_id=c.task_id
+      LEFT JOIN approvals p ON p.action_id=a.id WHERE c.task_id=? AND json_extract(c.limits_json,'$.harness.run_id')=?
+      AND (? IS NULL OR json_extract(c.limits_json,'$.harness.work_id')=?)
+      AND (? IS NULL OR c.id=?) AND (? IS NULL OR json_extract(c.limits_json,?)=?)`).get(task, run.id, work ?? null, work ?? null,
+      id || null, id || null, key ?? null, resumed ? '$.harness.resume_key' : '$.harness.operation_key', key ?? null) as Row | undefined
+    const checkOriginal = (row: Row) => checkInvocation({ capability: row.capability_id, ...JSON.parse(row.input_json) })
+    const stoppedBeforeDispatch = (row: Row) => row.state === 'ended' && row.dispatch === 'not_sent' && row.execution === 'not_executed'
+    const checkOutcome = (row: Row) => { if (!stoppedBeforeDispatch(row)) checkOriginal(row) }
+    const approvalFailure = (row: Row) => row.decision === 'deny' ? { code: 'APPROVAL_DENIED', message: 'Approval was denied; the plugin call was not sent.' }
+      : row.validity === 'expired' || row.validity === 'valid' && Date.parse(row.expires_at) <= Date.now()
+      ? { code: 'APPROVAL_EXPIRED', message: 'Approval expired before dispatch.' }
+      : row.validity === 'revoked' ? { code: 'APPROVAL_REVOKED', message: 'The original approval was revoked before dispatch.' }
+      : { code: 'PLUGIN_NOT_DISPATCHED', message: 'The host recorded that the operation was not sent.' }
+    const status = (row: Row) => {
+      if (stoppedBeforeDispatch(row)) {
+        const result = row.result_json && JSON.parse(row.result_json)
+        const error = result?.error ?? approvalFailure(row)
+        return { state: 'not_executed', operation_id: row.id, dispatch: row.dispatch, delivery: row.delivery, error }
+      }
+      checkOutcome(row)
+      if (row.result_json) {
+        const result = JSON.parse(row.result_json)
+        return result.execution === 'unknown' ? { ...result, state: 'unknown', operation_id: row.id, dispatch: row.dispatch, delivery: row.delivery } : result
+      }
+      if (row.state === 'ended') {
+        const unknown = row.execution === 'unknown' || row.dispatch !== 'not_sent'
+        return { state: unknown ? 'unknown' : 'not_executed', operation_id: row.id, dispatch: row.dispatch, delivery: row.delivery,
+          error: unknown ? { code: 'HARNESS_OPERATION_UNKNOWN', message: 'No final result was recorded. Do not repeat the original write to determine its outcome.' }
+            : { code: 'PLUGIN_NOT_DISPATCHED', message: 'The host recorded that the operation was not sent.' } }
+      }
+      if (row.state !== 'waiting' || !row.approval_id) return { state: 'executing', operation_id: row.id }
+      const decision = row.validity !== 'valid' || Date.parse(row.expires_at) <= Date.now() ? 'unavailable' : row.decision
+      if (decision === 'pending' || decision === 'approve') return { state: decision === 'pending' ? 'awaiting_approval' : 'approved',
+        operation_id: row.id, action_id: row.action_id }
+      return { state: 'not_executed', operation_id: row.id, action_id: row.action_id, dispatch: row.dispatch, delivery: row.delivery, error: approvalFailure(row) }
+    }
+    const readOwned = (input: Readonly<Record<string, unknown>>, work?: string) => lookup(String(input.operation_id), work)
+      ?? fail('HARNESS_SCOPE_DENIED', 'No such plugin operation is available to this work')
+    const reconcile = (key: string, work?: string, resumed = false) => {
+      const row = lookup('', work, key, resumed)
+      if (!row) return { confirmed: false as const }
+      return { confirmed: true as const, result: status(row) }
+    }
+    const sameOperation = { type: 'object', additionalProperties: false, required: ['operation_id'], properties: { operation_id: { type: 'string', minLength: 1, maxLength: 100 } } }
+    const assessment = (payload: unknown, valid: () => void, review?: ToolScope['review']) => async (approval: string, signal: AbortSignal) => {
+      let model: ModelLease | undefined
+      try {
+        model = this.models.acquire(saved.approval_id, 'approval')
+        if (model.revision !== saved.approval_revision) fail('REQUEST_CONFIGURATION_CHANGED', 'The original approval model changed')
+        const messages: ChatMessage[] = [{ role: 'system', content: approvalTemplate }, { role: 'user', content: json({
+          source: { type: 'run', id: run.id, task_id: task, level: 'task' }, action: payload,
+          permission: 'Only this exact enabled plugin invocation, with the listed material references. No trust, deletion, new capability or cross-task permission.',
+          user_request: this.one('SELECT input_json FROM requests WHERE id=? AND task_id=?', run.requestId, task).input_json,
+        }) }]
+        if (!review) model.accounting = event => { if (!this.closed) this.record(task, 'model.request.accounting', { ...event, run_id: run.id }) }
+        await this.evaluateApproval(task, approval, model, undefined, messages, signal, valid, review?.bind(null, model))
+      } catch (error) {
+        if (!this.closed && !signal.aborted) this.db.prepare("UPDATE approvals SET handling='awaiting_human',evaluation_json=? WHERE id=? AND decision='pending' AND validity='valid' AND handling='evaluating'").run(json({ code: error instanceof ModelError || error instanceof ContractError ? error.code : 'INVALID_APPROVAL_RESPONSE' }), approval)
+      } finally { model?.release() }
+    }
+    const invoke = async (input: Readonly<Record<string, unknown>>, signal: AbortSignal, scope: ToolScope, resume?: Row) => {
+      const request = checkInvocation(input)
+      const references = new Set(request.input.references.map(reference => reference.target.id))
+      const valid = () => { scope.valid(); checkInvocation(input) }
+      const identity = { run_id: run.id, request_id: run.requestId, operation_key: resume ? JSON.parse(resume.limits_json).harness.operation_key : scope.operationKey,
+        ...(workspace && scope.workId ? { work_id: scope.workId } : {}) }
+      const result = await this.pluginCalls.call(task, request.input.capability, request.input.arguments, request.input.references, {
+        run_id: null, chain: [], signal, valid, harness: identity,
+        authorize: action => {
+          if (action.type === 'call' && !isDeepStrictEqual(action, request)) fail('HARNESS_SCOPE_DENIED', 'Plugin cannot expand the original call')
+          if (action.type === 'read' && !references.has(action.input.target.id)) fail('HARNESS_SCOPE_DENIED', 'Plugin can only read declared material references')
+          grant.authorize(task, action)
+        },
+        approve: async (action, payload, cancellation) => {
+          const waitingValid = () => { cancellation.throwIfAborted(); scope.waitingValid(); checkInvocation(input) }
+          const context = { id: action, signal: cancellation, valid: waitingValid }
+          this.pluginInvocationSources.set(action, context)
+          try {
+            this.record(task, 'harness.approval.bound', { run_id: run.id, action_id: action, request_id: run.requestId })
+            const assess = saved.approval_mode === 'assisted' ? assessment(payload, waitingValid, scope.review) : undefined
+            await scope.wait({ kind: 'approval', subject: action }, () => this.awaitApproval(task, null, action, payload, cancellation, 'plugin-invoke-v1', context, undefined, assess))
+          } finally { this.pluginInvocationSources.delete(action) }
+        },
+        checkApproval: (action, payload) => this.checkApproval(action, payload, task, null, 'plugin-invoke-v1'),
+      }, undefined, !workspace ? undefined : resume ? { callId: resume.id, actionId: resume.action_id, operationKey: scope.operationKey } : {
+        approval: (action, payload) => {
+          const current = () => { checkInvocation(input); this.assertStagedPluginOwner(task, action, identity) }
+          this.prepareStagedPluginApproval(task, action, payload, identity,
+            saved.approval_mode === 'assisted' ? assessment(payload, current) : undefined)
+        },
+      })
+      return (result as { state?: string }).state === 'awaiting_approval' ? result : usablePluginResult(result as Parameters<typeof usablePluginResult>[0])
+    }
     return [
       { definition: contract('list_plugins', 'List enabled plugin capability names for this request.', { type: 'object', additionalProperties: false }), interruptibleRead: true,
         validateReplay: () => grants.forEach(checkCapability), run: () => available().filter(item => grants.includes(item.id as string)).slice(0, 40) },
       { definition: contract('read_plugin_contract', 'Read the input contract for one enabled plugin capability.', { type: 'object', required: ['capability'], properties: { capability }, additionalProperties: false }), interruptibleRead: true,
         validateReplay: input => checkCapability(String(input.capability)),
         run: async (input, _signal, scope) => { const id = String(input.capability); checkCapability(id); const result = await this.pluginDirectory.capability(task, id); scope.valid(); checkCapability(id); return result } },
-      { definition: contract('invoke_plugin', 'Call an enabled plugin. External-write capabilities require the compatibility entry. Task writes require host approval. Reference only attached materials.', {
+      { definition: contract('invoke_plugin', workspace ? 'Call an enabled plugin. A task write returns an operation_id and requires approval before continue_plugin. Reference only authorized materials.' : 'Call an enabled plugin. Task writes require host approval. Reference only attached materials.', {
         type: 'object', required: ['capability', 'arguments'], additionalProperties: false, properties: { capability, arguments: true,
           references: { type: 'array', maxItems: 20, items: { type: 'object', additionalProperties: false, required: ['name', 'target'], properties: {
             name: { type: 'string', minLength: 1, maxLength: 80 }, target: { type: 'object', additionalProperties: false, required: ['kind', 'id'], properties: { kind: { const: 'resource' }, id: { type: 'string' } } },
           } } },
         },
-      }), leaseMs: 30_000 + defaults.tool.declared_max_execution_ms, validateReplay: checkInvocation, run: async (input, signal, scope) => {
-        const request = checkInvocation(input)
-        const references = new Set(request.input.references.map(reference => reference.target.id))
-        const valid = () => { scope.valid(); this.recovery.assertWrite(); checkCapability(request.input.capability); grant.authorize(task, request) }
-        valid()
-        const result = await this.pluginCalls.call(task, request.input.capability, request.input.arguments, request.input.references, {
-          run_id: null, chain: [], signal, valid, harness: { run_id: run.id, request_id: run.requestId, operation_key: scope.operationKey },
-          authorize: action => {
-            if (action.type === 'call' && !isDeepStrictEqual(action, request)) fail('HARNESS_SCOPE_DENIED', 'Plugin cannot expand the original call')
-            if (action.type === 'read' && !references.has(action.input.target.id)) fail('HARNESS_SCOPE_DENIED', 'Plugin can only read declared material references')
-            grant.authorize(task, action)
-          },
-          approve: async (action, payload, cancellation) => {
-            const waitingValid = () => { cancellation.throwIfAborted(); scope.waitingValid(); this.recovery.assertWrite(); checkCapability(request.input.capability); grant.authorize(task, request) }
-            const context = { id: action, signal: cancellation, valid: waitingValid }
-            this.pluginInvocationSources.set(action, context)
-            try {
-              this.record(task, 'harness.approval.bound', { run_id: run.id, action_id: action, request_id: run.requestId })
-              const saved = JSON.parse(selection.config_selection_json)
-              const assess = saved.approval_mode === 'assisted' ? async (approval: string, signal: AbortSignal) => {
-                let model: ModelLease | undefined
-                try {
-                  model = this.models.acquire(saved.approval_id, 'approval')
-                  if (model.revision !== saved.approval_revision) fail('REQUEST_CONFIGURATION_CHANGED', 'The original approval model changed')
-                  const messages: ChatMessage[] = [{ role: 'system', content: approvalTemplate }, { role: 'user', content: json({
-                    source: { type: 'run', id: run.id, task_id: task, level: 'task' }, action: payload,
-                    permission: 'Only this exact enabled plugin invocation, with the listed material references. No trust, deletion, new capability or cross-task permission.',
-                    user_request: this.one('SELECT input_json FROM requests WHERE id=? AND task_id=?', run.requestId, task).input_json,
-                  }) }]
-                  await this.evaluateApproval(task, approval, model, undefined, messages, signal, waitingValid, scope.review.bind(scope, model))
-                } catch (error) {
-                  if (!this.closed && !signal.aborted) this.db.prepare("UPDATE approvals SET handling='awaiting_human',evaluation_json=? WHERE id=? AND decision='pending' AND validity='valid' AND handling='evaluating'").run(json({ code: error instanceof ModelError || error instanceof ContractError ? error.code : 'INVALID_APPROVAL_RESPONSE' }), approval)
-                } finally { model?.release() }
-              } : undefined
-              await scope.wait({ kind: 'approval', subject: action }, () => this.awaitApproval(task, null, action, payload, cancellation, 'plugin-invoke-v1', context, undefined, assess))
-            } finally { this.pluginInvocationSources.delete(action) }
-          },
-          checkApproval: (action, payload) => this.checkApproval(action, payload, task, null, 'plugin-invoke-v1'),
-        })
-        return usablePluginResult(result as Parameters<typeof usablePluginResult>[0])
-      } },
+      }), leaseMs: 30_000 + defaults.tool.declared_max_execution_ms, validateReplay: checkInvocation,
+        ...(workspace ? { permitsIndependentReads: true, reconcile } : {}), run: (input, signal, scope) => invoke(input, signal, scope) },
+      ...(workspace ? [
+        { definition: contract('plugin_status', 'Read the original plugin operation and approval state.', sameOperation), interruptibleRead: true, refreshResult: true,
+          validateReplay: input => { checkOutcome(readOwned(input)) }, run: (input, _signal, scope) => status(readOwned(input, scope.workId)) },
+        { definition: contract('await_plugin_approval', 'Wait for the decision on an exact pending plugin operation. Other work can continue.', sameOperation),
+          permitsIndependentReads: true, refreshResult: true, run: (input, _signal, scope) => {
+            const row = readOwned(input, scope.workId), state = status(row)
+            const work = this.learningHarness.kernel.work(task, run.id).find(item => item.id === scope.workId) ?? fail('HARNESS_SCOPE_DENIED', 'Work is unavailable')
+            this.learningHarness.kernel.declareInputWait(run, work, scope.operationKey, { kind: 'plugin.approval', subject: row.id })
+            return state
+          }, reconcile: (key, workId) => {
+            const work = this.learningHarness.kernel.work(task, run.id).find(item => item.id === workId)
+            const wait = work && this.learningHarness.kernel.inputWait(run, work, key)
+            return wait ? { confirmed: true as const, result: status(readOwned({ operation_id: wait.subject }, work!.id)) } : { confirmed: false as const }
+          } },
+        { definition: contract('continue_plugin', 'Dispatch the original approved plugin operation once. Returns the original outcome if it already ran.', sameOperation),
+          leaseMs: 30_000 + defaults.tool.declared_max_execution_ms, refreshResult: true, validateReplay: input => { checkOutcome(readOwned(input)) },
+          reconcile: (key, workId) => reconcile(key, workId, true), run: (input, signal, scope) => {
+            const row = readOwned(input, scope.workId), current = status(row)
+            return 'state' in current && current.state === 'approved' ? invoke({ capability: row.capability_id, ...JSON.parse(row.input_json) }, signal, scope, row) : current
+          } },
+      ] satisfies HarnessTool[] : []),
     ]
+  }
+
+  private assertStagedPluginOwner(task: string, action: string, harness: { run_id: string; request_id: string; operation_key: string; work_id?: string }, restoring = false) {
+    this.recovery.assertWrite()
+    const owner = this.learningHarness.kernel.run(task, harness.run_id)
+    const work = this.learningHarness.kernel.work(task, owner.id).find(item => item.id === harness.work_id)
+    const call = this.db.prepare(`SELECT c.capability_id FROM actions a JOIN calls c ON c.id=a.call_id AND c.task_id=a.task_id
+      WHERE a.id=? AND a.task_id=? AND a.commit_valid=1 AND c.commit_valid=1 AND c.state='waiting' AND c.wait_reason='approval'
+      AND c.dispatch='not_sent' AND json_extract(c.limits_json,'$.staged_approval') IS 1 AND json_extract(c.limits_json,'$.harness.run_id')=?
+      AND json_extract(c.limits_json,'$.harness.work_id')=? AND json_extract(c.limits_json,'$.harness.operation_key')=?`)
+      .get(action, task, owner.id, harness.work_id ?? null, harness.operation_key) as { capability_id: string } | undefined
+    if (!work || owner.requestId !== harness.request_id || !call || !this.pluginDirectory.discovery(task).some(item => item.id === call.capability_id))
+      return fail('PLUGIN_SOURCE_INVALID', 'Original plugin approval is no longer available')
+    if ((work.state === 'ready' || restoring && owner.reason === 'paused' && work.state === 'waiting')
+      && ['queued', 'running', 'waiting'].includes(owner.state) && this.task(task).state === 'active'
+      && !this.db.prepare('SELECT 1 FROM harness_runs WHERE task_id=? AND target_id=? AND generation>?').get(task, owner.targetId, owner.generation)) return
+    this.learningHarness.kernel.guard(owner, work, work.state === 'waiting')
+  }
+
+  private prepareStagedPluginApproval(task: string, action: string, payload: unknown, harness: { run_id: string; request_id: string; operation_key: string; work_id?: string },
+    assess?: (approval: string, signal: AbortSignal) => Promise<void>): void {
+    const approval = id(), expiry = new Date(Date.now() + defaults.approval.ttl_ms).toISOString()
+    this.db.transaction(() => {
+      this.assertStagedPluginOwner(task, action, harness)
+      this.db.prepare("UPDATE actions SET state='waiting',wait_reason='approval' WHERE id=? AND state='registered'").run(action)
+      this.db.prepare("INSERT INTO approvals VALUES (?,?,'pending','valid',?,?,?,NULL,?)").run(approval, action, assess ? 'assisted' : 'manual',
+        assess ? 'evaluating' : 'awaiting_human', expiry, json({ action_id: action, task_id: task, run_id: null, runtime_epoch: this.epoch, request: json(payload),
+          policy: 'plugin-invoke-v1', created_at: now(), harness }))
+      this.record(task, 'harness.approval.bound', { run_id: harness.run_id, action_id: action, request_id: harness.request_id })
+    }).immediate()
+    this.scheduleStagedPluginExpiry(approval, expiry)
+    if (assess) {
+      const controller = new AbortController()
+      this.stagedPluginAssessments.set(approval, controller)
+      setImmediate(() => { void assess(approval, controller.signal).finally(() => {
+        this.stagedPluginAssessments.delete(approval)
+        if (this.closed || controller.signal.aborted) return
+        const validity = this.db.prepare('SELECT validity FROM approvals WHERE id=?').pluck().get(approval)
+        if (validity === 'revoked' || validity === 'expired') this.finishStagedPluginApproval(approval, validity)
+      }) })
+    }
+  }
+
+  private scheduleStagedPluginExpiry(approval: string, expiry: string): void {
+    const key = `staged-plugin:${approval}`
+    clearTimeout(this.timers.get(key))
+    const timer = setTimeout(() => { this.timers.delete(key); this.expireApproval(approval) }, Math.max(1, Date.parse(expiry) - Date.now() + 1))
+    timer.unref()
+    this.timers.set(key, timer)
+  }
+
+  private restoreStagedPluginApprovals(): void {
+    const pending = this.db.prepare(`SELECT a.id action_id,a.task_id,a.source_json,a.request_json,p.id,p.binding_json,p.expires_at FROM calls c
+      JOIN actions a ON a.call_id=c.id AND a.task_id=c.task_id JOIN approvals p ON p.action_id=a.id
+      WHERE c.state='waiting' AND json_extract(c.limits_json,'$.staged_approval') IS 1`).all() as Row[]
+    for (const row of pending) {
+      const { harness } = JSON.parse(row.source_json), binding = JSON.parse(row.binding_json)
+      try {
+        this.assertStagedPluginOwner(row.task_id, row.action_id, harness, true)
+        if (binding.action_id !== row.action_id || binding.task_id !== row.task_id || binding.policy !== 'plugin-invoke-v1'
+          || binding.request !== row.request_json || !isDeepStrictEqual(binding.harness, harness)) fail('APPROVAL_BINDING_CHANGED', 'Original plugin approval binding changed')
+        this.db.prepare(`UPDATE approvals SET binding_json=json_set(binding_json,'$.runtime_epoch',?),
+          handling=CASE WHEN handling='evaluating' THEN 'awaiting_human' ELSE handling END WHERE id=?`).run(this.epoch, row.id)
+        this.scheduleStagedPluginExpiry(row.id, row.expires_at)
+      } catch { this.finishStagedPluginApproval(row.id, 'revoked') }
+    }
+  }
+
+  private revokeStagedPluginApprovals(task: string, runId: string, workId?: string): void {
+    const affected = this.db.prepare(`SELECT p.id FROM calls c JOIN actions a ON a.call_id=c.id JOIN approvals p ON p.action_id=a.id
+      WHERE c.task_id=? AND c.state='waiting' AND json_extract(c.limits_json,'$.staged_approval') IS 1
+      AND json_extract(c.limits_json,'$.harness.run_id')=? AND (? IS NULL OR json_extract(c.limits_json,'$.harness.work_id')=?)`)
+      .pluck().all(task, runId, workId ?? null, workId ?? null) as string[]
+    for (const approval of affected) this.finishStagedPluginApproval(approval, 'revoked')
+  }
+
+  private settleUnavailableStagedPluginApprovals(): void {
+    const staged = this.db.prepare(`SELECT p.id,c.task_id,json_extract(c.limits_json,'$.package_digest') digest
+      FROM calls c JOIN actions a ON a.call_id=c.id AND a.task_id=c.task_id JOIN approvals p ON p.action_id=a.id
+      WHERE c.state='waiting' AND c.dispatch='not_sent' AND json_extract(c.limits_json,'$.staged_approval') IS 1`)
+      .all() as { id: string; task_id: string; digest: string }[]
+    for (const approval of staged) {
+      if (!this.plugins.available(approval.task_id, approval.digest)) this.finishStagedPluginApproval(approval.id, 'revoked')
+    }
+  }
+
+  private finishStagedPluginApproval(approval: string, validity: 'revoked' | 'expired' | 'valid'): void {
+    const row = this.db.prepare(`SELECT c.id,c.task_id,a.id action FROM approvals p JOIN actions a ON a.id=p.action_id
+        JOIN calls c ON c.id=a.call_id AND c.task_id=a.task_id WHERE p.id=? AND c.state='waiting' AND c.wait_reason='approval'
+        AND c.dispatch='not_sent' AND json_extract(c.limits_json,'$.staged_approval') IS 1`).get(approval) as Row | undefined
+    if (!row) return
+    this.db.transaction(() => {
+      this.db.prepare("UPDATE approvals SET validity=?,handling='resolved' WHERE id=? AND (validity='valid' OR validity=?)").run(validity, approval, validity)
+      this.db.prepare("UPDATE actions SET state='ended',result='not_executed',wait_reason=NULL,commit_valid=0,ended_at=? WHERE id=?").run(now(), row.action)
+      this.db.prepare("UPDATE calls SET state='ended',execution='not_executed',wait_reason=NULL,commit_valid=0,ended_at=? WHERE id=?").run(now(), row.id)
+      this.learningHarness.wakeInputWaits(row.task_id)
+    }).immediate()
+    const key = `staged-plugin:${approval}`
+    clearTimeout(this.timers.get(key)); this.timers.delete(key)
+    this.stagedPluginAssessments.get(approval)?.abort()
   }
   private requestAdmissionAvailable(task: string, request: string): boolean {
     const harness = this.learningHarness.kernel.byRequest(task, request)
+    if (this.features.agentAuthority) {
+      if (harness?.engine !== 'harness' || harness.variantId !== authorityLearningVariant.identity.id || harness.variantVersion !== authorityLearningVariant.identity.version) return false
+      try { this.assertAuthorityPreflight() } catch (error) { if (error instanceof ContractError) return false; throw error }
+    }
     if (harness?.engine === 'harness') return this.learningStorageReady && this.learningHarness.canStart(task, harness.id)
     if (this.learningHarness.busy(task)) return false
     if (!this.features.runner?.conversationRouting) return this.runnerRunAvailable(task, request)
@@ -881,6 +1127,7 @@ export class RuntimeStore {
     })
   }
   private startQueuedRequest(task: string, text: string, config: string, attachments: Row[], requestId: string): string | Promise<string> {
+    this.assertLegacyExecution()
     if (!this.features.runner) return this.start(task, text, config, attachments, requestId)
     if (this.features.runner.conversationRouting) {
       const row = this.one("SELECT input_json,config_selection_json FROM requests WHERE task_id=? AND id=? AND state='queued'", task, requestId)
@@ -1256,7 +1503,7 @@ export class RuntimeStore {
       if (model.credential_missing) fail('CREDENTIAL_REQUIRED', 'Restore the channel credential before use')
       return model
     }
-    const main = config === 'fixture' ? undefined : available(config)
+    const main = config === 'fixture' && !this.features.agentAuthority ? undefined : available(config)
     const approval = this.approvalMode === 'assisted' ? available(this.approvalModel) : undefined
     return { id: config, revision: main?.revision ?? 1, ...(main ? { base_url: main.base_url, wire_model_id: main.wire_model_id, compatibility_profile: main.compatibility_profile } : {}), approval_mode: this.approvalMode, ...(approval ? { approval_id: approval.id, approval_revision: approval.revision } : {}) }
   }
@@ -1401,6 +1648,8 @@ export class RuntimeStore {
   close(): void {
     if (this.closed) return
     this.learningHarness?.close()
+    for (const controller of this.stagedPluginAssessments.values()) controller.abort()
+    this.stagedPluginAssessments.clear()
     for (const { controller } of this.chapterRoutes.values()) controller.abort()
     this.chapterRoutes.clear()
     for (const merge of this.runnerCompositionMerges.values()) clearTimeout(merge.timer)
@@ -1698,8 +1947,10 @@ export class RuntimeStore {
     fail('INVALID_REQUEST', 'Invalid export operation')
   }
   snapshot(taskId: string, viewOffset = 0): Snapshot {
-    this.settlePluginCleanup()
-    this.chapters().reconcile(taskId)
+    if ((this.recovery.status() as Row).phase === 'idle') {
+      this.settlePluginCleanup()
+      if (!this.features.agentAuthority) this.chapters().reconcile(taskId)
+    }
     const row = this.task(taskId)
     const task: Task = { id: row.id, title: row.title, state: row.state, revision: row.revision }
     const surface = this.one('SELECT * FROM surfaces WHERE task_id=?', taskId)
@@ -1724,31 +1975,35 @@ export class RuntimeStore {
       if (renderedBytes > 16 * 1024 * 1024) fail('SURFACE_PAGE_SIZE_LIMIT', 'Enabled View page exceeds 16 MiB; use fewer or smaller resources')
       const chapters = this.chapters().state
       const manifest = chapters.manifest(taskId, v.id)
-      return { id: v.id, revision: v.revision, state_revision: v.state_revision, draft: JSON.parse(v.draft_json), bundle: checked.bundle, presentation: { html: checked.html, css: checked.css, ...(error ? { error } : {}) }, ...(manifest && manifest.view_revision === v.revision ? { chapter_manifest: manifest, chapter_updates: chapters.updates(taskId, v.id) } : {}) }
+      return { id: v.id, revision: v.revision, state_revision: v.state_revision, draft: JSON.parse(v.draft_json), bundle: checked.bundle, presentation: { html: checked.html, css: checked.css, ...(error ? { error } : {}) }, ...(manifest && manifest.view_revision === v.revision ? { chapter_manifest: manifest, ...(!this.features.agentAuthority ? { chapter_updates: chapters.updates(taskId, v.id) } : {}) } : {}) }
     })
     const harness = harnessTaskProjection(this.db, taskId, run => this.learningHarness.preview(run))
-    const legacyRuns = (this.db.prepare(`SELECT c.id,c.state,c.primary_reason,c.wait_reason,c.budget_json,c.created_at,${runMessage('c')} AS message_id FROM runs c WHERE c.task_id=? ORDER BY c.rowid DESC LIMIT 50`).all(taskId) as Snapshot['runs']).map(run => run.state === 'failed' ? { ...run, primary_reason: runnerFailureReason(this.db, taskId, run.id, run.primary_reason) } : run)
+    const learning = this.features.learningMaterialWorkspace === true
+    const legacyRuns = learning ? [] : (this.db.prepare(`SELECT c.id,c.state,c.primary_reason,c.wait_reason,c.budget_json,c.created_at,${runMessage('c')} AS message_id FROM runs c WHERE c.task_id=? ORDER BY c.rowid DESC LIMIT 50`).all(taskId) as Snapshot['runs']).map(run => run.state === 'failed' ? { ...run, primary_reason: runnerFailureReason(this.db, taskId, run.id, run.primary_reason) } : run)
+    const boardRecords = learning ? `AND (r.kind IN ('message.user','answer.submitted','material.imported','material.removed') OR ${confirmedHarnessAnswer})` : ''
     return {
       runtime_epoch: this.epoch, task, task_archived: this.taskArchived(taskId), surface: { id: surface.id, revision: surface.revision, layout }, view_page: { offset, limit: 10, total },
       ...(harness ? { harness } : {}),
-      ...(this.features.runner ? { runner: this.features.runner.conversationRouting
+      ...(!learning && this.features.runner ? { runner: this.features.runner.conversationRouting
         ? { goals: [], next_cursor: null, scope: new RunnerHostStatus(this.db, this.epoch).scope(taskId) }
         : this.runnerGoals({ task_id: taskId, limit: 16 }) } : {}),
       task_data: { items: this.db.prepare('SELECT id,revision FROM task_data WHERE task_id=? ORDER BY rowid DESC LIMIT 200').all(taskId) as { id: string; revision: number }[], total: this.one('SELECT count(*) AS total FROM task_data WHERE task_id=?', taskId).total },
       views,
-      approval_total: this.one('SELECT count(*) n FROM approvals p JOIN actions a ON a.id=p.action_id WHERE a.task_id=?', taskId).n,
-      record_total: this.one('SELECT count(*) n FROM records WHERE task_id=?', taskId).n,
+      approval_total: this.one(`SELECT count(*) n FROM approvals p JOIN actions a ON a.id=p.action_id WHERE a.task_id=? ${this.boardApprovalFilter()}`, taskId).n,
+      record_total: this.one(`SELECT count(*) n FROM records r WHERE task_id=? ${boardRecords}`, taskId).n,
       approvals: this.approvals(taskId),
       message_requests: this.messageRequests(taskId),
-      surface_updates: [...this.surfaceWaiters].filter(([, w]) => w.taskId === taskId).map(([action_id, w]) => ({ action_id, run_id: w.runId, request: { input: { operations: (w.request as Row).input.operations.map((op: Row) => ({ type: op.type, ...(op.view_id ? { view_id: op.view_id } : {}) })) } }, request_truncated: true, reset_requires_confirmation: w.reset, expires_at: w.expires })),
+      surface_updates: [...this.surfaceWaiters].filter(([action, w]) => w.taskId === taskId && (!learning || this.db.prepare(`SELECT 1 FROM actions a WHERE a.id=? AND a.task_id=? ${this.boardApprovalFilter()}`).get(action, taskId))).map(([action_id, w]) => ({ action_id, run_id: w.runId, request: { input: { operations: (w.request as Row).input.operations.map((op: Row) => ({ type: op.type, ...(op.view_id ? { view_id: op.view_id } : {}) })) } }, request_truncated: true, reset_requires_confirmation: w.reset, expires_at: w.expires })),
       runs: harness ? [...harness.runs.map(({ preview: _preview, ...run }) => run), ...legacyRuns].sort((a, b) => (b.created_at ?? '').localeCompare(a.created_at ?? '')).slice(0, 100) : legacyRuns,
-      records: boundedRecent((this.db.prepare("SELECT id,kind,created_at,CASE WHEN length(CAST(payload_json AS BLOB))<=4096 THEN payload_json ELSE json_object('text',substr(json_extract(payload_json,'$.text'),1,600),'truncated',json('true'),'original_event_id',id) END payload_json FROM records WHERE task_id=? ORDER BY sequence DESC LIMIT 200").all(taskId) as Row[]).map(r => ({ id: r.id, kind: r.kind, payload: snapshotValue(r.payload_json, { kind: 'event', id: r.id }), created_at: r.created_at })), 96 * 1024).reverse(),
+      records: boundedRecent((this.db.prepare(`SELECT id,kind,created_at,CASE WHEN length(CAST(payload_json AS BLOB))<=4096 THEN payload_json ELSE json_object('text',substr(json_extract(payload_json,'$.text'),1,600),'truncated',json('true'),'original_event_id',id) END payload_json FROM records r WHERE task_id=? ${boardRecords} ORDER BY sequence DESC LIMIT 200`).all(taskId) as Row[]).map(r => ({ id: r.id, kind: r.kind, payload: snapshotValue(r.payload_json, { kind: 'event', id: r.id }), created_at: r.created_at })), 96 * 1024).reverse(),
       answer_total: this.one('SELECT count(*) AS n FROM answers WHERE task_id=?', taskId).n,
       answers: boundedRecent((this.db.prepare("SELECT id,created_at,CASE WHEN length(CAST(raw_json AS BLOB))+length(CAST(value_json AS BLOB))<=4096 THEN raw_json ELSE 'null' END raw_json,CASE WHEN length(CAST(raw_json AS BLOB))+length(CAST(value_json AS BLOB))<=4096 THEN value_json END value_json FROM answers WHERE task_id=? ORDER BY rowid DESC LIMIT 200").all(taskId) as Row[]).map(a => ({ id: a.id, raw: JSON.parse(a.raw_json), value: a.value_json === null ? null : JSON.parse(a.value_json), ...(a.value_json === null ? { truncated: true } : {}), created_at: a.created_at })), 96 * 1024).reverse()
     }
   }
   private messageRequests(task: string): NonNullable<Snapshot['message_requests']> {
-    const requests = this.db.prepare("SELECT id,state,json_extract(input_json,'$.code') AS code FROM requests WHERE task_id=? ORDER BY rowid DESC LIMIT 50").all(task) as NonNullable<Snapshot['message_requests']>
+    const requests = this.db.prepare(`SELECT id,state,json_extract(input_json,'$.code') AS code FROM requests q WHERE task_id=? ${this.features.learningMaterialWorkspace
+      ? `AND (EXISTS (SELECT 1 FROM harness_runs h WHERE h.request_id=q.id AND h.task_id=q.task_id AND h.engine='harness') OR json_type(q.input_json,'$.clarification_event_key')='text')` : ''}
+      ORDER BY rowid DESC LIMIT 50`).all(task) as NonNullable<Snapshot['message_requests']>
     return requests.map(request => {
       const delivery = requestDelivery(this.db, task, request.id)
       return delivery?.state === 'incomplete' && delivery.format_blocked ? { ...request, format_blocked: true, missing_requirement_ids: delivery.missing_requirement_ids } : request
@@ -1758,7 +2013,7 @@ export class RuntimeStore {
     return !!this.db.prepare('SELECT 1 FROM task_organization WHERE task_id=? AND archived=1').get(task)
   }
   private subscribe(task: string, viewOffset = 0, after?: Extract<IpcRequest, { type: 'sync.subscribe' }>['after']): unknown {
-    this.settlePluginCleanup()
+    if ((this.recovery.status() as Row).phase === 'idle') this.settlePluginCleanup()
     this.task(task)
     const pageKey = json([task, viewOffset])
     const facts = json([
@@ -1793,6 +2048,7 @@ export class RuntimeStore {
     return run
   }
   start(taskId: string, text: string, config: string, attachments: unknown[], queuedRequestId?: string, routed?: RoutedAdmission): string {
+    this.assertLegacyExecution()
     this.acceptWork()
     this.recovery.assertWrite()
     if (this.learningHarness.busy(taskId)) fail('RUN_BUSY', 'A learning harness run is active in this task')
@@ -2021,7 +2277,7 @@ export class RuntimeStore {
     return runId
   }
   recoverRunnerWork(): Promise<void> {
-    if (!this.features.runner || this.closing || this.closed || (this.recovery.status() as Row).phase !== 'idle') return Promise.resolve()
+    if (this.features.agentAuthority || !this.features.runner || this.closing || this.closed || (this.recovery.status() as Row).phase !== 'idle') return Promise.resolve()
     if (this.runnerRecoveryFlight) return this.runnerRecoveryFlight
     const epoch = this.epoch, flight = this.recoverRunnerWorkPass(epoch)
     this.runnerRecoveryFlight = flight
@@ -3527,6 +3783,7 @@ export class RuntimeStore {
   }
   private chapters(): ChapterHost { return new ChapterHost(this.db, this.epoch, resource => this.bundle(resource), (task, kind, payload) => this.record(task, kind, payload)) }
   startChapterUpdate(input: Extract<IpcRequest, { type: 'chapter.update' }>, received?: { record_id: string; conversation: unknown; material_resource_ids: string[]; inherited_requirements?: Row[]; content_authority?: { region_ids: string[] }; conversation_dependency?: BoundConversationDependency }): ChapterUpdate {
+    this.assertLegacyExecution()
     this.acceptWork(); this.recovery.assertWrite(); this.task(input.task_id)
     let clarified: { request_id: string; input: Row; row: Row } | undefined
     if (input.source_request_id) {
@@ -4146,6 +4403,7 @@ export class RuntimeStore {
     composition.installScope({ task_id: task, composition_version: (previous?.composition_version ?? 0) + 1, ...(previous ? { previous_version: previous.composition_version } : {}), state: 'working', targets, unresolved })
   }
   private runner(): TaskRunner {
+    this.assertLegacyExecution()
     return this.taskRunner ??= new TaskRunner(new RunnerWorkState(this.db, this.epoch), {
       goal: (input, current) => {
         if (this.features.runner?.conversationRouting && !(input.kind === 'correction' && current && input.caused_by_event_id === current.input_event_id && this.db.prepare(`SELECT 1 FROM requests q JOIN records r ON r.task_id=q.task_id AND r.id=json_extract(q.input_json,'$.user_record_id')
@@ -4194,6 +4452,7 @@ export class RuntimeStore {
   runnerStatus(query: TaskRunnerStatusQuery): TaskRunnerStatusPage { this.task(query.task_id); return this.runner().status(query) }
   runnerGoals(query: TaskRunnerStatusQuery): RunnerProjection { this.task(query.task_id); return new RunnerHostStatus(this.db, this.epoch).page(query) }
   private runnerHostInput(raw: Row): TaskRunnerInstallation {
+    this.assertLegacyExecution()
     if (this.features.runner?.conversationRouting && ['correction', 'withdraw_goal'].includes(raw.kind)) fail('INVALID_REQUEST', 'Send a new task message to change the requested content')
     const allowed = ['type', 'task_id', 'input_event_id', 'kind', 'text', 'request_id', 'run_id', 'work_id']
     if (Array.isArray(raw) || Object.keys(raw).some(key => !allowed.includes(key)) || !['query', 'explanation', 'correction', 'cancel_work', 'cancel_run', 'stop_task', 'withdraw_goal'].includes(raw.kind)) fail('INVALID_REQUEST', 'Invalid runner input')
@@ -4602,7 +4861,7 @@ export class RuntimeStore {
       case 'model.channel.model': return this.models.configureChannelModel(raw)
       case 'model.channel.remove': return this.models.removeChannel(raw.channel_id)
       case 'model.channel.discover': return this.models.discoverChannel(raw.channel_id, raw.operation_id)
-      case 'model.list': return { models: this.models.list(), channels: this.models.channelList(), storage: this.models.storageStatus(), approval: { mode: this.approvalMode, model_id: this.approvalModel }, features: { view_replacement: this.features.viewReplacement, learning_harness: this.learningPreflight } }
+      case 'model.list': return { models: this.models.list(), channels: this.models.channelList(), storage: this.models.storageStatus(), approval: { mode: this.approvalMode, model_id: this.approvalModel }, features: { view_replacement: this.features.viewReplacement, learning_harness: this.learningPreflight, learning_material_workspace: !!this.features.agentAuthority || this.learningPreflight && this.features.learningMaterialWorkspace === true } }
       case 'model.test': return raw.role ? this.models.test(raw.model_id, raw.role, raw.operation_id).then(result => {
         void this.recoverRunnerWork().catch(() => {})
         return result
@@ -4624,8 +4883,13 @@ export class RuntimeStore {
       }
     }
   }
+  private boardApprovalFilter(): string {
+    return this.features.learningMaterialWorkspace ? `AND (EXISTS (SELECT 1 FROM harness_runs owner WHERE owner.task_id=a.task_id AND owner.engine='harness'
+      AND owner.id=json_extract(a.source_json,'$.harness.run_id') AND owner.request_id=json_extract(a.source_json,'$.harness.request_id'))
+      OR a.run_id IS NULL AND json_extract(a.source_json,'$.type') IS NOT 'run' AND json_extract(a.source_json,'$.owner.run_id') IS NULL)` : ''
+  }
   private approvals(taskId: string): Snapshot['approvals'] {
-    return boundedRecent((this.db.prepare("SELECT p.id,p.action_id,p.decision,p.validity,p.handling,p.mode,p.expires_at,CASE WHEN length(CAST(p.evaluation_json AS BLOB))<=4096 THEN p.evaluation_json ELSE NULL END evaluation_json,CASE WHEN length(CAST(CASE WHEN json_extract(p.binding_json,'$.version')=2 THEN json_extract(p.binding_json,'$.resolved') ELSE a.request_json END AS BLOB))<=4096 THEN CASE WHEN json_extract(p.binding_json,'$.version')=2 THEN json_extract(p.binding_json,'$.resolved') ELSE a.request_json END END request_json,json_extract(a.request_json,'$.type') request_type,substr(json_extract(a.request_json,'$.capability'),1,160) capability,substr(COALESCE(json_extract(a.source_json,'$.edit_target_label'),json_extract(a.request_json,'$.id')),1,160) target_id,COALESCE(json_extract(a.source_json,'$.approval_operations'),CASE WHEN json_extract(a.request_json,'$.type')='surface.update' THEN (SELECT json_group_array(DISTINCT json_extract(value,'$.type')) FROM json_each(a.request_json,'$.operations')) END) operation_types,a.run_id,json_extract(a.source_json,'$.harness.run_id') harness_run,h.input_record_id harness_message,a.result FROM approvals p JOIN actions a ON a.id=p.action_id LEFT JOIN harness_runs h ON h.task_id=a.task_id AND h.id=json_extract(a.source_json,'$.harness.run_id') WHERE a.task_id=? ORDER BY CASE WHEN p.decision='pending' AND p.validity='valid' THEN 0 ELSE 1 END,a.rowid DESC LIMIT 100").all(taskId) as Row[]).map(p => ({ id: p.id, action_id: p.action_id, run_id: p.run_id ?? p.harness_run, ...(p.decision === 'pending' && p.validity === 'valid' ? p.harness_message ? { message_ids: [p.harness_message] } : p.run_id ? { message_ids: approvalMessages(this.db, taskId, p.run_id) } : {} : {}), decision: p.decision, validity: p.validity, handling: p.handling, mode: p.mode, expires_at: p.expires_at, summary: { type: p.request_type, ...(p.capability || p.target_id ? { target: p.capability || p.target_id } : {}), ...(p.operation_types ? { operations: JSON.parse(p.operation_types) } : {}) }, request: p.request_json ? JSON.parse(p.request_json) : { type: 'long_request', source: { kind: 'action', id: p.action_id } }, ...(p.request_json ? {} : { request_truncated: true }), evaluation: p.evaluation_json ? snapshotValue(p.evaluation_json, { kind: 'approval', id: p.id }) : null, result: p.result })), 96 * 1024)
+    return boundedRecent((this.db.prepare(`SELECT p.id,p.action_id,p.decision,p.validity,p.handling,p.mode,p.expires_at,CASE WHEN length(CAST(p.evaluation_json AS BLOB))<=4096 THEN p.evaluation_json ELSE NULL END evaluation_json,CASE WHEN length(CAST(CASE WHEN json_extract(p.binding_json,'$.version')=2 THEN json_extract(p.binding_json,'$.resolved') ELSE a.request_json END AS BLOB))<=4096 THEN CASE WHEN json_extract(p.binding_json,'$.version')=2 THEN json_extract(p.binding_json,'$.resolved') ELSE a.request_json END END request_json,json_extract(a.request_json,'$.type') request_type,substr(json_extract(a.request_json,'$.capability'),1,160) capability,substr(COALESCE(json_extract(a.source_json,'$.edit_target_label'),json_extract(a.request_json,'$.id')),1,160) target_id,COALESCE(json_extract(a.source_json,'$.approval_operations'),CASE WHEN json_extract(a.request_json,'$.type')='surface.update' THEN (SELECT json_group_array(DISTINCT json_extract(value,'$.type')) FROM json_each(a.request_json,'$.operations')) END) operation_types,a.run_id,json_extract(a.source_json,'$.harness.run_id') harness_run,h.input_record_id harness_message,a.result FROM approvals p JOIN actions a ON a.id=p.action_id LEFT JOIN harness_runs h ON h.task_id=a.task_id AND h.id=json_extract(a.source_json,'$.harness.run_id') WHERE a.task_id=? ${this.boardApprovalFilter()} ORDER BY CASE WHEN p.decision='pending' AND p.validity='valid' THEN 0 ELSE 1 END,a.rowid DESC LIMIT 100`).all(taskId) as Row[]).map(p => ({ id: p.id, action_id: p.action_id, run_id: p.run_id ?? p.harness_run, ...(p.decision === 'pending' && p.validity === 'valid' ? p.harness_message ? { message_ids: [p.harness_message] } : p.run_id ? { message_ids: approvalMessages(this.db, taskId, p.run_id) } : {} : {}), decision: p.decision, validity: p.validity, handling: p.handling, mode: p.mode, expires_at: p.expires_at, summary: { type: p.request_type, ...(p.capability || p.target_id ? { target: p.capability || p.target_id } : {}), ...(p.operation_types ? { operations: JSON.parse(p.operation_types) } : {}) }, request: p.request_json ? JSON.parse(p.request_json) : { type: 'long_request', source: { kind: 'action', id: p.action_id } }, ...(p.request_json ? {} : { request_truncated: true }), evaluation: p.evaluation_json ? snapshotValue(p.evaluation_json, { kind: 'approval', id: p.id }) : null, result: p.result })), 96 * 1024)
   }
   modelTool(taskId: string, runId: string, input: unknown): unknown {
     const request = validateModel(input)
@@ -4892,7 +5156,8 @@ export class RuntimeStore {
   private wakeApproval(approvalId: string): void { const waiter = this.approvalWaiters.get(approvalId); if (waiter) { clearTimeout(waiter.timer); this.approvalWaiters.delete(approvalId); waiter.resolve() } }
   private expireApproval(approvalId: string): void {
     if (this.closed) return
-    this.db.prepare("UPDATE approvals SET validity='expired' WHERE id=? AND validity='valid' AND expires_at<=?").run(approvalId, now())
+    const updated = this.db.prepare("UPDATE approvals SET validity='expired' WHERE id=? AND validity='valid' AND expires_at<=?").run(approvalId, now())
+    if (updated.changes) this.finishStagedPluginApproval(approvalId, 'expired')
     this.wakeApproval(approvalId)
   }
   private decide(taskId: string, approvalId: string, decision: 'approve' | 'deny', actor: 'human' | 'model', reason?: string): unknown {
@@ -4902,13 +5167,17 @@ export class RuntimeStore {
       const p = this.one('SELECT p.*,a.task_id,a.run_id,a.commit_valid,a.source_json,a.state AS action_state FROM approvals p JOIN actions a ON a.id=p.action_id WHERE p.id=? AND a.task_id=?', approvalId, taskId)
       if (p.validity !== 'valid' || p.decision !== 'pending' || !p.commit_valid || p.action_state !== 'waiting') fail('APPROVAL_INVALID', 'Approval is no longer pending/executable')
       if (Date.parse(p.expires_at) <= Date.now()) { this.expireApproval(approvalId); fail('APPROVAL_EXPIRED', 'Approval expired') }
+      const source = JSON.parse(p.source_json)
       if (p.run_id) this.qualify(taskId, p.run_id)
-      else { const source = this.pluginInvocationSources.get(p.action_id) ?? this.learningPublicationSources.get(p.action_id); if (source) source.valid(); else if (!this.pluginActions.owner(p.action_id, taskId)) fail('PLUGIN_SOURCE_INVALID', 'Independent action source ended') }
+      else if (source.harness?.work_id) this.assertStagedPluginOwner(taskId, p.action_id, source.harness)
+      else { const context = this.pluginInvocationSources.get(p.action_id) ?? this.learningPublicationSources.get(p.action_id); if (context) context.valid(); else if (!this.pluginActions.owner(p.action_id, taskId)) fail('PLUGIN_SOURCE_INVALID', 'Independent action source ended') }
       if (actor === 'human' && p.handling !== 'awaiting_human') fail('APPROVAL_EVALUATING', 'Assisted evaluation is still in progress')
       this.db.prepare("UPDATE approvals SET decision=?,handling='resolved',evaluation_json=? WHERE id=?").run(decision, json({ ...(p.evaluation_json ? JSON.parse(p.evaluation_json) : {}), decided_by: actor, decided_at: now(), reason: reason ?? 'Explicit host UI choice' }), approvalId)
       const record = this.record(taskId, 'approval.decided', { approval_id: approvalId, action_id: p.action_id, decision, actor })
-      const source = JSON.parse(p.source_json)
-      if (source.harness) this.learningHarness.approvalEvent(taskId, source.harness.run_id, p.action_id, decision)
+      if (source.harness?.work_id) {
+        if (decision === 'deny') this.finishStagedPluginApproval(approvalId, 'valid')
+        else this.learningHarness.wakeInputWaits(taskId)
+      } else if (source.harness) this.learningHarness.approvalEvent(taskId, source.harness.run_id, p.action_id, decision)
       const owner = captureExecutionScope(source.owner, taskId)
       if (owner) {
         const inputId = `approval:${approvalId}`
@@ -5244,12 +5513,15 @@ export class RuntimeStore {
   }
 
   private publishLearningPages(run: HarnessRun, operation: string, expected: number, pages: PageCandidate[], recheck: () => void,
-    confirm: (pages: PublishedLearningPages) => void, signal: AbortSignal): PublishedLearningPages {
+    confirm: (pages: PublishedLearningPages) => void, signal: AbortSignal, direct = false): PublishedLearningPages {
     const task = run.taskId, action = id()
     const valid = () => { this.acceptWork(); this.recovery.assertWrite(); signal.throwIfAborted(); recheck() }
     valid()
     const surface = this.one('SELECT id,revision FROM surfaces WHERE task_id=?', task)
     if (surface.revision !== expected) fail('VERSION_CONFLICT', 'The layout changed after this request; its candidate was not applied.')
+    if (direct && this.db.prepare(`SELECT 1 FROM actions WHERE task_id=? AND result='unknown'
+      AND json_extract(source_json,'$.type')='learning.publication' LIMIT 1`).get(task))
+      fail('LEARNING_LAYOUT_OPERATION_PENDING', 'Reconcile the previous publication before changing the same layout.')
     const operations = pages.map(page => ({ type: 'view.create' as const, client_ref: page.slot, slot_id: 'main', bundle: { type: 'inline' as const, bundle: page.bundle } }))
     const input: SurfaceWrite['input'] = { type: 'surface.update', surface_id: surface.id, expected_revision: expected,
       operations: [operations[0]!, ...operations.slice(1)] }
@@ -5257,12 +5529,12 @@ export class RuntimeStore {
     this.db.prepare("INSERT INTO actions(id,task_id,kind,state,source_json,request_json,commit_valid,created_at) VALUES (?,?,'mutation','registered',?,?,1,?)")
       .run(action, task, json({ type: 'learning.publication', harness: { run_id: run.id, request_id: run.requestId, operation_key: operation } }), json(request), now())
     this.learningPublicationSources.set(action, { task, valid })
-    try { return this.publish(task, null, request, { id: action, valid, signal }, { run, pages, confirm }).learning! }
+    try { return this.publish(task, null, request, { id: action, valid, signal }, { run, pages, confirm, direct }).learning! }
     finally { this.learningPublicationSources.delete(action) }
   }
 
   private publish(taskId: string, runId: string | null, request: Extract<ModelRequest, { type: 'write' }>, context?: ExecutionActionContext,
-    learning?: { run: HarnessRun; pages: PageCandidate[]; confirm(result: PublishedLearningPages): void }) {
+    learning?: { run: HarnessRun; pages: PageCandidate[]; confirm(result: PublishedLearningPages): void; direct?: boolean }) {
     const input = request.input
     if (input.type !== 'surface.update') fail('UNSUPPORTED_OPERATION', 'Unsupported write')
     if (!context) checkSurfaceDuplicates(input.operations)
@@ -5307,7 +5579,13 @@ export class RuntimeStore {
         const data = { action_id: actionId, revision: surface.revision + 1, views: prepared.map(p => ({ client_ref: p.op.client_ref, view_id: p.viewId })), ...(publication ? { learning: publication } : {}) }
         this.record(taskId, 'surface.published', data)
         this.db.prepare("UPDATE actions SET state='ended',result='success',commit_valid=0,result_json=?,ended_at=? WHERE id=?").run(json(data), now(), actionId)
-        if (publication && learning) {
+        if (publication && learning?.direct) {
+          for (const page of publication.pages) this.registerHandout(taskId, page.view_id, page.view_revision)
+          learning.confirm(publication)
+          for (const page of publication.pages) this.record(taskId, 'conversation.delivery', { text: '内容已发布。',
+            request_id: learning.run.requestId, reply_to: learning.run.inputRecordId,
+            learning_page: { history_id: page.history_id, revision: page.view_revision } })
+        } else if (publication && learning) {
           // The structural editor and the legacy entry use one chapter map.
           // This reference-only compatibility goal does not schedule work.
           const work = new RunnerWorkState(this.db, this.epoch), run = learning.run
@@ -5323,7 +5601,9 @@ export class RuntimeStore {
       })()
       return result
     } catch (error) {
-      this.db.prepare("UPDATE actions SET state='ended',result='not_executed',commit_valid=0,result_json=?,ended_at=? WHERE id=?").run(json({ code: error instanceof ContractError ? error.code : 'SAVE_FAILED' }), now(), actionId)
+      const failure = error instanceof ContractError ? { code: error.code, ...(learning?.direct ? { message: error.message, suggestion: error.suggestion, diagnostic: error.diagnostic } : {}) }
+        : { code: 'SAVE_FAILED' }
+      this.db.prepare("UPDATE actions SET state='ended',result='not_executed',commit_valid=0,result_json=?,ended_at=? WHERE id=?").run(json(failure), now(), actionId)
       this.storage.failed(actionId)
       throw error
     }
@@ -5414,6 +5694,95 @@ export class RuntimeStore {
   }
   handle(raw: unknown): unknown {
     this.acceptWork()
+    if (raw && typeof raw === 'object' && (raw as Row).type === 'host.learning.practice') {
+      if (!validPractice(raw)) return fail('INVALID_REQUEST', 'Invalid material exercise action.')
+      this.task(raw.task_id)
+      const result = this.learningHarness.practice.handle(raw, () => this.recovery.assertWrite())
+      if (raw.action === 'submit') this.learningHarness.wakeInputWaits(raw.task_id)
+      return result
+    }
+    if (raw && typeof raw === 'object' && (raw as Row).type === 'host.learning.reading') {
+      const r = raw as Row, save = r.action === 'save', ident = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 200
+      if (!ident(r.task_id) || Object.keys(r).sort().join(',') !== (save ? 'action,anchor,task_id,type' : 'action,task_id,type') ||
+        (save ? !r.anchor || Object.keys(r.anchor).sort().join(',') !== 'block_id,document_id' || ![r.anchor.document_id, r.anchor.block_id].every(ident) : r.action !== 'view'))
+        fail('INVALID_REQUEST', 'Invalid reading position')
+      this.task(r.task_id)
+      if (save) this.recovery.assertWrite()
+      return this.learningHarness.practice.reading(r.task_id, save ? r.anchor : undefined)
+    }
+    if (raw && typeof raw === 'object' && (raw as Row).type === 'host.learning.material.help') {
+      const r = raw as Row, open = r.purpose !== undefined, ident = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 200
+      if (!ident(r.task_id) || !r.focus || Object.keys(r.focus).sort().join(',') !== 'block_id,document_id,version' ||
+        ![r.focus.block_id, r.focus.document_id, r.focus.version].every(ident) || Object.keys(r).some(key => !(open
+          ? ['focus', 'model_config_id', 'purpose', 'task_id', 'type', 'candidate_id', 'operation_key'] : ['focus', 'task_id', 'type']).includes(key)) ||
+        open && (!materialHelpPurposes.includes(r.purpose) || !ident(r.model_config_id) || r.candidate_id !== undefined && !ident(r.candidate_id) ||
+          r.operation_key !== undefined && (typeof r.operation_key !== 'string' || !/^[a-f0-9-]{36}$/.test(r.operation_key)) || r.candidate_id !== undefined && r.operation_key !== undefined))
+        fail('INVALID_REQUEST', 'Invalid optional learning help selection')
+      this.task(r.task_id)
+      if (open) {
+        this.recovery.assertWrite()
+        if (this.features.agentAuthority) this.assertAuthorityPreflight()
+      }
+      return this.learningHarness.materialHelp(r.task_id, r.focus, open ? { purpose: r.purpose, model: r.model_config_id,
+        ...(r.candidate_id || r.operation_key ? { identity: { candidateId: r.candidate_id, operationKey: r.operation_key } } : {}) } : undefined, true)
+    }
+    if (raw && typeof raw === 'object' && (raw as Row).type === 'host.learning.request') {
+      const r = raw as Row
+      if (Object.keys(r).sort().join(',') !== 'request_key,task_id,type' || typeof r.task_id !== 'string' || typeof r.request_key !== 'string' || !/^[a-f0-9-]{36}$/.test(r.request_key))
+        fail('INVALID_REQUEST', 'Invalid original request lookup')
+      this.task(r.task_id)
+      return this.requests.statusByKey(r.task_id, r.request_key)
+    }
+    if (raw && typeof raw === 'object' && ['host.learning.materials', 'host.learning.material.source'].includes((raw as Row).type)) {
+      const r = raw as Row, list = r.type === 'host.learning.materials'
+      const ident = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 200
+      const fields = list ? ['type', 'task_id', 'before', 'request_id', 'material_id'] : ['type', 'task_id', 'material_id', 'source_key']
+      if (Object.keys(r).some(key => !fields.includes(key)) || !ident(r.task_id) || (list
+        ? r.request_id !== undefined && !ident(r.request_id) || r.material_id !== undefined && (!ident(r.material_id) || r.request_id !== undefined) || r.before !== undefined && (!Number.isSafeInteger(r.before) || r.before < 1)
+        : !ident(r.material_id) || typeof r.source_key !== 'string' || !/^S\d+\.\d+$/.test(r.source_key))) fail('INVALID_REQUEST', 'Invalid learning material selection')
+      this.task(r.task_id)
+      return list ? this.learningHarness.listMaterials(r.task_id, r.before, r.request_id, r.material_id) : this.learningHarness.materialSource(r.task_id, r.material_id, r.source_key)
+    }
+    if (raw && typeof raw === 'object' && (raw as Row).type === 'host.learning.continuity') {
+      const { task_id } = raw as Row
+      if (typeof task_id !== 'string' || !task_id || task_id.length > 200) fail('INVALID_REQUEST', 'Invalid learning task')
+      this.task(task_id)
+      return this.learningHarness.continuity.handle(raw, () => this.recovery.assertWrite())
+    }
+    if (raw && typeof raw === 'object' && ['host.learning.fragment', 'host.learning.fragment.export', 'host.learning.block', 'host.learning.media', 'host.learning.predict'].includes((raw as Row).type)) {
+      const r = raw as Row, ident = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 200
+      const byObject = r.object_id !== undefined, selector = byObject ? 'object_id' : r.material_id !== undefined ? 'material_id' : 'message_id'
+      const read = r.type !== 'host.learning.fragment', media = r.type === 'host.learning.media', predict = r.type === 'host.learning.predict'
+      const identifiers = [...(read ? ['document_id', 'version'] : []), ...(media || predict || r.type === 'host.learning.block' ? ['block_id'] : [])]
+      const fields = ['type', 'task_id', selector, ...(byObject ? ['purpose', ...(r.candidate_id !== undefined ? ['candidate_id'] : [])] : []), ...identifiers, ...(media ? ['offset'] : predict ? ['choice'] : [])]
+      if (Object.keys(r).length !== fields.length || Object.keys(r).some(key => !fields.includes(key)) ||
+        ![r.task_id, r[selector], ...identifiers.map(id => r[id])].every(ident) ||
+        byObject && (r.purpose !== 'representation' || r.candidate_id !== undefined && !ident(r.candidate_id)) || media && (!Number.isSafeInteger(r.offset) || r.offset < 0) ||
+        predict && (!Number.isSafeInteger(r.choice) || r.choice < 0)) fail('INVALID_REQUEST', 'Invalid learning fragment selection')
+      this.task(r.task_id)
+      return this.learningHarness.present(r as import('../shared/learning-presentation').LearningPresentationRequest)
+    }
+    if (raw && typeof raw === 'object' && ['host.learning.guidance', 'host.learning.help', 'host.learning.stop', 'host.learning.page'].includes((raw as Row).type)) {
+      const r = raw as Row, guidance = this.learningHarness.guidance
+      const ident = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 200
+      if (r.type === 'host.learning.page') {
+        if (Object.keys(r).sort().join(',') !== 'page,resource_id,task_id,type,version' || ![r.task_id, r.resource_id, r.version].every(ident) || !Number.isSafeInteger(r.page) || r.page < 1)
+          fail('INVALID_REQUEST', 'Invalid learning page selection')
+        this.task(r.task_id)
+        return this.learningHarness.pagePosition(r.task_id, r.resource_id, r.version, r.page)
+      }
+      const view = r.type === 'host.learning.guidance', open = r.type === 'host.learning.help'
+      const fields = ['type', 'task_id', 'object_id', ...(open ? ['purpose', 'model_config_id'] : [])]
+      if (Object.keys(r).some(key => !fields.includes(key)) || !ident(r.task_id) || (!view || r.object_id !== undefined) && !ident(r.object_id)
+        || open && (!helpPurposes.includes(r.purpose) || !ident(r.model_config_id))) fail('INVALID_REQUEST', 'Invalid learning help operation')
+      this.task(r.task_id)
+      if (view) return guidance.view(r.task_id, r.object_id)
+      this.recovery.assertWrite()
+      if (open && this.features.agentAuthority) this.assertAuthorityPreflight()
+      if (open) return this.learningHarness.requestHelp(r.task_id, r.object_id, r.purpose as HelpPurpose, r.model_config_id, true)
+      guidance.stop(r.task_id, r.object_id)
+      return { state: 'stopped' }
+    }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.runner.input') return this.runnerHostInput(raw as Row)
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.execution.flow') {
       const query = parseExecutionFlow(raw)
@@ -5435,12 +5804,13 @@ export class RuntimeStore {
       const r = raw as Row
       if (Object.keys(r).sort().join(',') !== 'history_id,revision,task_id,type' || typeof r.task_id !== 'string' || typeof r.history_id !== 'string' || !Number.isSafeInteger(r.revision) || r.revision < 1) fail('INVALID_REQUEST', 'Invalid learning view lookup')
       this.task(r.task_id)
-      executionFlow(this.db, { type: 'host.execution.flow', task_id: r.task_id, mode: 'locate', target: { kind: 'history', id: r.history_id } }, this.epoch)
-      const history = this.one('SELECT id,view_id,view_revision,bundle_resource_id FROM view_history WHERE task_id=? AND id=? AND view_revision=?', r.task_id, r.history_id, r.revision)
+      const history = this.one('SELECT id,view_id,view_revision,bundle_resource_id,evidence_snapshot_json FROM view_history WHERE task_id=? AND id=? AND view_revision=?', r.task_id, r.history_id, r.revision)
+      this.learningHarness.assertSources(r.task_id, JSON.parse(history.evidence_snapshot_json).learning_sources ?? [])
       const checked = this.checkedBundle(r.task_id, this.bundle(history.bundle_resource_id), 'v-' + history.view_id)
       return { task_id: r.task_id, runtime_epoch: this.epoch, id: history.id, view_id: history.view_id, revision: history.view_revision, html: checked.html, css: checked.css }
     }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.runner.flow') {
+      this.assertLegacyExecution()
       const query = raw as Row
       if (typeof query.task_id !== 'string') fail('INVALID_REQUEST', 'Task is required for execution flow')
       this.task(query.task_id)
@@ -5457,6 +5827,7 @@ export class RuntimeStore {
       })
     }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.runner.status') {
+      this.assertLegacyExecution()
       if (this.features.runner?.conversationRouting) fail('UNSUPPORTED_OPERATION', 'Open execution details from the originating message')
       const { type: _type, ...query } = raw as Row
       if (Object.keys(query).some(key => !['task_id', 'request_id', 'cursor', 'limit'].includes(key))) fail('INVALID_REQUEST', 'Invalid runner status lookup')
@@ -5465,7 +5836,8 @@ export class RuntimeStore {
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.run.activity') {
       const r = raw as Row
       if (Object.keys(r).sort().join(',') !== 'run_id,task_id,type' || typeof r.task_id !== 'string' || typeof r.run_id !== 'string') fail('INVALID_REQUEST', 'Invalid Run activity lookup')
-      this.task(r.task_id); this.one("SELECT id FROM runs WHERE id=@run AND task_id=@task UNION ALL SELECT id FROM harness_runs WHERE id=@run AND task_id=@task AND engine='harness'", { run: r.run_id, task: r.task_id })
+      this.task(r.task_id); this.one(`${this.features.learningMaterialWorkspace ? '' : 'SELECT id FROM runs WHERE id=@run AND task_id=@task UNION ALL '}
+        SELECT id FROM harness_runs WHERE id=@run AND task_id=@task AND engine='harness'`, { run: r.run_id, task: r.task_id })
       return runActivity(this.db, r.task_id, r.run_id)
     }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.messages.latest') {
@@ -5540,22 +5912,36 @@ export class RuntimeStore {
     }
     if (raw && typeof raw === 'object' && typeof (raw as Row).type === 'string' && (raw as Row).type.startsWith('plugin.')) return this.pluginConfiguration(raw)
     const r = validateIpc(raw)
-    const reads = ['storage.status', 'task.query', 'host.tasks.page', 'task.snapshot', 'task.data.read', 'operation.list', 'material.list', 'material.status', 'material.read', 'request.list', 'request.status', 'chapter.status', 'answer.status']
+    const reads = ['storage.status', 'task.query', 'host.tasks.page', 'task.snapshot', 'task.data.read', 'operation.list', 'material.list', 'material.status', 'material.read', 'request.list', 'request.status', 'chapter.status', 'answer.status', 'sync.subscribe']
     if (!reads.includes(r.type) && !r.type.startsWith('maintenance.')) this.recovery.assertWrite(r.type === 'draft.save' ? r.maintenance_token : undefined)
     if (r.type.startsWith('request.')) {
       this.task((r as Row).task_id)
       if (r.type === 'request.cancel') this.chapterRoutes.get(r.request_id)?.controller.abort()
-      return this.requests.handle(r)
+      const result = this.requests.handle(r)
+      if (r.type === 'request.submit' && r.learning_workspace?.clarification_id) this.learningHarness.wakeInputWaits(r.task_id)
+      return result
     }
-    if (r.type.startsWith('material.')) { this.task((r as Row).task_id); return this.materials.handle(r) }
+    if (r.type.startsWith('material.')) {
+      const task = (r as Row).task_id
+      this.task(task)
+      const result = this.materials.handle(r)
+      if (r.type === 'material.delete') this.learningHarness.guidance.invalidate(task)
+      if (['material.cancel', 'material.internal.fail', 'material.internal.finish'].includes(r.type) && this.learningStorageReady) {
+        if (result instanceof Promise) return result.finally(() => { if (this.db.open) this.learningHarness.wakeInputWaits(task) })
+        this.learningHarness.wakeInputWaits(task)
+      }
+      return result
+    }
     switch (r.type) {
       case 'chapters.map': this.task(r.task_id); return this.chapters().map(r.task_id, r.view_id, r.expected_view_revision)
       case 'chapter.update': return this.startChapterUpdate(r)
       case 'chapter.status': {
+        this.assertLegacyExecution()
         this.task(r.task_id); this.chapters().reconcile(r.task_id)
         return this.chapters().state.update(r.task_id, r.update_id) ?? fail('NOT_FOUND', 'Chapter update is unavailable')
       }
       case 'chapter.cancel': {
+        this.assertLegacyExecution()
         this.task(r.task_id)
         const chapters = this.chapters().state, update = chapters.update(r.task_id, r.update_id) ?? fail('NOT_FOUND', 'Chapter update is unavailable')
         if (!chapterTerminal.has(update.state) && update.state !== 'unknown') {
@@ -5597,7 +5983,7 @@ export class RuntimeStore {
       }
       case 'sync.subscribe': return this.subscribe(r.task_id, r.view_offset, r.after)
       case 'context.status': this.task(r.task_id); return { current: this.currentSummary(r.task_id), notice: 'Model-generated lossy navigation; sources and current state take precedence' }
-      case 'context.compact': return this.manualCompaction(r.task_id, r.model_config_id)
+      case 'context.compact': this.assertLegacyExecution(); return this.manualCompaction(r.task_id, r.model_config_id)
       case 'task.create': return this.create(r.title)
       case 'host.task.organize': {
         this.task(r.task_id)
@@ -5692,7 +6078,7 @@ export class RuntimeStore {
     })()
   }
   private submitAnswer(r: Extract<IpcRequest, { type: 'answer.submit' }>): unknown {
-    return this.db.transaction(() => {
+    const result = this.db.transaction(() => {
       this.task(r.task_id)
       const prior = r.intent_key && answerReceipt(this.db, r, r.intent_key)
       if (prior) return prior
@@ -5702,6 +6088,7 @@ export class RuntimeStore {
       const history = this.one('SELECT id FROM view_history WHERE view_id=? AND view_revision=? AND task_id=?', v.id, v.revision, r.task_id)
       const answerId = id(), eventId = this.record(r.task_id, 'answer.submitted', { answer_id: answerId, view_id: v.id, view_history_id: history.id, view_revision: v.revision, form_id: r.form_id, ...(r.intent_key ? { intent_key: r.intent_key } : {}) })
       this.db.prepare('INSERT INTO answers VALUES (?,?,?,?,?,?,?,?)').run(answerId, r.task_id, history.id, r.form_id, json(raw), json(value), eventId, now())
+      if (this.learningStorageReady) this.learningHarness.continuity.formal(r, answerId)
       if (r.intent_key) {
         saveAnswerReceipt(this.db, r, r.intent_key, answerId)
         wakeLearningFeedback(this.db, this.learningHarness.kernel, r, r.intent_key, answerId)
@@ -5709,6 +6096,8 @@ export class RuntimeStore {
       this.db.prepare('UPDATE views SET auto_edit_valid=0 WHERE id=?').run(v.id)
       return { answer_id: answerId, event_id: eventId }
     }).immediate()
+    if (r.intent_key && this.learningStorageReady) this.learningHarness.wakeInputWaits(r.task_id)
+    return result
   }
   private purge(taskId: string): void {
     // Marked deleting before cleanup; a crash can only resume deletion, never restore access.

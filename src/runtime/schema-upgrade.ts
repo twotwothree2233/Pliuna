@@ -85,7 +85,10 @@ export function assertLearningPreflight(db: Database.Database): void {
     if (db.prepare(`PRAGMA foreign_key_check(${table})`).get()) fail('LEARNING_DB_PREFLIGHT', 'Learning execution references require reconciliation before accepting new work')
   }
   const invalid = db.prepare(`SELECT 1 FROM harness_runs h JOIN requests q ON q.id=h.request_id JOIN records r ON r.id=h.input_record_id
-    WHERE q.task_id<>h.task_id OR r.task_id<>h.task_id OR r.kind<>'message.user' OR json_extract(r.payload_json,'$.request_id') IS NOT h.request_id
+    WHERE q.task_id<>h.task_id OR r.task_id<>h.task_id OR json_extract(r.payload_json,'$.request_id') IS NOT h.request_id
+      OR r.kind<>CASE WHEN json_type(q.input_json,'$.learning_preparation') IS NOT NULL THEN 'learning.help.input'
+        WHEN json_type(q.input_json,'$.learning_feedback.material_question') IS NOT NULL THEN 'learning.practice.input' ELSE 'message.user' END
+      OR r.kind='learning.practice.input' AND json_extract(q.input_json,'$.learning_feedback') IS NOT json_extract(r.payload_json,'$.learning_feedback')
     UNION ALL SELECT 1 FROM learning_answer_intents i JOIN answers a ON a.id=i.answer_id JOIN view_history v ON v.id=a.view_history_id
     WHERE a.task_id<>i.task_id OR v.task_id<>i.task_id OR a.form_id<>i.form_id OR v.view_id<>i.view_id OR v.view_revision<>i.view_revision
     UNION ALL SELECT 1 FROM learning_feedback_receipts f JOIN answers a ON a.id=f.answer_id JOIN records m ON m.id=f.message_id JOIN requests q ON q.id=f.request_id

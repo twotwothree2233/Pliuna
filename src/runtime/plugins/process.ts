@@ -4,7 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { join } from 'node:path'
 import { startProcessTree, type ManagedProcessTree } from '../../platform/process-tree'
 import Ajv2020, { type ValidateFunction } from 'ajv/dist/2020.js'
-import { assertContract, ContractError } from '../../shared/validation'
+import { assertContract, ContractError, structuredError } from '../../shared/validation'
+import { diagnosticContext, schemaIssues } from '../../shared/input-diagnostic'
 import defaults from '../../shared/contracts/development-defaults.json'
 import { PluginRpc, RpcError } from './rpc'
 import { readPluginEntry, type PluginCopy } from './package'
@@ -173,7 +174,9 @@ export class PluginProcesses {
         const result = await instance.rpc.request('tools.execute', { call_id: request.call_id, task_id: task, capability: request.capability, arguments: request.arguments, references: request.references }, { timeout: defaults.tool.operation_timeout_ms, signal: request.signal, dispatch: request.dispatch })
         request.valid()
         if (request.signal.aborted || instance.invalid) fail('PLUGIN_CALL_CANCELLED')
-        if (!descriptor.output(result)) fail('PLUGIN_OUTPUT_INVALID')
+        if (!descriptor.output(result)) throw structuredError('PLUGIN_OUTPUT_INVALID', diagnosticContext(descriptor.capability.id, 'host_response', 'stop'),
+          schemaIssues(descriptor.output.errors, { schema: descriptor.capability.output_schema, input: result }),
+          'The plugin responded, but its result does not match its declared output contract.')
         return request.settle ? await request.settle(result) : result
       } catch (error) {
         if (!request.signal.aborted && !(error instanceof RpcError)) this.terminate(instance, 'PLUGIN_CALL_FAILED')
