@@ -33,7 +33,7 @@
 .agent-dialog-content .composer-delivery { display: flex; gap: 8px; align-items: center; font-size: calc(12px * var(--text-scale)); }
 .agent-learning-input .composer-options { font-size:calc(11px * var(--text-scale)); white-space:nowrap; }
 .material-document { min-width: 0; scroll-margin-top: 16px; }
-.material-workspace { container: learning-material / inline-size; display: flex; flex: 1; min-width: 0; min-height: 0; }
+.material-workspace:not([hidden]) { container: learning-material / inline-size; display: flex; flex: 1; min-width: 0; min-height: 0; }
 .material-layout { display: grid; grid-template-columns: minmax(10rem, 12rem) minmax(0, 1fr); flex: 1; min-width: 0; min-height: 0; }
 .material-layout > .learning-scroll { min-width: 0; }
 .material-directory { overflow: auto; overscroll-behavior: contain; border-inline-end: 1px solid var(--line); background: var(--panel); padding: .6rem .5rem; }
