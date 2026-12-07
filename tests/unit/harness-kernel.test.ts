@@ -1,5 +1,9 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import coreSql from '../../src/shared/contracts/001-core.sql?raw'
 import { HarnessKernel, type DelegatedWork, type HarnessVariant } from '../../src/runtime/harness/kernel'
 import { SegmentLedger } from '../../src/runtime/harness/segments'
@@ -8,12 +12,61 @@ import type { ChatMessage, Completion } from '../../src/runtime/model/adapter'
 import { purgeRunnerTask, readBusinessSchema, upgradeCandidate } from '../../src/runtime/schema-upgrade'
 import { ContentService } from '../../src/runtime/harness/content-service'
 import { workTools } from '../../src/runtime/harness/work-tools'
+import { operationStatusTool } from '../../src/runtime/harness/operation-tools'
+import { executionFlow } from '../../src/runtime/harness/execution-flow'
+import type { FlowDetail, FlowResult } from '../../src/shared/execution-flow'
+import type { ToolResultRef } from '../../src/runtime/harness/tool-contract'
 import { ContractError, structuredError } from '../../src/shared/validation'
 import { diagnosticContext, issue } from '../../src/shared/input-diagnostic'
 import { recordSnapshot, storedRecord } from '../helpers/structured-record'
 
 const databases: Database.Database[] = []
 afterEach(() => { for (const db of databases.splice(0)) db.close() })
+
+it('advertises only authorized destinations and rejects forged destinations without prescribing a write', async () => {
+  const send = vi.fn((input: Readonly<Record<string, unknown>>) => input.target)
+  const tool: HarnessTool = { definition: { type: 'function', function: { name: 'deliver', description: 'Deliver to a destination',
+    parameters: { type: 'object', required: ['target'], properties: { target: { type: 'string' } } } } }, run: send,
+    contract: { version: 1, effect: 'communication', target: { parameter: 'target', choices: [
+      { value: 'message', description: 'Send a message', effect: 'communication', available: () => true },
+      { value: 'document', description: 'Write a document', effect: 'content-write', available: () => false },
+    ] } } }
+  await runModelWork([], [tool], { guard() {}, settle() {}, async complete(messages, offered) {
+    expect(offered?.[0]?.function.parameters).toMatchObject({ properties: { target: { enum: ['message'], description: 'message: Send a message' } } })
+    if (!messages.length) return { text: '', finish: 'tool_calls', calls: ['document', 'message'].map(target => ({
+      type: 'function', id: target, function: { name: 'deliver', arguments: JSON.stringify({ target }) },
+    })) }
+    const denied = JSON.parse(messages.find(message => message.tool_call_id === 'document')!.content!)
+    expect(denied).toMatchObject({ status: 'failed', code: 'HARNESS_TOOL_ACCESS_DENIED', fields: [{ path: '/arguments/target' }] })
+    expect(JSON.stringify(denied)).not.toContain('document')
+    expect(JSON.parse(messages.find(message => message.tool_call_id === 'message')!.content!)).toMatchObject({ status: 'ok' })
+    return { text: '', finish: 'stop', calls: [] }
+  } }, new AbortController().signal, {})
+  expect(send.mock.calls).toEqual([[{ target: 'message' }, expect.anything(), expect.anything()]])
+})
+
+it('rechecks grants at dispatch and after preparation before writing', async () => {
+  let beforeDispatch = true, beforeCommit = true
+  const writes = vi.fn()
+  const tool = (name: string, allowed: () => boolean, prepare?: () => void): HarnessTool => ({
+    definition: { type: 'function', function: { name, description: name, parameters: { type: 'object' } } },
+    contract: { version: 1, effect: 'content-write', available: allowed },
+    run: (_input, _signal, scope) => { prepare?.(); scope.valid(); writes(name); return { ready: true } },
+  })
+  const tools = [tool('revoke_after_offer', () => beforeDispatch), tool('revoke_during_prepare', () => beforeCommit, () => { beforeCommit = false }), tool('independent', () => true)]
+  await runModelWork([], tools, { guard() {}, settle() {}, async complete(messages, offered) {
+    if (!messages.length) {
+      expect(offered).toHaveLength(3)
+      beforeDispatch = false
+      return { text: '', finish: 'tool_calls', calls: tools.map(({ definition: { function: { name } } }) => ({ type: 'function', id: name, function: { name, arguments: '{}' } })) }
+    }
+    expect(offered?.map(item => item.function.name)).toEqual(['independent'])
+    expect(messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content!).code))
+      .toEqual(['HARNESS_TOOL_ACCESS_DENIED', 'HARNESS_TOOL_ACCESS_DENIED', undefined])
+    return { text: '', finish: 'stop', calls: [] }
+  } }, new AbortController().signal, {})
+  expect(writes.mock.calls).toEqual([['independent']])
+})
 
 it('keeps a running tool schema valid after validator eviction without sharing another run’s shape', async () => {
   const applied: string[] = []
@@ -109,8 +162,8 @@ it.each([false, true])('keeps the same execution diagnostics after restart (para
   expect(run).toHaveBeenCalledTimes(parallel ? 2 : 1)
 })
 
-function database() {
-  const db = new Database(':memory:'); databases.push(db)
+function database(path = ':memory:') {
+  const db = new Database(path); if (path === ':memory:') databases.push(db)
   db.exec(coreSql)
   for (const name of ['a', 'b']) {
     db.prepare("INSERT INTO tasks (id,title,state,revision) VALUES (?,?,'active',1)").run(name, `Task ${name}`)
@@ -119,6 +172,53 @@ function database() {
   }
   return db
 }
+
+it('keeps tool transport, effect, official reference, and work state independent', async () => {
+  const db = database(); upgradeCandidate(db)
+  const kernel = new HarnessKernel(db, [dialogue]), run = kernel.accept(admission('a', dialogue)), work = kernel.activate(run)
+  let permitted = true
+  let reconciled = false
+  const write = vi.fn((input: Readonly<Record<string, unknown>>) => ({ outcome: input.n, detail: 'x'.repeat(300_000) }))
+  const entry: HarnessTool = { definition: { type: 'function', function: { name: 'publisher', description: 'Publish the record', parameters: { type: 'object' } } },
+    contract: { version: 1, effect: 'content-write', available: () => permitted, evidence: (data, input) => input.n === 0 ? { state: 'not_applied' }
+      : input.n === 1 && (data as { outcome: number }).outcome === 1 ? { state: 'unknown', operationId: 'remote-1' }
+        : { state: 'confirmed', results: [{ kind: 'record', id: 'document', version: 2, locator: 'section' }] } }, run: write,
+    inspectOperation: (key, workId) => {
+      expect([key, workId]).toEqual(['1:1', work.id])
+      return reconciled ? { outcome: 2 } : undefined
+    } }
+  const read: HarnessTool = { definition: { type: 'function', function: { name: 'lookup', description: 'Look up the record', parameters: { type: 'object' } } },
+    contract: { version: 1, effect: 'read' }, interruptibleRead: true, run: () => ({ body: 'body' }) }
+  const tools = [entry, read], query = operationStatusTool(kernel, run, work, () => tools)
+  const signal = new AbortController().signal
+  const scope = { valid() {}, waitingValid() {}, operationKey: 'query', wait: <T>(_key: unknown, apply: () => Promise<T>) => apply(), review: () => { throw Error('not a review') } }
+  const detail = (key: string) => query.run({ operation_key: key, details: true }, signal, scope)
+  await runModelWork([], tools, {
+    guard() {}, prepare: (_, key, name, raw, version, effect) => kernel.prepareOperation(run, work, key, name, raw, version, effect),
+    settle: (receipt, round, ordinal) => kernel.settleCall(run, work, receipt, round, ordinal),
+    async complete(messages) {
+      if (!messages.length) return { finish: 'tool_calls', text: '', calls: [0, 1, 2, 3].map(n => ({ type: 'function', id: String(n),
+        function: { name: n === 3 ? 'lookup' : 'publisher', arguments: JSON.stringify({ n }) } })) }
+      expect(JSON.parse(messages.find(item => item.tool_call_id === '2')!.content!)).toMatchObject({ status: 'ok', data: { result_ref: '1:2', details_available: true } })
+      return { text: '', finish: 'stop', calls: [] }
+    },
+  }, signal, {})
+  expect(detail('1:0')).toMatchObject({ call_status: 'ok', effect: 'not_applied' })
+  expect(detail('1:1')).toMatchObject({ call_status: 'ok', effect: 'unknown', operation_id: 'remote-1' })
+  expect(detail('1:2')).toMatchObject({ call_status: 'ok', effect: 'confirmed', results: [{ kind: 'record', id: 'document', version: 2 }], next_offset: 2048 })
+  expect(detail('1:3')).toMatchObject({ call_status: 'ok', effect: 'none' })
+  expect(detail('1:3')).not.toHaveProperty('results')
+  expect(kernel.work(run.taskId, run.id)[0]?.state).toBe('running')
+  kernel.finish(run, work, { state: 'completed' })
+  expect(detail('1:1')).toMatchObject({ effect: 'unknown' })
+  reconciled = true
+  expect(detail('1:1')).toMatchObject({ call_status: 'ok', effect: 'confirmed', results: [{ kind: 'record', version: 2 }], next_offset: null })
+  permitted = false
+  expect(() => detail('1:2')).toThrow(expect.objectContaining({ code: 'HARNESS_TOOL_ACCESS_DENIED' }))
+  expect(() => detail('1:1')).toThrow(expect.objectContaining({ code: 'HARNESS_TOOL_ACCESS_DENIED' }))
+  expect(detail('1:3')).toMatchObject({ effect: 'none' })
+  expect(write).toHaveBeenCalledTimes(3)
+})
 
 const dialogue: HarnessVariant = {
   identity: { id: 'dialogue', version: 1 },
@@ -132,6 +232,213 @@ function admission(task: string, variant: HarnessVariant) {
   return { taskId: task, requestId: `request-${task}`, inputRecordId: `record-${task}`, requestKey: 'same-client-key',
     engine: 'harness' as const, targetId: 'new', generation: 1, variant: variant.identity }
 }
+
+it.each(['bound', 'unbound', 'child', 'preamble', 'empty', 'error'])('stages only an authorized final frame: %s', async mode => {
+  const db = database(); upgradeCandidate(db)
+  const kernel = new HarnessKernel(db, [batch]), ledger = new SegmentLedger(db, kernel)
+  const run = kernel.accept(admission('a', batch)), primary = kernel.activate(run), work = mode === 'child' ? kernel.activate(run) : primary
+  if (mode !== 'unbound') kernel.bindTerminalDelivery(run, primary, 'answer')
+  const attempt = ledger.claim(run, work, { resource: 'model', leaseMs: 10_000, estimatedInput: 1 })!
+  ledger.dispatched(run, work, attempt); ledger.settle(attempt)
+  const stage = vi.fn((text: string) => kernel.stageTerminalDelivery(run, work, attempt.id, { text }, () => ledger.authorizeResult(run, work, attempt)))
+  const tool: HarnessTool = {
+    definition: { type: 'function', function: { name: 'read', description: 'Read', parameters: { type: 'object' } } }, run() { return {} },
+  }
+  const complete = vi.fn().mockResolvedValue({ finish: 'stop', calls: [], text: ['empty', 'preamble'].includes(mode) ? '' : 'Answer' })
+  if (mode === 'preamble') complete.mockResolvedValueOnce({ finish: 'tool_calls', text: 'Draft', calls: [{ id: 'read', type: 'function', function: { name: 'read', arguments: '{}' } }] })
+  if (mode === 'error') complete.mockRejectedValueOnce(new Error('Provider interrupted'))
+  const loop = runModelWork([], [tool], { complete, guard() {}, settle() {}, stageTerminalText: stage }, new AbortController().signal, {})
+  if (mode === 'error') await expect(loop).rejects.toThrow('Provider interrupted')
+  else await expect(loop).resolves.toMatchObject({ state: 'completed' })
+  expect(complete).toHaveBeenCalledTimes(mode === 'preamble' ? 2 : 1)
+  expect(stage).toHaveBeenCalledTimes(['bound', 'unbound', 'child'].includes(mode) ? 1 : 0)
+  expect(kernel.terminalDelivery(run, work)?.pending ?? 0).toBe(Number(mode === 'bound'))
+  expect(kernel.delivery(run, 'answer')).toBeUndefined()
+})
+
+function terminalFixture(db: Database.Database) {
+  upgradeCandidate(db)
+  let now = 1000
+  const kernel = new HarnessKernel(db, [dialogue], () => now), ledger = new SegmentLedger(db, kernel, () => now)
+  const run = kernel.accept(admission('a', dialogue)), work = kernel.activate(run)
+  kernel.bindTerminalDelivery(run, work, 'official')
+  const model = () => {
+    const attempt = ledger.claim(run, work, { resource: 'model', leaseMs: 1000, estimatedInput: 1 })!
+    ledger.dispatched(run, work, attempt); ledger.settle(attempt)
+    return attempt
+  }
+  const attempt = model()
+  return { kernel, run, work, model, advance() { now += 2000 }, stage: () => kernel.stageTerminalDelivery(run, work, attempt.id, { text: 'Final' }, () => ledger.authorizeResult(run, work, attempt)) }
+}
+
+it('recovers an original reply after rollback and replays a lost acknowledgement after reopening', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'terminal-delivery-')), path = join(dir, 'delivery.sqlite')
+  let db = database(path)
+  try {
+    const { kernel, run, work, stage } = terminalFixture(db)
+    db.exec('CREATE TABLE official_replies (id TEXT PRIMARY KEY, body TEXT)')
+    const publish = vi.fn((body: { text: string }) => {
+      db.prepare('INSERT INTO official_replies VALUES (?,?)').run('message', body.text)
+      return { ref: 'message', version: 1 }
+    })
+    expect(kernel.confirmTerminalDelivery(run, work, () => {}, publish)).toBeUndefined()
+    expect(stage()).toBe(true)
+    expect(() => kernel.confirmTerminalDelivery(run, work, () => {}, (body: { text: string }) => {
+      publish(body); throw new Error('Interrupted transaction')
+    })).toThrow('Interrupted transaction')
+    expect(db.prepare('SELECT count(*) FROM official_replies').pluck().get()).toBe(0)
+    expect(kernel.delivery(run, 'official')).toBeUndefined()
+    db.close(); db = new Database(path)
+    const restored = new HarnessKernel(db, [dialogue]); restored.restore('new-epoch')
+    const resumed = restored.activate(run)
+    const receipt = restored.confirmTerminalDelivery(run, resumed, () => {}, publish)
+    expect(receipt).toMatchObject({ slot: 'official', businessRef: 'message' })
+    restored.finish(run, resumed, { state: 'completed' })
+    db.close(); db = new Database(path)
+    expect(new HarnessKernel(db, [dialogue]).confirmTerminalDelivery(run, resumed, () => {}, publish)).toEqual(receipt)
+    expect(publish).toHaveBeenCalledTimes(2)
+    expect(db.prepare('SELECT * FROM official_replies').all()).toEqual([{ id: 'message', body: 'Final' }])
+    expect(db.prepare('SELECT body_json FROM harness_candidates').pluck().all()).toEqual([null])
+  } finally { if (db.open) db.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+it.each(['cancel', 'pause', 'expired', 'superseded'])('fences terminal delivery correctly on %s', mode => {
+  const db = database(), { kernel, run, work, model, advance, stage } = terminalFixture(db)
+  const publish = vi.fn(() => ({ ref: 'reply', version: 1 }))
+  if (mode === 'expired') {
+    advance()
+    expect(stage).toThrow(expect.objectContaining({ code: 'HARNESS_LEASE_EXPIRED' }))
+    expect(kernel.confirmTerminalDelivery(run, work, () => {}, publish)).toBeUndefined()
+  } else {
+    stage()
+    if (mode === 'cancel') {
+      kernel.cancel('a', run.id, 'STOPPED')
+      expect(kernel.confirmTerminalDelivery(run, work, () => {}, publish)).toBeUndefined()
+      expect(db.prepare('SELECT body_json FROM harness_candidates').pluck().all()).toEqual([null])
+    } else if (mode === 'pause') {
+      kernel.pause('a', run.id)
+      expect(() => kernel.confirmTerminalDelivery(run, work, () => {}, publish)).toThrow(expect.objectContaining({ code: 'HARNESS_RUN_INACTIVE' }))
+      kernel.resume('a', run.id); advance()
+      expect(kernel.confirmTerminalDelivery(run, kernel.activate(run), () => {}, publish)?.businessRef).toBe('reply')
+    } else {
+      model()
+      expect(() => kernel.confirmTerminalDelivery(run, work, () => {}, publish)).toThrow(expect.objectContaining({ code: 'HARNESS_LEASE_EXPIRED' }))
+    }
+  }
+  expect(publish).toHaveBeenCalledTimes(mode === 'pause' ? 1 : 0)
+})
+
+it('confirms a non-learning report with the same terminal interface and reauthorizes both write and replay', () => {
+  const db = database(), { kernel, run, work, stage } = terminalFixture(db)
+  db.exec('CREATE TABLE activity_reports (id TEXT PRIMARY KEY, description TEXT)')
+  let grant = false
+  const authorize = () => { if (!grant) throw new ContractError('REPORT_ACCESS_DENIED', 'Report grant was withdrawn') }
+  const commit = vi.fn((body: { text: string }) => {
+    db.prepare('INSERT INTO activity_reports VALUES (?,?)').run('report-1', body.text)
+    return { ref: 'report-1', version: 1, result: { kind: 'activity-report', id: 'report-1' } }
+  })
+  stage()
+  const confirm = () => kernel.confirmTerminalDelivery(run, work, authorize, commit)
+  expect(confirm).toThrow(expect.objectContaining({ code: 'REPORT_ACCESS_DENIED' }))
+  grant = true
+  const receipt = confirm()
+  expect(receipt?.result).toEqual({ kind: 'activity-report', id: 'report-1' })
+  expect(confirm()).toEqual(receipt)
+  grant = false
+  expect(confirm).toThrow(expect.objectContaining({ code: 'REPORT_ACCESS_DENIED' }))
+  expect(commit).toHaveBeenCalledTimes(1)
+})
+
+it.each([2, 6])('persists a 34-work concurrency matrix with %i tool slots', async total => {
+  const dir = mkdtempSync(join(tmpdir(), 'harness-slot-matrix-')), path = join(dir, 'matrix.sqlite')
+  let db = database(path)
+  try {
+    upgradeCandidate(db)
+    const matrix: HarnessVariant = { identity: { id: 'matrix', version: 1 }, initialWork: () => Array.from({ length: 32 }, (_, index) => ({ key: `edit-${index}`, kind: 'edit', lane: 'foreground' })) }
+    const kernel = new HarnessKernel(db, [matrix, batch]), ledger = new SegmentLedger(db, kernel, Date.now, {
+      capacity: { tool: { total, foregroundReserve: 0 }, model: { total: 4, foregroundReserve: 1 } },
+    })
+    const run = kernel.accept(admission('a', matrix)), unrelated = kernel.accept(admission('b', batch))
+    const record = storedRecord(db), service = new ContentService(db, [record.adapter])
+    const entries = Array.from({ length: 31 }, (_, index) => `entry-${index}`)
+    const first = { ...recordSnapshot('1', entries), taskId: 'a', documentId: 'primary' }
+    const second = { ...recordSnapshot(), taskId: 'b', documentId: 'independent' }
+    record.seed(first, Object.fromEntries(entries.map(key => [key, key]))); service.index.install(first, null)
+    record.seed(second, { first: 'left', second: 'right' }); service.index.install(second, null)
+    db.exec('CREATE TABLE matrix_replies (id TEXT PRIMARY KEY, body TEXT NOT NULL)')
+    const parked = kernel.activate(run, undefined, 'edit-31'), wait = { kind: 'fixture.clarification', subject: 'exact' }
+    kernel.park(run, parked, wait)
+    const defs = [...kernel.readyWork(run).map((item, i) => ({ owner: run, item, doc: first, block: entries[Math.max(0, i - 1)]! })),
+      ...kernel.readyWork(unrelated).map((item, i) => ({ owner: unrelated, item, doc: second, block: i ? 'second' : 'first' }))]
+    const controller = new AbortController()
+    let active = 0, peak = 0, waiting = 0, maxWaiting = 0
+    const observed = await Promise.all(defs.map(async ({ owner, item, doc, block }) => {
+      const work = kernel.activate(owner, undefined, item.key)
+      const authority = { taskId: owner.taskId, principal: work.id, valid: () => kernel.guard(owner, work), allows: () => true }
+      const before = service.read(authority, { documentId: doc.documentId, version: doc.version, blockId: block })
+      const kind = owner === unrelated && item.key === 'left' ? 'reply' : item.key === 'edit-29' ? 'published' : item.key === 'edit-30' ? 'insert' : 'replace'
+      maxWaiting = Math.max(maxWaiting, ++waiting)
+      const attempt = await ledger.acquire(owner, work, { resource: 'tool', leaseMs: 5_000, estimatedInput: 0 }, controller.signal)
+      --waiting; peak = Math.max(peak, ++active)
+      const content = `${owner.taskId}/${work.key}`, tool = kind === 'published' ? 'publish_document' : kind === 'reply' ? 'send_reply' : 'content_submit'
+      const edits = kind === 'insert' ? [{ type: 'insert' as const, parentId: doc.rootId, position: 'after' as const, anchorId: block, body: content }]
+        : [{ type: 'replace' as const, blockId: block, body: content }]
+      const input = { documentId: doc.documentId, version: doc.version, readRefs: [before.readRef!], edits }
+      kernel.prepareOperation(owner, work, '1:0', tool, JSON.stringify(input), 1, kind === 'reply' ? 'communication' : 'content-write')
+      ledger.dispatched(owner, work, attempt); kernel.dispatchOperation(owner, work, '1:0')
+      await delay(8)
+      try {
+        const valid = () => ledger.qualify(owner, work, attempt)
+        let result: { state: string; code?: string; operationId?: string }
+        if (kind === 'reply' || kind === 'published') {
+          const slot = kind === 'reply' ? 'reply' : 'separate-document'
+          if (kind === 'reply') kernel.bindTerminalDelivery(owner, work, slot)
+          kernel.declareDelivery(owner, work, [{ key: slot, required: false }])
+          const candidate = kernel.candidate(owner, work, slot, attempt.id, { text: content }, valid)
+          const confirmed = kernel.confirm(owner, work, candidate, valid, () => {
+            if (kind === 'reply') { db.prepare('INSERT INTO matrix_replies VALUES (?,?)').run('message-one', content); return { ref: 'message-one', version: 1 } }
+            const independent = { ...recordSnapshot(), taskId: owner.taskId, documentId: 'separate' }
+            record.seed(independent, { first: content, second: 'kept' }); service.index.install(independent, null)
+            return { ref: independent.documentId, version: 1 }
+          })
+          if (kind === 'reply') expect(kernel.confirmTerminalDelivery(owner, work, valid, () => { throw Error('Duplicate reply') })).toEqual(confirmed)
+          result = { state: 'committed', operationId: confirmed.businessRef }
+        } else result = await service.submit(authority, input, { operationKey: '1:0', signal: controller.signal, valid })
+        kernel.settleCall(owner, work, { callId: work.id, tool, status: 'ok', evidence: {
+          state: result.state === 'committed' ? 'confirmed' : 'not_applied', ...(result.operationId ? { operationId: result.operationId } : {}),
+        } }, 1, 0)
+        kernel.finish(owner, work, { state: 'completed' })
+        return result
+      } finally { --active; ledger.settle(attempt) }
+    }))
+    expect(peak).toBe(total)
+    expect(maxWaiting).toBe(33)
+    expect(observed.filter(item => item.state === 'committed')).toHaveLength(32)
+    expect(observed.filter(item => item.state !== 'committed')).toEqual([expect.objectContaining({ state: 'not_applied', code: 'CONTENT_EDIT_CONFLICT' })])
+    expect(kernel.run('b', unrelated.id).state).toBe('completed')
+    expect(kernel.run('a', run.id).state).toBe('waiting')
+    expect(kernel.receive(run, parked, { ...wait, subject: 'wrong' }, 'ignore')).toBe(true)
+    expect(kernel.waiting(parked, wait)).toBe(true)
+    db.close(); db = new Database(path)
+    const restored = new HarnessKernel(db, [matrix, batch]); restored.restore('matrix-restart')
+    expect(restored.receive(run, parked, wait, 'continue')).toBe(true)
+    expect(restored.receive(run, parked, wait, 'continue')).toBe(false)
+    restored.finish(run, parked, { state: 'completed' })
+    const restoredRecord = storedRecord(db), reopened = new ContentService(db, [restoredRecord.adapter])
+    expect(reopened.index.get(first)?.version).toBe('30')
+    expect(reopened.index.get(second)?.version).toBe('2')
+    expect(reopened.index.get({ taskId: run.taskId, documentId: 'separate' })?.version).toBe('1')
+    const firstSnapshot = reopened.index.get(first)!, anchor = firstSnapshot.blocks.findIndex(block => block.id === 'entry-29')
+    expect(restoredRecord.readBody(firstSnapshot)[firstSnapshot.blocks[anchor + 1]!.id]).toBe('a/edit-30')
+    expect(db.prepare('SELECT count(*) FROM matrix_replies').pluck().get()).toBe(1)
+    expect(restored.delivery(run, 'separate-document')?.businessRef).toBe('separate')
+    expect(restored.delivery(unrelated, 'reply')?.businessRef).toBe('message-one')
+    expect(db.prepare("SELECT COUNT(*) FROM harness_attempts WHERE state='active'").pluck().get()).toBe(0)
+    expect(restored.work('a', run.id).filter(item => item.state === 'completed')).toHaveLength(32)
+    console.info('durable slot matrix', JSON.stringify({ total, peak, queuedBeyondSlots: maxWaiting - total,
+      started: observed.length, confirmed: 32, conflicts: 1, versions: [30, 2, 1], messages: 1, documents: 3, formalReceipts: 2, waitingRecoveredOnce: true }))
+  } finally { if (db.open) db.close(); rmSync(dir, { recursive: true, force: true }) }
+})
 
 it('atomically registers work with explicit dependencies and preserves children after their parent ends', () => {
   const db = database(); upgradeCandidate(db)
@@ -181,9 +488,15 @@ it('uses the same registration, reads, writes and wait recovery for a plain reco
   const options = (work: typeof original, complete: (messages: ChatMessage[]) => Promise<Completion>) => ({
     complete, guard: () => kernel.guard(run, work), park: (round: number) => kernel.parkOnWork(run, work, round),
     checkpoint: (state: ModelCheckpoint) => kernel.checkpoint(run, work, state),
+    prepare: (state: ModelCheckpoint, key: string, name: string, raw: string, version: number, effect: import('../../src/runtime/harness/tool-contract').ToolEffect) => {
+      kernel.prepareOperation(run, work, key, name, raw, version, effect); kernel.checkpoint(run, work, state)
+    },
     settle: (...args: Parameters<HarnessKernel['settleCall']> extends [unknown, unknown, ...infer P] ? P : never) => kernel.settleCall(run, work, ...args),
   })
-  const tools = (work: typeof original) => [...workTools(kernel, run, work, grants, () => undefined), ...service.readTools(authority), ...service.writeTools(authority)]
+  const tools = (work: typeof original) => {
+    const available = [...workTools(kernel, run, work, grants, () => undefined), ...service.readTools(authority), ...service.writeTools(authority)]
+    return [...available, operationStatusTool(kernel, run, work, () => available)]
+  }
   const signal = new AbortController().signal
   const first = options(original, async messages => messages.some(message => message.tool_call_id === 'register-record-work')
     ? calls(['wait-record', 'await_work', { key: 'verify' }], ['read-first', 'content_read', { documentId: 'notes', blockId: 'first' }], ['read-second', 'content_read', { documentId: 'notes', blockId: 'second' }])
@@ -195,17 +508,74 @@ it('uses the same registration, reads, writes and wait recovery for a plain reco
   const child = kernel.activate(run, undefined, 'verify')
   kernel.finish(run, child, { state: 'completed' })
   const restored = kernel.activate(run, undefined, original.key)
-  const next = options(restored, async messages => {
-    if (messages.some(message => message.tool_call_id === 'write-first')) {
-      expect(result(messages, 'write-first')).toMatchObject({ state: 'committed', document: { version: '2' } })
+  const submit = (messages: ChatMessage[]) => ({ documentId: 'notes', version: '1', readRefs: [result(messages, 'read-first').readRef],
+    edits: [{ type: 'insert', positionRef: result(messages, 'read-first').positions.find((item: { side: string }) => item.side === 'after').positionRef, body: 'Verified.' }] })
+  const complete = async (messages: ChatMessage[]) => {
+    if (messages.some(message => message.tool_call_id === 'check-record')) {
+      const status = result(messages, 'check-record')
+      expect(status).toMatchObject({ effect: 'confirmed', results: [{ kind: 'document', id: 'notes', version: '2' }] })
+      expect(JSON.parse(status.visible_result_json).data).toEqual(result(messages, 'write-first'))
       return { ...stop, calls: [] }
     }
+    if (messages.some(message => message.tool_call_id === 'write-first')) {
+      expect(result(messages, 'write-first')).toMatchObject({ state: 'committed', document: { version: '2' }, landings: [{ edit: 0, blockId: expect.any(String) }] })
+      return calls(['check-record', 'operation_status', { operation_key: '3:0', details: true }])
+    }
     expect(result(messages, 'read-second').body).toBe('Second record.')
-    return calls(['write-first', 'content_submit', { documentId: 'notes', version: '1', readRefs: [result(messages, 'read-first').readRef], edits: [{ type: 'replace', blockId: 'first', body: 'Verified.' }] }])
-  })
-  await expect(runModelWork([], tools(restored), next, signal, {}, kernel.readCheckpoint(run, restored))).resolves.toEqual({ state: 'completed' })
-  expect(record.readBody(service.index.get(snapshot)!)).toMatchObject({ first: 'Verified.', second: 'Second record.' })
+    return calls(['write-first', 'content_submit', submit(messages)])
+  }
+  const disconnected = options(restored, complete)
+  const loseReceipt = (...args: Parameters<typeof disconnected.settle>) => {
+    if (args[0].callId === 'write-first') throw new Error('lost record receipt')
+    disconnected.settle(...args)
+  }
+  await expect(runModelWork([], tools(restored), { ...disconnected, settle: loseReceipt }, signal, {}, kernel.readCheckpoint(run, restored))).rejects.toThrow('lost record receipt')
+  kernel = new HarnessKernel(db, [dialogue]); kernel.restore('records-reconnect')
+  const resumed = kernel.activate(run, undefined, original.key), available = tools(resumed)
+  const next = { ...options(resumed, complete), reconcile: (key: string, name: string) => available.find(entry => entry.definition.function.name === name)!.reconcile!(key) }
+  await expect(runModelWork([], available, next, signal, {}, kernel.readCheckpoint(run, resumed))).resolves.toEqual({ state: 'completed' })
+  const latest = service.index.get(snapshot)!
+  expect(latest.version).toBe('2')
+  expect(latest.blocks.slice(1).map(block => record.readBody(latest)[block.id])).toEqual(['First record.', 'Verified.', 'Second record.'])
   expect(db.prepare("SELECT state FROM harness_waits WHERE work_id=?").pluck().all(original.id)).toEqual(['resolved'])
+
+  const findRun = { type: 'host.execution.flow', task_id: run.taskId, mode: 'locate', target: { kind: 'request', id: run.requestId } } as const
+  expect((executionFlow(db, findRun, 'records-reconnect') as FlowDetail).delivery.items).toEqual([])
+  const landing = latest.blocks[2]!.id, receiptId = `${latest.documentId}:${latest.version}`
+  const attempt = ledger.claim(run, resumed, { resource: 'tool', leaseMs: 30_000, estimatedInput: 0, maxOutput: 0 })!
+  const qualify = () => ledger.qualify(run, resumed, attempt)
+  kernel.declareDelivery(run, resumed, [{ key: 'verified-record', required: true }])
+  const candidate = kernel.candidate(run, resumed, 'verified-record', attempt.id, { block: landing }, qualify)
+  kernel.confirm(run, resumed, candidate, qualify, ({ block }: { block: string }) => ({ ref: receiptId, version: 2,
+    result: { kind: 'observation-record', id: latest.documentId, version: latest.version, anchor: block } }))
+  ledger.settle(attempt)
+  kernel.finish(run, resumed, { state: 'completed' })
+
+  let canOpen = true
+  const read = (ref: ToolResultRef) => {
+    if (!canOpen || ref.kind !== 'observation-record' || typeof ref.version !== 'string' || !ref.anchor) return
+    const version = service.index.get({ taskId: run.taskId, documentId: ref.id }, ref.version)
+    const block = version?.blocks.find(item => item.id === ref.anchor)
+    return version && block ? record.adapter.read(version, block).body : undefined
+  }
+  const resolveResult = (ref: ToolResultRef, receipt: string): FlowResult | undefined => read(ref) === undefined ? undefined
+    : { kind: 'history', id: receipt, view_id: ref.id, version: Number(ref.version) }
+  const changes = db.prepare('SELECT total_changes()').pluck().get()
+  const detail = (epoch: string) => executionFlow(db, findRun, epoch, { resolveResult }) as FlowDetail
+  const originalDelivery = detail('records-reconnect').delivery
+  expect(originalDelivery.items).toEqual([{ id: 'verified-record', label: undefined, required: true, confirmed: true,
+    result: { kind: 'history', id: receiptId, view_id: 'notes', version: 2 } }])
+  const reopenedFlow = detail('another-client-epoch')
+  expect(reopenedFlow.delivery).toEqual(originalDelivery)
+  expect(reopenedFlow.request).toMatchObject({ delivered: 1, missing: 0, unknown: 0, state: 'completed' })
+  expect(JSON.stringify(reopenedFlow)).not.toContain('Verified.')
+  const locate = () => executionFlow(db, { ...findRun, target: { kind: 'history', id: receiptId } }, 'another-client-epoch', { resolveResult }) as FlowDetail
+  expect(locate().delivery).toEqual(originalDelivery)
+  expect(read(kernel.delivery(run, 'verified-record')!.result!)).toBe('Verified.')
+  canOpen = false
+  expect(detail('another-client-epoch').delivery.items[0]?.result).toBeUndefined()
+  expect(locate).toThrow(expect.objectContaining({ code: 'EXECUTION_FLOW_UNAVAILABLE' }))
+  expect(db.prepare('SELECT total_changes()').pluck().get()).toBe(changes)
 })
 
 it('runs different versioned admission policies with the same persisted work and event contract', () => {

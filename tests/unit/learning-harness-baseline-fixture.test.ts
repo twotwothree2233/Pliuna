@@ -22,7 +22,7 @@ it.each(['baseline', 'frozen_old_application'] as const)('reopens a synthetic le
   const open = (pilot = false) => {
     const models = new ModelService(adapter)
     models.configure({ type: 'model.configure', configuration: { id: model, base_url: 'https://example.invalid/v1', wire_model_id: 'synthetic', context_tokens: 20000, max_output_tokens: 2000, compatibility_profile: 'chat-max-tokens' }, api_key: 'isolated', confirm_memory_only: true })
-    return new RuntimeStore(directory, models, runtimeFeatures({ ...(fixture === 'baseline' ? { PLIUNA_TEST_RUNNER: 'legacy' } : { PLIUNA_ALLOW_LEGACY_DATA_UPGRADE: '1' }),
+    return new RuntimeStore(directory, models, runtimeFeatures({ PLIUNA_TEST_DATA: directory, PLIUNA_TEST_LEARNING_BASELINE: '1', ...(fixture === 'baseline' ? { PLIUNA_TEST_RUNNER: 'legacy' } : { PLIUNA_ALLOW_LEGACY_DATA_UPGRADE: '1' }),
       ...(pilot ? { PLIUNA_LEARNING_ENTRY: 'agent-authority' } : { PLIUNA_ENABLE_LEARNING_HARNESS: '0', PLIUNA_ENABLE_LEARNING_MATERIAL_WORKSPACE: '0' }) }))
   }
   let store = fixture === 'baseline' ? open() : new FrozenLegacyStore(directory), completed = false

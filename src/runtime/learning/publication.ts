@@ -259,6 +259,9 @@ export function workspacePageTools(args: {
       ] } },
     }, ['pages']),
     refreshResult: true,
+    contract: { version: 1, effect: 'content-write', evidence: value => ({ state: 'confirmed', results: (value as PublishedLearningPages).pages.map(page => ({
+      kind: 'content-page', id: page.history_id, version: page.view_revision, locator: page.view_id,
+    })) }) },
     reconcile: operation => reconcileLearningPublication(db, run, publishTool, key(operation)) ?? { confirmed: false },
     validateReplay: (_input, output) => validatePages(output),
     run(input, signal, scope) {
@@ -293,7 +296,8 @@ export function workspacePageTools(args: {
         () => { eligible(); args.checkSources(pages.flatMap(page => page.sources)); for (const page of pages) checkResources(page.bundle) }, result => {
           for (const [index, candidate] of candidates.entries()) {
             const page = result.pages[index]!
-            kernel.confirm(run, work, candidate, eligible, () => ({ ref: page.history_id, version: page.view_revision }))
+            kernel.confirm(run, work, candidate, eligible, () => ({ ref: page.history_id, version: page.view_revision,
+              result: { kind: 'content-page', id: page.history_id, version: page.view_revision, locator: page.view_id } }))
           }
         }, signal, true)
     },

@@ -96,6 +96,31 @@ function change(service: ContentService, authority: ContentAuthority, blockId: s
 }
 const replace = (blockId: string, body: string) => ({ type: 'replace' as const, blockId, body })
 
+it('binds plain record positions to their owner and makes aliases compete at the same gap', async () => {
+  const db = new Database(':memory:')
+  try {
+    const record = storedRecord(db), service = new ContentService(db, [record.adapter]), snapshot = recordSnapshot('1', ['first', 'second', 'third'])
+    service.index.install(snapshot, null); record.seed(snapshot, { first: 'A', second: 'B', third: 'C' })
+    const at = (owner: ContentAuthority, blockId: string, side: string, body: string) => {
+      const read = service.read(owner, { documentId: 'notes', blockId, version: '1' })
+      const position = read.positions?.find(value => value.side === side)
+      expect(position?.label).toContain(blockId)
+      return { documentId: 'notes', version: '1', readRefs: [read.readRef!], edits: [{ type: 'insert' as const, positionRef: position!.positionRef!, body }] }
+    }
+    const a = writer('a'), b = writer('b'), c = writer('c')
+    const first = at(a, 'first', 'after', 'A/B'), alias = at(b, 'second', 'before', 'must not appear'), independent = at(c, 'third', 'after', 'C/end')
+    expect(first.edits[0]!.positionRef).not.toBe(alias.edits[0]!.positionRef)
+    await expect(service.submit(writer('foreign'), first, execution('foreign'))).rejects.toMatchObject({ code: 'CONTENT_EDIT_CONFLICT' })
+    const [applied, conflict, other] = await Promise.all([service.submit(a, first, execution('one')), service.submit(b, alias, execution('two')), service.submit(c, independent, execution('three'))])
+    expect(applied).toMatchObject({ state: 'committed', landings: [{ edit: 0, blockId: expect.any(String) }] })
+    expect(conflict).toMatchObject({ state: 'not_applied', code: 'CONTENT_EDIT_CONFLICT' })
+    expect(other).toMatchObject({ state: 'committed', landings: [{ edit: 0, blockId: expect.any(String) }] })
+    expect(service.read(a, { documentId: 'notes', blockId: 'root' }).body).toBe('A\nA/B\nB\nC\nC/end')
+    expect(await service.submit(a, first, execution('one'))).toEqual(applied)
+    expect(service.index.get(snapshot)?.version).toBe('3')
+  } finally { db.close() }
+})
+
 it.each([false, true])('rechecks stale baselines and overlapping edits in both commit orders (reverse=%s)', async reverse => {
   const db = new Database(':memory:')
   try {

@@ -5,6 +5,7 @@ import type { LearningBlock, LearningFragment, LearningFragmentRef, LearningMate
 import type { SourceRef } from '../../shared/types'
 import { ContractError, structuredError } from '../../shared/validation'
 import { diagnosticContext, issue, schemaIssues, type InputIssue } from '../../shared/input-diagnostic'
+import { parseContentMarkup } from '../../shared/formatted-content'
 import { ContentService } from '../harness/content-service'
 import type { BlockMetadata, ContentAdapter, ContentIntent, ContentSnapshot } from '../harness/structured-content'
 
@@ -68,6 +69,8 @@ export function encodeLearningEditBody(value: unknown): string {
 const locator = (body: LearningBlock, index: number) => body.kind === 'markdown'
   ? body.text.match(/^#{1,6} +(.+)/m)?.[1]?.slice(0, 180) ?? `段落 ${index + 1}` : body.label
 type RevisionInputs = { resolve(key: string, kind: 'image' | 'audio'): LearningMediaResource | undefined; sources: Map<string, SourceRef> }
+const markdownBoundaries = (text: string, revision: number) => parseContentMarkup(text).headings.flatMap(heading =>
+  heading.before === undefined || heading.start === undefined || heading.end === undefined ? [] : [{ id: `section-${revision}-${heading.line}`, title: heading.title, depth: heading.depth, line: heading.line, before: heading.before, start: heading.start, end: heading.end }])
 
 export class LearningPresentation {
   private readonly content: ContentService
@@ -91,7 +94,7 @@ export class LearningPresentation {
   }
 
   revisionAdapter(inputs: (intent: ContentIntent) => RevisionInputs, checkMedia: (task: string, resource: LearningMediaResource) => boolean,
-    checkSources: (task: string, refs: SourceRef[]) => void, receipt: (intent: ContentIntent, request: string, version: string) => string,
+    checkSources: (task: string, refs: SourceRef[]) => void, receipt: (intent: ContentIntent, request: string, version: string, blockId?: string) => string,
     requestForPrincipal: (task: string, principal: string) => string): ContentAdapter {
     const prepare = (intent: ContentIntent) => {
       const { current, submission } = intent, { resolve, sources } = inputs(intent)
@@ -109,6 +112,18 @@ export class LearningPresentation {
         try { parsed = JSON.parse(edit.body) } catch { return editError(index, 'body', 'LEARNING_FRAGMENT_INVALID', 'Supply Markdown or structured blocks.') }
         const bodies = Array.isArray(parsed) ? parsed : [parsed]
         const next = this.validate(bodies, resolve, sources, { tool: 'content_submit', path: `/edits/${index}/body`, single: !Array.isArray(parsed) })
+        if ('boundaryId' in edit) {
+          if (!old) return editError(index, 'blockId', 'CONTENT_EDIT_INVALID', 'Choose the Markdown block containing this section.')
+          const prior = this.stored(current, old.id, old.revision)
+          const boundary = prior.body.kind === 'markdown' && markdownBoundaries(prior.body.text, old.revision).find(item => item.id === edit.boundaryId)
+          if (prior.body.kind !== 'markdown' || !boundary) return editError(index, 'boundaryId', 'CONTENT_SECTION_UNAVAILABLE', 'Read the block at the submitted version and use one of its section IDs.')
+          const addition = next[0]?.body
+          if (next.length !== 1 || addition?.kind !== 'markdown' || !addition.text.trim()) return editError(index, 'body', 'CONTENT_EDIT_INVALID', 'Supply nonempty Markdown for the insertion.')
+          const position = boundary[edit.position], source = prior.body.text
+          const eol = source.includes('\r\n') ? '\r\n' : '\n'
+          const text = source.slice(0, position) + (position ? eol.repeat(2) : '') + addition.text + (position < source.length ? eol.repeat(2) : '') + source.slice(position)
+          return { edit, old, next: [{ ...next[0]!, body: { ...prior.body, text } }], retained: prior.sources, offset: position + (position ? eol.length * 2 : 0) }
+        }
         if (old?.kind === 'exercise' && edit.type === 'replace') {
           const prior = this.stored(current, old.id, old.revision).body
           const question = next[0]?.body
@@ -119,12 +134,21 @@ export class LearningPresentation {
       })
       return { edits }
     }
-    return { id: adapter, operations: snapshot => snapshot.operations.length ? learningMaterialEdits : [], read: (snapshot, block) => {
+    return { id: adapter, operations: snapshot => snapshot.operations.length ? learningMaterialEdits : [], positions: (snapshot, block) => {
+      if (block.parentId !== root || block.kind !== 'markdown') return []
+      const { body } = this.stored(snapshot, block.id, block.revision)
+      return body.kind === 'markdown' ? markdownBoundaries(body.text, block.revision).flatMap(section => [
+        { label: `Before heading at line ${section.line}: ${section.title}`, placement: { blockId: block.id, boundaryId: section.id, position: 'before' as const } },
+        { label: `After heading at line ${section.line}: ${section.title}`, placement: { blockId: block.id, boundaryId: section.id, position: 'start' as const } },
+        { label: `At end of section from line ${section.line}: ${section.title}`, placement: { blockId: block.id, boundaryId: section.id, position: 'end' as const } },
+      ]) : []
+    }, read: (snapshot, block) => {
       if (block.parentId !== root) return invalid('CONTENT_ACCESS_DENIED')
       const { body, resource } = this.stored(snapshot, block.id, block.revision)
       const visible = body.kind === 'prediction' ? { ...body, choices: body.choices.map(({ label }) => ({ label })) }
         : body.kind === 'exercise' ? publicExercise(body) : body
-      return { body: JSON.stringify({ block: visible, ...(resource ? { media_available: checkMedia(snapshot.taskId, resource) } : {}) }), format: 'application/json' }
+      const sections = visible.kind === 'markdown' ? markdownBoundaries(visible.text, block.revision).map(({ before: _before, start: _start, end: _end, ...section }) => section) : []
+      return { body: JSON.stringify({ block: visible, ...(sections.length ? { sections } : {}), ...(resource ? { media_available: checkMedia(snapshot.taskId, resource) } : {}) }), format: 'application/json' }
     }, prepare, commit: (intent, prepared) => {
       const { current, operationId, principal } = intent, { taskId, documentId } = current
       const { edits } = prepared as ReturnType<typeof prepare>
@@ -141,7 +165,7 @@ export class LearningPresentation {
         }
         return refs.get(assigned)!
       }
-      const persist = (value: Stored, id: string, revision: number, label: number, sequence: number, title?: string): BlockMetadata => {
+      const persist = (value: Stored, id: string, revision: number, label: number, sequence: number, title?: string, retained?: SourceRef[]): BlockMetadata => {
         if (value.resource && !checkMedia(taskId, value.resource)) return denied()
         const body = value.body, named = (value.sources ?? []).map(attach)
         const markers = [...JSON.stringify(body).matchAll(/\[\[(S\d+\.\d+)\]\]/g)].map(([, key]) => {
@@ -149,14 +173,15 @@ export class LearningPresentation {
           if (declared && remapped.get(key!) !== key) return editError(sequence, 'body', 'LEARNING_SOURCE_KEY_CONFLICT', 'Choose an unused citation label or attach the source without an inline marker.')
           return refs.get(key!) ?? editError(sequence, 'body', 'LEARNING_SOURCE_UNAVAILABLE', 'Declare each new citation in source_keys.')
         })
-        const blockSources = [...new Set([...named, ...markers])]
+        const blockSources = [...new Map([...(retained ?? []), ...named, ...markers].map(source => [source.key, source])).values()]
         checkSources(taskId, blockSources)
         this.save(taskId, documentId, id, revision, { ...value, body, sources: blockSources })
         return { id, parentId: root, revision, positionRevision: 1, kind: body.kind, locator: locator(body, label), ...(title ? { title } : {}) }
       }
       const blocks = [...current.blocks]
       const insertedAfter = new Map<string, string>()
-      for (const [sequence, { edit, old, next }] of edits.entries()) {
+      const landings: import('../harness/structured-content').ContentLanding[] = []
+      for (const [sequence, { edit, old, next, retained, offset }] of edits.entries()) {
         let at = 'blockId' in edit ? blocks.findIndex(block => block.id === edit.blockId) : -1
         if ('blockId' in edit && at < 1) return editError(sequence, 'blockId', 'CONTENT_EDIT_INVALID', 'The target must exist at this step.')
         if (edit.type === 'remove') { blocks.splice(at, 1); continue }
@@ -168,16 +193,19 @@ export class LearningPresentation {
           const anchorIndex = anchor ? blocks.findIndex(block => block.id === anchor) : -1
           at = anchorIndex >= 0 ? anchorIndex + Number(!!follows) : edit.position === 'end' ? blocks.length : 1
         }
-        const entries = moved ? [{ ...moved, positionRevision: moved.positionRevision + 1 }] : next.map((block, i) => edit.type === 'replace' && old && i === 0
-          ? { ...persist(block, old.id, old.revision + 1, at - 1, sequence, old.title), positionRevision: old.positionRevision }
+        const inplace = edit.type === 'replace' || 'boundaryId' in edit
+        const entries = moved ? [{ ...moved, positionRevision: moved.positionRevision + 1 }] : next.map((block, i) => inplace && old && i === 0
+          ? { ...persist(block, old.id, old.revision + 1, at - 1, sequence, old.title, retained), positionRevision: old.positionRevision }
           : persist(block, `revision-${operationId}-${sequence}-${i}`, 1, at + i - 1, sequence))
-        blocks.splice(at, edit.type === 'replace' ? 1 : 0, ...entries)
+        blocks.splice(at, inplace ? 1 : 0, ...entries)
+        if (edit.type === 'insert') for (const entry of entries) landings.push({ edit: sequence, blockId: entry.id, ...(offset === undefined ? {} : { offset }) })
         if (follows && entries.length) insertedAfter.set(follows, entries.at(-1)!.id)
       }
-      const version = randomUUID(), businessRef = receipt(intent, request, version)
+      const version = randomUUID(), firstTarget = edits.find(item => item.edit.type !== 'remove')?.old?.id
+      const businessRef = receipt(intent, request, version, landings[0]?.blockId ?? firstTarget)
       this.db.prepare('UPDATE learning_material_releases SET sources=? WHERE task_id=? AND document_id=?').run(JSON.stringify([...refs.values()]), taskId, documentId)
       this.db.prepare('INSERT INTO learning_material_revisions VALUES (?,?,?,?,?,?)').run(taskId, documentId, operationId, request, version, businessRef)
-      return { snapshot: { ...current, version, blocks }, businessRef }
+      return { snapshot: { ...current, version, blocks }, businessRef, landings }
     }, confirm: ({ address, operationId }) => this.db.prepare(`SELECT version, receipt_id AS businessRef FROM learning_material_revisions
       WHERE task_id=? AND document_id=? AND operation_id=?`).get(address.taskId, address.documentId, operationId) as { version: string; businessRef: string } | undefined ?? 'not_applied' }
   }
@@ -322,6 +350,13 @@ export class LearningPresentation {
 
   assertVersion(owner: Owner, version: string) { this.current(owner, version) }
 
+  private publishedVersion(owner: Owner, version: string) {
+    owner.valid()
+    const snapshot = this.content.index.get(owner, version)
+    if (!snapshot || snapshot.adapter !== adapter) return changed()
+    return snapshot
+  }
+
   question(owner: Owner, question: MaterialQuestion) {
     const current = this.current(owner), block = current.blocks.find(item => item.id === question.block_id && item.parentId === root)
     if (question.document_id !== owner.documentId || block && question.question_revision > block.revision) return changed()
@@ -338,8 +373,9 @@ export class LearningPresentation {
       AND json_extract(body,'$.body.kind')='exercise' ORDER BY revision DESC`).pluck().all(owner.taskId, owner.documentId, blockId, except) as number[]
   }
 
-  manifest(owner: Owner, accessible: (resource: LearningMediaResource) => boolean = () => true): LearningFragment {
-    const snapshot = this.current(owner)
+  manifest(owner: Owner, accessible: (resource: LearningMediaResource) => boolean = () => true, version?: string): LearningFragment {
+    owner.valid()
+    const snapshot = version === undefined ? this.current(owner) : this.publishedVersion(owner, version)
     return { document_id: owner.documentId, version: snapshot.version, blocks: snapshot.blocks.flatMap(block => {
       if (block.parentId !== root || owner.readable && !owner.readable(block)) return []
       const { body, resource } = this.stored(snapshot, block.id, block.revision)
@@ -349,8 +385,8 @@ export class LearningPresentation {
     }) }
   }
 
-  read(owner: Owner, version: string, id: string): Stored {
-    const snapshot = this.current(owner, version)
+  read(owner: Owner, version: string, id: string, historical = false): Stored {
+    const snapshot = historical ? this.publishedVersion(owner, version) : this.current(owner, version)
     const block = snapshot.blocks.find(block => block.id === id && block.parentId === root) ?? denied()
     if (owner.readable && !owner.readable(block)) return denied()
     return this.stored(snapshot, block.id, block.revision)

@@ -5,11 +5,15 @@ import { diagnosticContext, issue, type InputDiagnostic } from '../../shared/inp
 import defaults from '../../shared/contracts/development-defaults.json'
 import { HarnessKernel, type HarnessRun, type Lane, type WaitKey } from '../harness/kernel'
 import { runModelWork, type HarnessTool, type ModelCheckpoint, type ToolScope } from '../harness/model-turn'
+import { authorizeTool, registeredTool, type ToolContract, type ToolResultRef } from '../harness/tool-contract'
+import { executionFlow } from '../harness/execution-flow'
+import type { FlowDetail, FlowResult } from '../../shared/execution-flow'
+import { operationStatusTool } from '../harness/operation-tools'
 import { SegmentLedger } from '../harness/segments'
 import { workHistoryTool } from '../harness/turn-context'
 import { workTools } from '../harness/work-tools'
 import { QueryCursors } from '../harness/query-cursors'
-import { resultLimit, ToolOutcomeError } from '../harness/tool-feedback'
+import { resultLimit } from '../harness/tool-feedback'
 import { ModelError, type ChatMessage, type ToolCall } from '../model/adapter'
 import { normalizeToolInputJson } from '../model/json-normalization'
 import { capacityPlan, rejectedContext } from '../model/capacity'
@@ -27,27 +31,31 @@ import { confirmedHarnessAnswer, type ConversationBinding } from '../runner/conv
 import { LearningGuidance, type BoundGuidance, type GuidanceEvidence, type Preparation } from './guidance'
 import { helpPurposes, materialHelpPurposes, type CandidatePurpose, type HelpPurpose, type MaterialHelpPurpose } from '../../shared/learning-guidance'
 import { LearningPresentation, compactLearningPresentationSchema, learningBlockInput, learningBlockSchema, learningPresentationSchema, materialPresentationSchema, presentationText, publicExercise, type StoredLearningBlock } from './presentation'
-import type { LearningFragmentOwner, LearningMaterialFocus, LearningMediaResource, LearningPresentationRequest, MaterialQuestion } from '../../shared/learning-presentation'
+import type { LearningFragmentOwner, LearningFragmentRef, LearningMaterialFocus, LearningMediaResource, LearningPresentationRequest, MaterialQuestion } from '../../shared/learning-presentation'
 import { MaterialPractice, materialPracticeContext, materialPracticeMessages } from './material-practice'
 import { LearningContinuity } from './continuity'
 import type { LearningFact } from '../../shared/learning-continuity'
+import type { ReadingAnchor } from '../../shared/learning-practice'
 import type { HelpMode } from '../../shared/learning-guidance'
-import { learningMarkdownSections } from '../../shared/formatted-content'
+import { learningMarkdownSections, parseContentMarkup, structuredTitleKey } from '../../shared/formatted-content'
 import { learningQuestion, learningQuestionAnswer } from './clarifications'
 
 type RecordEvent = (taskId: string, kind: string, payload: Record<string, unknown>) => string
 type ExtraTools = (run: HarnessRun, materials: () => readonly string[], stage: 'planning' | 'delivery' | 'workspace', edit?: LearningEdit, focus?: LearningMaterialFocus, materialWrite?: boolean, delegated?: { workId: string; grants(): readonly string[] }) => HarnessTool[]
 const planRules = 'Choose delivery from the request and its conversation. Use deliver_learning_reply for chat or clarification. For a new artifact or a requested change, bind a plan first. Keep sections in one handout unless separate documents are wanted. If the learner requests a chat recap after publication, include summary in the plan; otherwise omit it. Artifact bodies belong in the publication tools.'
 const editRules = 'Change only the bound blocks. Read their baselines and submit HTML via the edit tool. Report the outcome without repeating the edited body. Check content_status when uncertain.'
-type PluginResult = { operation_id?: string; execution: string; dispatch?: string; delivery: string;
-  error?: { code: string; message?: string; diagnostic?: InputDiagnostic; rpc_code?: number } }
 type LearningConversationInput = { text: string; conversation: ConversationBinding }
 type LearningClarification = { question: string; focus?: LearningMaterialFocus }
 type WorkspaceReply = 'answer' | 'sidebar' | 'clarification' | 'coordination' | 'new_material'
-type SavedLearningInput = LearningConversationInput & { material_scope?: 'request'; client_selection?: { resource_ids: string[]; import_ids: string[] }; learning_workspace?: { delivery: 'material' | 'sidebar'; focus?: LearningMaterialFocus; clarification_id?: string }; learning_publication_retry?: LearningConversationInput; learning_feedback?: LearningFeedback; learning_guidance?: BoundGuidance; learning_preparation?: Preparation; learning_preference?: HelpMode }
+type ReplyBody = ReturnType<typeof answerEvidence> & { contentSources: BlockRef[] }
+type SavedLearningInput = LearningConversationInput & { material_scope?: 'request'; client_selection?: { resource_ids: string[]; import_ids: string[] }; learning_workspace?: { delivery: 'material' | 'sidebar'; current_material?: LearningFragmentRef; focus?: LearningMaterialFocus; clarification_id?: string }; learning_publication_retry?: LearningConversationInput; learning_feedback?: LearningFeedback; learning_guidance?: BoundGuidance; learning_preparation?: Preparation; learning_preference?: HelpMode }
+const materialEditingGuidance = 'Update existing learning material in place by default. When keeping the original, insert the addition where it belongs. Create material for a first delivery or when the learner asks for a separate one. Current material and selected passages are context; if the goal or target is unclear, inspect it or ask.'
 const residentWork = { app: 32, task: 8, appForegroundReserve: 4, taskForegroundReserve: 2 }
 const modelLeaseMs = 30_000 // Renewable liveness window, independent of the configured request deadline.
-const materialPlanTool = 'plan_learning_material', materialUnitTool = 'publish_learning_unit'
+const materialPlanTool = 'plan_learning_material', materialUnitTool = 'publish_learning_unit', materialPublishTool = 'publish_learning_material'
+type MaterialPublication = { document: string; operation: string; title: string; units?: string[]; legacySlots?: true }
+const publicationKey = { ...deliveryKey, description: 'Publication identity within this request. Omit for the shared default; use a different key for a separate material.' }
+const publicationUnitSlot = (publication: MaterialPublication, index: number) => publication.legacySlots ? unitSlot(index) : `material/${publication.document}/${unitSlot(index)}`
 const isWorkspaceWork = (key: string) => key === learningWorkspaceWork || key === learningWorkspacePublicationWork || key === explicitPreparationWork
 type ScheduledRun = { run: HarnessRun; config: string; attachments: readonly { id: string }[] }
 const unitSlot = (index: number) => `unit/${index + 1}`
@@ -74,20 +82,23 @@ function authorizedTranscript(messages: readonly ChatMessage[], tools: readonly 
     if (!call) return message
     if (forHistory && call.function.name === 'read_work_history' && JSON.parse(message.content ?? 'null')?.status === 'ok')
       return { ...message, content: JSON.stringify({ status: 'reference', note: 'Read the original cursor.' }) }
-    if (!tool && (call.function.name.startsWith('content_') || ['list_request_materials', 'read_request_material', 'recall_learning_history'].includes(call.function.name))) {
+    if (!tool) {
       const result = JSON.parse(message.content ?? 'null')
       if (result?.status === 'invalid' && result.code === 'HARNESS_TOOL_UNAVAILABLE') return message
       call.function.arguments = '{}'
       const fix = 'Use the tools currently offered to rediscover authorized content.'
       return { ...message, content: JSON.stringify({ status: 'failed', code: 'CONTENT_ACCESS_DENIED', message: 'The previous tool and its receipt are no longer available to this work.', fields: [{ path: '/name', fix }] }) }
     }
-    if (!tool?.validateReplay) return message
+    if (!tool || !tool.validateReplay && !tool.contract) return message
     try {
       const result = JSON.parse(message.content ?? 'null')
       if (result?.status === 'ok') {
         const args = normalizeToolInputJson(call.function.arguments)
         if (args.kind !== 'parsed' || !args.value || typeof args.value !== 'object' || Array.isArray(args.value)) throw new ContractError('HARNESS_TOOL_ARGUMENTS', 'The recorded arguments are not a JSON object.')
-        tool.validateReplay(args.value as Record<string, unknown>, result.data)
+        authorizeTool(call.function.name, registeredTool(tool), args.value as Record<string, unknown>, 'replay')
+        if (result.data?.details_available === true && typeof result.data.result_ref === 'string' && definitions.has('operation_status'))
+          definitions.get('operation_status')!.validateReplay?.({ operation_key: result.data.result_ref })
+        else tool.validateReplay?.(args.value as Record<string, unknown>, result.data)
       }
       return message
     } catch (error) {
@@ -163,19 +174,6 @@ function declaredAnswerEvidence(text: string, available: ReadonlyMap<string, Sou
   }
   return { text, sources: [...sources.values()] }
 }
-export function usablePluginResult(result: PluginResult): PluginResult {
-  if (result.execution !== 'success' || result.delivery !== 'delivered') {
-    const { operation_id, execution, dispatch, delivery, error } = result
-    const unknown = execution === 'unknown'
-    throw new ToolOutcomeError(unknown ? 'HARNESS_OPERATION_UNKNOWN' : error?.code ?? 'HARNESS_PLUGIN_FAILED',
-      error?.message ?? (unknown ? 'The original plugin operation has no confirmed outcome.' : 'The original plugin operation did not deliver a usable result.'),
-      'Use plugin_status with details.operation_id when available. Inspect the original outcome before deciding whether another call is appropriate.',
-      { execution, delivery, ...(dispatch ? { dispatch } : {}), ...(operation_id ? { operation_id } : {}),
-        ...(unknown && error?.code ? { cause_code: error.code } : {}), ...(error?.rpc_code !== undefined ? { rpc_code: error.rpc_code } : {}) }, error?.diagnostic)
-  }
-  return result
-}
-
 export class LearningHarnessRuntime {
   readonly kernel: HarnessKernel
   readonly segments: SegmentLedger
@@ -211,10 +209,19 @@ export class LearningHarnessRuntime {
       (task, run) => this.cancel(task, run, 'USER_CANCELLED'),
       (task, q) => q.block_id === 'transfer' ? [] : this.presentation.questionVersions(this.fragmentOwner(task, { material_id: q.document_id }), q.block_id, q.question_revision),
       (task, anchor) => {
-        this.fragmentOwner(task, { material_id: anchor.document_id })
+        const owner = this.fragmentOwner(task, { material_id: anchor.document_id })
+        const document: ReadingAnchor = { document_id: anchor.document_id }
+        if (!anchor.block_id) return document
         const current = this.presentation.snapshot(task, anchor.document_id)
-        if (!current?.blocks.some(block => block.id === anchor.block_id && block.parentId === current.rootId && this.canReadMaterialBlock(task, anchor.document_id, block)))
-          throw new ContractError('CONTENT_VERSION_UNAVAILABLE', '阅读位置已不可用。')
+        const block = current?.blocks.find(block => block.id === anchor.block_id && block.parentId === current.rootId)
+        if (!block || !current || !this.canReadMaterialBlock(task, anchor.document_id, block)) return document
+        const result: ReadingAnchor = { ...document, block_id: block.id }
+        if (anchor.section_key === structuredTitleKey && block.title) result.section_key = anchor.section_key
+        else if (anchor.section_key && block.kind === 'markdown') {
+          const body = this.presentation.read(owner, current.version, block.id).body
+          if (body.kind === 'markdown' && parseContentMarkup(body.text).headings.some(heading => heading.key === anchor.section_key)) result.section_key = anchor.section_key
+        }
+        return result
       })
   }
 
@@ -251,6 +258,42 @@ export class LearningHarnessRuntime {
 
   assertSources(task: string, sources: readonly SourceRef[]): void {
     for (const source of sources) this.materials.source(task, source, false)
+  }
+
+  resolveFlowResult(task: string, ref: ToolResultRef, receipt: string): FlowResult | undefined {
+    try {
+      if (ref.kind === 'message' && ref.id === receipt) {
+        const raw = this.db.prepare(`SELECT r.payload_json FROM records r JOIN tasks t ON t.id=r.task_id
+          WHERE r.task_id=? AND r.id=? AND t.state NOT IN ('deleting','stopping') AND ${confirmedHarnessAnswer}`).pluck().get(task, ref.id) as string | undefined
+        if (!raw) return
+        const body = JSON.parse(raw)
+        this.assertSources(task, body.sources ?? [])
+        for (const source of (body.content_sources ?? []) as BlockRef[]) {
+          if (this.presentation.isMaterial(task, source.documentId)) {
+            const block = this.presentation.snapshot(task, source.documentId, source.version)?.blocks.find(block => block.id === source.blockId)
+            if (!block || !this.canReadMaterial(task, source.documentId) || !this.canReadMaterialBlock(task, source.documentId, block)) return
+          } else {
+            const original = this.db.prepare(`SELECT evidence_snapshot_json FROM view_history WHERE task_id=? AND view_id=? AND CAST(view_revision AS TEXT)=?`)
+              .pluck().get(task, source.documentId, source.version) as string | undefined
+            if (!original) return
+            this.assertSources(task, JSON.parse(original).learning_sources ?? [])
+          }
+        }
+        return { kind: 'message', id: ref.id, version: typeof ref.version === 'number' ? ref.version : 1 }
+      }
+      if (ref.kind === 'learning-material' && typeof ref.version === 'string' && this.canReadMaterial(task, ref.id)) {
+        const snapshot = this.presentation.snapshot(task, ref.id, ref.version)
+        if (snapshot?.blocks.some(block => block.parentId !== null && (!ref.anchor || ref.anchor === block.id) && this.canReadMaterialBlock(task, ref.id, block)))
+          return { kind: 'material', id: receipt, document_id: ref.id, version: ref.version, ...(ref.anchor ? { block_id: ref.anchor } : {}) }
+      }
+      if (ref.kind === 'content-page' && typeof ref.version === 'number') {
+        const page = this.db.prepare('SELECT view_id,evidence_snapshot_json FROM view_history WHERE task_id=? AND id=? AND view_revision=?')
+          .get(task, ref.id, ref.version) as { view_id: string; evidence_snapshot_json: string } | undefined
+        if (!page || page.view_id !== ref.locator) return
+        this.assertSources(task, JSON.parse(page.evidence_snapshot_json).learning_sources ?? [])
+        return { kind: 'history', id: ref.id, view_id: page.view_id, version: ref.version }
+      }
+    } catch (error) { if (!(error instanceof ContractError)) throw error }
   }
 
   private importGrants(task: string, imports: readonly string[]): string[] {
@@ -296,7 +339,7 @@ export class LearningHarnessRuntime {
       return { resolve: (key, kind) => { const id = materials.resourceFor(key); return id ? this.materials.media(task, id, kind) : undefined }, sources }
     }, (task, resource) => this.mediaAvailable(task, resource), (task, refs) => {
       for (const ref of refs) this.materials.source(task, ref, false)
-    }, (intent, request, version) => {
+    }, (intent, request, version, anchor) => {
       intent.valid()
       const task = intent.current.taskId, run = owner(task, intent.principal)
       const work = editingWork(run, intent)
@@ -306,10 +349,12 @@ export class LearningHarnessRuntime {
       const slot = workspaceAgent ? `edit/${intent.operationId}` : tutoringReplySlot
       this.kernel.declareDelivery(run, work, [{ key: slot, required: !workspaceAgent }])
       const candidate = this.kernel.candidate(run, work, slot, intent.attemptId, { version }, intent.valid)
-      const receipt = this.kernel.confirm(run, work, candidate, intent.valid, () => ({ version: 1, ref: this.record(task, 'harness.answer', {
-        text: '已更新原处的学习材料。', delivery: 'learning-material', fragment_id: intent.current.documentId,
-        revision_operation_id: intent.operationId, material_version: version, request_id: request, run_id: run.id, reply_to: run.inputRecordId, model_config_id: model,
-      }) }))
+      const receipt = this.kernel.confirm(run, work, candidate, intent.valid, () => ({ version: 1,
+        result: { kind: 'learning-material', id: intent.current.documentId, version, ...(anchor ? { anchor } : {}) },
+        ref: this.record(task, 'harness.answer', {
+          text: '已更新原处的学习材料。', delivery: 'learning-material', fragment_id: intent.current.documentId,
+          revision_operation_id: intent.operationId, material_version: version, request_id: request, run_id: run.id, reply_to: run.inputRecordId, model_config_id: model,
+        }) }))
       return receipt.businessRef
     }, (task, principal) => owner(task, principal).requestId))
   }
@@ -442,13 +487,14 @@ export class LearningHarnessRuntime {
   present(request: LearningPresentationRequest) {
     const owner = this.fragmentOwner(request.task_id, request)
     const available = (resource: LearningMediaResource) => this.mediaAvailable(request.task_id, resource)
-    if (request.type === 'host.learning.fragment') return this.presentation.manifest(owner, available)
+    const historical = 'material_id' in request && request.type !== 'host.learning.predict'
+    if (request.type === 'host.learning.fragment') return this.presentation.manifest(owner, available, historical ? request.version : undefined)
     if (owner.documentId !== request.document_id) throw new ContractError('CONTENT_ACCESS_DENIED', 'The block belongs to another learning fragment.')
     if (request.type === 'host.learning.fragment.export') {
-      this.presentation.assertVersion(owner, request.version)
-      return { text: this.presentation.manifest(owner, available).blocks.map(block => block.fallback).join('\n\n') }
+      if (!historical) this.presentation.assertVersion(owner, request.version)
+      return { text: this.presentation.manifest(owner, available, historical ? request.version : undefined).blocks.map(block => block.fallback).join('\n\n') }
     }
-    const read = () => this.presentation.read(owner, request.version, request.block_id)
+    const read = () => this.presentation.read(owner, request.version, request.block_id, historical)
     const result = read()
     if (request.type === 'host.learning.predict') {
       const selected = result.body.kind === 'prediction' && result.body.choices[request.choice]
@@ -459,7 +505,7 @@ export class LearningHarnessRuntime {
       : result.body.kind === 'exercise' ? publicExercise(result.body)
       : { ...result.body, ...((result.body.kind === 'image' || result.body.kind === 'audio') ? { available: !!result.resource && available(result.resource) } : {}) }
     if (!result.resource) throw new ContractError('LEARNING_SOURCE_UNAVAILABLE', 'This block has no media to play.')
-    return this.materials.mediaChunk(request.task_id, result.resource, request.offset, () => this.presentation.assertVersion(owner, request.version))
+    return this.materials.mediaChunk(request.task_id, result.resource, request.offset, () => { read() })
   }
 
   requestHelp(task: string, object: string, purpose: CandidatePurpose, model: string, open: boolean, selection?: { candidateId?: string; operationKey?: string }) {
@@ -546,8 +592,11 @@ export class LearningHarnessRuntime {
         if (JSON.stringify(selection) !== JSON.stringify({ config: lease.config, revision: lease.revision, attachments: attachments.map(item => item.id) }))
           throw new ContractError('HARNESS_INPUT_INVALID', 'The accepted model configuration or material selection changed during recovery')
         const work = this.kernel.activate(run, undefined, key)
+        const savedCheckpoint = this.kernel.readCheckpoint<ModelCheckpoint>(run, work)
         const delegated = work.kind === 'agent'
         const workspaceAgent = isWorkspaceWork(work.key) || delegated
+        const primaryReply = work.key === learningWorkspaceWork && !delegated && !prep && !feedbackBinding && !guidance && input.learning_workspace?.delivery === 'sidebar'
+        if (primaryReply) this.kernel.bindTerminalDelivery(run, work, tutoringReplySlot)
         const route = this.kernel.binding<LearningRoute>(run, learningRouteKey)
         const oldPublication = this.kernel.binding<LearningPublication | null>(run, 'learning-publication')
         const planning = !workspaceAgent && !prep && !feedbackBinding && (work.key === deliveryPlanningWork || !route && oldPublication === undefined)
@@ -582,6 +631,7 @@ export class LearningHarnessRuntime {
           ownsMaterialScope ? workMaterials : undefined, ownsMaterialScope ? new QueryCursors(this.db, work.id, 'materials') : undefined)
         const edit = route?.mode === 'edit' ? route.edit : undefined
         const selectedFocus = delegated ? undefined : saved.learning_workspace?.focus
+        const currentMaterial = delegated || target?.restricted ? undefined : saved.learning_workspace?.current_material
         const clarification = !workspaceAgent && saved.learning_workspace && !selectedFocus && instructions.trim() ? this.precedingClarification(run.taskId, conversation) : undefined
         const focusStatus = () => {
           if (!selectedFocus) return undefined
@@ -600,11 +650,7 @@ export class LearningHarnessRuntime {
           ? planning ? 'Read relevant blocks when needed. If the request calls for editing existing material, bind the exact target. If the target remains unclear, ask before writing.'
             : 'Use the relevant blocks of existing handouts and cite the heading and version read.' : ''
         const units = !planning && !workspaceAgent && route?.mode === 'material' ? route : undefined
-        const activeUnits = () => {
-          const saved = workspaceAgent ? this.kernel.binding<LearningRoute>(run, learningRouteKey) : units
-          return saved?.mode === 'material' ? saved : undefined
-        }
-        const orderedPublishing = !delegated && canWriteMaterials
+        const orderedPublishing = canWriteMaterials && (!delegated || grants().includes('learning:publish'))
         const stageRules = planning ? (saved.learning_workspace ? '' : planRules) : publication ? this.publicationInstructions(publication, materials.keyFor)
           : units ? `Publish each complete unit using publish_learning_unit. Units belong to one material and can arrive in any order. Plan: ${JSON.stringify(units.units)}`
           : edit ? `${edit.material ? 'Read the target and any real dependencies completely at the bound version. Apply the change with content_submit using the returned readRefs. Replace in place, or insert next to the target if keeping the original. If you still need a decision from the learner, use deliver_learning_reply with delivery clarification and leave the material unchanged.' : editRules} Planned targets: ${JSON.stringify({ documentId: edit.documentId, version: edit.version, blockIds: edit.targets })}.` : ''
@@ -615,10 +661,11 @@ export class LearningHarnessRuntime {
           : guidance ? `The bound learning object stays the same for this request. Preferred help: ${guidance.mode}. Follow explicit current instructions. For an explicit request to open prepared help or stop, use use_learning_help. In a restricted question never provide its answer or decisive steps.`
           : input.learning_preference ? `The learner saved a default preference for ${input.learning_preference} help. Follow the explicit request first.` : ''
         const workspaceInstructions = saved.learning_workspace && (planning || workspaceDialogue || workspaceAgent) ? [saved.learning_workspace.delivery === 'material'
-          ? workspaceAgent ? 'Choose how to help using the current request and context. Use new_material to publish, content_submit to edit, clarification for a question, and coordination for a brief process message. Sidebar teaching requires the learner’s explicit per-request sidebar choice.'
+          ? workspaceAgent ? materialEditingGuidance
             : 'Choose the result from the learner’s intent. Publish standalone learning material in the center. Use sidebar when the learner wants a conversational reply. If you cannot tell whether to reply there or update the material, ask one specific question with clarification before changing anything.'
-          : 'The learner chose an Agent pane reply for this request. Answer or ask a clarification there.',
-        focus ? 'A referenced paragraph supplies context. It does not imply a request to edit.' : '',
+          : primaryReply ? 'Your final text is sent to the Agent pane. Use the reply tool to send progress or ask a question before ending.'
+            : 'The learner chose an Agent pane reply for this request. Answer or ask a clarification there.',
+        focus && !workspaceAgent ? 'A referenced paragraph supplies context. It does not imply a request to edit.' : '',
         clarification ? 'The preceding clarification is conversation context. Use it when the current message answers that question.' : '',
         !instructions.trim() ? workspaceAgent ? 'No learning goal was supplied. The learner is starting from materials.' : 'No learning goal was supplied. Use the bound source material to infer a useful starting point. Explain its topic and scope in the material, and ask only if a meaningful start is impossible.' : ''].join(' ') : ''
         const practiceRules = feedbackBinding && workspaceAgent ? 'The selected question and attempt are data. Use read_learning_attempt to inspect the original version and authorized answers, or await_learning_answer for an explicitly needed formal submission. Use deliver_learning_reply with practice_feedback to place feedback under this attempt. A formative attempt is not a formal grade; do not disclose protected solutions.' : ''
@@ -644,7 +691,32 @@ export class LearningHarnessRuntime {
             return this.kernel.bind(run, key, () => ({ tool: name, input, data })).data
           } }
         }
-        if (workspaceAgent) tools.push(workHistoryTool(() => authorizedTranscript(this.kernel.readCheckpoint<ModelCheckpoint>(run, work)?.history ?? [], tools, true)))
+        if (workspaceAgent) tools.push(operationStatusTool(this.kernel, run, work, () => tools),
+          workHistoryTool(() => authorizedTranscript(this.kernel.readCheckpoint<ModelCheckpoint>(run, work)?.history ?? [], tools, true)))
+        const canReadDeliveryOutcome = workspaceAgent && !delegated && !target?.restricted && !prep && !feedbackBinding
+        if (canReadDeliveryOutcome) {
+          const readOutcome = (args: Readonly<Record<string, unknown>>) => {
+            const request_id = args.request_id === undefined ? run.requestId : String(args.request_id)
+            if (!this.db.prepare(`SELECT 1 FROM harness_runs h JOIN records m ON m.id=h.input_record_id AND m.task_id=h.task_id
+              JOIN tasks t ON t.id=h.task_id AND t.state='active' WHERE h.task_id=? AND h.request_id=? AND (m.sequence<=? OR h.id=?)`)
+              .get(run.taskId, request_id, conversation.through_sequence, run.id)) throw new ContractError('EXECUTION_FLOW_UNAVAILABLE', 'This request is outside the available conversation.',
+                'Omit request_id for the current request, or use an exact request ID from this conversation.')
+            const result = executionFlow(this.db, { type: 'host.execution.flow', task_id: run.taskId, mode: 'locate', target: { kind: 'request', id: request_id } }, '', {
+              resolveResult: (ref, receipt) => this.resolveFlowResult(run.taskId, ref, receipt),
+            }) as FlowDetail
+            return { request_id, state: result.request.state, reply: result.request.reply ?? null, required_missing: result.request.missing,
+              pending_operations: result.request.unknown, confirmed: result.delivery.items.flatMap(item => item.result ? [item.result] : []),
+              more_deliveries: result.delivery.next_cursor !== null }
+          }
+          tools.push({ definition: { type: 'function', function: { name: 'read_delivery_outcome', description: 'Check confirmed results and delivery state. Omit request_id to check this request.',
+            parameters: { type: 'object', additionalProperties: false, properties: { request_id: { type: 'string', minLength: 1, maxLength: 200, description: 'Exact ID of a request in this conversation.' } } } } },
+          interruptibleRead: true, refreshResult: true, run: readOutcome,
+          validateReplay: (args, previous) => {
+            const current = readOutcome(args)
+            const old = previous as ReturnType<typeof readOutcome> | undefined
+            if (old && JSON.stringify(old) !== JSON.stringify(current)) throw new ContractError('EXECUTION_FLOW_CHANGED', 'The delivery state changed; read the current outcome.')
+          } })
+        }
         if (workspaceAgent && !target?.restricted) tools.push(...workTools(this.kernel, run, work, delegable, () => this.pump()))
         if (workspaceAgent && !delegated && !target?.restricted) tools.push({
           definition: { type: 'function', function: { name: 'read_learning_clarification', description: 'Read a question and its exact answer by clarification_id. Use the id returned when asking, or the one attached to the current request.',
@@ -698,6 +770,7 @@ export class LearningHarnessRuntime {
         }
         const evidence = (transcript: readonly ChatMessage[]) => new Map([...evidenceExcerpts(transcript)].map(([key, item]) => [key, item.ref]))
         const deliveryContext: Record<string, unknown> = {
+          ...(canReadDeliveryOutcome ? { request_id: run.requestId } : {}),
           ...(focus ? { selected_paragraph: focus } : {}), ...(clarification ? { preceding_clarification: clarification.question } : {}),
           ...(workspaceAgent && !delegated && saved.learning_workspace?.clarification_id ? { clarification_id: saved.learning_workspace.clarification_id } : {}),
           ...(workspaceAgent && !target?.restricted ? { delegable_grants: grants(), ...(registration ? { work_key: work.key, dependencies: registration.needs } : {}) } : {}),
@@ -705,7 +778,12 @@ export class LearningHarnessRuntime {
         const currentDeliveryData = () => {
           const { selected_paragraph: _previous, ...data } = deliveryContext
           const status = focusStatus(), explicit = saved.client_selection?.resource_ids ?? selected
+          const currentSnapshot = currentMaterial && this.canReadMaterial(run.taskId, currentMaterial.document_id)
+            ? this.presentation.snapshot(run.taskId, currentMaterial.document_id) : undefined
+          const materialContext = !currentMaterial ? {} : currentSnapshot ? { current_material: currentMaterial, current_material_version: currentSnapshot.version }
+            : { current_material_status: 'unavailable' }
           return { role: 'user' as const, content: JSON.stringify({ delivery_context: { ...data,
+            ...materialContext,
             ...(status === 'available' ? { selected_paragraph: selectedFocus } : status ? { selected_paragraph_status: status } : {}),
             ...(!delegated && !target?.restricted ? { attachments: materials.inventory(explicit),
               selected_resources: explicit.map(id => ({ resource_id: id, state: this.materials.available(run.taskId, id) ? 'available' : 'unavailable' })),
@@ -725,11 +803,75 @@ export class LearningHarnessRuntime {
           const receipt = this.kernel.binding<unknown>(run, effectKey(key))
           return receipt === undefined ? { confirmed: false as const } : { confirmed: true as const, result: receipt }
         }
+        const reconcileMaterialEffect = (key: string) => {
+          const saved = reconcileEffect(key)
+          if (!saved.confirmed) throw new ContractError('HARNESS_OPERATION_UNKNOWN', 'The dispatched learning effect has no receipt. Check formal content and work status before choosing another action.')
+          return saved
+        }
         // The effect and its replay receipt commit together. No effect changes work state.
         const workspaceEffect = <T,>(scope: ToolScope, apply: () => T): T => this.db.transaction(() => {
           scope.valid()
           return this.kernel.bind(run, effectKey(scope.operationKey), apply)
         }).immediate()
+        const unresolvedMainReply = (except = '') => !!this.db.prepare(`SELECT 1 FROM harness_operations o JOIN harness_operation_state s USING(work_id,operation_key)
+          WHERE o.work_id=? AND o.tool=? AND o.operation_key!=? AND json_extract(s.input,'$.delivery')='sidebar'
+          AND json_extract(s.input,'$.delivery_key') IS NULL AND json_extract(s.input,'$.message_role')='answer'
+          AND (s.state IN ('dispatched','unknown') OR json_extract(s.evidence_json,'$.state') IN ('pending','unknown')) LIMIT 1`)
+          .get(work.id, learningDirectReply, except)
+        const publicationBinding = (key?: string) => key === undefined ? 'learning-material:default' : `learning-material:key:${key}`
+        const findPublication = (key?: string): MaterialPublication | undefined => {
+          const saved = this.kernel.binding<MaterialPublication>(run, publicationBinding(key))
+          if (saved || key !== undefined) return saved
+          // Existing in-flight plans retain their original document and unit slots.
+          const legacy = this.kernel.binding<LearningRoute>(run, learningRouteKey)
+          if (legacy?.mode === 'material') return { document: this.kernel.binding<string>(run, 'ordered-material-document') ?? run.id,
+            operation: legacy.operation, title: legacy.title, units: legacy.units, legacySlots: true }
+          if (this.presentation.isMaterial(run.taskId, run.id)) return { document: run.id, operation: 'confirmed', title: this.materialTitle(run.taskId) }
+        }
+        const assertPublicationGrant = () => {
+          const allowed = grants()
+          if (!canWriteMaterials || delegated && (!allowed.includes('learning:publish') || registration?.grants.some(grant => !allowed.includes(grant))))
+            throw new ContractError('HARNESS_WORK_ACCESS_DENIED', 'This work may publish only with its currently authorized inputs and learning:publish grant.')
+        }
+        const materialProof = (value: unknown) => {
+          const published = value as { receipt?: string; document?: string; version?: string }
+          return published.receipt && published.document && published.version ? { state: 'confirmed' as const, results: [
+            { kind: 'learning-material', id: published.document, version: published.version, locator: published.receipt },
+          ] } : { state: 'none' as const }
+        }
+        const validateReplySources = (sources: readonly SourceRef[], contentSources: readonly BlockRef[]) => {
+          for (const ref of sources) this.materials.source(run.taskId, ref, false)
+          const read = tools.find(tool => tool.definition.function.name === 'content_read')?.validateReplay
+          for (const source of contentSources) {
+            if (!read) throw new ContractError('CONTENT_ACCESS_DENIED', 'A reply dependency is no longer readable.')
+            read({}, { source })
+          }
+        }
+        const validateMaterialEffect = (_input: unknown, output: unknown) => {
+          const record = output as { receipt?: string; document?: string; version?: string } | undefined
+          if (!record?.receipt) return
+          if (record.document && this.presentation.isMaterial(run.taskId, record.document)) {
+            const snapshot = this.presentation.snapshot(run.taskId, record.document, record.version)
+            if (!snapshot || snapshot.blocks.some(block => !this.canReadMaterialBlock(run.taskId, record.document!, block)))
+              throw new ContractError('CONTENT_ACCESS_DENIED', 'A protected publication dependency was withdrawn.')
+          }
+          const raw = this.db.prepare('SELECT payload_json FROM records WHERE id=? AND task_id=?').pluck().get(record.receipt, run.taskId) as string | undefined
+          const body = raw && JSON.parse(raw)
+          validateReplySources(body?.sources ?? [], body?.content_sources ?? [])
+        }
+        const createPublication = (scope: ToolScope, tool: string, key: string | undefined, title: string, units?: string[]) => {
+          assertPublicationGrant()
+          const existing = findPublication(key)
+          if (existing) {
+            const snapshot = this.canReadMaterial(run.taskId, existing.document) ? this.presentation.snapshot(run.taskId, existing.document) : undefined
+            throw structuredError('LEARNING_PUBLICATION_ALREADY_BOUND', diagnosticContext(tool, 'operation_input', 'resubmit_tool_call'),
+              [issue('LEARNING_PUBLICATION_ALREADY_BOUND', '/publication_key', 'An unused publication identity',
+                `${existing.units ? 'Continue the ordered plan with publish_learning_unit. ' : ''}${snapshot ? `Use content_list or content_read for document ${existing.document} at version ${snapshot.version}, then content_submit to revise it. ` : ''}Use a different publication_key only for an independent material.`)])
+          }
+          return this.kernel.bind<MaterialPublication>(run, publicationBinding(key), () => ({
+            document: key === undefined ? run.id : randomUUID(), operation: `${work.id}:${scope.operationKey}`, title, ...(units ? { units } : {}),
+          }))
+        }
         const attemptData = () => {
           if (!materialBinding) {
             const answer = formalLearningAnswer(this.db, run.taskId, feedbackBinding!)
@@ -755,11 +897,11 @@ export class LearningHarnessRuntime {
               return { state: this.inputReady(run.taskId, key) ? 'submitted' : 'waiting' }
             }), reconcile: reconcileEffect })
         }
-        const publishReply = (value: ReturnType<typeof answerEvidence> & { contentSources: BlockRef[] }, blocks?: StoredLearningBlock[], title?: string, outcome?: WorkspaceReply, pages?: { history_id: string; view_revision: number }[], waits = false) => {
+        const publishReply = (value: ReplyBody, blocks?: StoredLearningBlock[], title?: string, outcome?: WorkspaceReply, pages?: { history_id: string; view_revision: number }[], waits = false, creation?: MaterialPublication) => {
           const destination = input.learning_workspace?.delivery
           const clarify = outcome === 'clarification', sidebar = destination === 'sidebar' || outcome === 'sidebar'
-          const formal = destination === 'material' && !clarify && !sidebar && outcome !== 'coordination'
-          const document = workspaceAgent && (this.presentation.snapshot(run.taskId, run.id) || activeUnits()) ? randomUUID() : run.id
+          const formal = workspaceAgent ? !!creation : destination === 'material' && !clarify && !sidebar && outcome !== 'coordination'
+          const document = creation?.document ?? run.id
           let published: ReturnType<LearningPresentation['register']> | undefined
           if (formal || !destination && blocks) {
             const visible = blocks ? formal && !workspaceAgent ? legacySections(blocks) : blocks : markdownCandidates(value.text)
@@ -768,14 +910,81 @@ export class LearningHarnessRuntime {
           }
           const delivery = clarify ? 'learning-clarification' : outcome === 'coordination' ? 'learning-coordination' : sidebar ? 'learning-sidebar' : formal ? 'learning-material' : 'learning-text'
           const ref = this.record(run.taskId, 'harness.answer', { text: formal ? '学习材料已发布。' : value.text, ...(!formal && value.sources.length ? { sources: value.sources } : {}),
-            ...(value.contentSources.length ? { content_sources: value.contentSources } : {}), ...(published ? { fragment_id: published.document_id } : {}),
+            ...(value.contentSources.length ? { content_sources: value.contentSources } : {}), ...(published ? { fragment_id: published.document_id, ...(formal ? { material_version: published.version } : {}) } : {}),
             ...(pages?.length ? { published_pages: pages } : {}),
             ...(waits ? { wait_for_answer: true } : {}),
             ...(clarify && replyFocus ? { clarification_focus: replyFocus } : {}), delivery, request_id: run.requestId, run_id: run.id, reply_to: run.inputRecordId, model_config_id: config })
           if (formal) this.presentation.release({ task: run.taskId, document, request: run.requestId, title: title ?? this.materialTitle(run.taskId), receipt: ref,
             object: guidance?.object_id, published: 1, required: 1, sources: value.sources })
-          return { ref, version: 1, document: published?.document_id }
+          return { ref, version: 1, document: published?.document_id, material_version: published?.version,
+            ...(workspaceAgent && formal && published ? { result: { kind: 'learning-material', id: published.document_id, version: published.version } }
+              : workspaceAgent ? { result: { kind: 'message', id: ref } } : {}) }
         }
+        const prepareParagraph = (document: string, selection: { block: number; purpose: MaterialHelpPurpose }, blocks?: StoredLearningBlock[]) => {
+          const { block, purpose } = selection
+          const current = this.presentation.snapshot(run.taskId, document)
+          const selected = blocks?.[block - 1]
+          const offset = workspaceAgent || !blocks ? block : selected && legacySections([selected]).length === 1 ? legacySections(blocks.slice(0, block - 1)).length + 1 : undefined
+          const published = offset === undefined ? undefined : current?.blocks[offset]
+          if (!current || !published) throw new ContractError('LEARNING_PARAGRAPH_UNAVAILABLE', 'The selected block number did not resolve to a published paragraph.')
+          this.materialHelp(run.taskId, { document_id: current.documentId, version: current.version, block_id: published.id }, { purpose, model: config, prepare: true, ...(workspaceAgent ? { identity: {} } : {}) })
+        }
+        const helpWarning = (path: string, purpose: string, error: unknown) => {
+          const known = error instanceof ContractError ? error : undefined
+          const code = known?.code ?? 'LEARNING_HELP_ADMISSION_FAILED'
+          const message = known?.message ?? 'Optional help could not be prepared; the primary delivery was confirmed.'
+          this.record(run.taskId, 'learning.help.skipped', { purpose, request_id: run.requestId, code })
+          return { path, purpose, code, message, ...(known?.suggestion ? { suggestion: known.suggestion } : {}), ...(known?.diagnostic ? { diagnostic: known.diagnostic } : {}) }
+        }
+        const paragraphParameter = { type: 'object', additionalProperties: false, required: ['block', 'purpose'], properties: {
+          block: { type: 'integer', minimum: 1 }, purpose: { enum: materialHelpPurposes },
+        }, description: 'Optionally prepare one extra for a specific published block, numbered from one.' }
+        const publishedPages = (keys: readonly string[]) => keys.map(key => {
+          const receipt = this.kernel.delivery(run, artifactSlot(key))
+          const history = receipt && this.db.prepare('SELECT evidence_snapshot_json FROM view_history WHERE task_id=? AND id=? AND view_revision=?')
+            .pluck().get(run.taskId, receipt.businessRef, receipt.businessVersion) as string | undefined
+          if (!history || !receipt) throw new ContractError('HARNESS_PREREQUISITE_MISSING', `The named page ${key} is not confirmed.`)
+          for (const source of (JSON.parse(history).learning_sources ?? []) as SourceRef[]) this.materials.source(run.taskId, source, false)
+          return { history_id: receipt.businessRef, view_revision: receipt.businessVersion }
+        })
+        if (workspaceAgent && orderedPublishing) tools.push({
+          refreshResult: true,
+          contract: { version: 1, effect: 'content-write', available: () => canWriteMaterials && (!delegated || grants().includes('learning:publish')),
+            authorize: assertPublicationGrant, evidence: materialProof },
+          definition: { type: 'function', function: { name: materialPublishTool, description: 'Publish a separate learning material with a title and one body. To edit existing material, use content_submit.',
+            parameters: { type: 'object', additionalProperties: false, required: ['title'], ...singleBodyShape(), properties: {
+              title: materialTitle, text: { type: 'string', pattern: '\\S', description: 'Markdown body.' }, blocks: { ...materialPresentationSchema, description: 'Structured blocks instead of text.' },
+              publication_key: publicationKey, finish: { type: 'boolean', description: 'Set true to end the work after successful publication.' },
+              based_on_pages: { type: 'array', items: deliveryKey, uniqueItems: true },
+              ...(this.prepareHelp ? { prepare_paragraph: paragraphParameter } : {}),
+            } } } },
+          reconcile: reconcileMaterialEffect,
+          validateReplay: validateMaterialEffect,
+          run: (args, _signal, scope) => workspaceEffect(scope, () => {
+            const title = String(args.title).trim(), key = args.publication_key as string | undefined
+            const transcript = authorizedTranscript(this.kernel.readCheckpoint<ModelCheckpoint>(run, work)?.history ?? [], tools)
+            const available = evidence(transcript)
+            const blocks = args.blocks === undefined ? markdownCandidates(String(args.text)) : blockCandidates(args.blocks, available, { tool: materialPublishTool, path: '/blocks' })
+            const reply: ReplyBody = { ...declaredAnswerEvidence(presentationText(blocks.map(item => item.body)), available), contentSources: structuredEvidence(transcript) }
+            reply.sources = [...new Map([...reply.sources, ...blocks.flatMap(block => block.sources ?? [])].map(source => [source.key, source])).values()]
+            validateReplySources(reply.sources, reply.contentSources)
+            const pages = publishedPages((args.based_on_pages ?? []) as string[])
+            const creation = createPublication(scope, materialPublishTool, key, title)
+            const slot = `material/${creation.document}`
+            this.kernel.declareDelivery(run, work, [{ key: slot, required: false }])
+            const candidate = this.kernel.candidate(run, work, slot, scope.attemptId!, reply, scope.valid)
+            const receipt = this.kernel.confirm<ReplyBody>(run, work, candidate, scope.valid, value => publishReply(value, blocks, title, 'new_material', pages, false, creation))
+            let warning: ReturnType<typeof helpWarning> | undefined
+            if (args.prepare_paragraph) {
+              const selection = args.prepare_paragraph as { block: number; purpose: MaterialHelpPurpose }
+              try { prepareParagraph(creation.document, selection, blocks) }
+              catch (error) { warning = helpWarning(error instanceof ContractError && error.code === 'LEARNING_PARAGRAPH_UNAVAILABLE' ? '/arguments/prepare_paragraph/block' : '/arguments/prepare_paragraph', selection.purpose, error) }
+            }
+            if (args.finish === true) this.kernel.bind(run, `explicit-finish:${work.id}:${scope.operationKey.split(':')[0]}`, () => true)
+            return { mode: 'material', receipt: receipt.businessRef, document: creation.document, version: receipt.result?.version,
+              publication_key: key ?? null, ...(warning ? { warnings: [warning] } : {}) }
+          }),
+        })
         if (planning || workspaceAgent) {
           if (focus && saved.learning_workspace?.delivery !== 'sidebar' && this.prepareHelp && guidance?.mode !== 'hint' && !target?.restricted) tools.push({
             refreshResult: workspaceAgent,
@@ -891,10 +1100,34 @@ export class LearningHarnessRuntime {
             ...(prep?.explicit && !delegated ? ['candidate'] : []), ...(feedbackBinding && !delegated ? ['practice_feedback'] : [])]
             : edit ? ['clarification'] : workspace?.delivery === 'sidebar' ? ['answer', 'sidebar', 'clarification']
             : [...(typedReply || workspaceAgent ? [] : ['answer']), 'sidebar', 'clarification', ...(workspaceAgent && !offersMaterial ? [] : ['new_material'])]
+          const destination = {
+            sidebar: ['Send a conversational reply or progress update.', 'communication'],
+            coordination: ['Send an independent coordination message.', 'communication'],
+            clarification: ['Ask the learner a question in the Agent pane.', 'communication'],
+            new_material: ['Create a separate formal document in the learning area.', 'content-write'],
+            candidate: ['Save optional help privately.', 'internal'],
+            practice_feedback: ['Attach feedback to the selected attempt.', 'communication'],
+          } as const
+          const replyContract: ToolContract | undefined = workspaceAgent ? { version: 2, effect: 'communication', evidence: (value, input) => {
+            const output = value as { receipt?: string; document?: string; version?: string }
+            if (!output.receipt || input.delivery === 'candidate') return { state: 'none' }
+            return output.document ? materialProof(output) : { state: 'confirmed', results: [{ kind: 'message', id: output.receipt }] }
+          }, target: {
+            parameter: 'delivery', choices: (delegated ? ['new_material'] : deliveries).flatMap(value => {
+              if (!(value in destination)) return []
+              const [description, effect] = destination[value as keyof typeof destination]
+              return [{ value, description, effect, ...(['coordination', 'new_material'].includes(value) ? { advertise: false as const } : {}), available: () => {
+                if (value !== 'new_material') return !delegated
+                const current = grants()
+                return offersMaterial && (!delegated || current.includes('learning:publish') && !registration?.grants.some(grant => !current.includes(grant)))
+              } }]
+            }),
+          } } : undefined
           const reply: HarnessTool = {
             refreshResult: workspaceAgent,
+            contract: replyContract,
             definition: { ...learningDirectReplyDefinition, function: { ...direct,
-              ...(workspace ? { description: workspaceAgent ? 'Deliver explicitly to the learning area or Agent pane. Delivery does not end the work.'
+              ...(workspace ? { description: workspaceAgent ? 'Send a message or ask a question in the Agent pane. No change to the material.'
                 : edit ? 'Ask a necessary question in the Agent pane before changing the material. Call alone.'
                 : workspace.delivery === 'sidebar' ? 'Reply or ask a question in the Agent pane. Call alone.'
                 : 'Deliver a reply, publish standalone learning material, or ask a question. Call alone.' } : {}),
@@ -903,19 +1136,19 @@ export class LearningHarnessRuntime {
               ...(offersMaterial ? { blocks: workspaceAgent ? { ...materialPresentationSchema, description: 'Only for new_material. Supply blocks instead of text; put any Markdown in a block.' }
                 : workspace ? materialPresentationSchema : learningPresentationSchema } : {}),
               ...(workspace || workspaceAgent ? { delivery: { enum: delegated ? ['new_material'] : deliveries, description: edit ? 'Use clarification when the edit cannot proceed without the learner’s answer.'
-                : workspaceAgent ? 'Use new_material for teaching in the center, sidebar only with explicit sidebar permission, clarification to ask a question, or coordination for a process message.'
+                : workspaceAgent ? 'Select the intended destination.'
                 : `Use sidebar for a conversational answer and clarification for a question before proceeding.${workspace?.delivery === 'sidebar' ? ''
                   : typedReply ? ' Use new_material only for a separate learning goal.' : ' Use answer or new_material to publish in the learning area.'}` }, ...(!edit ? { title: materialTitle } : {}) } : {}),
               ...(!edit && guidance?.attempt && !target?.restricted ? { attempt_result: { enum: ['correct', 'partial', 'incorrect', 'unassessed'] } } : {}),
               ...(!edit && guidance && this.prepareHelp ? { optional_help: { type: 'array', items: { enum: helpPurposes }, uniqueItems: true, description: 'Only genuinely useful optional help justified by this explicit learning objective. Omit for a simple reply.' } } : {}),
-              ...(workspace?.delivery === 'material' && offersMaterial && this.prepareHelp ? { prepare_paragraph: { type: 'object', additionalProperties: false,
-                required: ['block', 'purpose'], properties: { block: { type: 'integer', minimum: 1 }, purpose: { enum: materialHelpPurposes } }, description: 'Optional: suggest preparing one extra for a specific one-based published block, only when useful. Main material is delivered first.' } } : {}),
-              ...(workspaceAgent ? { delivery_key: deliveryKey, based_on_pages: { type: 'array', items: deliveryKey, uniqueItems: true },
+              ...(workspace?.delivery === 'material' && offersMaterial && this.prepareHelp ? { prepare_paragraph: paragraphParameter } : {}),
+              ...(workspaceAgent ? { ...(offersMaterial ? { publication_key: publicationKey } : {}), delivery_key: deliveryKey, based_on_pages: { type: 'array', items: deliveryKey, uniqueItems: true },
+                ...(primaryReply ? { message_role: { enum: ['answer', 'progress'], description: 'For sidebar: answer marks the main reply, progress marks an update. Omit for an ordinary message.' } } : {}),
                 wait_for_answer: { type: 'boolean', description: 'For clarification only. Set true to suspend this work until the exact question is answered; unrelated work can proceed.' },
                 finish: { type: 'boolean', description: 'Set true only if this is your last action and you explicitly choose to finish this work.' } } : {}),
             } } } },
             reconcile: key => {
-              if (workspaceAgent) return reconcileEffect(key)
+              if (workspaceAgent) return reconcileMaterialEffect(key)
               const saved = this.kernel.binding<LearningRoute>(run, learningRouteKey)
               const receipt = this.kernel.delivery(run, tutoringReplySlot)
               const confirmed = planning ? saved?.operation === key && receipt : receipt && this.kernel.binding(run, `learning-reply:${key}`)
@@ -923,6 +1156,10 @@ export class LearningHarnessRuntime {
             },
             run: (args, _signal, scope) => this.db.transaction(() => {
               scope.valid()
+              if (workspaceAgent && args.delivery === 'new_material' && !(savedCheckpoint?.group && !savedCheckpoint.group.toolNames?.includes(materialPublishTool)
+                && scope.operationKey.startsWith(`${savedCheckpoint.nextRound}:`)))
+                throw structuredError('HARNESS_TOOL_UNAVAILABLE', diagnosticContext(learningDirectReply, 'operation_input', 'resubmit_tool_call'),
+                  [issue('HARNESS_TOOL_UNAVAILABLE', '/delivery', 'An offered reply destination', 'Use publish_learning_material to create a separate material.')])
               if (workspaceAgent && args.delivery === 'candidate' && prep?.explicit && !delegated) return workspaceEffect(scope, () => {
                 const refs = declaredAnswerEvidence(String(args.text), evidence(authorizedTranscript(this.kernel.readCheckpoint<ModelCheckpoint>(run, work)?.history ?? [], tools))).sources
                 return { candidate_id: this.guidance.complete(run.taskId, run.requestId, prep, String(args.text), refs), state: 'ready' }
@@ -951,9 +1188,6 @@ export class LearningHarnessRuntime {
                 throw new ContractError('HARNESS_WORK_ACCESS_DENIED', 'This work may only publish with its currently authorized inputs')
               if (!scope.attemptId || !workspaceAgent && (this.kernel.delivery(run, tutoringReplySlot) || planning && this.kernel.binding(run, learningRouteKey)))
                 throw new ContractError('LEARNING_DELIVERY_PLAN_ALREADY_BOUND', 'Only an eligible request without a confirmed reply can deliver one.')
-              if (workspaceAgent && args.delivery === 'sidebar' && workspace?.delivery !== 'sidebar')
-                throw structuredError('LEARNING_SIDEBAR_PERMISSION', diagnosticContext(learningDirectReply, 'operation_input', 'resubmit_tool_call'),
-                  [issue('LEARNING_SIDEBAR_PERMISSION', '/delivery', 'An authorized delivery target', 'Publish in the center or ask a clarification. Sidebar teaching requires an explicit choice for this request.')])
               if (workspaceAgent && args.wait_for_answer === true && (args.delivery !== 'clarification' || args.finish === true))
                 throw new ContractError('HARNESS_WAIT_INVALID', 'wait_for_answer requires clarification without finish.')
               if (edit && this.db.prepare(`SELECT 1 FROM harness_content_operations WHERE task_id=? AND principal=?
@@ -969,56 +1203,47 @@ export class LearningHarnessRuntime {
               const available = evidence(transcript)
               const replyDelivery = (workspace || workspaceAgent ? args.delivery ?? 'answer' : undefined) as WorkspaceReply | undefined
               const clarify = replyDelivery === 'clarification'
-              const formal = workspace?.delivery === 'material' && !clarify && replyDelivery !== 'sidebar' && replyDelivery !== 'coordination'
+              const unkeyedSidebar = primaryReply && replyDelivery === 'sidebar' && !args.delivery_key
+              const formal = workspaceAgent ? replyDelivery === 'new_material' : workspace?.delivery === 'material' && !clarify && replyDelivery !== 'sidebar' && replyDelivery !== 'coordination'
+              if (workspaceAgent && args.publication_key !== undefined && !formal)
+                throw structuredError('LEARNING_PUBLICATION_KEY_INVALID', diagnosticContext(learningDirectReply, 'operation_input', 'resubmit_tool_call'),
+                  [issue('LEARNING_PUBLICATION_KEY_INVALID', '/publication_key', 'A material creation', 'Remove publication_key from a message or clarification.')])
               const blocks = args.blocks === undefined || clarify || workspace && !formal ? undefined : blockCandidates(args.blocks, available)
               const reply = { ...(workspaceAgent ? declaredAnswerEvidence : answerEvidence)(blocks ? presentationText(blocks.map(item => item.body)) : String(args.text), available), contentSources: structuredEvidence(transcript) }
               if (blocks) reply.sources = [...new Map([...reply.sources, ...blocks.flatMap(block => block.sources ?? [])].map(source => [source.key, source])).values()]
-              const pageKeys = (workspaceAgent ? args.based_on_pages ?? [] : []) as string[]
-              const pages = pageKeys.map(key => {
-                const receipt = this.kernel.delivery(run, artifactSlot(key))
-                const history = receipt && this.db.prepare('SELECT evidence_snapshot_json FROM view_history WHERE task_id=? AND id=? AND view_revision=?')
-                  .pluck().get(run.taskId, receipt.businessRef, receipt.businessVersion) as string | undefined
-                if (!history || !receipt) throw new ContractError('HARNESS_PREREQUISITE_MISSING', `The named page ${key} is not confirmed.`)
-                for (const source of (JSON.parse(history).learning_sources ?? []) as SourceRef[]) this.materials.source(run.taskId, source, false)
-                return { history_id: receipt.businessRef, view_revision: receipt.businessVersion }
-              })
-              const slot = workspaceAgent ? (args.delivery_key ? artifactSlot(args.delivery_key) : `reply:${work.id}:${scope.operationKey}`) : tutoringReplySlot
+              const pages = publishedPages((workspaceAgent ? args.based_on_pages ?? [] : []) as string[])
               const deliver = () => {
+                const isMainReply = unkeyedSidebar && args.message_role === 'answer' && !this.kernel.delivery(run, tutoringReplySlot)
+                if (isMainReply && unresolvedMainReply(scope.operationKey))
+                  throw new ContractError('HARNESS_OPERATION_UNKNOWN', 'The original main reply is awaiting reconciliation. Check its operation before sending another main reply.')
+                const slot = workspaceAgent && !isMainReply ? (args.delivery_key ? artifactSlot(args.delivery_key) : `reply:${work.id}:${scope.operationKey}`) : tutoringReplySlot
+                const title = typeof args.title === 'string' ? args.title : undefined
+                const key = args.publication_key as string | undefined
+                const creation = workspaceAgent && formal ? createPublication(scope, learningDirectReply, key, title ?? this.materialTitle(run.taskId)) : undefined
                 if (workspaceAgent && !this.kernel.hasDeliverySlot(run, slot)) this.kernel.declareDelivery(run, work, [{ key: slot, required: false }])
                 const candidate = this.kernel.candidate(run, work, slot, scope.attemptId!, reply, scope.valid)
-                let document: string | undefined
+                let material: { document: string; version?: string } | undefined
                 const receipt = this.kernel.confirm<typeof reply>(run, work, candidate, scope.valid, value => {
-                  const published = publishReply(value, blocks, typeof args.title === 'string' ? args.title : undefined, replyDelivery, pages, args.wait_for_answer === true)
-                  document = published.document
+                  const published = publishReply(value, blocks, title, replyDelivery, pages, args.wait_for_answer === true, creation)
+                  if (published.document) material = { document: published.document, version: published.material_version }
                   return published
                 })
+                if (unkeyedSidebar && args.message_role === undefined) this.kernel.noteTerminalReplyFallback(run, work, slot)
                 if (workspaceAgent && args.wait_for_answer === true)
                   this.kernel.declareInputWait(run, work, scope.operationKey, { kind: 'learning.clarification', subject: receipt.businessRef })
                 if (workspaceAgent && args.finish === true) this.kernel.bind(run, `explicit-finish:${work.id}:${scope.operationKey.split(':')[0]}`, () => true)
-                return { mode: 'dialogue', receipt: receipt.businessRef, document, ...(clarify ? { clarification_id: receipt.businessRef, waiting: args.wait_for_answer === true } : {}) }
+                return { mode: 'dialogue', receipt: receipt.businessRef, document: material?.document,
+                  ...(creation ? { publication_key: key ?? null, version: material?.version } : {}),
+                  ...(clarify ? { clarification_id: receipt.businessRef, waiting: args.wait_for_answer === true } : {}) }
               }
               const withOptionalHelp = () => {
                 const delivered = deliver()
                 const warnings: { path: string; purpose: string; code: string; message: string; suggestion?: string; diagnostic?: InputDiagnostic }[] = []
-                const skipped = (path: string, purpose: string, error: unknown) => {
-                  const known = error instanceof ContractError ? error : undefined
-                  const code = known?.code ?? 'LEARNING_HELP_ADMISSION_FAILED'
-                  const message = known?.message ?? 'Optional help could not be prepared; the primary delivery was confirmed.'
-                  warnings.push({ path, purpose, code, message, ...(known?.suggestion ? { suggestion: known.suggestion } : {}),
-                    ...(known?.diagnostic ? { diagnostic: known.diagnostic } : {}) })
-                  this.record(run.taskId, 'learning.help.skipped', { purpose, request_id: run.requestId, code })
-                }
+                const skipped = (path: string, purpose: string, error: unknown) => warnings.push(helpWarning(path, purpose, error))
                 if (formal && args.prepare_paragraph) {
-                  const { block, purpose } = args.prepare_paragraph as { block: number; purpose: MaterialHelpPurpose }
-                  const current = this.presentation.snapshot(run.taskId, delivered.document ?? run.id)
-                  const selected = blocks?.[block - 1]
-                  const offset = workspaceAgent || !blocks ? block : selected && legacySections([selected]).length === 1 ? legacySections(blocks.slice(0, block - 1)).length + 1 : undefined
-                  const published = offset === undefined ? undefined : current?.blocks[offset]
-                  if (current && published) {
-                    try {
-                      this.materialHelp(run.taskId, { document_id: current.documentId, version: current.version, block_id: published.id }, { purpose, model: config, prepare: true, ...(workspaceAgent ? { identity: {} } : {}) })
-                    } catch (error) { skipped('/arguments/prepare_paragraph', purpose, error) }
-                  } else skipped('/arguments/prepare_paragraph/block', purpose, new ContractError('LEARNING_PARAGRAPH_UNAVAILABLE', 'The selected block number did not resolve to a published paragraph.'))
+                  const selection = args.prepare_paragraph as { block: number; purpose: MaterialHelpPurpose }
+                  try { prepareParagraph(delivered.document ?? run.id, selection, blocks) }
+                  catch (error) { skipped(error instanceof ContractError && error.code === 'LEARNING_PARAGRAPH_UNAVAILABLE' ? '/arguments/prepare_paragraph/block' : '/arguments/prepare_paragraph', selection.purpose, error) }
                 }
                 if (!clarify && guidance?.attempt) this.continuity.feedback(run.taskId, `attempt:${run.requestId}`, delivered.receipt, args.attempt_result as LearningFact['result'])
                 if (guidance && !target?.restricted) this.guidance.rememberEvidence(run.taskId, guidance.object_id, [...evidenceExcerpts(transcript).values()])
@@ -1031,19 +1256,14 @@ export class LearningHarnessRuntime {
               const delivered = workspaceAgent ? workspaceEffect(scope, withOptionalHelp) : withOptionalHelp()
               return workspaceAgent ? delivered : { mode: 'dialogue', ...(delivered.warnings ? { warnings: delivered.warnings } : {}) }
             }).immediate(),
-            ...(workspaceAgent ? { validateReplay: (_input: unknown, output: unknown) => {
-              const record = (output as { receipt?: string; document?: string } | undefined)
-              if (!record?.receipt) return
-              if (record.document && this.presentation.isMaterial(run.taskId, record.document)) {
-                const snapshot = this.presentation.snapshot(run.taskId, record.document)
-                if (!snapshot || snapshot.blocks.some(block => !this.canReadMaterialBlock(run.taskId, record.document!, block)))
-                  throw new ContractError('CONTENT_ACCESS_DENIED', 'A protected publication dependency was withdrawn.')
-              }
-              const raw = this.db.prepare('SELECT payload_json FROM records WHERE id=? AND task_id=?').pluck().get(record.receipt, run.taskId) as string | undefined
-              for (const ref of (raw ? JSON.parse(raw).sources ?? [] : []) as SourceRef[]) this.materials.source(run.taskId, ref, false)
-            } } : {}),
+            ...(workspaceAgent ? { validateReplay: validateMaterialEffect } : {}),
           }
-          tools.push(reply)
+          if (!workspaceAgent) tools.push(reply)
+          else {
+            const schema = reply.definition.function.parameters as { properties: Record<string, unknown> }
+            const { blocks: _blocks, title: _title, publication_key: _key, prepare_paragraph: _prepare, ...messageFields } = schema.properties
+            tools.push({ ...reply, offerParameters: { type: 'object', additionalProperties: false, required: ['delivery', 'text'], properties: messageFields } })
+          }
         }
         if (planning) {
           tools.push({
@@ -1092,21 +1312,30 @@ export class LearningHarnessRuntime {
         }
         if (planning || workspaceAgent) {
           if (orderedPublishing) tools.push({
-            definition: { type: 'function', function: { name: materialPlanTool, description: 'Optionally publish new material in ordered teaching units. Call alone to start a multi-unit publication.',
+            ...(workspaceAgent ? { contract: { version: 1, effect: 'internal', authorize: assertPublicationGrant } as const } : {}),
+            definition: { type: 'function', function: { name: materialPlanTool, description: workspaceAgent ? 'Create the identity and ordered units of a new material. The directory shows it after the first confirmed unit.' : 'Optionally publish new material in ordered teaching units. Call alone to start a multi-unit publication.',
               parameters: { type: 'object', additionalProperties: false, required: ['title', 'units', ...(!workspaceAgent && focus ? ['new_material'] : [])], properties: { title: materialTitle,
+                ...(workspaceAgent ? { publication_key: publicationKey } : {}),
                 ...(!workspaceAgent && focus ? { new_material: { const: true, description: 'Only for a separate learning goal explicitly requested by the learner.' } } : {}),
                 units: { type: 'array', minItems: 2, items: materialTitle } } } } },
             reconcile: key => {
               const saved = this.kernel.binding<LearningRoute>(run, learningRouteKey)
+              if (workspaceAgent && (saved?.operation !== key || saved.mode !== 'material')) return reconcileMaterialEffect(key)
               return saved?.operation === key && saved.mode === 'material'
                 ? { confirmed: true, result: { mode: 'material', title: saved.title, units: saved.units } } : { confirmed: false }
             },
             run: (args, _signal, scope) => this.db.transaction(() => {
               scope.valid()
+              if (workspaceAgent) return workspaceEffect(scope, () => {
+                const key = args.publication_key as string | undefined
+                const title = String(args.title), units = args.units as string[]
+                const publication = createPublication(scope, materialPlanTool, key, title, units)
+                this.kernel.declareDelivery(run, work, units.map((_, index) => ({ key: publicationUnitSlot(publication, index), required: true })))
+                return { mode: 'material', document: publication.document, publication_key: key ?? null, title, units }
+              })
               if (this.kernel.binding(run, learningRouteKey)) throw new ContractError('LEARNING_DELIVERY_PLAN_ALREADY_BOUND', 'Use the existing unit plan.')
               const route = { mode: 'material' as const, title: String(args.title), units: args.units as string[], operation: scope.operationKey }
               this.kernel.bind<LearningRoute>(run, learningRouteKey, () => route)
-              if (workspaceAgent) this.kernel.bind(run, 'ordered-material-document', () => this.presentation.snapshot(run.taskId, run.id) ? randomUUID() : run.id)
               this.kernel.declareDelivery(run, work, route.units.map((_, i) => ({ key: unitSlot(i), required: true, ...(!workspaceAgent && i ? { needs: [unitSlot(i - 1)] } : {}) })))
               return { mode: 'material', title: route.title, units: route.units }
             }).immediate(),
@@ -1115,25 +1344,32 @@ export class LearningHarnessRuntime {
           : prep ? [] : feedbackBinding ? [{ key: 'practice-feedback', required: !workspaceAgent }] : learningDelivery(publication))
         if (units || workspaceAgent && orderedPublishing) tools.push({
           refreshResult: workspaceAgent,
+          ...(workspaceAgent ? { contract: { version: 1, effect: 'content-write', authorize: assertPublicationGrant, evidence: materialProof } as const,
+            validateReplay: validateMaterialEffect } : {}),
           definition: { type: 'function', function: { name: materialUnitTool, description: workspaceAgent
-            ? 'Publish one unit at its declared position. Other units can be absent; each confirmed unit is immediately visible.'
+            ? 'Publish one unit at its declared position using the key returned by the plan (omit it for the default). Each confirmed unit is immediately visible.'
             : 'Publish one complete teaching unit from the ordered plan. Set unit to its one-based number.',
             parameters: { type: 'object', additionalProperties: false, required: ['unit'], ...(workspaceAgent ? singleBodyShape() : { anyOf: [{ required: ['text'] }, { required: ['blocks'] }] }),
-              properties: { unit: { type: 'integer', minimum: 1, ...(units ? { maximum: units.units.length } : {}) }, text: { type: 'string', pattern: '\\S' },
+              properties: { ...(workspaceAgent ? { publication_key: publicationKey } : {}), unit: { type: 'integer', minimum: 1, ...(units ? { maximum: units.units.length } : {}) }, text: { type: 'string', pattern: '\\S' },
                 blocks: workspaceAgent ? { type: 'array', items: learningBlockInput, minItems: 1, description: 'Supply blocks instead of text; put any Markdown in a block.' } : materialPresentationSchema } } } },
           reconcile: key => {
-            if (workspaceAgent) return reconcileEffect(key)
+            if (workspaceAgent) return reconcileMaterialEffect(key)
             const saved = this.kernel.binding<{ unit: number }>(run, `material-operation:${key}`)
             return saved ? { confirmed: true, result: { unit: saved.unit, accepted: true } } : { confirmed: false }
           },
           run: (args, _signal, scope) => this.db.transaction(() => {
             scope.valid()
-            const unit = Number(args.unit), attempt = scope.attemptId, units = activeUnits()
+            const unit = Number(args.unit), attempt = scope.attemptId
             if (!attempt) throw new ContractError('HARNESS_LEASE_EXPIRED', 'A publication needs a live attempt.')
-            if (!units || unit > units.units.length) throw new ContractError('LEARNING_PUBLICATION_SLOT', 'Choose a unit number from the ordered material.')
             if (workspaceAgent) return workspaceEffect(scope, () => {
-              const slot = unitSlot(unit - 1), eligible = () => scope.valid()
-              const documentId = this.kernel.binding<string>(run, 'ordered-material-document') ?? run.id
+              assertPublicationGrant()
+              const key = args.publication_key as string | undefined
+              const publication = findPublication(key), planned = publication?.units
+              if (!publication || !planned || unit > planned.length) throw structuredError('LEARNING_PUBLICATION_SLOT', diagnosticContext(materialUnitTool, 'operation_input', 'resubmit_tool_call'),
+                [issue('LEARNING_PUBLICATION_SLOT', planned ? '/unit' : '/publication_key', 'A unit of an ordered publication',
+                  planned ? `Use a unit number from 1 to ${planned.length}.` : 'Use the publication identity returned by plan_learning_material.')])
+              const slot = publicationUnitSlot(publication, unit - 1), eligible = () => scope.valid()
+              const documentId = publication.document
               if (this.kernel.delivery(run, slot)) throw new ContractError('LEARNING_PUBLICATION_SLOT', 'The unit is already published. Use content_submit to edit it.')
               const available = evidence(authorizedTranscript(this.kernel.readCheckpoint<ModelCheckpoint>(run, work)?.history ?? [], tools))
               const blocks = args.blocks === undefined ? markdownCandidates(String(args.text)) : blockCandidates(args.blocks, available, { tool: materialUnitTool, path: '/blocks' })
@@ -1145,19 +1381,20 @@ export class LearningHarnessRuntime {
                 for (const source of value.sources) this.materials.source(run.taskId, source, false)
                 const exists = !!this.presentation.releaseOwner(run.taskId, documentId)
                 const earlier = exists ? this.presentation.sourceRefs(run.taskId, documentId) : []
-                if (!exists) this.presentation.register(run.taskId, documentId, [], units.title, true)
-                const document = this.presentation.appendUnit({ taskId: run.taskId, documentId, valid: eligible }, unit, units.units[unit - 1]!,
+                if (!exists) this.presentation.register(run.taskId, documentId, [], publication.title, true)
+                const document = this.presentation.appendUnit({ taskId: run.taskId, documentId, valid: eligible }, unit, planned[unit - 1]!,
                   this.presentation.associateSources(value.blocks, value.sources, false))
                 materialVersion = document.version
                 const ref = this.record(run.taskId, 'harness.answer', { text: '学习材料已发布。', delivery: 'learning-material', fragment_id: documentId,
                   material_version: materialVersion, request_id: run.requestId, run_id: run.id, reply_to: run.inputRecordId, model_config_id: config })
-                this.presentation.release({ task: run.taskId, document: documentId, request: run.requestId, title: units.title, receipt: ref, object: guidance?.object_id,
-                  published: units.units.filter((_, i) => !!this.kernel.delivery(run, unitSlot(i))).length + 1, required: units.units.length,
+                this.presentation.release({ task: run.taskId, document: documentId, request: run.requestId, title: publication.title, receipt: ref, object: guidance?.object_id,
+                  published: planned.filter((_, i) => !!this.kernel.delivery(run, publicationUnitSlot(publication, i))).length + 1, required: planned.length,
                   sources: [...new Map([...earlier, ...value.sources].map(source => [source.key, source])).values()] })
-                return { ref, version: unit }
+                return { ref, version: unit, result: { kind: 'learning-material', id: documentId, version: materialVersion } }
               })
-              return { unit, accepted: true, document: documentId, version: materialVersion, receipt: receipt.businessRef }
+              return { unit, accepted: true, document: documentId, publication_key: key ?? null, version: materialVersion, receipt: receipt.businessRef }
             })
+            if (!units || unit > units.units.length) throw new ContractError('LEARNING_PUBLICATION_SLOT', 'Choose a unit number from the ordered material.')
             const saved = this.kernel.binding<{ unit: number }>(run, `material-operation:${scope.operationKey}`)
             if (saved) return { unit: saved.unit, accepted: true }
             const blocks = args.blocks === undefined ? markdownCandidates(String(args.text)) : legacySections(blockCandidates(args.blocks, undefined, { tool: materialUnitTool, path: '/blocks' }))
@@ -1236,7 +1473,6 @@ export class LearningHarnessRuntime {
           tools.push(...publicationTools.tools)
           detailedCustomTool = publicationTools.detailedCustomTool
         }
-        const savedCheckpoint = this.kernel.readCheckpoint<ModelCheckpoint>(run, work)
         const deliveryData: ChatMessage | undefined = Object.keys(deliveryContext).length
           ? { role: 'user', content: JSON.stringify({ delivery_context: deliveryContext }) } : undefined
         let planningTools: string[] | undefined
@@ -1261,12 +1497,12 @@ export class LearningHarnessRuntime {
           }
           if (offered.length !== tools.length) planningTools = offered.map(tool => tool.function.name)
         }
-        return { context, work, tools, savedCheckpoint, publication, feedback, materialFeedback, planning, workspaceAgent, delegated, registration, deliveryData, deliveryContext, instructions, edit, units, activeUnits, publishReply, planningTools, detailedCustomTool, evidence, evidenceExcerpts,
+        return { context, work, tools, savedCheckpoint, publication, feedback, materialFeedback, planning, workspaceAgent, delegated, registration, deliveryData, deliveryContext, instructions, edit, units, publishReply, planningTools, detailedCustomTool, evidence, evidenceExcerpts, primaryReply, validateReplySources, unresolvedMainReply,
           currentDeliveryData, attemptData, workspaceDialogue, typedDialogue: workspaceDialogue && saved.learning_workspace?.delivery === 'material' && !!(focus || clarification),
           selectSource: (item?: GuidanceEvidence) => { selectedSource = item } }
       }).immediate()
       if (!execution) { lease.release(); return run.id }
-      const { context, work, tools: activeTools, savedCheckpoint, publication, feedback, materialFeedback, planning, workspaceAgent, delegated, registration, deliveryData, currentDeliveryData, attemptData, deliveryContext, instructions, edit, units, activeUnits, publishReply, planningTools, detailedCustomTool, evidence, evidenceExcerpts, workspaceDialogue, typedDialogue, selectSource } = execution
+      const { context, work, tools: activeTools, savedCheckpoint, publication, feedback, materialFeedback, planning, workspaceAgent, delegated, registration, deliveryData, currentDeliveryData, attemptData, deliveryContext, instructions, edit, units, publishReply, planningTools, detailedCustomTool, evidence, evidenceExcerpts, workspaceDialogue, typedDialogue, selectSource, primaryReply, validateReplySources, unresolvedMainReply } = execution
       let resultAttempt: Awaited<ReturnType<SegmentLedger['acquire']>> | undefined
       const guard = () => { controller.signal.throwIfAborted(); this.kernel.guard(run, work); if (prep) this.guidance.target(run.taskId, prep); if (materialBinding) this.practice.read(run.taskId, materialBinding.material_question) }
       const pagesConfirmed = () => !!publication && publication.pages.every(page => !!this.kernel.delivery(run, page.slot))
@@ -1280,6 +1516,8 @@ export class LearningHarnessRuntime {
       }
       account(lease, guard)
       const modelWork = async () => {
+      if (primaryReply && this.kernel.terminalDelivery(run, work)?.pending)
+        return { outcome: { state: 'completed' as const, text: undefined }, sharedEvidence: [] }
       let boundData: ChatMessage | undefined
       let sharedEvidence: GuidanceEvidence[] = []
       if (target && !delegated) {
@@ -1335,6 +1573,14 @@ export class LearningHarnessRuntime {
           return { text }
         },
         acceptEmptyFinish: () => workspaceAgent,
+        stageTerminalText: primaryReply ? text => {
+          if (unresolvedMainReply()) return
+          const attempt = resultAttempt
+          if (!attempt) throw new ContractError('HARNESS_LEASE_EXPIRED', 'The final reply has no completed model attempt')
+          const history = authorizedTranscript(this.kernel.readCheckpoint<ModelCheckpoint>(run, work)?.history ?? [], activeTools)
+          this.kernel.stageTerminalDelivery(run, work, attempt.id, { ...declaredAnswerEvidence(text, evidence(history)), contentSources: structuredEvidence(history) },
+            () => this.segments.authorizeResult(run, work, attempt))
+        } : undefined,
         complete: async (messages, tools, signal) => {
           const history = authorizedTranscript(messages, activeTools)
           const inputContext = workspaceAgent && feedbackBinding && !delegated ? { role: 'user' as const, content: JSON.stringify(attemptData()) } : boundData ?? (workspaceAgent ? currentDeliveryData() : deliveryData)
@@ -1388,24 +1634,22 @@ export class LearningHarnessRuntime {
         checkpoint: state => this.kernel.checkpoint(run, work, state),
         park: workspaceAgent ? round => this.kernel.parkOnInputs(run, work, round, key => this.inputReady(run.taskId, key))
           || this.kernel.parkOnWork(run, work, round) : undefined,
-        prepare: (state, operationKey, tool, input) => this.db.transaction(() => {
-          this.kernel.prepareOperation(run, work, operationKey, tool, input)
+        prepare: (state, operationKey, tool, input, version, effect) => this.db.transaction(() => {
+          this.kernel.prepareOperation(run, work, operationKey, tool, input, version, effect)
           this.kernel.checkpoint(run, work, state)
         }).immediate(),
         settle: (receipt, round, ordinal, state) => this.kernel.settleCall(run, work, receipt, round, ordinal, state),
         reconcile: (operationKey, tool) => this.kernel.reconcileOperation(run, work, operationKey, key => {
-          if (this.kernel.operationState(run, work, key) === 'prepared') return { confirmed: false }
+          const original = this.kernel.operation(run, work, key)
+          if (original?.state === 'prepared') return { confirmed: false, notDispatched: true }
+          if (original?.state === 'confirmed' && original.result && original.evidence?.state !== 'pending')
+            return { confirmed: true, result: original.result.data }
           const reconcileContent = activeTools.find(candidate => candidate.definition.function.name === tool)?.reconcile
           if (reconcileContent) return reconcileContent(key, work.id)
           const publication = reconcileLearningPublication(this.db, run, tool, key)
           if (publication) return publication
-          const row = this.db.prepare(`SELECT execution,dispatch,result_json FROM calls WHERE task_id=?
-            AND json_extract(limits_json,'$.harness.run_id')=? AND json_extract(limits_json,'$.harness.operation_key')=?`).get(run.taskId, run.id, key) as { execution: string; dispatch: string; result_json: string | null } | undefined
-          if (!row && (tool === 'invoke_plugin' || !workspaceAgent)) return { confirmed: false }
-          if (!row) throw new ContractError('HARNESS_OPERATION_UNKNOWN', 'The original tool has no confirmation proof')
-          if (row.result_json) return { confirmed: true, result: usablePluginResult(JSON.parse(row.result_json)) }
-          if (row.dispatch === 'not_sent') throw new ContractError('HARNESS_APPROVAL_INTERRUPTED', 'The previous invocation was never sent. No previous approval can be reused.')
-          throw new ContractError('HARNESS_OPERATION_UNKNOWN', 'The original plugin operation may have applied; await reconciliation')
+          if (!workspaceAgent) return { confirmed: false }
+          throw new ContractError('HARNESS_OPERATION_UNKNOWN', 'The original tool has no confirmation proof')
         }),
         execute: async (tool, input, signal, operationKey, independent) => {
           const claim = { resource: 'tool' as const, leaseMs: tool.leaseMs ?? 30_000, estimatedInput: 0, maxOutput: 0, independentRead: independent }
@@ -1451,6 +1695,8 @@ export class LearningHarnessRuntime {
           }
           try {
             this.db.transaction(() => {
+              scope.valid()
+              authorizeTool(tool.definition.function.name, registeredTool(tool), input, 'invoke')
               this.segments.dispatched(run, work, attempt)
               this.kernel.dispatchOperation(run, work, operationKey)
             }).immediate()
@@ -1465,6 +1711,11 @@ export class LearningHarnessRuntime {
         if (outcome.state === 'waiting') return
         guard()
         this.db.transaction(() => {
+          if (primaryReply && outcome.state === 'completed' && this.kernel.terminalDelivery(run, work)?.pending)
+            this.kernel.confirmTerminalDelivery<ReplyBody>(run, work, guard, value => {
+              validateReplySources(value.sources, value.contentSources)
+              return publishReply(value, undefined, undefined, 'sidebar')
+            })
           if (delegated && outcome.state === 'completed' && outcome.text) this.kernel.bind(run, `work-result:${work.id}`, () => ({ text: outcome.text, grants: registration?.grants ?? [] }))
           if (planning && outcome.state === 'completed') {
             const route = this.kernel.binding<LearningRoute>(run, learningRouteKey)!

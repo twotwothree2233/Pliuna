@@ -9,7 +9,8 @@ db.exec('CREATE TABLE IF NOT EXISTS fixture_request (input TEXT); CREATE TABLE I
 const hold = () => new Promise<void>(() => {})
 const record = storedRecord(db, { async prepare(intent) {
   db.prepare('INSERT OR IGNORE INTO fixture_decision VALUES (?)').run(intent.operationId)
-  if (stopAt === 'registered') { process.send!({ point: 'registered' }); await hold() }
+  if (stopAt === 'registered') { process.send!({ point: 'registered', operationId: intent.operationId }); await hold() }
+  if (stopAt === 'waiting') await intent.wait!('original answer', async () => { process.send!({ point: 'waiting', operationId: intent.operationId }); await hold() })
 } })
 const service = new ContentService(db, [record.adapter])
 async function run() {

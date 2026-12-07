@@ -73,7 +73,7 @@ function setup(options: {
 
 it('binds each keyed send once, retaining its original engine after the switch changes', async () => {
   expect(runtimeFeatures({}).learningHarness).toBe(true)
-  expect(runtimeFeatures({ PLIUNA_ENABLE_LEARNING_HARNESS: '0' }).learningHarness).toBeUndefined()
+  expect(runtimeFeatures({ PLIUNA_TEST_DATA: 'isolated', PLIUNA_TEST_LEARNING_BASELINE: '1', PLIUNA_ENABLE_LEARNING_HARNESS: '0' }).learningHarness).toBeUndefined()
   const s = setup({ withIngress: true, canAdmit: () => true })
   s.available(false)
   const legacy = s.submit({ request_key: 'client-a' })

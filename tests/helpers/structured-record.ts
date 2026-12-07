@@ -45,8 +45,10 @@ export function storedRecord(db: Database.Database, options: { prepare?(intent: 
     async prepare(intent) { await options.prepare?.(intent) },
     commit(intent) {
       const snapshot = intent.current, blocks: BlockMetadata[] = snapshot.blocks.map(block => ({ ...block })), bodies = readBody(snapshot)
+      const landings: { edit: number; blockId: string }[] = []
       const subtree = (id: string): string[] => [id, ...blocks.flatMap(block => block.parentId === id ? subtree(block.id) : [])]
       for (const [ordinal, edit] of intent.submission.edits.entries()) {
+        if ('boundaryId' in edit) throw new ContractError('BODY_INVALID', 'Plain text records have no section boundaries')
         if ('body' in edit && (!edit.body.trim() || edit.body.includes('\0'))) throw new ContractError('BODY_INVALID', 'Each record entry requires nonempty plain text')
         const index = 'blockId' in edit ? blocks.findIndex(block => block.id === edit.blockId) : -1
         const target = blocks[index]
@@ -59,6 +61,7 @@ export function storedRecord(db: Database.Database, options: { prepare?(intent: 
           if (edit.type === 'insert') {
             const id = `${intent.operationId}:${ordinal}`
             item = { id, parentId: edit.parentId, kind: 'entry', revision: 1, positionRevision: 1 }; bodies[id] = edit.body
+            landings.push({ edit: ordinal, blockId: id })
           } else {
             item = { ...target!, parentId: edit.parentId, positionRevision: target!.positionRevision + 1 }
             blocks.splice(index, 1)
@@ -72,7 +75,7 @@ export function storedRecord(db: Database.Database, options: { prepare?(intent: 
       }
       const version = String(Number(snapshot.version) + 1), next = { ...snapshot, version, blocks }
       seed(next, bodies); options.committed?.(intent)
-      return { snapshot: next, businessRef: `${next.documentId}:${version}` }
+      return { snapshot: next, businessRef: `${next.documentId}:${version}`, landings }
     }
   }
   return { adapter, seed, readBody }

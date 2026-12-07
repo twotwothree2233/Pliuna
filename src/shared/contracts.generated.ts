@@ -470,6 +470,10 @@ code: ("IMPORT_SOURCE_UNAVAILABLE" | "IMPORT_SOURCE_CHANGED" | "IMPORT_TOO_LARGE
 type: "request.submit"
 learning_workspace?: {
 delivery: ("material" | "sidebar")
+current_material?: {
+document_id: string
+version: string
+}
 clarification_id?: string
 focus?: {
 document_id: string

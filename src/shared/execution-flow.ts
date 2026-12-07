@@ -21,15 +21,18 @@ export type FlowTodo =
   | { kind: 'surface'; id: string }
   | { kind: 'clarification'; id: string }
 export type FlowResult = { kind: 'message'; id: string; version: number } | { kind: 'history'; id: string; view_id: string; version: number }
+  | { kind: 'material'; id: string; document_id: string; version: string; block_id?: string }
 export type FlowDelivery = { id: string; label?: string; required: boolean; confirmed: boolean; result?: FlowResult }
 export type FlowDependency = { id: string; slot: string; needs: string }
-export type FlowOperation = { id: string; kind: 'action' | 'call' | 'content'; state: 'unknown'; operation_key: string }
+export type FlowOperation = { id: string; kind: 'action' | 'call' | 'content' | 'tool'; state: 'unknown'; operation_key: string }
 export type FlowContentOperation = { id: string; state: string; operation_key: string }
 export type FlowApprovalSummary = { type: string; target?: string; operations?: string[] }
+export type FlowReply = 'pending' | 'confirmed' | 'missing' | 'unavailable'
 export type FlowSummary = {
   request_id: string; run_id: string; message_id: string; created_at: string; excerpt: string; group: FlowGroup
   state: FlowState; reason?: string; running: number; waiting: number; todo_count: number; first_todo?: FlowTodo
   delivered: number; missing: number; unknown: number; can_pause: boolean; can_resume: boolean
+  reply?: FlowReply
 }
 export type FlowPage<T> = { items: T[]; total: number; next_cursor: string | null; reset: boolean }
 type FlowScope = { task_id: string; runtime_epoch: string }

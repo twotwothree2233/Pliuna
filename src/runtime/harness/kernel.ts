@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto'
 import { ContractError, structuredError } from '../../shared/validation'
 import { diagnosticContext, issue } from '../../shared/input-diagnostic'
 import type { CallReceipt } from './model-turn'
+import type { ToolEffect, ToolEvidence, ToolResultRef } from './tool-contract'
+import { isDeepStrictEqual } from 'node:util'
 
 export type VariantIdentity = Readonly<{ id: string; version: number }>
 export type RunState = 'queued' | 'running' | 'waiting' | 'completed' | 'partial' | 'blocked' | 'failed' | 'cancelled'
@@ -22,7 +24,8 @@ export type HarnessEvent = Readonly<{ cursor: number; runId: string; kind: strin
 export type WaitKey = Readonly<{ kind: string; subject: string }>
 export type DeliverySlot = Readonly<{ key: string; required: boolean; needs?: readonly string[] }>
 type Candidate = Readonly<{ id: string; slot: string; version: number }>
-export type ConfirmedDelivery = Readonly<{ slot: string; candidateId: string; businessRef: string; businessVersion: number }>
+export type ConfirmedDelivery = Readonly<{ slot: string; candidateId: string; businessRef: string; businessVersion: number; result?: ToolResultRef }>
+export const terminalReplyFallbackPrefix = 'terminal-reply-fallback:'
 
 /** Variant policy runs in the host. Only work identities and references cross into storage. */
 export interface HarnessVariant {
@@ -449,8 +452,10 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
       this.guard(run, work)
       if (this.db.prepare(`INSERT INTO harness_call_receipts(work_id,round,ordinal,call_id,tool,status,code) VALUES (?,?,?,?,?,?,?)
         ON CONFLICT(work_id,round,ordinal) DO NOTHING`).run(work.id, round, ordinal, receipt.callId, receipt.tool, receipt.status, receipt.code ?? null).changes) {
-        this.db.prepare('UPDATE harness_operation_state SET state=? WHERE work_id=? AND operation_key=?').run(
-          receipt.pendingEffect || receipt.code === 'HARNESS_OPERATION_UNKNOWN' ? 'unknown' : ['ok', 'reused'].includes(receipt.status) ? 'confirmed' : 'failed', work.id, `${round}:${ordinal}`)
+        const succeeded = receipt.status === 'ok' || receipt.status === 'reused'
+        this.db.prepare(`UPDATE harness_operation_state SET state=?,evidence_json=coalesce(?,evidence_json),result_json=coalesce(?,result_json)
+          WHERE work_id=? AND operation_key=?`).run(receipt.evidence?.state === 'unknown' ? 'unknown' : succeeded ? 'confirmed' : 'failed',
+          receipt.evidence ? JSON.stringify(receipt.evidence) : null, receipt.resultJson ?? null, work.id, `${round}:${ordinal}`)
         if (checkpoint !== undefined) this.checkpoint(run, work, checkpoint)
         this.event(run.id, 'call.settled', `${work.id}:${round}:${ordinal}`)
       }
@@ -491,6 +496,76 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
     return !!this.db.prepare('SELECT 1 FROM harness_slots WHERE run_id=? AND slot_key=?').get(run.id, slot)
   }
 
+  bindTerminalDelivery(run: HarnessRun, work: HarnessWork, slot: string): void {
+    this.db.transaction(() => {
+      this.guard(run, work)
+      if (!validKey(slot)) fail('HARNESS_DELIVERY_INVALID', 'A terminal delivery needs a stable slot')
+      const existing = this.terminalDelivery(run, work)
+      if (existing?.slot !== slot && (existing || this.db.prepare('SELECT 1 FROM harness_terminal_deliveries WHERE run_id=? AND slot_key=?').get(run.id, slot)))
+        fail('HARNESS_DELIVERY_SLOT_CONFLICT', 'The terminal delivery is already bound to a different work or slot')
+      if (!existing) this.db.prepare('INSERT INTO harness_terminal_deliveries(work_id,run_id,slot_key) VALUES (?,?,?)').run(work.id, run.id, slot)
+    }).immediate()
+  }
+
+  terminalDelivery(run: HarnessRun, work: HarnessWork): { slot: string; pending: number } | undefined {
+    this.run(run.taskId, run.id)
+    return this.db.prepare('SELECT slot_key slot,pending_candidate_id IS NOT NULL pending FROM harness_terminal_deliveries WHERE run_id=? AND work_id=?')
+      .get(run.id, work.id) as { slot: string; pending: number } | undefined
+  }
+
+  noteTerminalReplyFallback(run: HarnessRun, work: HarnessWork, slot: string): void {
+    this.guard(run, work)
+    if (!this.terminalDelivery(run, work) || !this.db.prepare(`SELECT 1 FROM harness_delivery_receipts d
+      JOIN harness_candidates c ON c.id=d.candidate_id WHERE d.run_id=? AND d.slot_key=? AND c.work_id=?`).get(run.id, slot, work.id))
+      fail('HARNESS_DELIVERY_INVALID', 'A fallback reply must already be confirmed by the bound work')
+    // Status may use this receipt after an empty finish; it never claims the terminal slot.
+    this.bind(run, terminalReplyFallbackPrefix + work.id, () => slot)
+  }
+
+  stageTerminalDelivery(run: HarnessRun, work: HarnessWork, attemptId: string, body: unknown, eligible: (attemptId: string) => void): boolean {
+    return this.db.transaction(() => {
+      this.guard(run, work)
+      const bound = this.terminalDelivery(run, work)
+      if (!bound || this.receipt(run.id, bound.slot)) return false
+      if (bound.pending) { eligible(attemptId); return true }
+      const attempt = this.db.prepare("SELECT 1 FROM harness_attempts WHERE id=? AND work_id=? AND run_id=? AND resource='model' AND state IN ('settled','unknown')").get(attemptId, work.id, run.id)
+      if (!attempt) fail('HARNESS_LEASE_EXPIRED', 'A completed model attempt is required for terminal delivery')
+      this.declareDelivery(run, work, [{ key: bound.slot, required: false }])
+      const candidate = this.candidate(run, work, bound.slot, attemptId, body, eligible)
+      this.db.prepare('UPDATE harness_terminal_deliveries SET pending_candidate_id=? WHERE work_id=?').run(candidate.id, work.id)
+      this.event(run.id, 'delivery.staged', work.id)
+      return true
+    }).immediate()
+  }
+
+  confirmTerminalDelivery<T>(run: HarnessRun, work: HarnessWork, authorize: () => void,
+    publish: (body: T) => Readonly<{ ref: string; version: number; result?: ToolResultRef }>): ConfirmedDelivery | undefined {
+    return this.db.transaction(() => {
+      const bound = this.terminalDelivery(run, work)
+      if (!bound) return undefined
+      authorize()
+      const saved = this.receipt(run.id, bound.slot)
+      if (saved) return saved
+      if (!bound.pending) return undefined
+      this.guard(run, work)
+      const candidate = this.db.prepare(`SELECT c.id,c.slot_key slot,c.version FROM harness_terminal_deliveries d
+        JOIN harness_candidates c ON c.id=d.pending_candidate_id JOIN harness_attempts a ON a.id=c.attempt_id
+        WHERE d.work_id=? AND c.run_id=? AND c.work_id=d.work_id AND NOT EXISTS
+          (SELECT 1 FROM harness_attempts n WHERE n.work_id=a.work_id AND n.rowid>a.rowid)`).get(work.id, run.id) as Candidate | undefined
+      if (!candidate) return fail('HARNESS_LEASE_EXPIRED', 'Another attempt owns the terminal delivery')
+      // The model lease was checked before staging. Recovery resumes the stored intent,
+      // under current authorization, even when that original model lease has elapsed.
+      const result = this.confirm(run, work, candidate, authorize, publish)
+      this.db.prepare('UPDATE harness_terminal_deliveries SET pending_candidate_id=NULL WHERE work_id=?').run(work.id)
+      return result
+    }).immediate()
+  }
+
+  private discardTerminalDelivery(workId: string): void {
+    this.db.prepare('UPDATE harness_candidates SET body_json=NULL WHERE id=(SELECT pending_candidate_id FROM harness_terminal_deliveries WHERE work_id=?)').run(workId)
+    this.db.prepare('UPDATE harness_terminal_deliveries SET pending_candidate_id=NULL WHERE work_id=? AND pending_candidate_id IS NOT NULL').run(workId)
+  }
+
   candidate(run: HarnessRun, work: HarnessWork, slot: string, attemptId: string, body: unknown, eligible: (attemptId: string) => void): Candidate {
     return this.db.transaction(() => {
       this.guard(run, work); eligible(attemptId)
@@ -506,7 +581,7 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
   }
 
   confirm<T>(run: HarnessRun, work: HarnessWork, candidate: Candidate, eligible: (attemptId: string) => void,
-    publish: (body: T) => Readonly<{ ref: string; version: number }>): ConfirmedDelivery {
+    publish: (body: T) => Readonly<{ ref: string; version: number; result?: ToolResultRef }>): ConfirmedDelivery {
     return this.db.transaction(() => {
       const saved = this.receipt(run.id, candidate.slot)
       const item = this.db.prepare(`SELECT c.*,s.prerequisites_json FROM harness_candidates c JOIN harness_slots s USING(run_id,slot_key)
@@ -519,10 +594,11 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
       const missing = (JSON.parse(item!.prerequisites_json) as string[]).filter(key => !this.receipt(run.id, key))
       if (missing.length) fail('HARNESS_PREREQUISITE_MISSING', `Missing delivery receipts: ${missing.join(', ')}`)
       const published = publish(JSON.parse(item!.body_json!))
-      this.db.prepare('INSERT INTO harness_delivery_receipts VALUES (?,?,?,?,?)').run(run.id, candidate.slot, candidate.id, published.ref, published.version)
+      this.db.prepare(`INSERT INTO harness_delivery_receipts(run_id,slot_key,candidate_id,business_ref,business_version,result_ref) VALUES (?,?,?,?,?,?)`)
+        .run(run.id, candidate.slot, candidate.id, published.ref, published.version, published.result ? JSON.stringify(published.result) : null)
       this.db.prepare('UPDATE harness_candidates SET body_json=NULL WHERE run_id=? AND slot_key=?').run(run.id, candidate.slot)
       this.event(run.id, 'delivery.confirmed', published.ref)
-      return { slot: candidate.slot, candidateId: candidate.id, businessRef: published.ref, businessVersion: published.version }
+      return { slot: candidate.slot, candidateId: candidate.id, businessRef: published.ref, businessVersion: published.version, ...(published.result ? { result: published.result } : {}) }
     }).immediate()
   }
 
@@ -532,8 +608,11 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
   }
 
   private receipt(runId: string, slot: string): ConfirmedDelivery | undefined {
-    return this.db.prepare(`SELECT slot_key AS slot,candidate_id AS candidateId,business_ref AS businessRef,business_version AS businessVersion
-      FROM harness_delivery_receipts WHERE run_id=? AND slot_key=?`).get(runId, slot) as ConfirmedDelivery | undefined
+    const row = this.db.prepare(`SELECT slot_key AS slot,candidate_id AS candidateId,business_ref AS businessRef,business_version AS businessVersion,result_ref
+      FROM harness_delivery_receipts WHERE run_id=? AND slot_key=?`).get(runId, slot) as (ConfirmedDelivery & { result_ref: string | null }) | undefined
+    if (!row) return
+    const { result_ref, ...receipt } = row
+    return result_ref ? { ...receipt, result: JSON.parse(result_ref) } : receipt
   }
 
   missing(run: HarnessRun): string[] {
@@ -542,19 +621,35 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
       WHERE s.run_id=? AND s.required=1 AND d.candidate_id IS NULL ORDER BY s.rowid`).all(run.id) as { slot_key: string }[]).map(row => row.slot_key)
   }
 
-  prepareOperation(run: HarnessRun, work: HarnessWork, key: string, tool: string, input?: string): void {
+  prepareOperation(run: HarnessRun, work: HarnessWork, key: string, tool: string, input?: string, version?: number, effect?: ToolEffect): void {
     this.db.transaction(() => {
       this.guard(run, work)
       const fresh = this.db.prepare('INSERT INTO harness_operations VALUES (?,?,?) ON CONFLICT(work_id,operation_key) DO NOTHING').run(work.id, key, tool).changes > 0
       const row = this.db.prepare('SELECT tool FROM harness_operations WHERE work_id=? AND operation_key=?').get(work.id, key) as { tool: string }
       if (row.tool !== tool) fail('HARNESS_OPERATION_CONFLICT', 'Operation identity cannot move to a different tool')
       if (input !== undefined) {
-        this.db.prepare('INSERT INTO harness_operation_state VALUES (?,?,?,?) ON CONFLICT(work_id,operation_key) DO NOTHING')
-          .run(work.id, key, input, fresh ? 'prepared' : 'dispatched')
-        if (this.db.prepare('SELECT input FROM harness_operation_state WHERE work_id=? AND operation_key=?').pluck().get(work.id, key) !== input)
+        this.db.prepare(`INSERT INTO harness_operation_state(work_id,operation_key,input,state,contract_version,effect) VALUES (?,?,?,?,?,?)
+          ON CONFLICT(work_id,operation_key) DO NOTHING`).run(work.id, key, input, fresh ? 'prepared' : 'dispatched', version ?? null, effect ?? null)
+        const original = this.operation(run, work, key)!
+        if (original.input !== input && !isDeepStrictEqual(JSON.parse(original.input), JSON.parse(input)))
           fail('HARNESS_OPERATION_CONFLICT', 'The original operation has different parameters')
+        if (original.version !== null && version !== undefined && (original.version !== version || original.effect !== effect))
+          fail('HARNESS_TOOL_VERSION_UNAVAILABLE', 'The original operation is bound to a different tool contract')
       }
     }).immediate()
+  }
+
+  operation(run: HarnessRun, work: HarnessWork, key: string) {
+    this.run(run.taskId, run.id)
+    const row = this.db.prepare(`SELECT o.tool,s.input,s.state,s.contract_version version,s.effect,s.evidence_json evidence,s.result_json result,c.status callStatus,c.code
+      FROM harness_operations o JOIN harness_operation_state s USING(work_id,operation_key) JOIN harness_work w ON w.id=o.work_id
+      LEFT JOIN harness_call_receipts c ON c.work_id=w.id AND c.round=CAST(substr(s.operation_key,1,instr(s.operation_key,':')-1) AS INTEGER)
+        AND c.ordinal=CAST(substr(s.operation_key,instr(s.operation_key,':')+1) AS INTEGER) AND instr(s.operation_key,':')>0
+      WHERE w.run_id=? AND w.id=? AND o.operation_key=?`).get(run.id, work.id, key) as { tool: string; input: string;
+        state: 'prepared' | 'dispatched' | 'confirmed' | 'failed' | 'unknown'; version: number | null; effect: ToolEffect | null; evidence: string | null;
+        result: string | null; callStatus: CallReceipt['status'] | null; code: string | null } | undefined
+    return row && { ...row, evidence: row.evidence ? JSON.parse(row.evidence) as ToolEvidence : undefined,
+      result: row.result ? JSON.parse(row.result) as { data?: unknown } : undefined }
   }
 
   operationState(run: HarnessRun, work: HarnessWork, key: string) {
@@ -580,6 +675,7 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
       this.guard(run, work)
       this.db.prepare('UPDATE harness_work SET state=? WHERE id=?').run(outcome.state, work.id)
       if (outcome.state !== 'completed') this.bind(run, `work-error:${work.id}`, () => ({ code: outcome.reason, ...(outcome.message ? { message: outcome.message } : {}) }))
+      this.discardTerminalDelivery(work.id)
       if (!preserveCheckpoint) this.db.prepare('DELETE FROM harness_checkpoints WHERE work_id=?').run(work.id)
       this.event(run.id, 'work.ended', work.id)
       this.blockFailedDependencies(run)
@@ -613,6 +709,7 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
       this.db.prepare("UPDATE requests SET state='cancelled' WHERE id=? AND state IN ('queued','confirmation_required')").run(run.requestId)
       this.db.prepare('DELETE FROM harness_checkpoints WHERE work_id IN (SELECT id FROM harness_work WHERE run_id=?)').run(runId)
       this.db.prepare('UPDATE harness_candidates SET body_json=NULL WHERE run_id=?').run(runId)
+      this.db.prepare('UPDATE harness_terminal_deliveries SET pending_candidate_id=NULL WHERE run_id=? AND pending_candidate_id IS NOT NULL').run(runId)
       this.event(runId, 'run.ended')
       return true
     }).immediate()
@@ -652,6 +749,8 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
           this.fence(run.id)
           this.db.prepare("UPDATE harness_runs SET state='cancelled',reason='HARNESS_PROTOCOL_RETIRED' WHERE id=?").run(run.id)
           this.db.prepare("UPDATE harness_work SET state='cancelled' WHERE run_id=? AND state IN ('ready','running','waiting')").run(run.id)
+          for (const item of this.db.prepare('SELECT work_id id FROM harness_terminal_deliveries WHERE run_id=? AND pending_candidate_id IS NOT NULL').all(run.id) as { id: string }[])
+            this.discardTerminalDelivery(item.id)
           this.db.prepare("UPDATE requests SET state='cancelled' WHERE id=? AND state IN ('queued','confirmation_required')").run(run.request_id)
           this.event(run.id, 'run.ended')
           continue

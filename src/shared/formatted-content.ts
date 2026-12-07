@@ -51,14 +51,47 @@ markdown.renderer.rules.learning_source = (tokens, index, _options, env: Content
   return `<button type="button" class="conversation-source" data-learning-source="${escape(key)}">${escape(label)}</button>`
 }
 
-export function renderContentMarkup(source: string, env: ContentMarkup = {}, headingOffset = false): string {
+export type ContentHeading = { key: string; title: string; depth: number; line: number; before?: number; start?: number; end?: number }
+export const structuredTitleKey = 'block-title'
+
+export function parseContentMarkup(source: string, env: ContentMarkup = {}) {
   const tokens = markdown.parse(source, env)
-  // Published pages already have an h1 provided by the host.
-  if (headingOffset && tokens.some(token => token.type === 'heading_open' && token.tag === 'h1')) {
-    for (const token of tokens) if (token.type === 'heading_open' || token.type === 'heading_close')
-      token.tag = `h${Math.min(6, Number(token.tag[1]) + 1)}`
+  const lines = [0, ...Array.from(source.matchAll(/\r\n?|\n/g), match => match.index + match[0].length)]
+  const occurrences = new Map<string, number>()
+  const entries = tokens.flatMap((token, i) => {
+    if (token.type !== 'heading_open' || !token.map) return []
+    const depth = Number(token.tag[1]), inside = tokens[i + 1]!
+    const title = (markdown.renderer.renderInlineAsText(inside.children ?? [], markdown.options, env) || inside.content).trim()
+    const identity = JSON.stringify([depth, title]), occurrence = (occurrences.get(identity) ?? 0) + 1
+    occurrences.set(identity, occurrence)
+    return [{ token, heading: { key: JSON.stringify([depth, title, occurrence]), title, depth, line: token.map[0] + 1 } as ContentHeading }]
+  })
+  const parents: typeof entries = []
+  for (const { token, heading } of entries) {
+    if (token.level !== 0) continue
+    while (parents.length && parents.at(-1)!.heading.depth >= heading.depth) parents.pop()!.heading.end = lines[token.map![0]]!
+    heading.before = lines[token.map![0]]!
+    heading.start = lines[token.map![1]] ?? source.length
+    heading.end = source.length
+    parents.push({ token, heading })
   }
-  return markdown.renderer.render(tokens, markdown.options, env)
+  return { headings: entries.map(({ heading }) => heading), render(headingOffset = false, anchor?: (heading: ContentHeading) => string) {
+    const indexed = anchor ? new Map(entries.map(({ token, heading }) => [token, heading])) : undefined
+    const shift = headingOffset && entries.some(({ heading }) => heading.depth === 1)
+    const projected = indexed || shift ? tokens.map(token => {
+      if (!indexed?.has(token) && !(shift && (token.type === 'heading_open' || token.type === 'heading_close'))) return token
+      const next = Object.assign(Object.create(Object.getPrototypeOf(token)) as typeof token, token)
+      if (shift) next.tag = `h${Math.min(6, Number(token.tag[1]) + 1)}`
+      const heading = indexed?.get(token)
+      if (heading && anchor) { next.attrs = [...(token.attrs ?? [])]; next.attrSet('id', anchor(heading)); next.attrSet('tabindex', '-1'); next.attrSet('data-learning-section', heading.key) }
+      return next
+    }) : tokens
+    return markdown.renderer.render(projected, markdown.options, env)
+  } }
+}
+
+export function renderContentMarkup(source: string, env: ContentMarkup = {}, headingOffset = false): string {
+  return headingOffset ? parseContentMarkup(source, env).render(true) : markdown.render(source, env)
 }
 
 export function renderInlineContentMarkup(source: string, env: ContentMarkup = {}): string {

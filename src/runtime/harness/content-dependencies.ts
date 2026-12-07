@@ -9,9 +9,19 @@ type Gap = Readonly<{ parentId: string; before: string | null; after: string | n
 export type ContentDependencies = Readonly<{ reads: readonly BlockMetadata[]; targets: readonly string[]; gaps: readonly { placement: Placement; gap: Gap }[];
   subtrees?: readonly { id: string; nodes: readonly string[] }[] }>
 export class ContentConflict extends ContractError {
-  constructor(readonly locations: string[]) { super('CONTENT_EDIT_CONFLICT', 'Content changed at the indicated locations; read them again before editing') }
+  constructor(readonly locations: string[], reasons: { location: string; reason: 'target' | 'position' | 'dependency' }[]) {
+    const code = 'CONTENT_EDIT_CONFLICT'
+    super(code, 'Content changed at the indicated locations; read them again before editing',
+      'Use content_find for the current version and content_read for the affected blocks before choosing the next action.',
+      structuredError(code, diagnosticContext('content_submit', 'operation_input', 'resubmit_tool_call'), reasons.map(({ location, reason }) =>
+        issue(code, location.startsWith('edits/') ? `/${location}` : reason === 'dependency' ? '/readRefs' : '/edits', `Unchanged ${reason}`, `Recheck the ${reason} at ${location} against the current version.`))).diagnostic)
+  }
 }
-const required = (): never => { throw new ContractError('CONTENT_READ_REQUIRED', 'Read each affected block or insertion anchor completely before editing') }
+const required = (): never => {
+  const code = 'CONTENT_READ_REQUIRED'
+  throw structuredError(code, diagnosticContext('content_submit', 'operation_input', 'resubmit_tool_call'),
+    [issue(code, '/readRefs', 'Complete reads at the submitted version', 'Use content_read on the affected block or anchor and include its completed readRef.')])
+}
 const invalid = (path: string, fix: string): never => {
   const code = 'CONTENT_EDIT_INVALID'
   throw structuredError(code, diagnosticContext('content_submit', 'operation_input', 'resubmit_tool_call'), [issue(code, path, 'A valid edit at the supplied version', fix)])
@@ -40,7 +50,7 @@ export function editDependencies(baseline: ContentSnapshot, edits: readonly Cont
     if (!baseline.operations.includes(edit.type)) invalid(`${path}/type`, `Use a supported operation: ${baseline.operations.join(', ')}.`)
     if ('blockId' in edit) {
       if (!graph.byId.has(edit.blockId) || edit.blockId === baseline.rootId && edit.type !== 'replace') invalid(`${path}/blockId`, 'Use a valid target ID from content_find.')
-      if (inferTargets) for (const block of graph.subtree(edit.blockId)) used.set(block.id, block)
+      if (inferTargets && !('boundaryId' in edit)) for (const block of graph.subtree(edit.blockId)) used.set(block.id, block)
       if (!used.has(edit.blockId)) required()
       if (targets.has(edit.blockId)) invalid(`${path}/blockId`, 'Combine changes to the same block into one edit.')
       targets.add(edit.blockId)
@@ -50,7 +60,7 @@ export function editDependencies(baseline: ContentSnapshot, edits: readonly Cont
       const relative = edit.position === 'before' || edit.position === 'after'
       const gap = gapAt(graph, edit) ?? invalid(`${path}/anchorId`, relative ? 'Use an anchor block that is a direct child of parentId.' : 'Omit anchorId when inserting at start or end.')
       const relevant = edit.anchorId ?? (edit.position === 'end' ? gap.before : gap.after)
-      if (inferTargets && edit.anchorId) used.set(edit.anchorId, graph.byId.get(edit.anchorId)!)
+      if (inferTargets && relevant) used.set(relevant, graph.byId.get(relevant)!)
       if (!inferTargets && !used.has(edit.parentId) && (!relevant || !used.has(relevant))) required()
       if (edit.type === 'move' && graph.subtree(edit.blockId).some(block => block.id === edit.parentId || block.id === edit.anchorId)) invalid(`${path}/parentId`, 'Choose a destination outside the block being moved.')
       gaps.push({ placement: edit, gap })
@@ -62,16 +72,17 @@ export function editDependencies(baseline: ContentSnapshot, edits: readonly Cont
 }
 
 export function checkDependencies(current: ContentSnapshot, dependencies: ContentDependencies): void {
-  const graph = contentBlocks(current), conflicts = new Set<string>()
+  const graph = contentBlocks(current), conflicts = new Map<string, 'target' | 'position' | 'dependency'>()
   for (const block of dependencies.reads) {
     const now = graph.byId.get(block.id)
-    if (!now || now.revision !== block.revision || now.positionRevision !== block.positionRevision || now.parentId !== block.parentId) conflicts.add(block.id)
+    if (!now || now.revision !== block.revision || now.positionRevision !== block.positionRevision || now.parentId !== block.parentId)
+      conflicts.set(block.id, dependencies.targets.includes(block.id) ? 'target' : 'dependency')
   }
-  for (const { placement, gap } of dependencies.gaps) if (!isDeepStrictEqual(gap, gapAt(graph, placement))) conflicts.add(placement.anchorId ?? gap.parentId)
+  for (const { placement, gap } of dependencies.gaps) if (!isDeepStrictEqual(gap, gapAt(graph, placement))) conflicts.set(placement.anchorId ?? gap.parentId, 'position')
   for (const { id, nodes } of dependencies.subtrees ?? []) {
-    if (!isDeepStrictEqual(nodes, graph.subtree(id).map(block => block.id))) conflicts.add(id)
+    if (!isDeepStrictEqual(nodes, graph.subtree(id).map(block => block.id)) && !conflicts.has(id)) conflicts.set(id, dependencies.targets.includes(id) ? 'target' : 'dependency')
   }
-  if (conflicts.size) throw new ContentConflict([...conflicts])
+  if (conflicts.size) throw new ContentConflict([...conflicts.keys()], [...conflicts].map(([location, reason]) => ({ location, reason })))
 }
 
 export function dependenciesOverlap(snapshot: ContentSnapshot, a: ContentDependencies, b: ContentDependencies): boolean {

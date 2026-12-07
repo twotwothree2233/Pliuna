@@ -2,7 +2,8 @@ import type Database from 'better-sqlite3'
 
 // Execution metadata is additive. The request and record tables retain the input.
 export function installHarnessSchema(db: Database.Database): void {
-  db.transaction(() => db.exec(`
+  db.transaction(() => {
+    db.exec(`
     CREATE TABLE IF NOT EXISTS harness_runs (
       id TEXT PRIMARY KEY,
       task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -162,6 +163,13 @@ export function installHarnessSchema(db: Database.Database): void {
       FOREIGN KEY(run_id,slot_key) REFERENCES harness_slots(run_id,slot_key) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS harness_delivery_by_business_ref ON harness_delivery_receipts(business_ref);
+    CREATE TABLE IF NOT EXISTS harness_terminal_deliveries (
+      work_id TEXT PRIMARY KEY REFERENCES harness_work(id) ON DELETE CASCADE,
+      run_id TEXT NOT NULL REFERENCES harness_runs(id) ON DELETE CASCADE,
+      slot_key TEXT NOT NULL,
+      pending_candidate_id TEXT REFERENCES harness_candidates(id) ON DELETE SET NULL,
+      UNIQUE(run_id,slot_key)
+    );
     CREATE TABLE IF NOT EXISTS harness_operations (
       work_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
       operation_key TEXT NOT NULL,
@@ -184,5 +192,11 @@ export function installHarnessSchema(db: Database.Database): void {
     CREATE UNIQUE INDEX IF NOT EXISTS harness_action_operation ON actions(
       task_id,json_extract(source_json,'$.harness.run_id'),json_extract(source_json,'$.harness.operation_key'))
       WHERE json_extract(source_json,'$.type')='learning.publication';
-  `)).immediate()
+  `)
+    const fields = new Set((db.pragma('table_info(harness_operation_state)') as { name: string }[]).map(column => column.name))
+    for (const [name, type] of Object.entries({ contract_version: 'INTEGER', effect: 'TEXT', evidence_json: 'TEXT', result_json: 'TEXT' }))
+      if (!fields.has(name)) db.exec(`ALTER TABLE harness_operation_state ADD COLUMN ${name} ${type}`)
+    if (!(db.pragma('table_info(harness_delivery_receipts)') as { name: string }[]).some(field => field.name === 'result_ref'))
+      db.exec('ALTER TABLE harness_delivery_receipts ADD COLUMN result_ref TEXT CHECK(result_ref IS NULL OR json_valid(result_ref))')
+  }).immediate()
 }

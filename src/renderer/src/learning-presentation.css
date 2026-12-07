@@ -33,12 +33,32 @@
 .agent-dialog-content .composer-delivery { display: flex; gap: 8px; align-items: center; font-size: calc(12px * var(--text-scale)); }
 .agent-learning-input .composer-options { font-size:calc(11px * var(--text-scale)); white-space:nowrap; }
 .material-document { min-width: 0; scroll-margin-top: 16px; }
-.material-document + .material-document { margin-top: 40px; padding-top: 24px; border-top: 1px solid var(--line); }
+.material-workspace { container: learning-material / inline-size; display: flex; flex: 1; min-width: 0; min-height: 0; }
+.material-layout { display: grid; grid-template-columns: minmax(10rem, 12rem) minmax(0, 1fr); flex: 1; min-width: 0; min-height: 0; }
+.material-layout > .learning-scroll { min-width: 0; }
+.material-directory { overflow: auto; overscroll-behavior: contain; border-inline-end: 1px solid var(--line); background: var(--panel); padding: .6rem .5rem; }
+.material-directory:empty { visibility: hidden; }
+.material-layout:has(.material-directory > ul:empty):not(:has(.material-directory > button)) { grid-template-columns: minmax(0, 1fr); }
+.material-layout:has(.material-directory > ul:empty):not(:has(.material-directory > button)) .material-directory { display: none; }
+.material-directory ul { list-style: none; padding: 0; margin: 0; }
+.material-directory-item { width: 100%; padding: .42rem .5rem; text-align: start; border-color: transparent; background: transparent; overflow-wrap: anywhere; }
+.material-directory-item[aria-current] { color: var(--accent); background: var(--accent-soft); font-weight: 600; }
+.material-directory-item:hover { background: var(--accent-soft); }
+.material-directory-sections { padding: .25rem 0 .5rem .35rem !important; }
+.material-directory-sections .material-directory-item { font-weight: 400; color: var(--muted); }
+.material-directory-toggle { display: none; }
+@container learning-material (max-width: 45rem) {
+  .material-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto auto minmax(0, 1fr); }
+  .material-directory-toggle { display: inline-flex; justify-self: start; align-items: center; gap: .35rem; margin: .35rem var(--content-inset); }
+  .material-directory { grid-row: 2; max-block-size: min(32vh, 15rem); border-inline-end: 0; border-block-end: 1px solid var(--line); padding-inline: var(--content-inset); }
+  .material-layout[data-directory-open="false"] .material-directory,
+  .material-layout:has(.material-directory > ul:empty):not(:has(.material-directory > button)) .material-directory-toggle { display: none; }
+  .material-layout > .learning-scroll { grid-row: 3; }
+}
 .material-document > h2 { margin: 0 0 16px; line-height: 1.35; overflow-wrap: anywhere; }
-.learning-block { scroll-margin-block-start: 1rem; }
+.learning-block, [data-learning-section] { scroll-margin-block-start: 1rem; }
 .material-follow-up, .material-extras > summary { color: var(--muted); font-size: .85em; margin-block: .3em; }
 .material-extras > summary { width: fit-content; cursor: pointer; }
-.content-directory select { max-inline-size: 100%; }
 .material-exercise { margin-block: .9rem 1.3rem; padding-block: .65rem; border-block: 1px solid var(--line); }
 .material-exercise h4 { margin-block: .25rem .6rem; }
 .material-exercise fieldset { border: 0; padding: 0; margin: .4rem 0; }

@@ -1,6 +1,6 @@
 import { MaterialExercisePane, questionKey, type SelectedExercise } from './MaterialExercise'
 import type { GuidanceSelection } from '../../shared/learning-guidance'
-import type { LearningMaterialFocus } from '../../shared/learning-presentation'
+import type { LearningFragmentRef, LearningMaterialFocus } from '../../shared/learning-presentation'
 import type { LearningResume } from '../../shared/learning-continuity'
 import { applicationPreference } from '../../shared/branding'
 import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
@@ -420,6 +420,10 @@ function App() {
   const [clarification, setClarification] = useState<{ task: string; id: string }>()
   const [selectedExercise, selectExercise] = useState<{ task: string; item: SelectedExercise }>()
   const [materialTarget, setMaterialTarget] = useState<{ task: string; location: MaterialLocation }>()
+  const [readingMaterial, setReadingMaterial] = useState<{ key: string; material: LearningFragmentRef }>()
+  const onReadingMaterial = useCallback((material?: LearningFragmentRef) => {
+    setReadingMaterial(current => material ? { key: flowKey, material } : current?.key === flowKey ? undefined : current)
+  }, [flowKey])
   const composerDrafts = useRef(new Map<string, string>())
   const composer = useRef<HTMLTextAreaElement>(null)
   const [composerFocus, setComposerFocus] = useState(false)
@@ -891,8 +895,9 @@ function App() {
     const locator: FlowTarget = action.kind === 'approval' ? { kind: 'approval', id: action.id }
       : action.kind === 'practice' ? { kind: 'wait', id: action.id }
       : action.kind === 'clarification' ? { kind: 'message', id: action.id }
-      : ['action','call','content','surface'].includes(action.kind) ? { kind: 'operation', id: action.id }
+      : ['action','call','content','surface','tool'].includes(action.kind) ? { kind: 'operation', id: action.id }
       : action.kind === 'history' || action.kind === 'message' ? { kind: action.kind, id: action.id }
+      : action.kind === 'material' ? { kind: 'message', id: action.id }
       : { kind: 'request', id: source.request_id }
     const check = await request<FlowDetail>({ type: 'host.execution.flow', task_id, mode: 'locate', target: locator })
     assertActive()
@@ -920,6 +925,13 @@ function App() {
       assertActive()
       if (next.task.id !== task_id || next.runtime_epoch !== epoch) throw Error('Workspace changed')
       installSnapshot(next); setFlowPractice({ key, target: action }); setTab('surface'); workspace.current?.showContent()
+    } else if (action.kind === 'material') {
+      if (!canLeave(true)) return
+      const fragment = await request<import('../../shared/learning-presentation').LearningFragment>({ type: 'host.learning.fragment', task_id, material_id: action.document_id, version: action.version })
+      assertActive()
+      if (fragment.version !== action.version || !fragment.blocks.length || action.block_id && !fragment.blocks.some(block => block.id === action.block_id)) throw Error('Material version changed')
+      setMaterialTarget({ task: task_id, location: { documentId: action.document_id, version: action.version, blockId: action.block_id } })
+      setTab('learning'); workspace.current?.showContent()
     } else if (action.kind === 'history') {
       const version = await request<PublishedFlowContent>({ type: 'host.learning.view', task_id, history_id: action.id, revision: action.version })
       assertActive()
@@ -973,7 +985,7 @@ function App() {
   const requestComposer = snapshot && <div className={materialWorkspace ? "learning-input agent-learning-input" : "learning-input"}>
       {!modelId && <p className="learning-input-note">选择主模型后即可提问。 <button type="button" onClick={() => void settings('models')}>配置主模型</button></p>}
       {selectedForTask ? <MaterialExercisePane key={`${flowKey}:${questionKey(selectedForTask.question)}`} task={snapshot.task.id} selected={selectedForTask} modelId={modelId}
-        active={snapshot.task.state === 'active'} cursor={snapshot.harness?.cursor} close={() => { selectExercise(undefined); focusComposer() }} /> : <RequestComposer key={flowKey} materialRevision={materialRevision} clarificationId={clarification?.task === snapshot.task.id ? clarification.id : undefined} clearClarification={() => setClarification(undefined)} materialWorkspace={materialWorkspace && modelId !== 'fixture'} materialFocus={materialFocus?.task === snapshot.task.id ? materialFocus : undefined} clearMaterialFocus={() => setMaterialFocus(undefined)} taskId={snapshot.task.id} active={snapshot.task.state === 'active'} text={text} setText={setText} modelId={modelId} busy={busy} run={Boolean(run)} composer={composer} onDirty={onDirty} refresh={async () => { await refresh(); await reloadModels() }} queueOpen={queueKey === flowKey} queueTarget={queueTarget?.key === flowKey ? queueTarget : undefined} setQueueOpen={open => setQueueKey(open ? flowKey : null)} onQueueChange={onQueueChange} onChapterScope={openChapterScope} guidance={guidance?.task === snapshot.task.id ? guidance.selection : undefined} setGuidance={models.features?.learning_harness ? selection => selectGuidance(snapshot.task.id, selection) : undefined} onAccepted={() => {
+        active={snapshot.task.state === 'active'} cursor={snapshot.harness?.cursor} close={() => { selectExercise(undefined); focusComposer() }} /> : <RequestComposer key={flowKey} currentMaterial={readingMaterial?.key === flowKey ? readingMaterial.material : undefined} materialRevision={materialRevision} clarificationId={clarification?.task === snapshot.task.id ? clarification.id : undefined} clearClarification={() => setClarification(undefined)} materialWorkspace={materialWorkspace && modelId !== 'fixture'} materialFocus={materialFocus?.task === snapshot.task.id ? materialFocus : undefined} clearMaterialFocus={() => setMaterialFocus(undefined)} taskId={snapshot.task.id} active={snapshot.task.state === 'active'} text={text} setText={setText} modelId={modelId} busy={busy} run={Boolean(run)} composer={composer} onDirty={onDirty} refresh={async () => { await refresh(); await reloadModels() }} queueOpen={queueKey === flowKey} queueTarget={queueTarget?.key === flowKey ? queueTarget : undefined} setQueueOpen={open => setQueueKey(open ? flowKey : null)} onQueueChange={onQueueChange} onChapterScope={openChapterScope} guidance={guidance?.task === snapshot.task.id ? guidance.selection : undefined} setGuidance={models.features?.learning_harness ? selection => selectGuidance(snapshot.task.id, selection) : undefined} onAccepted={() => {
         if (installedSnapshot.current?.task.id !== snapshot.task.id || installedSnapshot.current.runtime_epoch !== snapshot.runtime_epoch || liveTab.current !== tab || !canLeave(true)) return
         if (materialWorkspace) { setTab('learning'); return }
         if (tab !== 'learning') setTab(snapshot.views.length ? 'learning' : 'auto')
@@ -1024,7 +1036,7 @@ function App() {
     {snapshot ? <><div className="workspace-tabs" role="tablist" aria-label="任务工作区">{([
       ['learning', '学习', 'chat'], ['surface', '内容', 'doc'], ['resources', '材料', 'folder'], ['execution', '记录', 'clock'], ['flow', '执行流程', 'flow']
     ] as const).map(([id, label, glyph]) => <button key={id} role="tab" id={`tab-${id}`} aria-selected={id === 'execution' ? ['execution', 'data', 'answers'].includes(tab) : id === 'surface' ? ['surface','flow-content'].includes(tab) : tab === id} aria-controls={id === 'learning' ? 'learning-panel' : 'workspace-panel'} onClick={() => { if (canLeave(true)) { setError(''); setFlowContent(null); setFlowPractice(null); setTab(id) } }}><WorkspaceIcon name={glyph} />{label}</button>)}</div>
-    {materialWorkspace ? <LearningMaterialWorkspace key={flowKey} taskId={snapshot.task.id} cursor={snapshot.harness?.cursor} active={tab === 'learning'} writable={snapshot.task.state === 'active'} modelId={modelId} onAnswer={item => { selectExercise({ task: snapshot.task.id, item }); workspace.current?.showAgent() }} onAsk={(focus, label) => { selectExercise(undefined); setClarification(undefined); setMaterialFocus({ task: snapshot.task.id, focus, label }); focusComposer() }} target={materialTarget?.task === snapshot.task.id ? materialTarget.location : undefined} /> : <LearningWorkspace key={flowKey} snapshot={snapshot} active={tab === 'learning'} enabled={Boolean(models.features?.learning_harness)} modelId={modelId} guidance={guidance?.task === snapshot.task.id ? guidance.selection : undefined} target={messageTarget?.key === flowKey ? messageTarget.target : undefined} follow={followLearning} openPublished={openPublished} openQuestion={question => void openResumeQuestion(question)} onResume={point => {
+    {materialWorkspace ? <LearningMaterialWorkspace key={flowKey} onMaterial={onReadingMaterial} taskId={snapshot.task.id} cursor={snapshot.harness?.cursor} active={tab === 'learning'} writable={snapshot.task.state === 'active'} modelId={modelId} onAnswer={item => { selectExercise({ task: snapshot.task.id, item }); workspace.current?.showAgent() }} onAsk={(focus, label) => { selectExercise(undefined); setClarification(undefined); setMaterialFocus({ task: snapshot.task.id, focus, label }); focusComposer() }} target={materialTarget?.task === snapshot.task.id ? materialTarget.location : undefined} /> : <LearningWorkspace key={flowKey} snapshot={snapshot} active={tab === 'learning'} enabled={Boolean(models.features?.learning_harness)} modelId={modelId} guidance={guidance?.task === snapshot.task.id ? guidance.selection : undefined} target={messageTarget?.key === flowKey ? messageTarget.target : undefined} follow={followLearning} openPublished={openPublished} openQuestion={question => void openResumeQuestion(question)} onResume={point => {
       if (point.origin_message_id) setMessageTarget({ key: flowKey, target: { messageId: point.origin_message_id } })
       setGuidance({ task: snapshot.task.id, selection: { kind: 'continue', object_id: point.object_id } })
     }} />}

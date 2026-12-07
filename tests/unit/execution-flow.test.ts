@@ -137,7 +137,7 @@ function replyFixture(s: ReturnType<typeof setup>, owner: ReturnType<ReturnType<
   db.prepare("INSERT INTO harness_attempts(id,work_id,run_id,resource,lane,state,expires_at,reserved_input,reserved_output,dispatched) VALUES (?,?,?,'model','background','unknown',0,0,0,1)").run(attempt, work, owner.id)
   db.prepare("INSERT INTO harness_slots VALUES (?,'reply',1,'[]')").run(owner.id)
   db.prepare("INSERT INTO harness_candidates VALUES (?,?,'reply',?,?,1,'{}')").run(candidate, owner.id, work, attempt)
-  db.prepare("INSERT INTO harness_delivery_receipts VALUES (?,'reply',?,?,1)").run(owner.id, candidate, id)
+  db.prepare("INSERT INTO harness_delivery_receipts(run_id,slot_key,candidate_id,business_ref,business_version) VALUES (?,'reply',?,?,1)").run(owner.id, candidate, id)
 }
 
 it('excludes non-Harness and wrong-owner rows from every flow query', () => {

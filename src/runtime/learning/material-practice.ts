@@ -40,7 +40,7 @@ export class MaterialPractice {
     private readonly requestHelp: (task: string, object: string, purpose: 'hint' | 'solution' | 'transfer', model: string, open: boolean, selection: { candidateId?: string; operationKey?: string }) => { candidate_id?: string },
     private readonly cancel: (task: string, run: string) => void,
     private readonly versions: (task: string, q: MaterialQuestion) => number[],
-    private readonly checkAnchor: (task: string, anchor: ReadingAnchor) => void) {
+    private readonly checkAnchor: (task: string, anchor: ReadingAnchor) => ReadingAnchor) {
     db.exec(`CREATE TABLE IF NOT EXISTS learning_material_drafts (
       task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, document_id TEXT NOT NULL, block_id TEXT NOT NULL, question_revision INTEGER NOT NULL,
       revision INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(task_id,document_id,block_id,question_revision));
@@ -60,19 +60,22 @@ export class MaterialPractice {
             request_id TEXT NOT NULL,id TEXT NOT NULL,text TEXT NOT NULL,PRIMARY KEY(task_id,intent_key,request_id));
           INSERT INTO learning_material_feedback SELECT * FROM learning_material_feedback_v1;
           DROP TABLE learning_material_feedback_v1;`)
+      if (!db.prepare("SELECT 1 FROM pragma_table_info('learning_material_reading') WHERE name='section_key'").get())
+        db.exec('ALTER TABLE learning_material_reading ADD COLUMN section_key TEXT')
     }).immediate()
   }
 
   reading(task: string, anchor?: ReadingAnchor): ReadingAnchor | null {
     if (anchor) {
-      this.checkAnchor(task, anchor)
-      this.db.prepare(`INSERT INTO learning_material_reading VALUES (?,?,?) ON CONFLICT(task_id) DO UPDATE SET document_id=excluded.document_id,block_id=excluded.block_id`)
-        .run(task, anchor.document_id, anchor.block_id)
-      return anchor
+      const verified = this.checkAnchor(task, anchor)
+      this.db.prepare(`INSERT INTO learning_material_reading (task_id,document_id,block_id,section_key) VALUES (?,?,?,?)
+        ON CONFLICT(task_id) DO UPDATE SET document_id=excluded.document_id,block_id=excluded.block_id, section_key=excluded.section_key`)
+        .run(task, verified.document_id, verified.block_id ?? '', verified.section_key ?? null)
+      return verified
     }
-    const saved = this.db.prepare('SELECT document_id,block_id FROM learning_material_reading WHERE task_id=?').get(task) as ReadingAnchor | undefined
+    const saved = this.db.prepare('SELECT document_id,block_id,section_key FROM learning_material_reading WHERE task_id=?').get(task) as ReadingAnchor | undefined
     if (!saved) return null
-    try { this.checkAnchor(task, saved); return saved } catch (error) { if (error instanceof ContractError) return null; throw error }
+    try { return this.checkAnchor(task, saved) } catch (error) { if (error instanceof ContractError) return null; throw error }
   }
 
   private load(task: string, binding: MaterialFeedback): Attempt | undefined {

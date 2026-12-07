@@ -10,7 +10,8 @@ import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { assertLearningPreflight, openBusinessDatabase, prepareBusinessDatabase, purgeRunnerTask } from './schema-upgrade'
 import { productionRunsPerTask, type RuntimeFeatures } from './features'
-import { LearningHarnessRuntime, usablePluginResult } from './learning/harness-runtime'
+import { LearningHarnessRuntime } from './learning/harness-runtime'
+import { pluginEvidence, usablePluginResult } from './plugins/harness-result'
 import { encodeLearningEditBody, learningBlockInput, learningMaterialEdits } from './learning/presentation'
 import { authorityLearningVariant, learningVariant } from './learning/harness-variant'
 import { helpPurposes, materialHelpPurposes, type HelpPurpose } from '../shared/learning-guidance'
@@ -746,14 +747,14 @@ export class RuntimeStore {
         return this.features.viewReplacement && write === doc.documentId && block?.kind !== 'document' && (!block || !scope || scope.includes(block.id))
       },
     }
-    const reads = service.readTools(authority).map(tool => dynamic ? { ...tool, refreshResult: true } : tool)
+    const reads = service.readTools(authority, dynamic).map(tool => dynamic ? { ...tool, refreshResult: true } : tool)
     if (dynamic && materialWrite) {
       return [...reads, ...service.writeTools(authority, 'Markdown text, one structured learning block, or an array of blocks.', {
-        operations: learningMaterialEdits, bodySchema: { anyOf: [{ type: 'string' }, learningBlockInput, { type: 'array', items: learningBlockInput, minItems: 1 }] }, encodeBody: encodeLearningEditBody,
+        operations: learningMaterialEdits, sectionInsert: true, bodySchema: { anyOf: [{ type: 'string' }, learningBlockInput, { type: 'array', items: learningBlockInput, minItems: 1 }] }, encodeBody: encodeLearningEditBody,
       })]
     }
     return [...reads, ...(write && (edit?.material || this.features.viewReplacement) ? service.writeTools(authority, edit?.material
-      ? 'A JSON string encoding a learning block or an ordered array. Markdown: {"kind":"markdown","text":"..."}. For visuals preserve or use the typed learning block format from content_read.' : undefined) : [])]
+      ? 'A JSON string encoding a learning block or an ordered array. Markdown: {"kind":"markdown","text":"..."}. For visuals preserve or use the typed learning block format from content_read.' : undefined, undefined, false) : [])]
   }
 
   private registerHandout(task: string, documentId: string, revision: number, manifest?: ChapterManifest): void {
@@ -864,10 +865,11 @@ export class RuntimeStore {
     const checkCapability = (id: string) => {
       if (!grants.includes(id) || !available().some(item => item.id === id)) fail('HARNESS_SCOPE_DENIED', 'Plugin capability is no longer enabled in this task')
     }
-    const checkInvocation = (input: Readonly<Record<string, unknown>>) => {
+    const checkInvocation = (input: Readonly<Record<string, unknown>>, requireWritable = true) => {
       const request = validateModel({ type: 'call', input: { ...input, references: input.references ?? [] } })
       if (request.type !== 'call') return fail('HARNESS_SCOPE_DENIED', 'The input must be a plugin call')
-      this.recovery.assertWrite(); checkCapability(request.input.capability); grant.authorize(task, request)
+      if (requireWritable) this.recovery.assertWrite()
+      checkCapability(request.input.capability); grant.authorize(task, request)
       return request
     }
     const selection = this.one('SELECT config_selection_json FROM requests WHERE id=? AND task_id=?', run.requestId, task)
@@ -878,7 +880,7 @@ export class RuntimeStore {
       AND (? IS NULL OR json_extract(c.limits_json,'$.harness.work_id')=?)
       AND (? IS NULL OR c.id=?) AND (? IS NULL OR json_extract(c.limits_json,?)=?)`).get(task, run.id, work ?? null, work ?? null,
       id || null, id || null, key ?? null, resumed ? '$.harness.resume_key' : '$.harness.operation_key', key ?? null) as Row | undefined
-    const checkOriginal = (row: Row) => checkInvocation({ capability: row.capability_id, ...JSON.parse(row.input_json) })
+    const checkOriginal = (row: Row) => checkInvocation({ capability: row.capability_id, ...JSON.parse(row.input_json) }, false)
     const stoppedBeforeDispatch = (row: Row) => row.state === 'ended' && row.dispatch === 'not_sent' && row.execution === 'not_executed'
     const checkOutcome = (row: Row) => { if (!stoppedBeforeDispatch(row)) checkOriginal(row) }
     const approvalFailure = (row: Row) => row.decision === 'deny' ? { code: 'APPROVAL_DENIED', message: 'Approval was denied; the plugin call was not sent.' }
@@ -912,9 +914,20 @@ export class RuntimeStore {
     const readOwned = (input: Readonly<Record<string, unknown>>, work?: string) => lookup(String(input.operation_id), work)
       ?? fail('HARNESS_SCOPE_DENIED', 'No such plugin operation is available to this work')
     const reconcile = (key: string, work?: string, resumed = false) => {
-      const row = lookup('', work, key, resumed)
-      if (!row) return { confirmed: false as const }
+      const row = lookup('', workspace ? work : undefined, key, resumed)
+      if (!row) return { confirmed: false as const, notDispatched: true as const }
+      if (!workspace) {
+        checkOutcome(row)
+        if (row.result_json) return { confirmed: true as const, result: usablePluginResult(JSON.parse(row.result_json)) }
+        if (row.dispatch === 'not_sent') throw new ContractError('HARNESS_APPROVAL_INTERRUPTED', 'The previous invocation was never sent. No previous approval can be reused.')
+      }
       return { confirmed: true as const, result: status(row) }
+    }
+    const inspect = (key: string, work: string, resumed = false, operation?: string) => {
+      const row = lookup(operation ?? '', work, key, resumed)
+      if (row) { checkOriginal(row); return status(row) }
+      // A continuation can be recorded before the approved operation is dispatched.
+      if (resumed && operation) { const original = readOwned({ operation_id: operation }, work); checkOriginal(original); return status(original) }
     }
     const sameOperation = { type: 'object', additionalProperties: false, required: ['operation_id'], properties: { operation_id: { type: 'string', minLength: 1, maxLength: 100 } } }
     const assessment = (payload: unknown, valid: () => void, review?: ToolScope['review']) => async (approval: string, signal: AbortSignal) => {
@@ -978,8 +991,11 @@ export class RuntimeStore {
             name: { type: 'string', minLength: 1, maxLength: 80 }, target: { type: 'object', additionalProperties: false, required: ['kind', 'id'], properties: { kind: { const: 'resource' }, id: { type: 'string' } } },
           } } },
         },
-      }), leaseMs: 30_000 + defaults.tool.declared_max_execution_ms, validateReplay: checkInvocation,
-        ...(workspace ? { permitsIndependentReads: true, reconcile } : {}), run: (input, signal, scope) => invoke(input, signal, scope) },
+      }), leaseMs: 30_000 + defaults.tool.declared_max_execution_ms, validateReplay: input => { checkInvocation(input, false) },
+        contract: { version: 1, effect: 'external', available: () => available().some(item => grants.includes(String(item.id))),
+          authorize: (input, phase) => { checkInvocation(input, phase !== 'replay') }, evidence: pluginEvidence }, reconcile,
+        ...(workspace ? { inspectOperation: (key: string, work: string) => inspect(key, work) } : {}),
+        ...(workspace ? { permitsIndependentReads: true } : {}), run: (input, signal, scope) => invoke(input, signal, scope) },
       ...(workspace ? [
         { definition: contract('plugin_status', 'Read the original plugin operation and approval state.', sameOperation), interruptibleRead: true, refreshResult: true,
           validateReplay: input => { checkOutcome(readOwned(input)) }, run: (input, _signal, scope) => status(readOwned(input, scope.workId)) },
@@ -995,6 +1011,8 @@ export class RuntimeStore {
             return wait ? { confirmed: true as const, result: status(readOwned({ operation_id: wait.subject }, work!.id)) } : { confirmed: false as const }
           } },
         { definition: contract('continue_plugin', 'Dispatch the original approved plugin operation once. Returns the original outcome if it already ran.', sameOperation),
+          contract: { version: 1, effect: 'external', evidence: pluginEvidence },
+          inspectOperation: (key, work, input) => inspect(key, work, true, String(input.operation_id)),
           leaseMs: 30_000 + defaults.tool.declared_max_execution_ms, refreshResult: true, validateReplay: input => { checkOutcome(readOwned(input)) },
           reconcile: (key, workId) => reconcile(key, workId, true), run: (input, signal, scope) => {
             const row = readOwned(input, scope.workId), current = status(row)
@@ -5704,7 +5722,9 @@ export class RuntimeStore {
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.learning.reading') {
       const r = raw as Row, save = r.action === 'save', ident = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 200
       if (!ident(r.task_id) || Object.keys(r).sort().join(',') !== (save ? 'action,anchor,task_id,type' : 'action,task_id,type') ||
-        (save ? !r.anchor || Object.keys(r.anchor).sort().join(',') !== 'block_id,document_id' || ![r.anchor.document_id, r.anchor.block_id].every(ident) : r.action !== 'view'))
+        (save ? !r.anchor || Object.keys(r.anchor).some(key => !['block_id', 'document_id', 'section_key'].includes(key)) || !ident(r.anchor.document_id) ||
+          r.anchor.block_id !== undefined && !ident(r.anchor.block_id) || r.anchor.section_key !== undefined &&
+          (!r.anchor.block_id || typeof r.anchor.section_key !== 'string' || !r.anchor.section_key.length || r.anchor.section_key.length > 1000) : r.action !== 'view'))
         fail('INVALID_REQUEST', 'Invalid reading position')
       this.task(r.task_id)
       if (save) this.recovery.assertWrite()
@@ -5753,7 +5773,7 @@ export class RuntimeStore {
       const r = raw as Row, ident = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 200
       const byObject = r.object_id !== undefined, selector = byObject ? 'object_id' : r.material_id !== undefined ? 'material_id' : 'message_id'
       const read = r.type !== 'host.learning.fragment', media = r.type === 'host.learning.media', predict = r.type === 'host.learning.predict'
-      const identifiers = [...(read ? ['document_id', 'version'] : []), ...(media || predict || r.type === 'host.learning.block' ? ['block_id'] : [])]
+      const identifiers = [...(read ? ['document_id', 'version'] : selector === 'material_id' && r.version !== undefined ? ['version'] : []), ...(media || predict || r.type === 'host.learning.block' ? ['block_id'] : [])]
       const fields = ['type', 'task_id', selector, ...(byObject ? ['purpose', ...(r.candidate_id !== undefined ? ['candidate_id'] : [])] : []), ...identifiers, ...(media ? ['offset'] : predict ? ['choice'] : [])]
       if (Object.keys(r).length !== fields.length || Object.keys(r).some(key => !fields.includes(key)) ||
         ![r.task_id, r[selector], ...identifiers.map(id => r[id])].every(ident) ||
@@ -5787,7 +5807,9 @@ export class RuntimeStore {
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.execution.flow') {
       const query = parseExecutionFlow(raw)
       this.task(query.task_id)
+      const task = query.task_id
       return executionFlow(this.db, query, this.epoch, { checking: id => this.requests.checkingRequest(id),
+        resolveResult: (ref, receipt) => this.learningHarness.resolveFlowResult(task, ref, receipt),
         surface: [...this.surfaceWaiters].filter(([, wait]) => wait.taskId === query.task_id && wait.reset && Date.parse(wait.expires) > Date.now()).map(([id]) => id) })
     }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.views.locate') {
@@ -6105,7 +6127,7 @@ export class RuntimeStore {
     this.journal.beforeDelete(taskId, this.db)
     this.db.transaction(() => {
       purgeRunnerTask(this.db, taskId)
-      for (const table of ['harness_content_cursors', 'harness_content_reads', 'harness_content_operations', 'harness_content_heads', 'harness_content_versions', 'learning_content_history'])
+      for (const table of ['harness_content_cursors', 'harness_content_reads', 'harness_content_positions', 'harness_content_operations', 'harness_content_heads', 'harness_content_versions', 'learning_content_history'])
         if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) this.db.prepare(`DELETE FROM ${table} WHERE task_id=?`).run(taskId)
       this.db.prepare('DELETE FROM approvals WHERE action_id IN (SELECT id FROM actions WHERE task_id=?)').run(taskId)
       for (const table of ['answers', 'view_history', 'object_references', 'staging', 'cleanup_jobs', 'task_resources', 'task_data', 'actions', 'calls']) this.db.prepare(`DELETE FROM ${table} WHERE task_id=?`).run(taskId)

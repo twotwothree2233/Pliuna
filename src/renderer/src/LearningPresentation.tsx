@@ -1,5 +1,5 @@
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
-import { renderContentMarkup } from '../../shared/formatted-content'
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { renderContentMarkup, structuredTitleKey, type parseContentMarkup } from '../../shared/formatted-content'
 import { binaryPreviewChunk, binaryPreviewLimit } from '../../shared/material-formats'
 import type { LearningBlock, LearningFragment, LearningFragmentOwner, LearningMediaChunk } from '../../shared/learning-presentation'
 import { hostRequest } from './ModelSettings'
@@ -8,6 +8,7 @@ import './learning-presentation.css'
 type Sources = { key: string; label: string; page?: number }[]
 type DisplayBlock = LearningFragment['blocks'][number]
 export const learningBlockAnchor = (task: string, document: string, block: string) => `learning:${task}:${document}:${block}`
+export const learningSectionAnchor = (task: string, document: string, block: string, key: string) => `${learningBlockAnchor(task, document, block)}:section:${encodeURIComponent(key)}`
 type ClientBlock = (Exclude<LearningBlock, { kind: 'prediction' }> & { available?: boolean }) | (Omit<Extract<LearningBlock, { kind: 'prediction' }>, 'choices'> & { choices: { label: string }[]; available?: never })
 const mediumLabel = { table: '表格', groups: '分组图', image: '图像', frames: '演示', audio: '音频', prediction: '预测题' }
 const positionKey = (id: string) => `pliuna:learning-position:${id}`
@@ -18,29 +19,31 @@ function save(id: string, next: ReturnType<typeof restored>) {
   try { localStorage.setItem(positionKey(id), JSON.stringify({ ...restored(id), ...next })) } catch { /* Local UI state is optional. */ }
 }
 
-export function useLearningFragment(taskId: string, owner: LearningFragmentOwner, enabled: boolean, cursor?: number) {
+export function useLearningFragment(taskId: string, owner: LearningFragmentOwner, enabled: boolean, cursor?: number, version?: string) {
   const [loaded, setLoaded] = useState<{ key: string; fragment: LearningFragment } | null>(null)
   const message = 'message_id' in owner ? owner.message_id : undefined, object = 'object_id' in owner ? owner.object_id : undefined, material = 'material_id' in owner ? owner.material_id : undefined
   const candidate_id = 'candidate_id' in owner ? owner.candidate_id : undefined
-  const key = `${taskId}:${message ?? object ?? material}:${candidate_id ?? ''}`
+  const key = `${taskId}:${message ?? object ?? material}:${candidate_id ?? ''}:${version ?? ''}`
   useEffect(() => {
     if (!enabled) { setLoaded(null); return }
     let current = true, timer: ReturnType<typeof setTimeout>
     async function refresh() {
       try {
         const fragment = await hostRequest<LearningFragment>({ type: 'host.learning.fragment', task_id: taskId,
-          ...(material ? { material_id: material } : message ? { message_id: message } : { object_id: object!, purpose: 'representation', ...(candidate_id ? { candidate_id } : {}) }) })
-        if (current) setLoaded(prior => prior?.key === key && prior.fragment.version === fragment.version && fragment.blocks.every((block, i) => block.available === prior.fragment.blocks[i]?.available) ? prior : { key, fragment })
+          ...(material ? { material_id: material, ...(version ? { version } : {}) } : message ? { message_id: message } : { object_id: object!, purpose: 'representation', ...(candidate_id ? { candidate_id } : {}) }) })
+        if (current) setLoaded(prior => prior?.key === key && prior.fragment.version === fragment.version && prior.fragment.blocks.length === fragment.blocks.length &&
+          fragment.blocks.every((block, i) => block.id === prior.fragment.blocks[i]?.id && block.available === prior.fragment.blocks[i]?.available) ? prior : { key, fragment })
       } catch { if (current) setLoaded(null) }
       if (current) timer = setTimeout(refresh, 2200)
     }
     void refresh()
     return () => { current = false; clearTimeout(timer) }
-  }, [enabled, key, taskId, message, object, material, cursor])
+  }, [enabled, key, taskId, message, object, material, cursor, version])
   return enabled && loaded?.key === key ? loaded.fragment : null
 }
 
-export function LearningPresentation({ fragment, taskId, owner, sources, onSource, afterBlock }: { fragment: LearningFragment; taskId: string; owner: LearningFragmentOwner; sources?: Sources; onSource?(key: string, trigger: HTMLElement): void; afterBlock?(block: DisplayBlock): ReactNode }) {
+export function LearningPresentation({ fragment, taskId, owner, sources, onSource, afterBlock, markup }: { fragment: LearningFragment; taskId: string; owner: LearningFragmentOwner; sources?: Sources;
+  onSource?(key: string, trigger: HTMLElement): void; afterBlock?(block: DisplayBlock): ReactNode; markup?: ReadonlyMap<string, ReturnType<typeof parseContentMarkup>> }) {
   const [exportState, setExportState] = useState('')
   async function exportText() {
     try {
@@ -54,9 +57,10 @@ export function LearningPresentation({ fragment, taskId, owner, sources, onSourc
   return <div className="learning-presentation formatted-content" data-learning-fragment={fragment.document_id}>
     {fragment.blocks.map(block => {
       const anchor = learningBlockAnchor(taskId, fragment.document_id, block.id), resourceIdentity = `${anchor}:${block.revision}`
+      const formatted = markup?.get(block.id)?.render(false, heading => learningSectionAnchor(taskId, fragment.document_id, block.id, heading.key))
       return <div key={anchor} className="learning-block" id={anchor} data-learning-block={block.id} tabIndex={-1}>
-        {block.title && <h3>{block.title}</h3>}{block.kind === 'markdown' ? (block.expand_label ? <details><summary>{block.expand_label}</summary>
-          <Markup text={block.fallback} sources={sources} onSource={onSource} /></details> : <Markup text={block.fallback} sources={sources} onSource={onSource} />)
+        {block.title && (markup ? <h3 id={learningSectionAnchor(taskId, fragment.document_id, block.id, structuredTitleKey)} data-learning-section={structuredTitleKey} tabIndex={-1}>{block.title}</h3> : <h3>{block.title}</h3>)}{block.kind === 'markdown' ? (block.expand_label ? <details><summary>{block.expand_label}</summary>
+          <Markup text={block.fallback} formatted={formatted} sources={sources} onSource={onSource} /></details> : <Markup text={block.fallback} formatted={formatted} sources={sources} onSource={onSource} />)
           : block.kind === 'exercise' ? (!afterBlock && <Markup text={block.fallback} sources={sources} onSource={onSource} />)
           : <Medium key={resourceIdentity} identity={resourceIdentity} taskId={taskId} owner={owner} fragment={fragment} block={block} sources={sources} onSource={onSource} />}
         {afterBlock?.(block)}</div>
@@ -65,8 +69,10 @@ export function LearningPresentation({ fragment, taskId, owner, sources, onSourc
   </div>
 }
 
-const Markup = memo(function Markup({ text, sources, onSource }: { text: string; sources?: Sources; onSource?(key: string, trigger: HTMLElement): void }) {
-  return <div dangerouslySetInnerHTML={{ __html: renderContentMarkup(text, { sources }) }} onClick={event => {
+const Markup = memo(function Markup({ text, formatted, sources, onSource }: { text: string; formatted?: string; sources?: Sources; onSource?(key: string, trigger: HTMLElement): void }) {
+  const html = formatted ?? renderContentMarkup(text, { sources })
+  const rendered = useMemo(() => ({ __html: html }), [html])
+  return <div dangerouslySetInnerHTML={rendered} onClick={event => {
     const trigger = event.target instanceof Element ? event.target.closest<HTMLElement>('[data-learning-source]') : null
     const key = trigger?.getAttribute('data-learning-source')
     if (key && trigger) onSource?.(key, trigger)

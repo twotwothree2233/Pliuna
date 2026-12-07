@@ -5,12 +5,13 @@ import { ModelError } from '../model/adapter'
 import { jsonIssue, jsonLocation } from '../model/json-diagnostic'
 import { toolInputJsonDepth, type normalizeToolInputJson } from '../model/json-normalization'
 import type { ValidateFunction } from 'ajv/dist/2020.js'
+import type { ToolEvidence } from './tool-contract'
 
 type Facts = Readonly<Record<string, string | number | boolean>>
 
 /** Use only for facts the host has verified and can disclose to this work. */
 export class ToolOutcomeError extends ContractError {
-  constructor(code: string, message: string, suggestion: string, readonly details: Facts, diagnostic?: InputDiagnostic) {
+  constructor(code: string, message: string, suggestion: string, readonly details: Facts, diagnostic?: InputDiagnostic, readonly evidence?: ToolEvidence) {
     super(code, message, suggestion, diagnostic)
   }
 }

@@ -1,0 +1,8 @@
+[
+  {"id":"first","action":"create","prompt":"我刚开始学地理。做一份可以留着复习的材料，帮我分清海风和陆风，带一个傍晚的场景。","terms":["海风","陆风","傍晚"]},
+  {"id":"replace","action":"replace","blocks":["## 損益分岐点\n\n売上が増えたら利益も必ず増える。","## 固定費\n\n家賃は生産量が変わっても同じとする。"],"prompt":"損益分岐点の説明が違う気がします。家賃の説明はそのままで、損益分岐点では売上と費用がどういう関係になるか直してください。","terms":["売上","費用"]},
+  {"id":"insert-inside","action":"insert","blocks":["## Domain\n\nThe function $f(x)=\\sqrt{x}$ has real inputs $x\\ge 0$.\n\n## Range\n\nThe outputs satisfy $f(x)\\ge 0$.\n\n## Graph\n\nThe graph starts at the origin."],"prompt":"Keep all the notes. Between Range and Graph, add a one-line example using x = 9 so I can spot-check the rule before looking at the plot.","terms":["9","3"]},
+  {"id":"insert-block","action":"insert","blocks":["## 古典条件作用\n\n巴甫洛夫让声音与食物反复配对。","## 操作条件作用\n\n行为之后发生的结果会影响该行为再次出现的概率。"],"prompt":"两段都别改。我想看完巴甫洛夫就做一道判断题，再往下学操作条件作用。题目里用门铃。","terms":["门铃"]},
+  {"id":"separate","action":"separate","blocks":["## Overtones\n\nOvertones are frequencies above the fundamental."],"prompt":"Can you make a separate one-page study note on guitar-string harmonics? Leave this acoustics note exactly as it is. Include why touching a node matters.","terms":["harmonic","node"]},
+  {"id":"ambiguous","action":"clarify","blocks":["## Roots\n\nThe roots of $x^2-1$ are 1 and -1."],"second":["## Roots\n\nRoots absorb water from the soil."],"prompt":"那份讲根的材料，有个例子说得太跳了。能把它讲清楚点吗？","terms":[]}
+]

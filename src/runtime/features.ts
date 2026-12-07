@@ -4,8 +4,10 @@ export const productionRunsPerTask = 1
 export type RuntimeFeatures = { viewReplacement: boolean; monty?: boolean; learningHarness?: boolean; learningMaterialWorkspace?: boolean; structuredContent?: boolean; prepareLearningHelp?: boolean; legacyDataUpgrade?: boolean; agentAuthority?: boolean; runner?: { productionRuns: 1 | 2; collator?: 'rule' | 'model'; diagnostics?: boolean; conversationRouting?: boolean } }
 export function runtimeFeatures(env: NodeJS.ProcessEnv): RuntimeFeatures {
   // Release features still pass the original authorization and asset gates.
-  const agentAuthority = applicationEnvironment(env, 'LEARNING_ENTRY') === 'agent-authority'
-  const testRunner = applicationEnvironment(env, 'TEST_RUNNER')
+  const isolated = !!applicationEnvironment(env, 'TEST_DATA')
+  const testRunner = isolated ? applicationEnvironment(env, 'TEST_RUNNER') : undefined
+  const baselineFixture = isolated && (testRunner !== undefined || applicationEnvironment(env, 'TEST_LEARNING_BASELINE') === '1')
+  const agentAuthority = applicationEnvironment(env, 'LEARNING_ENTRY') === 'agent-authority' || !baselineFixture
   const runner = agentAuthority ? undefined : testRunner === undefined
     ? { productionRuns: 2 as const, collator: 'model' as const, conversationRouting: true }
     : ['single', 'dual'].includes(testRunner)

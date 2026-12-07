@@ -5,9 +5,9 @@ import { ContractError } from '../../shared/validation'
 import defaults from '../../shared/contracts/development-defaults.json'
 import type { WaitKey } from './kernel'
 import type { InputDiagnostic } from '../../shared/input-diagnostic'
-import { argumentJsonFeedback, argumentSchemaDiagnostic, resultLimit, toolExecutionFeedback } from './tool-feedback'
+import { argumentJsonFeedback, argumentSchemaDiagnostic, resultLimit, toolExecutionFeedback, ToolOutcomeError } from './tool-feedback'
+import { authorizeTool, available, effectEvidence, effectFor, offerTool, registeredTool, type ToolContract, type ToolEffect, type ToolEvidence, type ToolInput } from './tool-contract'
 
-type ToolInput = Readonly<Record<string, unknown>>
 export type ReviewRequest = (messages: ChatMessage[], signal: AbortSignal, onText: (text: string) => void, valid: () => void,
   onRequest: (link: import('../model/request-evidence').RequestLink) => void) => Promise<Completion>
 export type ToolScope = {
@@ -21,6 +21,9 @@ export type ToolScope = {
 }
 export type HarnessTool = Readonly<{
   definition: ToolDefinition
+  /** New turns may offer a narrower schema than the registered replay contract. */
+  offerParameters?: ToolDefinition['function']['parameters']
+  contract?: ToolContract
   leaseMs?: number
   interruptibleRead?: boolean
   permitsIndependentReads?: boolean
@@ -29,15 +32,19 @@ export type HarnessTool = Readonly<{
   replayIdentity?(input: ToolInput): ToolInput
   validateReplay?(input: ToolInput, previous?: unknown): void
   refreshReplay?(input: ToolInput, previous: unknown): unknown
-  reconcile?(key: string, workId?: string): { confirmed: false } | { confirmed: true; result: unknown }
+  /** Inspect the original adapter outcome without dispatching a business action. */
+  inspectOperation?(key: string, workId: string, input: ToolInput): unknown
+  reconcile?(key: string, workId?: string): Reconciliation
   run(input: ToolInput, signal: AbortSignal, scope: ToolScope): unknown | Promise<unknown>
 }>
-export type CallReceipt = Readonly<{ callId: string; tool: string; status: 'ok' | 'invalid' | 'reused' | 'blocked' | 'failed'; code?: string; pendingEffect?: boolean }>
+export type CallReceipt = Readonly<{ callId: string; tool: string; status: 'ok' | 'invalid' | 'reused' | 'blocked' | 'failed'; code?: string; evidence?: ToolEvidence; resultJson?: string }>
+type Reconciliation = { confirmed: true; result: unknown } | { confirmed: false; notDispatched?: true }
 type ModelTurnHost = {
   complete(messages: ChatMessage[], tools: ToolDefinition[] | undefined, signal: AbortSignal): Promise<Completion>
   allowedToolNames?(): readonly string[] | undefined
   unavailableToolCorrection?(): string | undefined
   acceptText?(text: string): { text: string } | { code: string; correction: string } | { blocked: string }
+  stageTerminalText?(text: string): void
   acceptEmptyFinish?(): boolean
   deliveryComplete?(round?: number, needsAttention?: boolean): boolean
   retainToolPreamble?: boolean
@@ -46,9 +53,9 @@ type ModelTurnHost = {
   settle(receipt: CallReceipt, round: number, ordinal: number, state: ModelCheckpoint): void
   checkpoint?(state: ModelCheckpoint): void
   park?(round: number): boolean
-  prepare?(state: ModelCheckpoint, operationKey: string, tool: string, input: string): void
+  prepare?(state: ModelCheckpoint, operationKey: string, tool: string, input: string, version: number, effect: ToolEffect): void
   execute?(tool: HarnessTool, input: ToolInput, signal: AbortSignal, operationKey: string, independent?: boolean): Promise<unknown>
-  reconcile?(operationKey: string, tool: string): { confirmed: false } | { confirmed: true; result: unknown }
+  reconcile?(operationKey: string, tool: string): Reconciliation
 }
 export type ModelCheckpoint = {
   nextRound: number
@@ -67,9 +74,10 @@ const ajv = new Ajv2020({ allErrors: true, strict: false })
 const validatorLimit = 64
 const validators = new Map<string, { schema: object; validate: ValidateFunction }>()
 const object = (value: unknown): value is ToolInput => !!value && typeof value === 'object' && !Array.isArray(value)
-const pendingEffect = (data: unknown) => object(data) && data.state === 'unknown' && (typeof data.operationId === 'string' || typeof data.operation_id === 'string')
 const outcomeNeedsAttention = (data: unknown) => object(data) && (typeof data.code === 'string' && ['not_applied', 'failed', 'cancelled'].includes(String(data.state))
-  || object(data.error) || Array.isArray(data.warnings) && data.warnings.length > 0 || pendingEffect(data))
+  || object(data.error) || Array.isArray(data.warnings) && data.warnings.length > 0)
+const needsAttention = (evidence: ToolEvidence | undefined) => evidence && ['not_applied', 'unknown'].includes(evidence.state)
+const safeToResume = (result: Reconciliation | undefined, compatibility = false) => result && (result.confirmed || result.notDispatched || compatibility)
 const pointer = (value: string) => value.replaceAll('~', '~0').replaceAll('/', '~1')
 // Exact positions are useful in the reply, but moving the same failure to a
 // different array item does not give the loop new information.
@@ -117,9 +125,18 @@ function validateToolShape(schema: object): ValidateFunction {
 // response per correlatable call before another model request is made.
 export async function runModelWork(initial: readonly ChatMessage[], provided: readonly HarnessTool[], host: ModelTurnHost, signal: AbortSignal,
   limits: { repetitions?: number }, checkpoint?: ModelCheckpoint): Promise<ModelWorkOutcome> {
-  const tools = new Map(provided.map(tool => [tool.definition.function.name, { ...tool, validate: validateToolShape(tool.definition.function.parameters as object) }]))
+  const tools = new Map(provided.map(tool => {
+    const name = tool.definition.function.name, contract = registeredTool(tool)
+    return [name, { ...tool, contract, registered: !!tool.contract, validate: validateToolShape(tool.definition.function.parameters as object),
+      run: (input: ToolInput, signal: AbortSignal, scope: ToolScope) => {
+        const check = (guard: () => void) => () => { guard(); authorizeTool(name, contract, input, 'commit') }
+        return tool.run(input, signal, { ...scope, get attemptId() { return scope.attemptId },
+          valid: check(scope.valid), waitingValid: check(scope.waitingValid) })
+      }, validateReplay: (input: ToolInput, previous?: unknown) => {
+        authorizeTool(name, contract, input, 'replay'); tool.validateReplay?.(input, previous)
+      } }]
+  }))
   if (tools.size !== provided.length) throw new ContractError('HARNESS_TOOL_INVALID', 'Tool names must be distinct')
-  const definitions = provided.length ? provided.map(tool => tool.definition) : undefined
   const history = checkpoint?.history ?? [], unsuccessful = new Map(checkpoint?.unsuccessful), results = new Map(checkpoint?.results)
   let group = checkpoint?.group, finishRetryUsed = checkpoint?.finishRetryUsed
   const corrections = new Set(checkpoint?.corrections), previousTextRetry = checkpoint?.textRetryUsed
@@ -127,6 +144,13 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
   const execute = (tool: HarnessTool, input: ToolInput, operationKey: string, independent = false) => host.execute
     ? host.execute(tool, input, signal, operationKey, independent)
     : tool.run(input, signal, { operationKey, valid: host.guard, waitingValid: host.guard, wait: (_key, work) => work(), review: () => { throw new ContractError('HARNESS_APPROVAL_UNAVAILABLE', 'Approval review requires a host approval segment') } })
+  const encode = (key: string, data: unknown, read: boolean, evidence?: ToolEvidence) => {
+    const result = JSON.stringify({ status: 'ok', data })
+    const bytes = Buffer.byteLength(result)
+    if (bytes <= defaults.read.content_response_bytes) return { content: result }
+    if (read || !host.prepare || !evidence) throw resultLimit(bytes, read)
+    return { content: JSON.stringify({ status: 'ok', data: { effect: evidence, result_ref: key, details_available: true } }), resultJson: JSON.stringify({ data }) }
+  }
   const state = (nextRound: number): ModelCheckpoint => ({ nextRound, history, unsuccessful: [...unsuccessful], results: [...results],
     ...(finishRetryUsed ? { finishRetryUsed } : {}), ...(previousTextRetry ? { textRetryUsed: true } : {}),
     ...(corrections.size ? { corrections: [...corrections] } : {}), ...(noProgressRounds ? { noProgressRounds } : {}), ...(group ? { group } : {}) })
@@ -136,7 +160,8 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       if (round > 1 && host.park?.(round - 1)) return { state: 'waiting' }
       if (host.deliveryComplete?.()) return { state: 'completed' }
       const allowed = host.allowedToolNames?.()
-      const offered = allowed ? definitions?.filter(tool => allowed.includes(tool.function.name)) : definitions
+      const offered = [...tools].filter(([name, tool]) => (!allowed || allowed.includes(name)) && available(tool.contract))
+        .map(([, tool]) => offerTool(tool.offerParameters ? { ...tool.definition, function: { ...tool.definition.function, parameters: tool.offerParameters } } : tool.definition, tool.contract))
       let response: Completion
       try {
         response = await host.complete([...initial, ...history], offered?.length ? offered : undefined, signal)
@@ -160,7 +185,10 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       if (!response.calls.length && response.finish === 'stop') {
         if (!response.text.trim()) return host.acceptEmptyFinish?.() === false ? { state: 'blocked', reason: 'HARNESS_EMPTY_ANSWER' } : { state: 'completed' }
         const accepted = host.acceptText?.(response.text) ?? { text: response.text }
-        if ('text' in accepted) return { state: 'completed', text: accepted.text }
+        if ('text' in accepted) {
+          if (accepted.text.trim()) host.stageTerminalText?.(accepted.text)
+          return { state: 'completed', text: accepted.text }
+        }
         if ('blocked' in accepted) return { state: 'blocked', reason: accepted.blocked }
         if (previousTextRetry || corrections.has(accepted.code)) return { state: 'blocked', reason: accepted.code }
         corrections.add(accepted.code)
@@ -170,7 +198,7 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       }
       if (response.finish !== 'tool_calls' || !response.calls.length) throw new ContractError('HARNESS_TURN_INVALID', 'Incomplete model turn')
       history.push({ role: 'assistant', content: host.retainToolPreamble === false ? null : response.text || null, tool_calls: response.calls })
-      group = { calls: response.calls, ...(allowed ? { toolNames: offered?.map(tool => tool.function.name) ?? [] } : {}),
+      group = { calls: response.calls, toolNames: offered.map(tool => tool.function.name),
         next: 0, started: false, advanced: false, reachedLimit: false, unknownWrite: false }
       host.checkpoint?.(state(round))
     }
@@ -194,30 +222,33 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
         const dispatched = batch.parallelStarted?.includes(ordinal) || batch.started && ordinal === batch.next
         if (!dispatched) (batch.parallelStarted ??= []).push(ordinal)
         let entry: NonNullable<typeof batch.parallel>[number]
-        let pending = false
+        let evidence: ToolEvidence | undefined, resultJson: string | undefined
         try {
-          host.prepare?.(state(round), key, call.function.name, call.function.arguments)
+          authorizeTool(call.function.name, tool.contract, input, 'invoke')
+          host.prepare?.(state(round), key, call.function.name, canonical(input), tool.contract.version, effectFor(tool.contract, input))
           const recovered = dispatched && !tool.interruptibleRead ? host.reconcile?.(key, call.function.name) : undefined
-          if (dispatched && !tool.interruptibleRead && !recovered) throw new ContractError('HARNESS_OPERATION_UNKNOWN', 'The interrupted write must be reconciled')
+          if (dispatched && !tool.interruptibleRead && !safeToResume(recovered)) throw new ContractError('HARNESS_OPERATION_UNKNOWN', 'The interrupted write must be reconciled')
           const data = recovered?.confirmed ? recovered.result : await execute(tool, input, key, true)
           if (recovered?.confirmed) tool.validateReplay?.(input, data)
-          pending = pendingEffect(data)
-          if (outcomeNeedsAttention(data)) batch.needsAttention = true
-          const content = JSON.stringify({ status: 'ok', data })
-          const bytes = Buffer.byteLength(content)
-          if (bytes > defaults.read.content_response_bytes) throw resultLimit(bytes, !!tool.interruptibleRead)
+          evidence = effectEvidence(tool.contract, input, data)
+          if (outcomeNeedsAttention(data) || needsAttention(evidence)) batch.needsAttention = true
+          const encoded = encode(key, data, !!tool.interruptibleRead, evidence)
+          resultJson = encoded.resultJson
+          const { content } = encoded
           entry = { status: 'ok', content }
         } catch (error) {
           batch.needsAttention = true
+          if (error instanceof ToolOutcomeError) evidence ??= error.evidence
           const feedback = toolExecutionFeedback(error, key, !tool.interruptibleRead), { code } = feedback
           const status = code === 'HARNESS_OPERATION_UNKNOWN' ? 'blocked' : 'failed'
-          if (code === 'HARNESS_TOOL_RESULT_LIMIT' && !tool.interruptibleRead) pending = true
+          if (code === 'HARNESS_OPERATION_UNKNOWN') evidence ??= { state: 'unknown' }
           entry = { status, code, content: JSON.stringify({ status, ...feedback }) }
         }
         signal.throwIfAborted(); host.guard()
         const settled = batch.parallel ??= {}
         settled[ordinal] = entry
-        host.settle({ callId: call.id, tool: call.function.name, status: entry.status, ...(entry.code ? { code: entry.code } : {}), ...(pending ? { pendingEffect: true } : {}) }, round, ordinal, state(round))
+        host.settle({ callId: call.id, tool: call.function.name, status: entry.status, ...(entry.code ? { code: entry.code } : {}), evidence,
+          resultJson: resultJson ?? (entry.status === 'ok' ? JSON.stringify({ data: JSON.parse(entry.content).data }) : undefined) }, round, ordinal, state(round))
       }))
     }
     for (let ordinal = group.next; ordinal < group.calls.length; ordinal++) {
@@ -235,7 +266,7 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       let content: string | undefined
       const name = call.function.name, tool = !group.toolNames || group.toolNames.includes(name) ? tools.get(name) : undefined
       const input = normalizeToolInputJson(call.function.arguments, false, false)
-      let pending = false
+      let evidence: ToolEvidence | undefined, resultJson: string | undefined
       if (group.unknownWrite && limits.repetitions !== undefined) {
         status = 'blocked'; code = 'HARNESS_OPERATION_PENDING'; fields = [{ path: '/name', fix: 'Wait for the previous operation to be reconciled.' }]
       } else if (group.calls.length > 1 && host.singletonTools?.includes(name)) {
@@ -258,9 +289,10 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       } else {
         signal.throwIfAborted(); host.guard()
         try {
+          authorizeTool(name, tool.contract, input.value, 'invoke')
           const key = JSON.stringify([name, canonical(tool.replayIdentity?.(input.value) ?? input.value)])
           const previous = results.get(key)
-          if (previous && !tool.refreshResult) {
+          if (previous && !tool.refreshResult && (!tool.registered || effectFor(tool.contract, input.value) === 'read')) {
             const previousResult = JSON.parse(history[previous.index]!.content!).data
             tool.validateReplay?.(input.value, previousResult)
             previous.hits++
@@ -274,25 +306,24 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
           } else {
             group.started = true
             const operationKey = `${round}:${ordinal}`
-            if (host.prepare) host.prepare(state(round), operationKey, name, call.function.arguments)
+            if (host.prepare) host.prepare(state(round), operationKey, name, canonical(input.value), tool.contract.version, effectFor(tool.contract, input.value))
             else host.checkpoint?.(state(round))
             if (wasDispatched && !tool.refreshResult) tool.validateReplay?.(input.value)
             const recovered = wasDispatched && !tool.interruptibleRead ? host.reconcile?.(operationKey, name) : undefined
-            if (wasDispatched && !tool.interruptibleRead && !recovered) throw new ContractError('HARNESS_OPERATION_UNKNOWN', 'This interrupted tool must be reconciled by its original identity')
+            if (wasDispatched && !tool.interruptibleRead && !safeToResume(recovered, limits.repetitions !== undefined)) throw new ContractError('HARNESS_OPERATION_UNKNOWN', 'This interrupted tool must be reconciled by its original identity')
             const result = recovered?.confirmed ? recovered.result : await execute(tool, input.value, operationKey)
             if (recovered?.confirmed) tool.validateReplay?.(input.value, result)
-            pending = pendingEffect(result)
-            if (outcomeNeedsAttention(result)) group.needsAttention = true
-            content = JSON.stringify({ status: 'ok', data: result })
-            const bytes = Buffer.byteLength(content)
-            if (bytes > defaults.read.content_response_bytes) { content = undefined; throw resultLimit(bytes, !!tool.interruptibleRead) }
+            evidence = effectEvidence(tool.contract, input.value, result)
+            if (outcomeNeedsAttention(result) || needsAttention(evidence)) group.needsAttention = true
+            const encoded = encode(operationKey, result, !!tool.interruptibleRead, evidence)
+            content = encoded.content; resultJson = encoded.resultJson ?? JSON.stringify({ data: result })
             if (!previous || history[previous.index]?.content !== content) group.advanced = true
             results.set(key, { index: history.length, hits: 0 }); status = 'ok'
           }
         } catch (error) {
+          if (error instanceof ToolOutcomeError) evidence ??= error.evidence
           status = 'failed'; ({ code, fields, message, diagnostic, details, suggestion } = toolExecutionFeedback(error, `${round}:${ordinal}`, !tool.interruptibleRead))
-          if (code === 'HARNESS_TOOL_RESULT_LIMIT' && !tool.interruptibleRead) pending = true
-          if (code === 'HARNESS_OPERATION_UNKNOWN') { group.unknownWrite = limits.repetitions !== undefined; status = 'blocked' }
+          if (code === 'HARNESS_OPERATION_UNKNOWN') { evidence ??= { state: 'unknown' }; group.unknownWrite = limits.repetitions !== undefined; status = 'blocked' }
         }
       }
       signal.throwIfAborted(); host.guard()
@@ -312,10 +343,11 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       }
       if (status === 'blocked') group.reachedLimit = true
       if (status === 'failed' || status === 'blocked' || status === 'invalid') group.needsAttention = true
-      history.push({ role: 'tool', tool_call_id: call.id, content: content ?? JSON.stringify({ status, code, message: message ?? fields[0]?.fix, fields, diagnostic, details, suggestion }) })
+      const reply = content ?? JSON.stringify({ status, code, message: message ?? fields[0]?.fix, fields, diagnostic, details, suggestion })
+      history.push({ role: 'tool', tool_call_id: call.id, content: reply })
       group.next = ordinal + 1
       group.started = false
-      host.settle({ callId: call.id, tool: name, status, ...(code ? { code } : {}), ...(pending ? { pendingEffect: true } : {}) }, round, ordinal, state(round))
+      host.settle({ callId: call.id, tool: name, status, ...(code ? { code } : {}), ...(evidence ? { evidence } : {}), resultJson: resultJson ?? reply }, round, ordinal, state(round))
     }
     if (group.unknownWrite) return { state: 'blocked', reason: 'HARNESS_OPERATION_UNKNOWN' }
     if (host.deliveryComplete?.(round, group.needsAttention)) return { state: 'completed' }

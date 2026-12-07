@@ -182,7 +182,8 @@ export function ExecutionFlow({ taskId, epoch, focus, paused, onRemember, onNavi
       {detailFailure && empty(detailFailure === 'unavailable' ? '此执行在当前工作区不可用。' : '详情尚未更新。')}
       {value.located_todo && !value.todo.items.some(item => item.id === value.located_todo!.id) && control(value.located_todo, summary, todos[value.located_todo.kind])}
       {section('todo', value.todo, item => control(item, summary, todos[item.kind]))}
-      {section('delivery', value.delivery, item => <><span>{item.label ?? '成果'}</span>{item.result ? control(item.result, summary, item.result.kind === 'history' ? `打开版本 ${item.result.version}` : '查看正式回复') : <small>{item.confirmed ? '已交付' : item.required ? '未交付' : '可选 · 未交付'}</small>}</>)}
+      {!failure && !detailFailure && summary.state === 'completed' && !summary.reply && !summary.unknown && !value.delivery.total && empty('无正式成果')}
+      {section('delivery', value.delivery, item => <><span>{item.label ?? '成果'}</span>{item.result ? control(item.result, summary, item.result.kind === 'history' ? `打开版本 ${item.result.version}` : item.result.kind === 'material' ? '查看材料版本' : '查看正式回复') : <small>{item.confirmed ? '已交付' : item.required ? '未交付' : '可选 · 未交付'}</small>}</>)}
       {section('operations', value.operations, item => <><span>结果待核对</span>{control(item, summary, '查看原操作')}</>)}
       {section('work', value.work, item => <><span>{item.label ?? (item.lane === 'background' ? '后台工作' : '工作')}</span><small>{states[item.state]}</small></>)}
       {section('waits', value.waits, item => reasons.get(item.reason) ?? '等待中')}
@@ -191,11 +192,12 @@ export function ExecutionFlow({ taskId, epoch, focus, paused, onRemember, onNavi
   }
   function requestRow(row: FlowSummary) {
     const summary = sourceOf(row), expanded = detail?.request.request_id === row.request_id || selection?.kind === 'request' && selection.id === row.request_id || selection?.kind === 'run' && selection.id === row.run_id
-    const explanation = reasons.get(summary.reason ?? '')
+    const reply = failure || expanded && detailFailure ? undefined : summary.reply
+    const explanation = reply === 'missing' ? '未发送回复' : reply === 'pending' ? '回复待核对' : reply === 'unavailable' ? '回复暂不可读' : reasons.get(summary.reason ?? '')
     const buttonId = `flow-button-${row.request_id}`, detailId = `flow-detail-${row.request_id}`
     return <article key={row.request_id} className="execution-flow-request" data-flow-request={row.request_id} data-state={summary.unknown ? 'unknown' : summary.state}>
       <h4><button type="button" id={buttonId} data-flow-control="expand" aria-expanded={expanded} aria-controls={expanded ? detailId : undefined}
-        onClick={() => select(expanded ? null : { kind: 'request', id: row.request_id })}><strong>{row.excerpt || '原请求'}</strong><span>{states[summary.state]}<WorkspaceIcon name="chevron" /></span></button></h4>
+        onClick={() => select(expanded ? null : { kind: 'request', id: row.request_id })}><strong>{row.excerpt || '原请求'}</strong><span>{reply === 'missing' ? '已结束' : states[summary.state]}<WorkspaceIcon name="chevron" /></span></button></h4>
       {(explanation || summary.running > 0 || summary.delivered > 0 || summary.unknown > 0 || summary.first_todo) && <div className="execution-flow-summary">
         <span>{[summary.unknown ? '结果待核对' : explanation, summary.running ? `${summary.running} 项工作正在执行` : '', summary.delivered ? `已交付 ${summary.delivered} 项` : ''].filter(Boolean).join(' · ')}</span>
         {summary.first_todo && control(summary.first_todo, summary, todos[summary.first_todo.kind])}

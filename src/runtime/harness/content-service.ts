@@ -6,7 +6,7 @@ import defaults from '../../shared/contracts/development-defaults.json'
 import { contentBlocks, ContentIndex } from './content-index'
 import type { HarnessTool, ToolScope } from './model-turn'
 import { checkDependencies, ContentConflict, dependenciesOverlap, editDependencies, type ContentDependencies } from './content-dependencies'
-import { blockRef, documentRef, type BlockMetadata, type ContentAdapter, type ContentAuthority, type ContentCommit, type ContentIntent, type ContentOutcome, type ContentSnapshot, type ContentSubmission } from './structured-content'
+import { blockRef, documentRef, type BlockMetadata, type ContentAdapter, type ContentAuthority, type ContentCommit, type ContentIntent, type ContentOutcome, type ContentPosition, type ContentSnapshot, type ContentSubmission, type PositionedSubmission } from './structured-content'
 
 export const contentError = (code: string, message: string): never => { throw new ContractError(code, message) }
 const denied = (): never => contentError('CONTENT_ACCESS_DENIED', 'The requested content is not accessible to this work')
@@ -16,10 +16,11 @@ type Cursor = { kind: 'list'; offset: number; refs: ReturnType<typeof documentRe
   | { kind: 'find'; offset: number; limit: number; documentId: string; version: string; parentId: string; query?: string }
   | { kind: 'read'; offset: number; documentId: string; version: string; blockId: string; bytes: number; operationKey?: string }
 export type ReadEvidence = { documentId: string; version: string; block: BlockMetadata }
-type Operation = { principal: string; input: ContentSubmission; dependencies: ContentDependencies; outcome: ContentOutcome }
+type Operation = { principal: string; input: PositionedSubmission; dependencies: ContentDependencies; outcome: ContentOutcome }
 type ContentExecution = { operationKey: string; signal: AbortSignal; attemptId?: string; valid(): void; wait?: NonNullable<ContentIntent['wait']>; review?: ContentIntent['review'] }
-type ContentWriteOptions = { operations: readonly ContentSubmission['edits'][number]['type'][]; bodySchema: object; encodeBody(value: unknown): string }
+type ContentWriteOptions = { operations: readonly ContentSubmission['edits'][number]['type'][]; bodySchema: object; encodeBody(value: unknown): string; sectionInsert?: boolean }
 const recompile = () => new ContractError('CONTENT_RECOMPILE', 'Content candidate needs the latest version')
+const editReceipt = (input: ContentSubmission) => input.edits.some(edit => 'boundaryId' in edit) ? { edits: input.edits.map(edit => edit.type) } : {}
 const unknownOutcome = (operationId: string, reason?: string) => ({ operationId, state: 'unknown' as const, code: 'HARNESS_OPERATION_UNKNOWN',
   message: `${reason ?? 'The host could not confirm whether this edit applied.'} Check this operationId with content_status before deciding whether to submit another edit.` })
 const key = { type: 'string', minLength: 1, maxLength: 200 }
@@ -41,6 +42,9 @@ export class ContentService {
       CREATE TABLE IF NOT EXISTS harness_content_reads (
       id TEXT PRIMARY KEY, task_id TEXT NOT NULL, principal TEXT NOT NULL, body TEXT NOT NULL,
       operation_key TEXT, UNIQUE(task_id,principal,operation_key));
+      CREATE TABLE IF NOT EXISTS harness_content_positions (
+        id TEXT PRIMARY KEY, task_id TEXT NOT NULL, principal TEXT NOT NULL, document_id TEXT NOT NULL, version TEXT NOT NULL, placement TEXT NOT NULL,
+        UNIQUE(task_id,principal,document_id,version,placement));
       CREATE TABLE IF NOT EXISTS harness_content_operations (
       id TEXT PRIMARY KEY, task_id TEXT NOT NULL, document_id TEXT NOT NULL, principal TEXT NOT NULL, operation_key TEXT NOT NULL,
       input TEXT NOT NULL, dependencies TEXT NOT NULL, outcome TEXT NOT NULL, state TEXT NOT NULL,
@@ -84,6 +88,34 @@ export class ContentService {
     return id
   }
 
+  private positions(authority: ContentAuthority, snapshot: ContentSnapshot, block: BlockMetadata, inline: boolean) {
+    if (!snapshot.operations.includes('insert')) return []
+    const describe = (side: 'before' | 'after') => `${side === 'before' ? 'Before' : 'After'} ${clip(block.title ?? block.locator ?? block.kind)}`
+    const choices: ContentPosition[] = block.parentId ? (['before', 'after'] as const).map(side => ({
+      label: describe(side), placement: { parentId: block.parentId!, anchorId: block.id, position: side },
+    })) : (['start', 'end'] as const).map(position => ({ label: position === 'start' ? 'Start of document' : 'End of document', placement: { parentId: block.id, position } }))
+    if (inline) choices.push(...(this.adapter(snapshot).positions?.(snapshot, block) ?? []))
+    const lookup = this.db.prepare(`SELECT id FROM harness_content_positions WHERE task_id=? AND principal=? AND document_id=? AND version=? AND placement=?`).pluck()
+    const insert = this.db.prepare(`INSERT INTO harness_content_positions VALUES (?,?,?,?,?,?) ON CONFLICT(task_id,principal,document_id,version,placement) DO NOTHING`)
+    return choices.map(({ label, placement }) => {
+      const binding = [snapshot.taskId, authority.principal, snapshot.documentId, snapshot.version, JSON.stringify(placement)] as const
+      let id = lookup.get(...binding) as string | undefined
+      if (id === undefined) { insert.run(randomUUID(), ...binding); id = lookup.get(...binding) as string }
+      return { positionRef: id, label: clip(label), side: placement.position, scope: 'boundaryId' in placement ? 'within-block' : 'between-blocks' }
+    })
+  }
+
+  private resolvePositions(authority: Pick<ContentAuthority, 'taskId' | 'principal'>, input: PositionedSubmission): ContentSubmission {
+    return { ...input, edits: input.edits.map((edit, ordinal) => {
+      if (!('positionRef' in edit)) return edit
+      const position = this.db.prepare(`SELECT document_id,version,placement FROM harness_content_positions WHERE id=? AND task_id=? AND principal=?`)
+        .get(edit.positionRef, authority.taskId, authority.principal) as { document_id: string; version: string; placement: string } | undefined
+      if (!position || position.document_id !== input.documentId || position.version !== input.version)
+        throw new ContentConflict([`edits/${ordinal}/positionRef`], [{ location: `edits/${ordinal}/positionRef`, reason: 'position' }])
+      return { type: 'insert', body: edit.body, ...JSON.parse(position.placement) } as ContentSubmission['edits'][number]
+    }) }
+  }
+
   list(authority: ContentAuthority, input: { cursor?: string; limit?: number } = {}) {
     authority.valid()
     const from = input.cursor ? this.cursor(authority, input.cursor, 'list') : {
@@ -104,7 +136,7 @@ export class ContentService {
     return { items, nextCursor: this.continuation(authority, offset < from.refs.length ? { ...from, offset } : null) }
   }
 
-  find(authority: ContentAuthority, input: { documentId?: string; version?: string; parentId?: string; query?: string; cursor?: string; limit?: number }) {
+  find(authority: ContentAuthority, input: { documentId?: string; version?: string; parentId?: string; query?: string; cursor?: string; limit?: number }, includePositions = true) {
     const saved = input.cursor ? this.cursor(authority, input.cursor, 'find') : undefined
     if (saved && !matches(input, saved, ['documentId', 'version', 'parentId', 'query', 'limit'])) return invalidCursor()
     const documentId = saved?.documentId ?? input.documentId ?? invalidCursor()
@@ -121,9 +153,9 @@ export class ContentService {
     const items = candidates.slice(offset, offset + limit).map(block => ({
       ...blockRef(snapshot, block), parentId: block.parentId, kind: clip(block.kind),
       ...(block.title !== undefined ? { title: clip(block.title) } : {}), ...(block.locator !== undefined ? { locator: clip(block.locator) } : {}),
-      hasChildren: (graph.children.get(block.id) ?? []).some(visible)
+      hasChildren: (graph.children.get(block.id) ?? []).some(visible), ...(includePositions ? { positions: this.positions(authority, snapshot, block, false) } : {}),
     }))
-    return { document: documentRef(snapshot), items, nextCursor: this.continuation(authority, offset + limit < candidates.length
+    return { document: documentRef(snapshot), ...(includePositions ? { parentId, positions: this.positions(authority, snapshot, parent, false) } : {}), items, nextCursor: this.continuation(authority, offset + limit < candidates.length
       ? { kind: 'find', documentId, version: snapshot.version, parentId, query: q, offset: offset + limit, limit } : null) }
   }
 
@@ -139,7 +171,7 @@ export class ContentService {
     return nodes[0]!
   }
 
-  read(authority: ContentAuthority, input: { documentId?: string; version?: string; blockId?: string; bytes?: number; cursor?: string }, operationKey?: string) {
+  read(authority: ContentAuthority, input: { documentId?: string; version?: string; blockId?: string; bytes?: number; cursor?: string }, operationKey?: string, includePositions = true) {
     const saved = input.cursor ? this.cursor(authority, input.cursor, 'read') : undefined
     if (saved && !matches(input, saved, ['documentId', 'version', 'blockId', 'bytes'])) return invalidCursor()
     const documentId = saved?.documentId ?? input.documentId ?? invalidCursor(), blockId = saved?.blockId ?? input.blockId ?? invalidCursor()
@@ -155,7 +187,7 @@ export class ContentService {
     const complete = end === body.length, ownerKey = saved?.operationKey ?? operationKey
     const ref = complete ? this.recordRead(authority, { documentId, version: snapshot.version, block }, ownerKey) : undefined
     return { source: blockRef(snapshot, block), format, body: body.slice(offset, end), complete,
-      ...(ref ? { readRef: ref } : {}), nextCursor: this.continuation(authority, complete ? null : {
+      ...(ref ? { readRef: ref, ...(includePositions ? { positions: this.positions(authority, snapshot, block, true) } : {}) } : {}), nextCursor: this.continuation(authority, complete ? null : {
         kind: 'read', documentId, version: snapshot.version, blockId, bytes, offset: end, operationKey: ownerKey
       }) }
   }
@@ -212,11 +244,12 @@ export class ContentService {
     authority.valid()
     if (!operation || operation.principal !== authority.principal) return denied()
     const snapshot = this.snapshot(authority, operation.input.documentId, operation.input.version)
-    this.writable(authority, snapshot, operation.input)
+    const input = this.resolvePositions(authority, operation.input)
+    this.writable(authority, snapshot, input)
     if (operation.dependencies.reads.some(block => !authority.allows('read', snapshot, block))) return denied()
     if (operation.outcome.state === 'committed') {
       const result = this.snapshot(authority, operation.outcome.document.documentId, operation.outcome.document.version)
-      const updated = new Set(operation.input.edits.flatMap(edit => 'blockId' in edit ? [edit.blockId] : []))
+      const updated = new Set([...input.edits.flatMap(edit => 'blockId' in edit ? [edit.blockId] : []), ...(operation.outcome.landings ?? []).map(landing => landing.blockId)])
       if (result.blocks.some(block => (updated.has(block.id) || block.id.startsWith(`revision-${operation.outcome.operationId}-`)) &&
         !authority.allows('read', result, block))) return denied()
     }
@@ -224,16 +257,19 @@ export class ContentService {
   }
 
   status(authority: ContentAuthority, operationId: string): ContentOutcome {
-    return this.reconcile(this.authorizeOperation(authority, this.operation(authority.taskId, operationId)), authority.taskId)
+    const operation = this.authorizeOperation(authority, this.operation(authority.taskId, operationId))
+    const outcome = this.reconcile(operation, authority.taskId)
+    if (outcome !== operation.outcome) this.authorizeOperation(authority, { ...operation, outcome })
+    return outcome
   }
 
   /** Called after the kernel establishes that this is the original tool call. */
-  reconcileKey(authority: ContentAuthority, key: string): { confirmed: false } | { confirmed: true; result: ContentOutcome } {
+  reconcileKey(authority: ContentAuthority, key: string): { confirmed: false; notDispatched: true } | { confirmed: true; result: ContentOutcome } {
     authority.valid()
     const found = this.byKey(authority, key)
-    if (!found) return { confirmed: false }
-    const result = this.reconcile(this.authorizeOperation(authority, found), authority.taskId)
-    return ['registered', 'awaiting_approval'].includes(result.state) ? { confirmed: false } : { confirmed: true, result }
+    if (!found) return { confirmed: false, notDispatched: true }
+    const result = this.status(authority, found.outcome.operationId)
+    return ['registered', 'awaiting_approval'].includes(result.state) ? { confirmed: false, notDispatched: true } : { confirmed: true, result }
   }
 
   reconcileInterrupted(taskId?: string, documentId?: string): void {
@@ -246,13 +282,24 @@ export class ContentService {
   private reconcile(operation: Operation, taskId: string): ContentOutcome {
     const { outcome, input } = operation
     if (this.inFlight.has(outcome.operationId) || !['unknown', 'committing'].includes(outcome.state)) return outcome
-    const address = { taskId, documentId: input.documentId }, base = this.index.get(address, input.version) ?? changed()
+    const address = { taskId, documentId: input.documentId }, base = this.index.get(address, input.version) ?? changed(), current = this.index.get(address) ?? changed()
     let proof
-    try { proof = this.adapter(base).confirm?.({ address, operationId: outcome.operationId }) ?? 'unknown' }
+    try { proof = this.adapter(base).confirm?.({ address, operationId: outcome.operationId, current }) ?? 'unknown' }
     catch (error) { if (!(error instanceof ContractError)) throw error; proof = 'unknown' as const }
     if (proof === 'not_applied') return this.setOutcome(taskId, { operationId: outcome.operationId, state: 'not_applied', code: 'CONTENT_NOT_APPLIED', message: 'The original operation did not apply' })
+    if (proof !== 'unknown' && proof.snapshot?.version === proof.version && !this.index.get(address, proof.version)) {
+      const confirmed = proof
+      try {
+        return this.db.transaction(() => {
+          checkDependencies(this.index.get(address) ?? changed(), operation.dependencies)
+          return this.finishCommit(current, outcome.operationId, { snapshot: confirmed.snapshot!, businessRef: confirmed.businessRef, landings: confirmed.landings },
+            this.resolvePositions({ taskId, principal: operation.principal }, input))
+        }).immediate()
+      } catch (error) { if (!(error instanceof ContractError)) throw error }
+    }
     if (proof !== 'unknown' && this.index.get(address, proof.version) && proof.businessRef)
-      return this.setOutcome(taskId, { operationId: outcome.operationId, state: 'committed', document: { documentId: input.documentId, version: proof.version }, businessRef: proof.businessRef })
+      return this.setOutcome(taskId, { operationId: outcome.operationId, state: 'committed', document: { documentId: input.documentId, version: proof.version }, businessRef: proof.businessRef,
+        ...(proof.landings?.length ? { landings: proof.landings } : {}), ...(input.edits.some(edit => 'boundaryId' in edit || 'positionRef' in edit) ? { edits: input.edits.map(edit => edit.type) } : {}) })
     return outcome.state === 'unknown' && outcome.code ? outcome : this.setOutcome(taskId, unknownOutcome(outcome.operationId))
   }
 
@@ -279,10 +326,11 @@ export class ContentService {
       contentError('CONTENT_OPERATION_PENDING', 'The original content operation must be reconciled before replacing the document')
   }
 
-  async submit(authority: ContentAuthority, input: ContentSubmission, execution: ContentExecution, replayId?: string, inferTargets = false): Promise<ContentOutcome> {
+  async submit(authority: ContentAuthority, supplied: PositionedSubmission, execution: ContentExecution, replayId?: string, inferTargets = false): Promise<ContentOutcome> {
     let qualify = execution.valid
     const guard = () => { execution.signal.throwIfAborted(); qualify(); authority.valid() }
     guard()
+    const input = this.resolvePositions(authority, supplied)
     if (!input.edits.length || !inferTargets && !input.readRefs.length) contentError('CONTENT_READ_REQUIRED', 'Supply edits and complete baseline reads')
     const baseline = this.snapshot(authority, input.documentId, input.version)
     if (!authority.allows('write', baseline)) return denied()
@@ -291,16 +339,15 @@ export class ContentService {
     if (!adapter.commit && !adapter.publish) return denied()
     const original = replayId ? this.operation(authority.taskId, replayId) : this.byKey(authority, execution.operationKey)
     const saved = replayId || original ? this.authorizeOperation(authority, original) : null
-    if (saved && !isDeepStrictEqual(saved.input, input)) contentError('CONTENT_OPERATION_REUSED', 'The original operation retains its exact input')
-    if (replayId && saved) return this.reconcile(saved, authority.taskId)
-    if (saved && !['registered', 'awaiting_approval'].includes(saved.outcome.state)) return this.reconcile(saved, authority.taskId)
+    if (saved && !isDeepStrictEqual(saved.input, supplied)) contentError('CONTENT_OPERATION_REUSED', 'The original operation retains its exact input')
+    if (saved && (replayId || !['registered', 'awaiting_approval'].includes(saved.outcome.state))) return this.status(authority, saved.outcome.operationId)
     const operationId = saved?.outcome.operationId ?? randomUUID()
     const evidence = input.readRefs.map(ref => this.evidence(authority, ref))
     const dependencies = saved?.dependencies ?? editDependencies(baseline, input.edits, evidence, inferTargets)
     if (inferTargets) this.writable(authority, baseline, input)
     if (dependencies.reads.some(block => !authority.allows('read', baseline, block))) return denied()
     if (!saved) this.db.prepare('INSERT INTO harness_content_operations VALUES (?,?,?,?,?,?,?,?,?)').run(operationId,
-      authority.taskId, input.documentId, authority.principal, execution.operationKey, JSON.stringify(input), JSON.stringify(dependencies), JSON.stringify({ operationId, state: 'registered' }), 'registered')
+      authority.taskId, input.documentId, authority.principal, execution.operationKey, JSON.stringify(supplied), JSON.stringify(dependencies), JSON.stringify({ operationId, state: 'registered' }), 'registered')
     if (this.inFlight.has(operationId)) return this.status(authority, operationId)
     this.inFlight.add(operationId)
     const currentVersion = () => {
@@ -339,7 +386,7 @@ export class ContentService {
               committed: result => {
                 if (!this.db.inTransaction || this.operation(authority.taskId, operationId)?.outcome.state !== 'committing')
                   contentError('CONTENT_COMMIT_INVALID', 'The business commit must follow its final check in the same transaction')
-                this.finishCommit(current, operationId, result)
+                this.finishCommit(current, operationId, result, input)
               }
             })
           } catch (error) {
@@ -355,7 +402,7 @@ export class ContentService {
           const live = currentVersion()
           if (live.version !== current.version) { current = live; return null }
           this.setOutcome(authority.taskId, { operationId, state: 'committing' })
-          return this.finishCommit(current, operationId, adapter.commit!(intent, candidate))
+          return this.finishCommit(current, operationId, adapter.commit!(intent, candidate), input)
         }).immediate()
         if (result) return result
       }
@@ -364,7 +411,8 @@ export class ContentService {
       const saved = this.operation(authority.taskId, operationId)?.outcome
       if (saved?.state === 'committed' || saved?.state === 'unknown') return saved
       if (execution.signal.reason instanceof ContractError && execution.signal.reason.code === 'HARNESS_HOST_INTERRUPTED') throw execution.signal.reason
-      if (error instanceof ContractError && error.code === 'HARNESS_OPERATION_UNKNOWN') return this.setOutcome(authority.taskId, unknownOutcome(operationId, error.message))
+      if (saved?.state === 'committing' || error instanceof ContractError && error.code === 'HARNESS_OPERATION_UNKNOWN')
+        return this.setOutcome(authority.taskId, unknownOutcome(operationId, error instanceof ContractError ? error.message : undefined))
       if (execution.signal.aborted || error instanceof ContractError && ['HARNESS_LEASE_EXPIRED', 'HARNESS_LEASE_INVALID', 'HARNESS_RUN_FENCED'].includes(error.code))
         return this.setOutcome(authority.taskId, { operationId, state: 'cancelled',
           ...(error instanceof ContractError ? { code: error.code, message: error.message } : { code: 'CONTENT_EDIT_CANCELLED', message: 'The content operation was cancelled.' }) })
@@ -378,35 +426,58 @@ export class ContentService {
 
   private readonly inFlight = new Set<string>()
 
-  private finishCommit(current: ContentSnapshot, operationId: string, result: ContentCommit): ContentOutcome {
+  private finishCommit(current: ContentSnapshot, operationId: string, result: ContentCommit, input: ContentSubmission): ContentOutcome {
     const snapshot = result.snapshot
     if (snapshot.taskId !== current.taskId || snapshot.documentId !== current.documentId || snapshot.version === current.version || snapshot.adapter !== current.adapter || !result.businessRef)
       contentError('CONTENT_COMMIT_INVALID', 'A commit must identify the new confirmed version of the registered document')
     this.index.install(snapshot, current.version)
     if (this.index.get(snapshot)?.version !== snapshot.version) return changed()
-    return this.setOutcome(current.taskId, { operationId, state: 'committed', document: documentRef(snapshot), businessRef: result.businessRef })
+    return this.setOutcome(current.taskId, { operationId, state: 'committed', document: documentRef(snapshot), businessRef: result.businessRef, ...editReceipt(input),
+      ...(result.landings?.length ? { landings: result.landings } : {}) })
   }
 
-  writeTools(authority: ContentAuthority, bodyDescription?: string, options?: ContentWriteOptions): HarnessTool[] {
+  writeTools(authority: ContentAuthority, bodyDescription?: string, options?: ContentWriteOptions, includePositions = true): HarnessTool[] {
     const edit = (type: string, fields: object, required: string[]) => contentArgs({ type: { const: type }, ...fields }, ['type', ...required])
     const body = { ...(options?.bodySchema ?? { type: 'string' }), ...(bodyDescription ? { description: bodyDescription } : {}) }, placement = { parentId: key, position: { enum: ['before','after','start','end'] }, anchorId: key }
     const variants = { replace: edit('replace', { blockId: key, body }, ['blockId', 'body']), remove: edit('remove', { blockId: key }, ['blockId']),
       insert: edit('insert', { body, ...placement }, ['body', 'parentId', 'position']), move: edit('move', { blockId: key, ...placement }, ['blockId', 'parentId', 'position']) }
+    const section = edit('insert', { blockId: key, boundaryId: key, position: { enum: ['start', 'end'] }, body: { type: 'string', description: 'Markdown to add at the section boundary.' } }, ['blockId', 'boundaryId', 'position', 'body'])
+    const positioned = edit('insert', { positionRef: key, body }, ['positionRef', 'body'])
     const target = (value: Readonly<Record<string, unknown>>) => typeof value.documentId === 'string' && !value.cursor ? `document:${value.documentId}` : undefined
     return [{
-      definition: contentTool('content_submit', options ? 'Edit one document at the given version and return its new version on success. For before/after, use an anchor and its parent; for start/end, use the parent alone. Optional readRefs track additional dependencies. Only committed means applied.'
+      definition: contentTool('content_submit', options ? 'Commit edits to one document as one version. For insertion use a positionRef from content_find or content_read. readRefs identify complete baseline reads. Only committed means applied.'
         : 'Submit a new authorized single-document edit. Read the target blocks completely first and include their readRef values. The host assigns the operation ID. Only committed means applied.',
         contentArgs({ documentId: key, version: key, readRefs: { type: 'array', items: key, minItems: 1, uniqueItems: true },
-          edits: { type: 'array', minItems: 1, items: { oneOf: options ? options.operations.map(type => variants[type]) : Object.values(variants) } },
+          edits: { type: 'array', minItems: 1, items: { oneOf: [...(options ? options.operations.map(type => variants[type]) : Object.values(variants)),
+            ...(options?.sectionInsert ? [section] : []), ...(includePositions && (!options || options.operations.includes('insert')) ? [positioned] : [])] } },
         }, ['documentId', 'version', ...(!options ? ['readRefs'] : []), 'edits'])),
+      contract: { version: 1, effect: 'content-write', evidence: value => {
+        const outcome = value as ContentOutcome
+        const { operationId } = outcome
+        if (outcome.state === 'committed') return { state: 'confirmed', operationId, results: [
+          { kind: 'document', id: outcome.document.documentId, version: outcome.document.version, locator: outcome.businessRef },
+        ] }
+        return { state: outcome.state === 'unknown' ? 'unknown' : outcome.state === 'not_applied' || outcome.state === 'cancelled' ? 'not_applied' : 'pending', operationId }
+      }, authorize: (value, phase) => {
+        // The content service checks the current position and authorization at
+        // its transaction boundary. Its lease guard can also run after DML.
+        if (phase === 'commit') return
+        const input = this.resolvePositions(authority, value as PositionedSubmission)
+        authority.valid()
+        this.writable(authority, this.snapshot(authority, input.documentId, input.version), input)
+      } },
       ...(options ? { parallelTarget: target, refreshResult: true } : {}),
       run: (value, signal, scope) => {
-        const input = value as ContentSubmission
+        const input = value as PositionedSubmission
         const normalized = options ? { ...input, readRefs: input.readRefs ?? [], edits: input.edits.map(item => 'body' in item ? { ...item, body: options.encodeBody(item.body) } : item) } : input
         return this.submit(authority, normalized, this.toolExecution(scope, signal), undefined, !!options)
       },
       validateReplay: (_input, previous) => { if (previous) this.status(authority, (previous as ContentOutcome).operationId); else authority.valid() },
       refreshReplay: (_input, previous) => this.status(authority, (previous as ContentOutcome).operationId),
+      inspectOperation: key => {
+        const original = this.byKey(authority, key)
+        return original && this.status(authority, original.outcome.operationId)
+      },
       reconcile: key => this.reconcileKey(authority, key)
     }, {
       definition: contentTool('content_status', 'Check an existing edit using the operationId returned by the host. Never submit another edit for an unknown outcome.', contentArgs({ operationId: key }, ['operationId'])),
@@ -420,7 +491,7 @@ export class ContentService {
       wait: (subject, pending) => scope.wait({ kind: 'approval', subject }, () => pending(scope.waitingValid)) }
   }
 
-  readTools(authority: ContentAuthority): HarnessTool[] {
+  readTools(authority: ContentAuthority, includePositions = true): HarnessTool[] {
     const target = (value: Readonly<Record<string, unknown>>) => typeof value.documentId === 'string' && !value.cursor ? `document:${value.documentId}` : undefined
     return [{
       definition: contentTool('content_list', `List accessible structured documents, without body text.${authority.canPlanEdit ? ' planEditOperations lists changes that can be planned for later approval.' : ''}`, contentArgs({ cursor: key, limit: positive(defaults.list.max_items) })),
@@ -434,12 +505,14 @@ export class ContentService {
     }, {
       definition: contentTool('content_find', 'Find exact block IDs by heading or locator. Omit query to list children. Start with a documentId from content_list, or continue with nextCursor.',
         { ...contentArgs({ documentId: key, version: key, parentId: key, query, cursor: key, limit: positive(defaults.list.max_items) }), anyOf: [{ required: ['documentId'] }, { required: ['cursor'] }] }),
-      interruptibleRead: true, parallelTarget: target, run: (input, _signal, scope) => { scope.valid(); return this.find(authority, input) },
+      interruptibleRead: true, parallelTarget: target, run: (input, _signal, scope) => { scope.valid(); return this.find(authority, input, includePositions) },
       validateReplay: (input, previous) => {
         authority.valid(); if (input.cursor) this.cursor(authority, input.cursor as string, 'find')
         const result = previous as ReturnType<ContentService['find']> | undefined
         if (!result) return
         const snapshot = this.snapshot(authority, result.document.documentId, result.document.version), graph = contentBlocks(snapshot)
+        const parent = graph.byId.get(result.parentId ?? snapshot.rootId)
+        if (!parent || !this.canReadPath(authority, snapshot, graph, parent)) return denied()
         for (const item of result.items) {
           const node = graph.byId.get(item.blockId)
           if (!node || !this.canReadPath(authority, snapshot, graph, node)) return denied()
@@ -449,7 +522,7 @@ export class ContentService {
     }, {
       definition: contentTool('content_read', 'Read one block or subtree. Start with documentId and a blockId from content_find, or continue with nextCursor. A complete read returns the edit baseline.',
         { ...contentArgs({ documentId: key, version: key, blockId: key, bytes: { type: 'integer', minimum: 6, maximum: defaults.read.content_max_chars }, cursor: key }), anyOf: [{ required: ['documentId', 'blockId'] }, { required: ['cursor'] }] }),
-      interruptibleRead: true, parallelTarget: target, run: (input, _signal, scope) => { scope.valid(); return this.read(authority, input, scope.operationKey) },
+      interruptibleRead: true, parallelTarget: target, run: (input, _signal, scope) => { scope.valid(); return this.read(authority, input, scope.operationKey, includePositions) },
       validateReplay: (input, previous) => {
         authority.valid(); if (input.cursor) this.cursor(authority, input.cursor as string, 'read')
         const result = previous as ReturnType<ContentService['read']> | undefined

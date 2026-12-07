@@ -11,7 +11,7 @@ import { ContentService } from '../../src/runtime/harness/content-service'
 import { recordSnapshot, storedRecord } from '../helpers/structured-record'
 import type { ContentConfirmation } from '../../src/runtime/harness/structured-content'
 
-it.each(['registered', 'committed'])('recovers the original operation and receipt after SIGKILL at %s', async point => {
+it.each(['registered', 'committed', 'waiting'])('recovers the original operation and receipt after SIGKILL at %s', async point => {
   const dir = mkdtempSync(join(tmpdir(), 'harness-restart-')), path = join(dir, 'test.sqlite')
   const require = createRequire(import.meta.url)
   const jiti = createRequire(require.resolve('vite/package.json')).resolve('jiti/package.json')
@@ -32,7 +32,7 @@ it.each(['registered', 'committed'])('recovers the original operation and receip
     const recovered = await run('reconnect')
     expect(recovered).toMatchObject({ before: { confirmed: point === 'committed' }, outcome: { state: 'committed', document: { version: '2' } }, body: { first: 'after', second: 'kept' }, versions: 2, decisions: 1, receipts: 1 })
     expect(recovered.status).toEqual(recovered.outcome)
-    if (point === 'committed') expect(recovered.outcome.operationId).toBe(interrupted.operationId)
+    expect(recovered.outcome.operationId).toBe(interrupted.operationId)
     expect(await run('repeat')).toMatchObject({ before: { confirmed: true, result: recovered.outcome }, outcome: recovered.outcome, status: recovered.outcome, versions: 2, decisions: 1, receipts: 1 })
   } finally { rmSync(dir, { recursive: true, force: true }) }
 }, 15_000)
@@ -72,4 +72,69 @@ it('keeps uncertainty scoped and checks the original key without re-dispatching 
     expect(new Set(confirmed)).toEqual(new Set([result.operationId]))
     expect(record.readBody(service.index.get(snapshot)!)).toEqual({ first: 'confirmed', second: 'independent' })
   } finally { db.close() }
+})
+
+it.each(['applied', 'not applied', 'unknown'] as const)('recovers persistent cross-system proof: %s', async outcome => {
+  const dir = mkdtempSync(join(tmpdir(), 'harness-remote-proof-')), path = join(dir, 'local.sqlite'), remotePath = join(dir, 'remote.sqlite')
+  let db = new Database(path), remote = new Database(remotePath), allowed = true
+  const owner = { taskId: 'task', principal: 'original', valid() {}, allows: () => allowed }
+  const original = recordSnapshot()
+  const open = () => {
+    const record = storedRecord(db)
+    remote.exec('CREATE TABLE IF NOT EXISTS effects (operation TEXT PRIMARY KEY, applied INTEGER NOT NULL, body TEXT)')
+    const service = new ContentService(db, [{ ...record.adapter,
+      async publish(intent, callbacks) {
+        const edit = intent.submission.edits[0]
+        if (edit?.type !== 'replace') throw new Error('Unexpected edit')
+        db.transaction(callbacks.committing).immediate()
+        if (edit.blockId === 'second') {
+          db.transaction(() => callbacks.committed(record.adapter.commit!(intent, null))).immediate()
+          return
+        }
+        remote.prepare('INSERT INTO effects VALUES (?,?,?)').run(intent.operationId, Number(outcome === 'applied'), edit.body)
+        throw new Error('Response lost after dispatch')
+      },
+      confirm({ operationId, current }) {
+        const effect = remote.prepare('SELECT applied,body FROM effects WHERE operation=?').get(operationId) as { applied: number; body: string } | undefined
+        if (!effect || outcome === 'unknown') return 'unknown'
+        if (!effect.applied) return 'not_applied'
+        const version = String(Number(current.version) + 1)
+        const snapshot = { ...current, version, blocks: current.blocks.map(block => block.id === 'first' ? { ...block, revision: block.revision + 1 } : block) }
+        // This adapter's reader fetches remote data by the confirmed snapshot.
+        return { version, businessRef: operationId, snapshot }
+      },
+      read(snapshot, block) {
+        if (block.id === 'first' && block.revision > 1) return { format: 'text/plain', body: String(remote.prepare('SELECT body FROM effects WHERE applied=1').pluck().get()) }
+        return record.adapter.read(snapshot, block)
+      },
+    }])
+    return { service, record }
+  }
+  const input = (service: ContentService, authority: typeof owner, blockId: string, body: string) => {
+    const read = service.read(authority, { documentId: original.documentId, blockId })
+    return { documentId: original.documentId, version: read.source.version, readRefs: [read.readRef!], edits: [{ type: 'replace' as const, blockId, body }] }
+  }
+  const run = (operationKey: string) => ({ operationKey, signal: new AbortController().signal, valid() {} })
+  try {
+    const { service, record } = open()
+    record.seed(original, { first: 'before', second: 'before' }); service.index.install(original, null)
+    const submitted = input(service, owner, 'first', 'remote change'), result = await service.submit(owner, submitted, run('original key'))
+    expect(result.state).toBe('unknown')
+    db.close(); remote.close(); db = new Database(path); remote = new Database(remotePath)
+    const reopened = open().service, sibling = { ...owner, principal: 'sibling' }
+    allowed = false
+    expect(() => reopened.status(owner, result.operationId)).toThrow(expect.objectContaining({ code: 'CONTENT_ACCESS_DENIED' }))
+    expect(db.prepare('SELECT state FROM harness_content_operations WHERE id=?').pluck().get(result.operationId)).toBe('unknown')
+    allowed = true
+    const proof = reopened.status(owner, result.operationId)
+    expect(proof).toMatchObject({ operationId: result.operationId, state: outcome === 'applied' ? 'committed' : outcome === 'not applied' ? 'not_applied' : 'unknown' })
+    expect(await reopened.submit(owner, submitted, run('original key'))).toEqual(proof)
+    expect(remote.prepare('SELECT COUNT(*) FROM effects').pluck().get()).toBe(1)
+    if (outcome === 'applied') expect(reopened.read(owner, { documentId: 'notes', blockId: 'first' }).body).toBe('remote change')
+    if (outcome === 'unknown') {
+      expect(() => reopened.assertWholeDocumentAvailable('task', 'notes')).toThrow(expect.objectContaining({ code: 'CONTENT_OPERATION_PENDING' }))
+      const current = input(reopened, sibling, 'second', 'independent change')
+      expect(await reopened.submit(sibling, current, run('independent'))).toMatchObject({ state: 'committed' })
+    }
+  } finally { db.close(); remote.close(); rmSync(dir, { recursive: true, force: true }) }
 })

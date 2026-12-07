@@ -2,7 +2,7 @@ import type { GuidanceState } from './learning-guidance'
 import type { MaterialExercise, MaterialQuestion } from './learning-presentation'
 
 export type PublicExercise = Omit<MaterialExercise, 'rubric' | 'solution'>
-export type ReadingAnchor = { document_id: string; block_id: string }
+export type ReadingAnchor = { document_id: string; block_id?: string; section_key?: string }
 export type PracticeResponse = { choice: number } | { text: string }
 export type PracticeReceipt = { answer_id: string; question: MaterialQuestion; response: PracticeResponse }
 export type PracticeState = {

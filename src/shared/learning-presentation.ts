@@ -22,7 +22,7 @@ export type LearningFragmentOwner = { message_id: string } | { object_id: string
 export type LearningFragmentQuery = LearningFragmentRef & LearningFragmentOwner
 export type LearningPresentationRequest = {
   task_id: string
-} & (| ({ type: 'host.learning.fragment' } & LearningFragmentOwner)
+} & (| ({ type: 'host.learning.fragment'; version?: string } & LearningFragmentOwner)
   | ({ type: 'host.learning.block'; block_id: string } & LearningFragmentQuery)
   | ({ type: 'host.learning.fragment.export' } & LearningFragmentQuery)
   | ({ type: 'host.learning.predict'; block_id: string; choice: number } & LearningFragmentQuery)

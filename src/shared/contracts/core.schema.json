@@ -3813,6 +3813,14 @@
               "required": ["delivery"],
               "properties": {
                 "delivery": { "enum": ["material", "sidebar"] },
+                "current_material": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["document_id", "version"],
+                  "properties": {
+                    "document_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "version": { "type": "string", "minLength": 1, "maxLength": 200 }
+                  }
+                },
                 "clarification_id": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" },
                 "focus": {
                   "type": "object", "additionalProperties": false,

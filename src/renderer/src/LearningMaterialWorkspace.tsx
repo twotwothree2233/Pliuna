@@ -1,111 +1,197 @@
-import { Component, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import type { LearningMaterial, LearningMaterialFocus, LearningMaterialPage } from '../../shared/learning-presentation'
+import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import type { LearningMaterial, LearningFragment, LearningFragmentRef, LearningMaterialFocus, LearningMaterialPage } from '../../shared/learning-presentation'
 import type { LearningSource } from '../../shared/types'
 import { materialHelpPurposes, type GuidanceState, type MaterialHelpPurpose } from '../../shared/learning-guidance'
-import { renderContentMarkup } from '../../shared/formatted-content'
+import { parseContentMarkup, renderContentMarkup, structuredTitleKey } from '../../shared/formatted-content'
 import { hostRequest } from './ModelSettings'
 import { useWorkspaceContentVisible } from './WorkspaceLayout'
-import { learningBlockAnchor, LearningPresentation, useLearningFragment } from './LearningPresentation'
+import { learningBlockAnchor, learningSectionAnchor, LearningPresentation, useLearningFragment } from './LearningPresentation'
 import { LearningHelp } from './LearningHelp'
 import type { ReadingAnchor } from '../../shared/learning-practice'
 import { MaterialExerciseBlock, type SelectedExercise } from './MaterialExercise'
 import { LearningContinuityPanel } from './LearningContinuity'
 import { MaterialBinaryPreview } from './MaterialBinaryPreview'
+import { WorkspaceIcon } from './WorkspaceIcon'
 
-export type MaterialLocation = { requestId?: string; documentId?: string; blockId?: string; questionRevision?: number }
+export type MaterialLocation = { requestId?: string; documentId?: string; version?: string; blockId?: string; sectionKey?: string; questionRevision?: number; passive?: boolean }
 
-export function LearningMaterialWorkspace({ taskId, cursor, active, writable, modelId, target, onAsk, onAnswer }: {
+export function LearningMaterialWorkspace({ taskId, cursor, active, writable, modelId, target, onAsk, onAnswer, onMaterial }: {
   taskId: string; cursor?: number; active: boolean; writable: boolean; modelId: string; target?: MaterialLocation
   onAsk?(focus: LearningMaterialFocus, label: string): void
   onAnswer?(selected: SelectedExercise): void
+  onMaterial?(material?: LearningFragmentRef): void
 }) {
-  const [page, setPage] = useState<LearningMaterialPage>({ materials: [], next_before: null })
-  const [previous, setPrevious] = useState<LearningMaterial[]>([])
-  const [older, setOlder] = useState<number | null>()
-  const [located, setLocated] = useState<LearningMaterial>()
-  const [retry, setRetry] = useState(0), [failed, setFailed] = useState(false)
+  const [catalog, setCatalog] = useState<LearningMaterialPage>(), [pages, setPages] = useState(1)
+  const [located, setLocated] = useState<{ key: string; material?: LearningMaterial }>()
+  const [retry, setRetry] = useState(0), [failed, setFailed] = useState(false), [loadingOlder, setLoadingOlder] = useState(false)
+  const [location, setLocation] = useState<MaterialLocation>(target ?? {}), [ready, setReady] = useState(false)
+  const [directoryOpen, setDirectoryOpen] = useState(false)
   const scroll = useRef<HTMLDivElement>(null), lastTarget = useRef<MaterialLocation>(undefined)
   const paneVisible = useWorkspaceContentVisible(), visible = active && paneVisible
-  const [restored, setRestored] = useState<MaterialLocation>(), [navigation, setNavigation] = useState<MaterialLocation>()
-  const effective = navigation ?? target ?? restored
-  const readingSaved = useRef<string | undefined>(undefined), positionTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const reading = useRef(new Map<string, MaterialLocation>()), saved = useRef<string | undefined>(undefined)
+  const positionTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  const lastJump = useRef(0)
+  const targetKey = location.documentId ? `document:${location.documentId}` : location.requestId ? `request:${location.requestId}` : ''
+  const pageMaterial = catalog?.materials.find(item => location.documentId ? item.document_id === location.documentId : location.requestId && item.request_id === location.requestId)
+  const material = targetKey ? located?.key === targetKey ? pageMaterial && located.material ? pageMaterial : located.material : pageMaterial : catalog?.materials[0]
+  const materials = [...new Map([...(catalog?.materials ?? []), ...(material && !pageMaterial && targetKey ? [material] : [])].map(entry => [entry.document_id, entry])).values()]
+  const documentId = ready ? material?.document_id : undefined
+  const fragment = useLearningFragment(taskId, { material_id: documentId ?? '' }, !!documentId, cursor, location.version)
+  const historical = !!(location.version && material && location.version !== material.version)
+  const parsed = useMemo(() => projectMaterial(fragment, material?.sources), [fragment, material?.sources])
+
   useEffect(() => {
     let live = true
     void hostRequest<ReadingAnchor | null>({ type: 'host.learning.reading', task_id: taskId, action: 'view' }).then(anchor => {
-      if (live && anchor) { readingSaved.current = `${anchor.document_id}:${anchor.block_id}`; setRestored({ documentId: anchor.document_id, blockId: anchor.block_id }) }
-    }, () => undefined)
+      if (!live || !anchor) return
+      const restored = { documentId: anchor.document_id, blockId: anchor.block_id, sectionKey: anchor.section_key }
+      reading.current.set(anchor.document_id, restored)
+      saved.current = JSON.stringify(anchor)
+      setLocation(current => current.documentId || current.requestId ? current : { ...restored, passive: true })
+    }, () => undefined).finally(() => { if (live) setReady(true) })
     return () => { live = false; clearTimeout(positionTimer.current) }
   }, [taskId])
-  useEffect(() => setNavigation(undefined), [target])
+  useEffect(() => {
+    if (target) { clearTimeout(positionTimer.current); setLocation(target) }
+  }, [target])
+  // Keep the first accepted default selected as other requests publish.
+  useEffect(() => {
+    if (documentId && !targetKey) setLocation(current => current.documentId || current.requestId ? current : { documentId, passive: true })
+  }, [documentId, targetKey])
+  const selectedVersion = documentId && (fragment?.version ?? material?.version)
+  useLayoutEffect(() => {
+    onMaterial?.(documentId && selectedVersion ? { document_id: documentId, version: selectedVersion } : undefined)
+    return () => onMaterial?.()
+  }, [documentId, selectedVersion, onMaterial])
+
+  useEffect(() => {
+    let live = true, timer: ReturnType<typeof setTimeout>
+    async function refresh() {
+      try {
+        const materials: LearningMaterial[] = []
+        let next_before: number | null = null
+        for (let i = 0; i < pages; i++) {
+          const result: LearningMaterialPage = await hostRequest({ type: 'host.learning.materials', task_id: taskId, ...(next_before === null ? {} : { before: next_before }) })
+          if (!live) return
+          materials.push(...result.materials); next_before = result.next_before
+          if (next_before === null) break
+        }
+        setCatalog(previous => JSON.stringify(previous) === JSON.stringify({ materials, next_before }) ? previous : { materials, next_before })
+        setFailed(false)
+      } catch { if (live) setFailed(true) }
+      if (live) { setLoadingOlder(false); timer = setTimeout(refresh, 2500) }
+    }
+    void refresh()
+    return () => { live = false; clearTimeout(timer) }
+  }, [taskId, cursor, retry, pages])
+  const lookupDocument = location.documentId, lookupRequest = location.requestId
+  useEffect(() => {
+    if (!targetKey) return
+    let live = true, timer: ReturnType<typeof setTimeout>
+    async function refresh() {
+      try {
+        const page = await hostRequest<LearningMaterialPage>({ type: 'host.learning.materials', task_id: taskId, ...(lookupDocument ? { material_id: lookupDocument } : { request_id: lookupRequest! }) })
+        if (live) setLocated(previous => previous?.key === targetKey && JSON.stringify(previous.material) === JSON.stringify(page.materials[0]) ? previous : { key: targetKey, material: page.materials[0] })
+      } catch { /* The catalog may still be available. */ }
+      if (live) timer = setTimeout(refresh, 2500)
+    }
+    void refresh()
+    return () => { live = false; clearTimeout(timer) }
+  }, [taskId, targetKey, lookupDocument, lookupRequest, cursor, retry])
+  const unavailable = !!(ready && targetKey && located?.key === targetKey && !located.material)
+  useEffect(() => { if (unavailable) setDirectoryOpen(true) }, [unavailable])
+
+  function savePosition(next: MaterialLocation) {
+    if (!next.documentId) return
+    reading.current.set(next.documentId, next)
+    if (!writable) return
+    const anchor: ReadingAnchor = { document_id: next.documentId, ...(next.blockId ? { block_id: next.blockId } : {}),
+      ...(next.blockId && next.sectionKey && next.sectionKey.length <= 1000 ? { section_key: next.sectionKey } : {}) }
+    const identity = JSON.stringify(anchor)
+    if (saved.current === identity) return
+    saved.current = identity
+    void hostRequest({ type: 'host.learning.reading', task_id: taskId, action: 'save', anchor }).catch(() => { if (saved.current === identity) saved.current = undefined })
+  }
   function rememberReading() {
-    if (!visible || !writable) return
+    if (!visible || !documentId || lastTarget.current !== location || performance.now() - lastJump.current < 350) return
     clearTimeout(positionTimer.current)
     positionTimer.current = setTimeout(() => {
       const area = scroll.current
       if (!area || !area.getClientRects().length) return
-      const bounds = area.getBoundingClientRect()
-      const first = [...area.querySelectorAll<HTMLElement>('[data-learning-block]')].find(node => {
-        const rect = node.getBoundingClientRect(); return rect.bottom > bounds.top + 12 && rect.top < bounds.bottom
-      })
-      const block_id = first?.dataset.learningBlock, document_id = first?.closest<HTMLElement>('[data-material-id]')?.dataset.materialId
-      if (!block_id || !document_id || readingSaved.current === `${document_id}:${block_id}`) return
-      const key = `${document_id}:${block_id}`
-      void hostRequest({ type: 'host.learning.reading', task_id: taskId, action: 'save', anchor: { document_id, block_id } }).then(() => { readingSaved.current = key }, () => undefined)
+      const top = area.getBoundingClientRect().top + 16
+      const nodes = [...area.querySelectorAll<HTMLElement>('[data-learning-block]')]
+      const block = nodes.find(node => node.getBoundingClientRect().bottom > top)
+      const headings = [...(block?.querySelectorAll<HTMLElement>('[data-learning-section]') ?? [])].filter(node => node.getClientRects().length)
+      const heading = headings.filter(node => node.getBoundingClientRect().top <= top + 12).at(-1)
+      savePosition({ documentId, blockId: block?.dataset.learningBlock, sectionKey: heading?.dataset.learningSection })
     }, 450)
   }
-  useEffect(() => {
-    let live = true
-    const read = () => hostRequest<LearningMaterialPage>({ type: 'host.learning.materials', task_id: taskId }).then(value => {
-      if (live) { setPage(value); setFailed(false) }
-    }, () => { if (live) setFailed(true) })
-    void read()
-    const timer = setInterval(() => void read(), 2500)
-    return () => { live = false; clearInterval(timer) }
-  }, [taskId, cursor, retry])
-  useEffect(() => {
-    if (!effective?.requestId && !effective?.documentId) return
-    let live = true
-    void hostRequest<LearningMaterialPage>({ type: 'host.learning.materials', task_id: taskId, ...(effective.documentId ? { material_id: effective.documentId } : { request_id: effective.requestId }) }).then(value => {
-      if (live) setLocated(value.materials.find(material => !effective.documentId || material.document_id === effective.documentId))
-    }, () => { /* Keep the current reading position when a receipt is no longer accessible. */ })
-    return () => { live = false }
-  }, [taskId, effective, cursor])
-  const materials = [...new Map([...previous, ...(located ? [located] : []), ...page.materials].map(item => [item.document_id, item])).values()]
-  useLayoutEffect(() => {
-    if (!visible || !effective || lastTarget.current === effective) return
-    const document = materials.find(item => effective.documentId ? item.document_id === effective.documentId : item.request_id === effective.requestId) ?? (effective.requestId ? located : undefined)
-    if (!document) return
-    const node = scroll.current?.querySelector<HTMLElement>(`[data-material-id="${CSS.escape(document.document_id)}"]`)
-    if (!node || effective.blockId) return
-    lastTarget.current = effective
-    node.scrollIntoView({ block: 'start' }); node.focus({ preventScroll: true })
-  }, [effective, visible, materials])
-  async function loadOlder() {
-    const edge = older === undefined ? page.next_before : older
-    if (edge === null) return
-    try {
-      const next = await hostRequest<LearningMaterialPage>({ type: 'host.learning.materials', task_id: taskId, before: edge })
-      setPrevious(value => [...value, ...next.materials]); setOlder(next.next_before)
-    } catch { setFailed(true) }
+  const choose = (next: MaterialLocation) => {
+    clearTimeout(positionTimer.current)
+    setLocation({ ...next, passive: false })
+    setDirectoryOpen(false)
   }
-  return <div className="workspace-scroll learning-scroll" role="tabpanel" id="learning-panel" aria-labelledby="tab-learning" ref={scroll} onScroll={rememberReading} hidden={!active}>
-    <div className="learning-reading material-reading" aria-label="学习材料">
-      {materials.length > 1 && <nav className="content-directory" aria-label="学习材料目录">
-        <label htmlFor="material-location">学习材料</label><select id="material-location" value="" onChange={event => {
-          const node = scroll.current?.querySelector<HTMLElement>(`[data-material-id="${CSS.escape(event.target.value)}"]`)
-          node?.scrollIntoView({ block: 'start' }); node?.focus({ preventScroll: true })
-        }}><option value="" disabled>定位到材料…</option>{materials.map(material => <option key={material.document_id} value={material.document_id}>{material.title}</option>)}</select>
-      </nav>}
-      {materials.map(material => <MaterialDocument key={material.document_id} material={material} taskId={taskId} cursor={cursor} modelId={modelId} writable={writable} onAsk={onAsk} onAnswer={onAnswer}
-        blockTarget={visible && effective?.documentId === material.document_id ? effective : undefined} />)}
-      {materials.length > 0 && <LearningContinuityPanel taskId={taskId} enabled={writable} revision={cursor} locate={point => {
-        const q = point.material_question
-        setNavigation(q ? { documentId: q.document_id, blockId: q.block_id, questionRevision: q.question_revision } : { requestId: point.origin_request_id })
-      }} />}
-      {(older === undefined ? page.next_before : older) !== null && <button type="button" onClick={() => void loadOlder()}>更早的学习材料</button>}
-      {failed && materials.length > 0 && <button type="button" onClick={() => setRetry(x => x + 1)}>重新读取学习材料</button>}
+  useLayoutEffect(() => {
+    if (!visible || !documentId || !fragment || lastTarget.current === location) return
+    const area = scroll.current
+    const { blockId, sectionKey, questionRevision } = location.blockId ? location : reading.current.get(documentId) ?? location
+    const block = blockId && document.getElementById(learningBlockAnchor(taskId, documentId, blockId))
+    const heading = blockId && sectionKey && document.getElementById(learningSectionAnchor(taskId, documentId, blockId, sectionKey))
+    const article = area?.querySelector<HTMLElement>('[data-material-id]')
+    if (!article) return
+    lastTarget.current = location
+    if (heading) { const details = heading.closest('details'); if (details) details.open = true }
+    const next = heading || block || article
+    if (location.documentId || location.requestId) {
+      lastJump.current = performance.now()
+      if (location.passive) next.scrollIntoView({ block: 'start' }); else jump(next)
+      savePosition({ documentId, blockId: block ? blockId : undefined, sectionKey: heading ? sectionKey : undefined, questionRevision: block ? questionRevision : undefined })
+    }
+    else if (area) area.scrollTop = 0
+  }, [visible, documentId, fragment, taskId, location])
+  const toggle = useRef<HTMLButtonElement>(null)
+  return <div className="material-workspace" role="tabpanel" id="learning-panel" aria-labelledby="tab-learning" hidden={!active}>
+    <div className="material-layout" data-directory-open={directoryOpen}>
+      <button ref={toggle} type="button" className="material-directory-toggle" aria-expanded={directoryOpen} aria-controls="learning-material-directory" onClick={() => setDirectoryOpen(value => !value)}><WorkspaceIcon name="doc" />目录</button>
+      <nav id="learning-material-directory" className="material-directory" aria-label="学习材料目录" onKeyDown={event => {
+        if (event.key === 'Escape' && directoryOpen) { setDirectoryOpen(false); toggle.current?.focus() }
+      }}>
+        <ul>{materials.map(entry => {
+          const selected = entry.document_id === documentId
+          return <li key={entry.document_id}><button type="button" className="material-directory-item" data-material-entry={entry.document_id} aria-current={selected ? 'page' : undefined}
+            onClick={() => choose({ ...(reading.current.get(entry.document_id) ?? {}), documentId: entry.document_id })}>{entry.title}</button>
+            {selected && parsed.sections.length > 0 && <ul className="material-directory-sections" aria-label="章节">{parsed.sections.map(section =>
+              <li key={section.id} style={{ paddingInlineStart: `${Math.min(3, Math.max(0, section.depth - 2)) * .55}rem` }}><button type="button" className="material-directory-item" onClick={() => choose({ documentId, blockId: section.blockId, sectionKey: section.key })}>{section.title}</button></li>)}</ul>}
+          </li>
+        })}</ul>
+        {catalog?.next_before != null && <button type="button" disabled={loadingOlder} onClick={() => { setLoadingOlder(true); setPages(value => value + 1) }}>更早的学习材料</button>}
+        {failed && <button type="button" onClick={() => setRetry(x => x + 1)}>重新读取学习材料</button>}
+      </nav>
+      <div className="workspace-scroll learning-scroll" ref={scroll} onScroll={rememberReading}>
+        <div className="learning-reading material-reading" aria-label="学习材料">
+          {documentId && material ? <MaterialDocument key={documentId} material={material} fragment={fragment} markup={parsed.markup} taskId={taskId} cursor={cursor} modelId={modelId} writable={writable && !historical} onAsk={historical ? undefined : onAsk} onAnswer={historical ? undefined : onAnswer} blockTarget={location} />
+            : unavailable && <p role="status">这份材料已不可用。请从目录选择其他材料。</p>}
+          {materials.length > 0 && <LearningContinuityPanel taskId={taskId} enabled={writable} revision={cursor} locate={point => {
+            const q = point.material_question
+            choose(q ? { documentId: q.document_id, blockId: q.block_id, questionRevision: q.question_revision } : { requestId: point.origin_request_id })
+          }} />}
+        </div>
+      </div>
     </div>
   </div>
+}
+
+function projectMaterial(fragment: LearningFragment | null, sources?: LearningMaterial['sources']) {
+  const sections: { id: string; blockId: string; title: string; depth: number; key?: string }[] = []
+  const markup = new Map<string, ReturnType<typeof parseContentMarkup>>()
+  for (const block of fragment?.blocks ?? []) {
+    if (block.title) sections.push({ id: block.id, blockId: block.id, title: block.title, depth: 2, key: structuredTitleKey })
+    if (block.kind !== 'markdown') continue
+    const parsed = parseContentMarkup(block.fallback, { sources })
+    markup.set(block.id, parsed)
+    for (const heading of parsed.headings) sections.push({ id: `${block.id}:${heading.key}`, blockId: block.id, title: heading.title, depth: heading.depth, key: heading.key })
+  }
+  return { sections, markup }
 }
 
 const jump = (node?: HTMLElement | null) => { node?.scrollIntoView({ block: 'start' }); node?.focus({ preventScroll: true }) }
@@ -116,25 +202,30 @@ class ReadingPosition extends Component<{ version: string; children: ReactNode }
     const root = this.root.current, scroll = root?.closest<HTMLElement>('.workspace-scroll')
     if (!root || !scroll || previous.version === this.props.version || !root.getClientRects().length) return null
     const viewport = scroll.getBoundingClientRect(), blocks = [...root.querySelectorAll<HTMLElement>('[data-learning-block]')]
-    const anchor = blocks.find(node => node.getBoundingClientRect().bottom > viewport.top && node.getBoundingClientRect().top < viewport.bottom)
+    const block = blocks.find(node => node.getBoundingClientRect().bottom > viewport.top && node.getBoundingClientRect().top < viewport.bottom)
+    const section = [...(block?.querySelectorAll<HTMLElement>('[data-learning-section]') ?? [])].filter(node => node.getClientRects().length && node.getBoundingClientRect().top <= viewport.top + 20).at(-1)
+    const anchor = section ?? block
     const focused = document.activeElement instanceof HTMLElement && root.contains(document.activeElement) ? document.activeElement : undefined
-    return { scroll, anchor, top: anchor?.getBoundingClientRect().top, focused, backup: focused?.closest<HTMLElement>('[data-learning-block]') }
+    return { scroll, anchor, top: anchor?.getBoundingClientRect().top, block, blockTop: block?.getBoundingClientRect().top, focused, backup: focused?.closest<HTMLElement>('[data-learning-block]') }
   }
   componentDidUpdate(_previous: Readonly<typeof this.props>, _state: unknown, snapshot: ReturnType<ReadingPosition['getSnapshotBeforeUpdate']>) {
     if (!snapshot) return
-    const { anchor, top, scroll, focused, backup } = snapshot
-    if (anchor?.isConnected && top !== undefined) scroll.scrollTop += anchor.getBoundingClientRect().top - top
-    if (focused && !focused.isConnected && document.activeElement === document.body) backup?.focus({ preventScroll: true })
+    const { anchor, top, block, blockTop, scroll, focused, backup } = snapshot
+    const current = (node?: HTMLElement) => node?.isConnected ? node : node?.id ? document.getElementById(node.id) : null
+    const savedAnchor = current(anchor), savedBlock = current(block)
+    if (savedAnchor && top !== undefined) scroll.scrollTop += savedAnchor.getBoundingClientRect().top - top
+    else if (savedBlock && blockTop !== undefined) scroll.scrollTop += savedBlock.getBoundingClientRect().top - blockTop
+    else if (block) scroll.scrollTop = 0
+    if (focused && !focused.isConnected && document.activeElement === document.body) (current(focused) ?? current(backup ?? undefined))?.focus({ preventScroll: true })
   }
   render() { return <div ref={this.root}>{this.props.children}</div> }
 }
 
-function MaterialDocument({ material, taskId, cursor, modelId, writable, onAsk, onAnswer, blockTarget }: { material: LearningMaterial; taskId: string; cursor?: number; modelId: string; writable: boolean;
+function MaterialDocument({ material, fragment, markup, taskId, cursor, modelId, writable, onAsk, onAnswer, blockTarget }: { material: LearningMaterial; fragment: LearningFragment | null; markup: ReadonlyMap<string, ReturnType<typeof parseContentMarkup>>; taskId: string; cursor?: number; modelId: string; writable: boolean;
   onAsk?(focus: LearningMaterialFocus, label: string): void; onAnswer?(selected: SelectedExercise): void; blockTarget?: MaterialLocation }) {
   const owner = { material_id: material.document_id }
-  const fragment = useLearningFragment(taskId, owner, true, cursor)
   const [source, setSource] = useState<{ key: string; value?: LearningSource; unavailable?: boolean }>()
-  const sourcePanel = useRef<HTMLElement>(null), sourceOrigin = useRef<{ trigger: HTMLElement; block: HTMLElement | null }>(null), lastBlockTarget = useRef<MaterialLocation>(undefined)
+  const sourcePanel = useRef<HTMLElement>(null), sourceOrigin = useRef<{ trigger: HTMLElement; block: HTMLElement | null }>(null)
   const openSource = useCallback((key: string, trigger: HTMLElement) => {
     sourceOrigin.current = { trigger, block: trigger.closest<HTMLElement>('[data-learning-block]') }
     setSource({ key })
@@ -144,19 +235,10 @@ function MaterialDocument({ material, taskId, cursor, modelId, writable, onAsk, 
     )
   }, [taskId, material.document_id])
   useLayoutEffect(() => { if (source?.key) jump(sourcePanel.current) }, [source?.key])
-  useLayoutEffect(() => {
-    if (!blockTarget?.blockId || blockTarget === lastBlockTarget.current || !fragment) return
-    const block = document.getElementById(learningBlockAnchor(taskId, material.document_id, blockTarget.blockId))
-    if (block) { lastBlockTarget.current = blockTarget; jump(block) }
-  }, [blockTarget, fragment, material.document_id, taskId])
-  useEffect(() => { if (!fragment) setSource(undefined) }, [fragment])
-  const headings = fragment?.blocks.filter(block => block.title || /^#{1,6} +/m.test(block.kind === 'markdown' ? block.fallback : '')) ?? []
+  useEffect(() => { setSource(undefined) }, [fragment?.version])
   return <article className="material-document" data-material-id={material.document_id} tabIndex={-1}>
     <h2>{material.title}</h2>
-    {headings.length > 1 && <nav className="content-directory" aria-label="章节目录"><label>章节 <select value="" onChange={event => jump(document.getElementById(learningBlockAnchor(taskId, material.document_id, event.target.value)))}>
-      <option value="" disabled>定位到章节…</option>{headings.map(block => <option key={block.id} value={block.id}>{block.title ?? block.locator}</option>)}
-    </select></label></nav>}
-    {fragment && <ReadingPosition version={fragment.version}><LearningPresentation fragment={fragment} taskId={taskId} owner={owner} sources={material.sources} onSource={openSource}
+    {fragment && <ReadingPosition version={`${fragment.version}:${fragment.blocks.map(block => block.id).join(',')}`}><LearningPresentation fragment={fragment} taskId={taskId} owner={owner} sources={material.sources} onSource={openSource} markup={markup}
       afterBlock={block => {
         const focus = { document_id: material.document_id, version: fragment.version, block_id: block.id }, label = block.title ?? block.locator ?? '这段'
         if (block.kind === 'exercise') return <MaterialExerciseBlock key={block.revision} task={taskId} question={{ document_id: material.document_id, block_id: block.id, question_revision: block.revision }}

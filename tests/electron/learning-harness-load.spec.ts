@@ -7,8 +7,8 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { HostRequest, HostResponse } from '../../src/shared/types'
-import type { FlowOverview } from '../../src/shared/execution-flow'
+import type { HostRequest, HostResponse, TaskMessagePage } from '../../src/shared/types'
+import type { FlowDetail, FlowOverview } from '../../src/shared/execution-flow'
 import type { LearningContinuityView } from '../../src/shared/learning-continuity'
 import type { LearningFragment, LearningMaterialPage, MaterialQuestion } from '../../src/shared/learning-presentation'
 import type { PracticeState } from '../../src/shared/learning-practice'
@@ -33,6 +33,7 @@ test('mixed learning drains across one desktop and two local web clients', async
     const messages = body.messages as { role: string; content: string; tool_call_id?: string }[]
     const user = [...messages].reverse().find(x => x.role === 'user' && /LoadCase \d+/u.test(x.content ?? ''))
     const index = Number(/LoadCase (\d+)/u.exec(user?.content ?? '')?.[1])
+    const sidebar = [...messages].reverse().find(x => x.role === 'user' && /^Sidebar delivery \d+$/u.test(x.content ?? ''))?.content
     const last = messages.at(-1), receipt = last?.role === 'tool' ? JSON.parse(last.content) : null
     dispatches++; active++; peak = Math.max(peak, active)
     try {
@@ -49,11 +50,25 @@ test('mixed learning drains across one desktop and two local web clients', async
       while (hold && !response.destroyed) await delay(20)
       if (response.destroyed) return
       if (receipt && !['ok', 'reused'].includes(receipt.status)) throw Error(receipt.code)
+      if (sidebar) {
+        if (last?.tool_call_id === 'sidebar-progress') return toolStream(response, 'deliver_learning_reply',
+          { delivery: 'sidebar', message_role: 'answer', text: `${sidebar} answer` }, '', 'sidebar-answer')
+        if (last?.tool_call_id === 'sidebar-answer') return toolStream(response, 'read_delivery_outcome', {}, '', 'sidebar-lookup')
+        if (last?.tool_call_id === 'sidebar-lookup') {
+          const context = messages.find(item => item.content?.startsWith('{"delivery_context"'))
+          expect(receipt?.data).toMatchObject({ request_id: JSON.parse(context!.content).delivery_context.request_id, reply: 'confirmed' })
+          const refs = receipt.data.confirmed.map(({ id }: { id: string }) => id)
+          expect(refs).toHaveLength(2)
+          expect(new Set(refs).size).toBe(2)
+          return textStream(response, 'Do not repeat the explicit main reply.')
+        }
+        return toolStream(response, 'deliver_learning_reply', { delivery: 'sidebar', text: `${sidebar} progress` }, '', 'sidebar-progress')
+      }
       const attempt = messages.find(message => message.content?.startsWith('{"original_question"'))
       if (attempt) return JSON.parse(attempt.content).submission === 'not_submitted'
         ? toolStream(response, 'await_learning_answer', {}, '', 'wait-exact-answer')
         : toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: 'The debit must roll back.', finish: true }, '', 'give-feedback')
-      const deliver = (text: string) => toolStream(response, 'deliver_learning_reply', { delivery: 'new_material', title: 'Load explanation', text, finish: true }, '', 'explain')
+      const deliver = (text: string) => toolStream(response, 'publish_learning_material', { title: 'Load explanation', text, finish: true }, '', 'explain')
       if (last?.tool_call_id === 'read-tail' && receipt?.data?.citation) return deliver(`${tail} ${receipt.data.citation}`)
       if (last?.tool_call_id === 'order-units' && receipt?.data?.mode === 'material') return toolStream(response, 'publish_learning_unit', { unit: 2, text: 'Transfer transaction' }, '', 'unit-two')
       if (last?.tool_call_id === 'unit-two' && receipt?.data?.unit === 2) return toolStream(response, 'publish_learning_unit', { unit: 1, text: 'Initial balances' }, '', 'unit-one')
@@ -62,7 +77,7 @@ test('mixed learning drains across one desktop and two local web clients', async
       if (modeOf(index) === 0) return deliver('Atomicity means all operations succeed or roll back.')
       if (modeOf(index) === 1) return toolStream(response, 'read_request_material', { resource_id: materials.get(index), tail: true }, '', 'read-tail')
       if (modeOf(index) === 2) return toolStream(response, 'plan_learning_material', { title: 'Load handout', units: ['Starting state', 'After the transaction'] }, '', 'order-units')
-      return toolStream(response, 'deliver_learning_reply', { delivery: 'new_material', title: 'Transfer question', finish: true, blocks: [
+      return toolStream(response, 'publish_learning_material', { title: 'Transfer question', finish: true, blocks: [
         { kind: 'exercise', label: 'Transfer question', question: 'What happens after a failed transfer?' },
       ] })
     } finally { active-- }
@@ -91,7 +106,8 @@ test('mixed learning drains across one desktop and two local web clients', async
         res.on('data', part => parts.push(part)); res.on('error', reject)
         res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(parts).toString())) } catch (error) { reject(error) } })
       })
-      req.on('error', reject); req.end(json)
+      req.on('error', error => reject(new Error(`Web ${client + 1}: ${request.type}; reusedSocket=${req.reusedSocket}; ${error.message}`, { cause: error })))
+      req.end(json)
     })
     const send = (request: HostRequest, i = 0) => i % 3 === 0 ? desktop.evaluate(r => window.pliuna.request(r), request) : web(request, i % 3 - 1)
     const call = async <T>(request: HostRequest, i = 0) => {
@@ -197,6 +213,8 @@ test('mixed learning drains across one desktop and two local web clients', async
       ])
       const question = await questionFor(taskIds[3]!, requests[3]!.request_id, 0)
       const drained = await counts()
+      // Reconnect between waves instead of reusing sockets at the server's idle cutoff.
+      browserConnections.forEach(connection => connection.destroy())
       await delay(soak ? 5000 : 3000)
       const idle = await counts()
       expect(idle.runtimePid).toBe(drained.runtimePid)
@@ -207,6 +225,24 @@ test('mixed learning drains across one desktop and two local web clients', async
           question: { task_id: taskIds[3], request_id: requests[3]!.request_id, ...question } },
         flow: { reads: refreshMs.length, maxMs: refreshMs.length ? Math.max(...refreshMs) : null } })
     }
+    peak = 0
+    const sidebarRequests = await Promise.all(taskIds.slice(0, 12).map(async (task_id, i) => ({ task_id, i, receipt: await call<Receipt>({
+      ...proposal(task_id, 0, 'sidebar'), learning_workspace: { delivery: 'sidebar' }, text: `Sidebar delivery ${i}`,
+    }, i) })))
+    const sidebarMessages = await Promise.all(sidebarRequests.map(async ({ task_id, i, receipt }) => {
+      const request_id = receipt.request_id
+      await expect.poll(async () => (await status(task_id, request_id, i)).run_state, { timeout: 25_000 }).toBe('completed')
+      const page = await call<TaskMessagePage>({ type: 'host.messages.page', task_id }, (i + 1) % 3)
+      const messages = page.items.filter(item => item.request_id === request_id && item.role === 'assistant')
+      expect(messages.map(item => item.text)).toEqual([`Sidebar delivery ${i} progress`, `Sidebar delivery ${i} answer`])
+      const flow = await call<FlowDetail>({ type: 'host.execution.flow', task_id, mode: 'locate', target: { kind: 'request', id: request_id } }, (i + 2) % 3)
+      expect(flow.request).toMatchObject({ request_id, reply: 'confirmed', delivered: 2 })
+      expect(flow.delivery.items.map(item => item.result?.id).sort()).toEqual(messages.map(item => item.id).sort())
+      return messages.length
+    }))
+    expect(peak).toBeGreaterThan(1)
+    await expect.poll(counts).toMatchObject({ attempts: 0, work: 0, waits: parked.length })
+    report.sidebar = { requests: sidebarRequests.length, peak, confirmedMessages: sidebarMessages.reduce((a, b) => a + b, 0) }
     // A slow optional model call, parked formal feedback, two Web clients reading
     // one local review, and foreground chats all use the same runtime.
     const reviewTask = await task(98), foreignTask = taskIds[0]!

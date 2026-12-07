@@ -1,7 +1,9 @@
 import { createHmac, randomBytes } from 'node:crypto'
 import type Database from 'better-sqlite3'
-import { flowDetailPages, flowGroups, flowTargetKinds, type ExecutionFlowQuery, type FlowTarget, type FlowOverview, type FlowDetail, type FlowGroup, type FlowSummary, type FlowState, type FlowPage, type FlowWork, type FlowWait, type FlowTodo, type FlowDelivery, type FlowDependency, type FlowOperation, type FlowContentOperation } from '../../shared/execution-flow'
+import { flowDetailPages, flowGroups, flowTargetKinds, type ExecutionFlowQuery, type FlowTarget, type FlowOverview, type FlowDetail, type FlowGroup, type FlowSummary, type FlowState, type FlowPage, type FlowWork, type FlowWait, type FlowTodo, type FlowDelivery, type FlowDependency, type FlowOperation, type FlowContentOperation, type FlowResult } from '../../shared/execution-flow'
 import { ContractError } from '../../shared/validation'
+import { terminalReplyFallbackPrefix } from './kernel'
+import type { ToolResultRef } from './tool-contract'
 
 const invalid = (): never => { throw new ContractError('INVALID_REQUEST', 'Invalid execution flow query') }
 const unavailable = (): never => { throw new ContractError('EXECUTION_FLOW_UNAVAILABLE', 'Execution is unavailable in this task') }
@@ -56,8 +58,12 @@ const surfaceConfirmation = `${ownsAction} AND a.state='waiting' AND a.wait_reas
 const unknownAction = `${ownsAction} AND a.result='unknown' AND a.kind='mutation'
   AND json_extract(a.source_json,'$.content_operation_id') IS NULL`
 const unknownCall = `${ownsCall} AND c.execution='unknown' AND json_extract(c.limits_json,'$.effect') IN ('task-write','external-write')`
-const ownsContent = `o.task_id=h.task_id AND o.principal=h.id`
+const ownsContent = `o.task_id=h.task_id AND (o.principal=h.id OR EXISTS(SELECT 1 FROM harness_work cw WHERE cw.run_id=h.id AND cw.id=o.principal))`
 const unknownContent = `${ownsContent} AND o.state='unknown'`
+const unknownTool = `w.run_id=h.id AND (json_extract(s.evidence_json,'$.state')='unknown' OR s.state='unknown'
+  OR (s.state='dispatched' AND s.effect IN ('communication','content-write','external') AND w.state IN ('completed','failed','blocked','cancelled')))
+  AND NOT EXISTS(SELECT 1 FROM harness_content_operations o WHERE o.task_id=h.task_id AND o.id=json_extract(s.evidence_json,'$.operationId'))
+  AND NOT EXISTS(SELECT 1 FROM calls c WHERE c.task_id=h.task_id AND c.id=json_extract(s.evidence_json,'$.operationId'))`
 const classified = `
   WITH board AS MATERIALIZED (
     SELECT h.id,h.created_at, CASE
@@ -66,7 +72,8 @@ const classified = `
         OR EXISTS (SELECT 1 FROM ${practice}) OR EXISTS (SELECT 1 FROM ${clarification}) OR EXISTS (SELECT 1 FROM actions a WHERE ${surfaceConfirmation})) THEN 'attention'
       WHEN h.state IN ('queued','running','waiting') AND q.state NOT IN ('cancelled','rejected')
         OR EXISTS (SELECT 1 FROM actions a WHERE ${unknownAction}) OR EXISTS (SELECT 1 FROM calls c WHERE ${unknownCall})
-        OR EXISTS (SELECT 1 FROM harness_content_operations o WHERE ${unknownContent}) THEN 'active'
+        OR EXISTS (SELECT 1 FROM harness_content_operations o WHERE ${unknownContent})
+        OR EXISTS (SELECT 1 FROM harness_operation_state s JOIN harness_work w ON w.id=s.work_id WHERE ${unknownTool}) THEN 'active'
       ELSE 'ended' END AS bucket
     FROM ${admitted} WHERE ${owned} /*owner*/
   )`
@@ -77,14 +84,15 @@ const targets: Record<FlowTarget['kind'], string> = {
   wait: 'h.id=(SELECT w.run_id FROM harness_waits x JOIN harness_work w ON w.id=x.work_id WHERE x.id=@id)',
   approval: `(${current}) AND EXISTS (SELECT 1 FROM approvals p JOIN actions a ON a.id=p.action_id WHERE p.id=@id AND ${validApproval} AND p.handling='awaiting_human')`,
   operation: `EXISTS(SELECT 1 FROM actions a WHERE a.id=@id AND ((${unknownAction}) OR ((${current}) AND ${surfaceConfirmation})))
-    OR EXISTS(SELECT 1 FROM calls c WHERE c.id=@id AND ${unknownCall}) OR EXISTS(SELECT 1 FROM harness_content_operations o WHERE o.id=@id AND ${ownsContent})`,
+    OR EXISTS(SELECT 1 FROM calls c WHERE c.id=@id AND ${unknownCall}) OR EXISTS(SELECT 1 FROM harness_content_operations o WHERE o.id=@id AND ${ownsContent})
+    OR EXISTS(SELECT 1 FROM harness_operation_state s JOIN harness_work w ON w.id=s.work_id WHERE ${unknownTool} AND w.id||':'||s.operation_key=@id)`,
   history: 'h.id IN (SELECT run_id FROM harness_delivery_receipts WHERE business_ref=@id)',
 }
 
 // UI metadata is optional; other variants still use the same ownership and receipt checks.
 const phases = new Map(Object.entries({ publication: '准备学习内容', 'practice-feedback': '反馈练习' }))
 const labels = new Map(Object.entries({ reply: '答复', summary: '总结', 'practice-feedback': '练习反馈' }))
-const label = (slot: string) => labels.get(slot) ?? (slot.startsWith('artifact:') ? `内容 ${slot.slice(9)}` : /^(page|unit)\//.test(slot) ? `内容 ${slot.slice(5)}` : slot.startsWith('edit/') ? '正文更新' : undefined)
+const label = (slot: string) => labels.get(slot) ?? (slot.startsWith('artifact:') ? `内容 ${slot.slice(9)}` : /^(page|unit)\//.test(slot) ? `内容 ${slot.slice(5)}` : slot.startsWith('material/') ? `章节 ${slot.split('/').at(-1)}` : slot.startsWith('edit/') ? '正文更新' : undefined)
 const safeCode = (value: string | null) => value && /^[a-z0-9_.-]{1,100}$/i.test(value) ? value : undefined
 
 // The cursor stores immutable sort keys, never the status or rank of an item.
@@ -135,19 +143,23 @@ const operations = `SELECT h.id owner,a.rowid at,a.id,'action' kind,json_extract
   UNION ALL SELECT h.id,c.rowid,c.id,'call',json_extract(c.limits_json,'$.harness.operation_key')
   FROM harness_runs h JOIN calls c ON (${unknownCall}) WHERE ${owned} AND h.id IN (SELECT value FROM json_each(@ids))
   UNION ALL SELECT h.id,o.rowid,o.id,'content',o.operation_key FROM harness_runs h JOIN harness_content_operations o ON (${unknownContent})
-  WHERE ${owned} AND h.id IN (SELECT value FROM json_each(@ids))`
+  WHERE ${owned} AND h.id IN (SELECT value FROM json_each(@ids))
+  UNION ALL SELECT h.id,s.rowid,w.id||':'||s.operation_key,'tool',s.operation_key FROM harness_runs h JOIN harness_work w ON w.run_id=h.id
+  JOIN harness_operation_state s ON s.work_id=w.id WHERE (${unknownTool}) AND ${owned} AND h.id IN (SELECT value FROM json_each(@ids))`
 
 const deliveries = `SELECT s.run_id owner,s.rowid at,s.slot_key id,s.required,
-  CASE WHEN candidate.id IS NOT NULL AND (h.variant_id!='learning' OR m.id IS NOT NULL OR v.id IS NOT NULL) THEN 1 ELSE 0 END confirmed,
-  m.id message_id,v.id history_id,v.view_id,d.business_version version
+  CASE WHEN candidate.id IS NOT NULL AND (d.result_ref IS NOT NULL OR h.variant_id!='learning' OR m.id IS NOT NULL OR v.id IS NOT NULL) THEN 1 ELSE 0 END confirmed,
+  m.id message_id,v.id history_id,v.view_id,d.business_version version,d.business_ref,d.result_ref
   FROM harness_slots s JOIN harness_runs h ON h.id=s.run_id
   LEFT JOIN harness_delivery_receipts d ON d.run_id=s.run_id AND d.slot_key=s.slot_key
   LEFT JOIN harness_candidates candidate ON candidate.id=d.candidate_id AND candidate.run_id=h.id AND candidate.slot_key=s.slot_key
     AND EXISTS(SELECT 1 FROM harness_work w WHERE w.id=candidate.work_id AND w.run_id=h.id)
   LEFT JOIN records m ON candidate.id IS NOT NULL AND m.id=d.business_ref AND m.task_id=h.task_id AND m.kind='harness.answer'
-    AND ((d.business_version=1 AND (s.slot_key IN ('reply','summary','practice-feedback') OR s.slot_key LIKE 'artifact:%' OR s.slot_key='edit/'||json_extract(m.payload_json,'$.revision_operation_id')
+    AND ((d.business_version=1 AND (json_extract(d.result_ref,'$.kind')='message' AND json_extract(d.result_ref,'$.id')=m.id
+      OR s.slot_key IN ('reply','summary','practice-feedback') OR s.slot_key LIKE 'artifact:%' OR s.slot_key='edit/'||json_extract(m.payload_json,'$.revision_operation_id')
       OR (s.slot_key LIKE 'reply:%' AND d.candidate_id=candidate.id AND substr(s.slot_key,7,length(candidate.work_id)+1)=candidate.work_id||':')))
-      OR (s.slot_key='unit/'||d.business_version AND json_extract(m.payload_json,'$.delivery')='learning-material'))
+      OR (json_extract(m.payload_json,'$.delivery')='learning-material' AND (s.slot_key='unit/'||d.business_version
+        OR s.slot_key='material/'||json_extract(m.payload_json,'$.fragment_id')||'/unit/'||d.business_version)))
     AND json_extract(m.payload_json,'$.request_id')=h.request_id AND json_extract(m.payload_json,'$.run_id')=h.id AND json_extract(m.payload_json,'$.reply_to')=h.input_record_id
   LEFT JOIN view_history v ON candidate.id IS NOT NULL AND (s.slot_key LIKE 'page/%' OR s.slot_key LIKE 'artifact:%') AND v.id=d.business_ref
     AND v.task_id=h.task_id AND v.view_revision=d.business_version
@@ -157,20 +169,30 @@ const deliveries = `SELECT s.run_id owner,s.rowid at,s.slot_key id,s.required,
         AND a.result='success' AND (json_extract(j.value,'$.slot')=s.slot_key OR 'artifact:'||json_extract(j.value,'$.slot')=s.slot_key) AND json_extract(j.value,'$.history_id')=v.id
         AND json_extract(j.value,'$.view_id')=v.view_id AND json_extract(j.value,'$.view_revision')=v.view_revision)
   WHERE s.run_id IN (SELECT value FROM json_each(@ids))`
-type DeliveryRow = { id: string; at: number; required: number; confirmed: number; message_id: string | null; history_id: string | null; view_id: string | null; version: number }
-function delivery(row: DeliveryRow): FlowDelivery {
+type DeliveryRow = { id: string; at: number; required: number; confirmed: number; message_id: string | null; history_id: string | null; view_id: string | null;
+  version: number; business_ref: string; result_ref: string | null }
+function delivery(row: DeliveryRow, resolve?: (ref: ToolResultRef, receipt: string) => FlowResult | undefined): FlowDelivery {
+  if (row.result_ref && row.confirmed) {
+    const ref = JSON.parse(row.result_ref) as ToolResultRef
+    const result = ref.kind === 'message' && ref.id !== row.message_id ? undefined : resolve?.(ref, row.business_ref)
+    return { id: row.id, label: label(row.id), required: !!row.required, confirmed: true, ...(result ? { result } : {}) }
+  }
+  const message = row.message_id && (resolve ? resolve({ kind: 'message', id: row.message_id, version: row.version }, row.business_ref)
+    : { kind: 'message' as const, id: row.message_id, version: row.version })
+  const history = row.history_id && row.view_id && (resolve ? resolve({ kind: 'content-page', id: row.history_id, locator: row.view_id, version: row.version }, row.business_ref)
+    : { kind: 'history' as const, id: row.history_id, view_id: row.view_id, version: row.version })
+  const result = message || history
   return { id: row.id, label: label(row.id), required: !!row.required, confirmed: !!row.confirmed,
-    ...(row.message_id ? { result: { kind: 'message', id: row.message_id, version: row.version } } : row.history_id && row.view_id ? {
-      result: { kind: 'history', id: row.history_id, view_id: row.view_id, version: row.version },
-    } : {}) }
+    ...(result ? { result } : {}) }
 }
 
-interface FlowOptions { checking?(id: string): boolean; surface?: readonly string[] }
+interface FlowOptions { checking?(id: string): boolean; surface?: readonly string[]; resolveResult?(ref: ToolResultRef, receipt: string): FlowResult | undefined }
 type Params = { task: string; epoch: string; now: string; surface: string }
 function summaries(db: Database.Database, params: Params, ids: string[], groups: ReadonlyMap<string, FlowGroup>, options: FlowOptions): Map<string, FlowSummary> {
   if (!ids.length) return new Map()
   const bound = { ...params, ids: JSON.stringify(ids) }
-  type Row = { run_id: string; request_id: string; message_id: string; created_at: string; excerpt: string | null; run_state: FlowState; queue_state: string; reason: string | null; queue_reason: string | null; evaluating: number; material_wait: number; running: number; waiting: number; can_pause: number; can_resume: number }
+  type Row = { run_id: string; request_id: string; message_id: string; created_at: string; excerpt: string | null; run_state: FlowState; queue_state: string; reason: string | null; queue_reason: string | null; evaluating: number; material_wait: number; running: number; waiting: number; can_pause: number; can_resume: number;
+    terminal_slot: string | null; reply_work: string | null; task_state: string; pending_reply: number; reply_wait: number; reply_receipt: string | null }
   const rows = db.prepare(`SELECT h.id run_id,h.request_id,h.input_record_id message_id,q.created_at,
     substr(ltrim(json_extract(q.input_json,'$.text')),1,140) excerpt,h.state run_state,q.state queue_state,h.reason,
     json_extract(q.input_json,'$.code') queue_reason,
@@ -179,9 +201,24 @@ function summaries(db: Database.Database, params: Params, ids: string[], groups:
       WHERE a.state!='ended' AND json_extract(a.request_json,'$.type')='material.import') material_wait,
     COALESCE(ws.running,0) running,COALESCE(ws.waiting,0) waiting, (${current}) AND h.state='running' AND COALESCE(ws.waiting,0)=0 AND NOT EXISTS(
       SELECT 1 FROM harness_attempts a WHERE a.run_id=h.id AND a.state='active' AND a.resource='tool' AND a.dispatched=1) can_pause,
-    (${current}) AND h.state='waiting' AND h.reason='paused' can_resume
+    (${current}) AND h.state='waiting' AND h.reason='paused' can_resume,
+    td.slot_key terminal_slot,tw.state reply_work,t.state task_state,
+    (td.pending_candidate_id IS NOT NULL OR EXISTS(SELECT 1 FROM harness_operation_state s WHERE s.work_id=td.work_id
+      AND s.effect IN ('communication','content-write','external') AND (s.state IN ('dispatched','unknown')
+        OR json_extract(s.evidence_json,'$.state') IN ('pending','unknown')))) pending_reply,
+    EXISTS(SELECT 1 FROM harness_input_awaits i JOIN harness_waits x ON x.work_id=i.work_id AND x.kind='harness.input' AND x.state='open'
+      WHERE i.work_id=td.work_id) reply_wait,
+    CASE WHEN dr.business_ref IS NOT NULL THEN json_object('id',dr.id,'required',dr.required,'confirmed',dr.confirmed,
+      'result_ref',dr.result_ref,'business_ref',dr.business_ref,'message_id',dr.message_id,'history_id',dr.history_id,'view_id',dr.view_id,'version',dr.version) END reply_receipt
     FROM ${admitted} LEFT JOIN (SELECT run_id,sum(state='running') running,sum(state='waiting') waiting FROM harness_work
       WHERE run_id IN (SELECT value FROM json_each(@ids)) GROUP BY run_id) ws ON ws.run_id=h.id
+    LEFT JOIN harness_terminal_deliveries td ON td.run_id=h.id AND td.rowid=(SELECT min(x.rowid) FROM harness_terminal_deliveries x WHERE x.run_id=h.id
+      HAVING count(*)=1)
+    LEFT JOIN harness_work tw ON tw.id=td.work_id AND tw.run_id=h.id
+    LEFT JOIN harness_bindings rf ON rf.run_id=td.run_id AND rf.binding_key='${terminalReplyFallbackPrefix}'||td.work_id
+    LEFT JOIN (${deliveries}) dr ON dr.owner=td.run_id AND dr.id=CASE WHEN EXISTS(
+      SELECT 1 FROM harness_delivery_receipts mr WHERE mr.run_id=td.run_id AND mr.slot_key=td.slot_key
+    ) THEN td.slot_key ELSE json_extract(rf.body_json,'$') END
     WHERE ${owned} AND h.id IN (SELECT value FROM json_each(@ids))`).all(bound) as Row[]
   const visibleTodo = new Map((db.prepare(`SELECT * FROM (SELECT *,row_number() OVER (PARTITION BY owner ORDER BY at,id) rank,
     count(*) OVER (PARTITION BY owner) total FROM (${todos})) WHERE rank=1`).all(bound) as (TodoRow & { total: number })[]).map(row => [row.owner, row]))
@@ -194,10 +231,16 @@ function summaries(db: Database.Database, params: Params, ids: string[], groups:
     const state: FlowState = queue && row.queue_state === 'cancelled' ? 'cancelled' : queue && row.queue_state === 'rejected' ? 'failed'
       : row.run_state === 'waiting' && row.reason === 'paused' ? 'paused' : queue && (row.material_wait || row.queue_state === 'confirmation_required') ? 'waiting' : row.run_state
     const reason = queue ? safeCode(row.queue_reason) ?? (row.material_wait ? 'materials_pending' : options.checking?.(row.request_id) ? 'checking_input' : undefined) : row.evaluating ? 'approval_evaluating' : safeCode(row.reason)
+    const receipt = row.reply_receipt ? JSON.parse(row.reply_receipt) as DeliveryRow : undefined
+    const readable = () => receipt && delivery(receipt, options.resolveResult).result ? 'confirmed' : 'unavailable'
+    const reply: FlowSummary['reply'] = !row.terminal_slot ? undefined : ['deleting', 'stopping'].includes(row.task_state) ? 'unavailable'
+      : receipt?.id === row.terminal_slot ? readable()
+      : row.pending_reply || unknown ? 'pending'
+      : row.reply_work === 'completed' && state === 'completed' && row.task_state === 'active' && !row.reply_wait ? receipt ? readable() : 'missing' : undefined
     return [row.run_id, { request_id: row.request_id, run_id: row.run_id, message_id: row.message_id, created_at: row.created_at, excerpt: row.excerpt?.trim() ?? '',
       group: groups.get(row.run_id)!, state, reason, running: row.running, waiting: row.waiting, todo_count: step?.total ?? 0,
       ...(step ? { first_todo: todo(step) } : {}), delivered: refs?.delivered ?? 0, missing: refs?.missing ?? 0,
-      unknown, can_pause: !!row.can_pause, can_resume: !!row.can_resume }]
+      unknown, ...(reply ? { reply } : {}), can_pause: !!row.can_pause, can_resume: !!row.can_resume }]
   }))
 }
 
@@ -249,19 +292,20 @@ export function executionFlow(db: Database.Database, query: ExecutionFlowQuery, 
       FROM actions WHERE id=? AND task_id=?`).get(located.action_id, params.task) as { type: string; target: string | null; operations: string | null } | undefined : undefined
     // A message or version only locates a run if its exact formal receipt still exists.
     if (target.kind === 'history' || (target.kind === 'message' && target.id !== request.message_id)) {
-      const reference = db.prepare(`SELECT * FROM (${deliveries}) WHERE history_id=@id OR message_id=@id`).get({ ...bound, id: target.id }) as DeliveryRow | undefined
-      if (!reference) return unavailable()
+      const reference = db.prepare(`SELECT * FROM (${deliveries}) WHERE history_id=@id OR message_id=@id OR business_ref=@id`).get({ ...bound, id: target.id }) as DeliveryRow | undefined
+      if (!reference || !delivery(reference, options.resolveResult).result) return unavailable()
     }
     const variant = db.prepare('SELECT variant_id FROM harness_runs WHERE id=?').pluck().get(owner.id)
     const operation = target.kind === 'operation' && !located ? db.prepare(`SELECT id,state,operation_key FROM harness_content_operations
-      WHERE id=? AND task_id=? AND principal=?`).get(target.id, params.task, owner.id) as FlowContentOperation | undefined : undefined
+      WHERE id=@id AND task_id=@task AND (principal=@run OR EXISTS(SELECT 1 FROM harness_work w WHERE w.run_id=@run AND w.id=principal))`)
+      .get({ id: target.id, task: params.task, run: owner.id }) as FlowContentOperation | undefined : undefined
     return { ...scope, mode: query.mode, request, target, ...(located ? { located_todo: todo(located) } : {}), ...(operation ? { content_operation: operation } : {}),
       ...(approval ? { approval_summary: { type: approval.type, ...(approval.target ? { target: approval.target } : {}), ...(approval.operations ? { operations: JSON.parse(approval.operations) } : {}) } } : {}),
       work: readPage('work', 'SELECT id,rowid at,kind,lane,state FROM harness_work WHERE run_id=@run',
         ({ id, kind, lane, state }: FlowWork & { at: number; kind: string }): FlowWork => ({ id, lane, state, ...(variant === 'learning' && phases.has(kind) ? { label: phases.get(kind) } : {}) })),
       waits: readPage('waits', `SELECT x.id,x.rowid at,x.work_id,x.kind reason FROM ${openWaits} WHERE w.run_id=@run`,
         ({ id, work_id, reason }: FlowWait & { at: number }): FlowWait => ({ id, work_id, reason: safeCode(reason) ?? 'waiting' })),
-      todo: readPage('todo', todos, todo), delivery: readPage('delivery', deliveries, delivery),
+      todo: readPage('todo', todos, todo), delivery: readPage('delivery', deliveries, (row: DeliveryRow) => delivery(row, options.resolveResult)),
       dependencies: readPage('dependencies', `SELECT s.rowid at,s.slot_key || ':' || j.key id,s.slot_key slot,j.value needs
         FROM harness_slots s JOIN json_each(s.prerequisites_json) j JOIN harness_slots p ON p.run_id=s.run_id AND p.slot_key=j.value WHERE s.run_id=@run`,
         ({ id, slot, needs }: FlowDependency & { at: number }): FlowDependency => ({ id, slot, needs })),
