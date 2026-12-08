@@ -236,6 +236,7 @@ function summaries(db: Database.Database, params: Params, ids: string[], groups:
     const reply: FlowSummary['reply'] = !row.terminal_slot ? undefined : ['deleting', 'stopping'].includes(row.task_state) ? 'unavailable'
       : receipt?.id === row.terminal_slot ? readable()
       : row.pending_reply || unknown ? 'pending'
+      : state === 'blocked' && reason === 'HARNESS_EMPTY_ANSWER' ? 'missing'
       : row.reply_work === 'completed' && state === 'completed' && row.task_state === 'active' && !row.reply_wait ? receipt ? readable() : 'missing' : undefined
     return [row.run_id, { request_id: row.request_id, run_id: row.run_id, message_id: row.message_id, created_at: row.created_at, excerpt: row.excerpt?.trim() ?? '',
       group: groups.get(row.run_id)!, state, reason, running: row.running, waiting: row.waiting, todo_count: step?.total ?? 0,

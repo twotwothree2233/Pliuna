@@ -41,6 +41,7 @@ const hints: Record<string, string> = {
   CONTEXT_RECOVERY_NO_PROGRESS: '压缩后输入未缩小，已停止续接，避免重复超容请求。原记录及已提交结果保留。',
   MODEL_TOOL_NO_PROGRESS: '模型未能修正工具格式。本次执行已结束，已完成的成果保留，无需处理。',
   HARNESS_TOOL_NO_PROGRESS: '模型未能纠正工具调用，本次执行已停止。已发布的内容保留。',
+  HARNESS_EMPTY_ANSWER: '模型没有返回回复，也没有执行操作。',
   LEARNING_DELIVERY_PLAN_REQUIRED: '模型未提交交付计划。本次未发布正文，也未显示草稿。',
   LEARNING_DELIVERY_PLAN_INVALID: '交付计划未通过校验，本次未开始生成正文。',
   LEARNING_RETRY_ALREADY_PUBLISHED: '原任务已有页面发布。请指明要补做的页面。',
@@ -95,6 +96,6 @@ export function modelErrorMessage(error: unknown): string {
 }
 
 export function harnessBlockedNotice(code: string | null | undefined): string | undefined {
-  return code && (['HARNESS_TOOL_NO_PROGRESS', 'LEARNING_PUBLICATION_TOOL_REQUIRED', 'LEARNING_EDIT_RECEIPT_REQUIRED', 'LEARNING_MATH_INVALID', 'LEARNING_PAGE_SOURCE_SELECTION', 'LEARNING_PAGE_SOURCE_MISSING', 'LEARNING_SOURCE_UNAVAILABLE'].includes(code) || /^LEARNING_(?:DELIVERY_PLAN|RETRY)_/.test(code))
+  return code && (['HARNESS_TOOL_NO_PROGRESS', 'HARNESS_EMPTY_ANSWER', 'LEARNING_PUBLICATION_TOOL_REQUIRED', 'LEARNING_EDIT_RECEIPT_REQUIRED', 'LEARNING_MATH_INVALID', 'LEARNING_PAGE_SOURCE_SELECTION', 'LEARNING_PAGE_SOURCE_MISSING', 'LEARNING_SOURCE_UNAVAILABLE'].includes(code) || /^LEARNING_(?:DELIVERY_PLAN|RETRY)_/.test(code))
     ? hints[code] : undefined
 }

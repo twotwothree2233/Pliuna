@@ -10,6 +10,7 @@ export type FlowNavigation = FlowTodo | FlowResult | FlowOperation | { kind: 're
 const titles = { attention: '待你处理', active: '进行中', ended: '最近结束' } satisfies Record<FlowGroup, string>
 const states = { ready: '待执行', queued: '排队中', running: '正在执行', waiting: '等待中', paused: '已暂停', completed: '已完成', partial: '部分完成', blocked: '受阻', failed: '失败', cancelled: '已取消' }
 const reasons = new Map(Object.entries({ materials_pending: '等待材料导入', checking_input: '正在检查材料', 'learning.answer': '等待对应练习提交', approval: '等待审批', surface_host: '等待内容确认', approval_evaluating: '正在评估权限', REQUEST_CONFIGURATION_CHANGED: '模型配置已变更', REQUEST_MATERIALS_INCOMPLETE: '材料需确认', WORKSPACE_RESTORED: '工作区已恢复', USER_CANCELLED: '用户停止了执行' }))
+reasons.set('HARNESS_EMPTY_ANSWER', '模型没有返回回复')
 const todos = { approval: '查看审批', practice: '打开原练习', queue: '确认原请求', surface: '查看内容确认', clarification: '查看澄清' }
 const sectionNames = { todo: '待处理事项', work: '工作', waits: '等待', delivery: '交付', dependencies: '交付依赖', operations: '待核对的操作' }
 const empty = (status: string) => <p className="execution-flow-feedback" role="status">{status}</p>

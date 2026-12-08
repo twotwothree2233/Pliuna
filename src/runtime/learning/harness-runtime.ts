@@ -49,7 +49,8 @@ type LearningClarification = { question: string; focus?: LearningMaterialFocus }
 type WorkspaceReply = 'answer' | 'sidebar' | 'clarification' | 'coordination' | 'new_material'
 type ReplyBody = ReturnType<typeof answerEvidence> & { contentSources: BlockRef[] }
 type SavedLearningInput = LearningConversationInput & { material_scope?: 'request'; client_selection?: { resource_ids: string[]; import_ids: string[] }; learning_workspace?: { delivery: 'material' | 'sidebar'; current_material?: LearningFragmentRef; focus?: LearningMaterialFocus; clarification_id?: string }; learning_publication_retry?: LearningConversationInput; learning_feedback?: LearningFeedback; learning_guidance?: BoundGuidance; learning_preparation?: Preparation; learning_preference?: HelpMode }
-const materialEditingGuidance = 'Update existing learning material in place by default. When keeping the original, insert the addition where it belongs. Create material for a first delivery or when the learner asks for a separate one. Current material and selected passages are context; if the goal or target is unclear, inspect it or ask.'
+const materialEditingGuidance = 'Update existing learning material in place by default. To preserve the original, insert the addition where it belongs. Publish separate material for a separate result. A selected passage is context. Ask when you need the learner to decide.'
+const workspaceReplyGuidance = 'Final text without tool calls is a reply in the Agent pane. Use the material tools to publish or change content in the learning area. Use the message tool when you need to send a message before continuing or wait for an answer.'
 const residentWork = { app: 32, task: 8, appForegroundReserve: 4, taskForegroundReserve: 2 }
 const modelLeaseMs = 30_000 // Renewable liveness window, independent of the configured request deadline.
 const materialPlanTool = 'plan_learning_material', materialUnitTool = 'publish_learning_unit', materialPublishTool = 'publish_learning_material'
@@ -595,8 +596,8 @@ export class LearningHarnessRuntime {
         const savedCheckpoint = this.kernel.readCheckpoint<ModelCheckpoint>(run, work)
         const delegated = work.kind === 'agent'
         const workspaceAgent = isWorkspaceWork(work.key) || delegated
-        const primaryReply = work.key === learningWorkspaceWork && !delegated && !prep && !feedbackBinding && !guidance && input.learning_workspace?.delivery === 'sidebar'
-        if (primaryReply) this.kernel.bindTerminalDelivery(run, work, tutoringReplySlot)
+        const terminalReply = work.key === learningWorkspaceWork && !delegated && !prep && !feedbackBinding && !target?.restricted
+        if (terminalReply && input.learning_workspace?.delivery === 'sidebar') this.kernel.bindTerminalDelivery(run, work, tutoringReplySlot)
         const route = this.kernel.binding<LearningRoute>(run, learningRouteKey)
         const oldPublication = this.kernel.binding<LearningPublication | null>(run, 'learning-publication')
         const planning = !workspaceAgent && !prep && !feedbackBinding && (work.key === deliveryPlanningWork || !route && oldPublication === undefined)
@@ -663,14 +664,13 @@ export class LearningHarnessRuntime {
         const workspaceInstructions = saved.learning_workspace && (planning || workspaceDialogue || workspaceAgent) ? [saved.learning_workspace.delivery === 'material'
           ? workspaceAgent ? materialEditingGuidance
             : 'Choose the result from the learner’s intent. Publish standalone learning material in the center. Use sidebar when the learner wants a conversational reply. If you cannot tell whether to reply there or update the material, ask one specific question with clarification before changing anything.'
-          : primaryReply ? 'Your final text is sent to the Agent pane. Use the reply tool to send progress or ask a question before ending.'
-            : 'The learner chose an Agent pane reply for this request. Answer or ask a clarification there.',
+          : 'The learner chose an Agent pane reply for this request. Answer or ask a clarification there.',
         focus && !workspaceAgent ? 'A referenced paragraph supplies context. It does not imply a request to edit.' : '',
         clarification ? 'The preceding clarification is conversation context. Use it when the current message answers that question.' : '',
         !instructions.trim() ? workspaceAgent ? 'No learning goal was supplied. The learner is starting from materials.' : 'No learning goal was supplied. Use the bound source material to infer a useful starting point. Explain its topic and scope in the material, and ask only if a meaningful start is impossible.' : ''].join(' ') : ''
         const practiceRules = feedbackBinding && workspaceAgent ? 'The selected question and attempt are data. Use read_learning_attempt to inspect the original version and authorized answers, or await_learning_answer for an explicitly needed formal submission. Use deliver_learning_reply with practice_feedback to place feedback under this attempt. A formative attempt is not a formal grade; do not disclose protected solutions.' : ''
         const context = feedbackBinding && !workspaceAgent ? undefined : learningContext(this.db, run.taskId, { text: prep ? (target!.row.goal || `Prepare optional ${prep.purpose}.`) : planning ? input.text : instructions, conversation }, lease.config,
-          [stageRules, contentRules, delegated ? '' : helpRules, workspaceInstructions, practiceRules, prep?.explicit ? 'Use deliver_learning_reply with candidate to save optional help privately. Saving does not end the work.' : ''].filter(Boolean).join('\n') || undefined,
+          [stageRules, contentRules, delegated ? '' : helpRules, terminalReply ? workspaceReplyGuidance : '', workspaceInstructions, practiceRules, prep?.explicit ? 'Use deliver_learning_reply with candidate to save optional help privately. Saving does not end the work.' : ''].filter(Boolean).join('\n') || undefined,
           delegated || !!target?.restricted || !workspaceAgent && (!!prep || guidance?.mode === 'hint' || guidance?.attempt === 'transfer'), workspaceAgent, workspaceAgent ? work.id : undefined)
         const tools = context ? [...materials.tools, ...context.tools, ...extra] : []
         if (workspaceAgent) for (let index = 0; index < tools.length; index++) {
@@ -1143,7 +1143,7 @@ export class LearningHarnessRuntime {
               ...(!edit && guidance && this.prepareHelp ? { optional_help: { type: 'array', items: { enum: helpPurposes }, uniqueItems: true, description: 'Only genuinely useful optional help justified by this explicit learning objective. Omit for a simple reply.' } } : {}),
               ...(workspace?.delivery === 'material' && offersMaterial && this.prepareHelp ? { prepare_paragraph: paragraphParameter } : {}),
               ...(workspaceAgent ? { ...(offersMaterial ? { publication_key: publicationKey } : {}), delivery_key: deliveryKey, based_on_pages: { type: 'array', items: deliveryKey, uniqueItems: true },
-                ...(primaryReply ? { message_role: { enum: ['answer', 'progress'], description: 'For sidebar: answer marks the main reply, progress marks an update. Omit for an ordinary message.' } } : {}),
+                ...(terminalReply ? { message_role: { enum: ['answer', 'progress'], description: 'For sidebar: answer marks the main reply, progress marks an update. Omit for an ordinary message.' } } : {}),
                 wait_for_answer: { type: 'boolean', description: 'For clarification only. Set true to suspend this work until the exact question is answered; unrelated work can proceed.' },
                 finish: { type: 'boolean', description: 'Set true only if this is your last action and you explicitly choose to finish this work.' } } : {}),
             } } } },
@@ -1203,7 +1203,7 @@ export class LearningHarnessRuntime {
               const available = evidence(transcript)
               const replyDelivery = (workspace || workspaceAgent ? args.delivery ?? 'answer' : undefined) as WorkspaceReply | undefined
               const clarify = replyDelivery === 'clarification'
-              const unkeyedSidebar = primaryReply && replyDelivery === 'sidebar' && !args.delivery_key
+              const unkeyedSidebar = terminalReply && replyDelivery === 'sidebar' && !args.delivery_key
               const formal = workspaceAgent ? replyDelivery === 'new_material' : workspace?.delivery === 'material' && !clarify && replyDelivery !== 'sidebar' && replyDelivery !== 'coordination'
               if (workspaceAgent && args.publication_key !== undefined && !formal)
                 throw structuredError('LEARNING_PUBLICATION_KEY_INVALID', diagnosticContext(learningDirectReply, 'operation_input', 'resubmit_tool_call'),
@@ -1216,6 +1216,7 @@ export class LearningHarnessRuntime {
                 const isMainReply = unkeyedSidebar && args.message_role === 'answer' && !this.kernel.delivery(run, tutoringReplySlot)
                 if (isMainReply && unresolvedMainReply(scope.operationKey))
                   throw new ContractError('HARNESS_OPERATION_UNKNOWN', 'The original main reply is awaiting reconciliation. Check its operation before sending another main reply.')
+                if (isMainReply || unkeyedSidebar && args.message_role === undefined) this.kernel.bindTerminalDelivery(run, work, tutoringReplySlot)
                 const slot = workspaceAgent && !isMainReply ? (args.delivery_key ? artifactSlot(args.delivery_key) : `reply:${work.id}:${scope.operationKey}`) : tutoringReplySlot
                 const title = typeof args.title === 'string' ? args.title : undefined
                 const key = args.publication_key as string | undefined
@@ -1497,12 +1498,12 @@ export class LearningHarnessRuntime {
           }
           if (offered.length !== tools.length) planningTools = offered.map(tool => tool.function.name)
         }
-        return { context, work, tools, savedCheckpoint, publication, feedback, materialFeedback, planning, workspaceAgent, delegated, registration, deliveryData, deliveryContext, instructions, edit, units, publishReply, planningTools, detailedCustomTool, evidence, evidenceExcerpts, primaryReply, validateReplySources, unresolvedMainReply,
+        return { context, work, tools, savedCheckpoint, publication, feedback, materialFeedback, planning, workspaceAgent, delegated, registration, deliveryData, deliveryContext, instructions, edit, units, publishReply, planningTools, detailedCustomTool, evidence, evidenceExcerpts, terminalReply, validateReplySources, unresolvedMainReply,
           currentDeliveryData, attemptData, workspaceDialogue, typedDialogue: workspaceDialogue && saved.learning_workspace?.delivery === 'material' && !!(focus || clarification),
           selectSource: (item?: GuidanceEvidence) => { selectedSource = item } }
       }).immediate()
       if (!execution) { lease.release(); return run.id }
-      const { context, work, tools: activeTools, savedCheckpoint, publication, feedback, materialFeedback, planning, workspaceAgent, delegated, registration, deliveryData, currentDeliveryData, attemptData, deliveryContext, instructions, edit, units, publishReply, planningTools, detailedCustomTool, evidence, evidenceExcerpts, workspaceDialogue, typedDialogue, selectSource, primaryReply, validateReplySources, unresolvedMainReply } = execution
+      const { context, work, tools: activeTools, savedCheckpoint, publication, feedback, materialFeedback, planning, workspaceAgent, delegated, registration, deliveryData, currentDeliveryData, attemptData, deliveryContext, instructions, edit, units, publishReply, planningTools, detailedCustomTool, evidence, evidenceExcerpts, workspaceDialogue, typedDialogue, selectSource, terminalReply, validateReplySources, unresolvedMainReply } = execution
       let resultAttempt: Awaited<ReturnType<SegmentLedger['acquire']>> | undefined
       const guard = () => { controller.signal.throwIfAborted(); this.kernel.guard(run, work); if (prep) this.guidance.target(run.taskId, prep); if (materialBinding) this.practice.read(run.taskId, materialBinding.material_question) }
       const pagesConfirmed = () => !!publication && publication.pages.every(page => !!this.kernel.delivery(run, page.slot))
@@ -1516,7 +1517,7 @@ export class LearningHarnessRuntime {
       }
       account(lease, guard)
       const modelWork = async () => {
-      if (primaryReply && this.kernel.terminalDelivery(run, work)?.pending)
+      if (terminalReply && this.kernel.terminalDelivery(run, work)?.pending)
         return { outcome: { state: 'completed' as const, text: undefined }, sharedEvidence: [] }
       let boundData: ChatMessage | undefined
       let sharedEvidence: GuidanceEvidence[] = []
@@ -1572,12 +1573,13 @@ export class LearningHarnessRuntime {
             correction: `Some required pages still lack a publication receipt. Submit their body through ${learningPublicationTool(publication)} using the required slots; do not send the page body as chat text.` }
           return { text }
         },
-        acceptEmptyFinish: () => workspaceAgent,
-        stageTerminalText: primaryReply ? text => {
+        acceptEmptyFinish: hasToolCalls => workspaceAgent && (!terminalReply || hasToolCalls),
+        stageTerminalText: terminalReply ? text => {
           if (unresolvedMainReply()) return
           const attempt = resultAttempt
           if (!attempt) throw new ContractError('HARNESS_LEASE_EXPIRED', 'The final reply has no completed model attempt')
           const history = authorizedTranscript(this.kernel.readCheckpoint<ModelCheckpoint>(run, work)?.history ?? [], activeTools)
+          this.kernel.bindTerminalDelivery(run, work, tutoringReplySlot)
           this.kernel.stageTerminalDelivery(run, work, attempt.id, { ...declaredAnswerEvidence(text, evidence(history)), contentSources: structuredEvidence(history) },
             () => this.segments.authorizeResult(run, work, attempt))
         } : undefined,
@@ -1711,7 +1713,7 @@ export class LearningHarnessRuntime {
         if (outcome.state === 'waiting') return
         guard()
         this.db.transaction(() => {
-          if (primaryReply && outcome.state === 'completed' && this.kernel.terminalDelivery(run, work)?.pending)
+          if (terminalReply && outcome.state === 'completed' && this.kernel.terminalDelivery(run, work)?.pending)
             this.kernel.confirmTerminalDelivery<ReplyBody>(run, work, guard, value => {
               validateReplySources(value.sources, value.contentSources)
               return publishReply(value, undefined, undefined, 'sidebar')

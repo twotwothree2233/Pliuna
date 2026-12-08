@@ -45,7 +45,7 @@ type ModelTurnHost = {
   unavailableToolCorrection?(): string | undefined
   acceptText?(text: string): { text: string } | { code: string; correction: string } | { blocked: string }
   stageTerminalText?(text: string): void
-  acceptEmptyFinish?(): boolean
+  acceptEmptyFinish?(hasToolCalls: boolean): boolean
   deliveryComplete?(round?: number, needsAttention?: boolean): boolean
   retainToolPreamble?: boolean
   singletonTools?: readonly string[]
@@ -183,7 +183,7 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       }
       signal.throwIfAborted(); host.guard()
       if (!response.calls.length && response.finish === 'stop') {
-        if (!response.text.trim()) return host.acceptEmptyFinish?.() === false ? { state: 'blocked', reason: 'HARNESS_EMPTY_ANSWER' } : { state: 'completed' }
+        if (!response.text.trim()) return host.acceptEmptyFinish?.(history.some(message => !!message.tool_calls?.length)) === false ? { state: 'blocked', reason: 'HARNESS_EMPTY_ANSWER' } : { state: 'completed' }
         const accepted = host.acceptText?.(response.text) ?? { text: response.text }
         if ('text' in accepted) {
           if (accepted.text.trim()) host.stageTerminalText?.(accepted.text)

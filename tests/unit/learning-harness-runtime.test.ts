@@ -259,7 +259,7 @@ it('keeps formal effects independent of the Agent stop and preserves distinct pu
       const first = result(messages, 'publish-1').data, second = result(messages, 'publish-2').data
       expect(first.document).not.toBe(second.document)
       expect(first.receipt).not.toBe(second.receipt)
-      return text('Undeclared text in a stop frame.')
+      return text('The two explanations are ready.')
     })
   const published = send('Two pieces and questions')
   await vi.waitFor(async () => {
@@ -269,11 +269,12 @@ it('keeps formal effects independent of the Agent stop and preserves distinct pu
   const catalog = (s.host('host.learning.materials', { request_id: published.request_id }) as LearningMaterialPage).materials
   expect(catalog.map(item => (s.host('host.learning.fragment', { material_id: item.document_id }) as LearningFragment).blocks[0]?.fallback).sort())
     .toEqual([firstBody, 'Second formal explanation.'])
-  expect(s.flow(published.run_id).delivery.items.filter(item => item.confirmed)).toHaveLength(4)
-  expect(s.messages().map(item => item.text)).not.toContain('Undeclared text in a stop frame.')
+  expect(s.flow(published.run_id).delivery.items.filter(item => item.confirmed)).toHaveLength(5)
+  expect(s.messages()).toContainEqual(expect.objectContaining({ delivery: 'learning-sidebar', text: 'The two explanations are ready.' }))
 
   s.complete.mockResolvedValueOnce(group(tool('open-help', '{"purpose":"explanation"}', 'open_material_help')))
   s.complete.mockImplementation((_config, _key, messages) => {
+    if (messages.at(-1)?.content === 'Stop without a publication') return Promise.resolve(text(''))
     if (messages.some(message => message.tool_call_id === 'after-help')) return Promise.resolve(text(''))
     if (messages.some(message => message.tool_call_id === 'open-help')) {
       expect(result(messages, 'open-help').status).toBe('ok')
@@ -286,9 +287,8 @@ it('keeps formal effects independent of the Agent stop and preserves distinct pu
   await vi.waitFor(() => expect(s.status(followUp).run_state, JSON.stringify(s.status(followUp))).toBe('completed'))
   expect(s.complete.mock.calls.some(([, , messages]) => messages.some(message => message.tool_call_id === 'after-help') && result(messages, 'after-help').status === 'ok')).toBe(true)
 
-  s.complete.mockResolvedValueOnce(text(''))
   const quiet = send('Stop without a publication')
-  await vi.waitFor(() => expect(s.status(quiet).run_state).toBe('completed'))
+  await vi.waitFor(() => expect(s.status(quiet).run_state).toBe('blocked'))
   expect(s.flow(quiet.run_id).delivery.items).toEqual([])
 
   s.complete.mockResolvedValueOnce(group(tool('optional-plan', JSON.stringify({ title: 'Three units', units: ['First', 'Second', 'Third'] }), 'plan_learning_material')))
@@ -438,7 +438,7 @@ it.each([4, 8, 32])('schedules %i independent Agent work items, with foreground 
     grants: index === 0 ? [`read:${source}`] : [], ...(index === count - 1 ? { needs: [`child-${count - 2}`] } : {}) }))
   const answer = async (_cfg: unknown, _key: unknown, messages: ChatMessage[], definitions?: import('../../src/runtime/model/adapter').ToolDefinition[]) => {
     const prompt = messages.filter(message => message.role === 'user').find(message => /Inspect shard|Claim the foreground|Dispatch independent/.test(message.content ?? ''))!.content!
-    if (prompt === 'Claim the foreground') return text('')
+    if (prompt === 'Claim the foreground') return text('Foreground reply.')
     if (prompt === 'Dispatch independent work') return messages.some(message => message.tool_call_id === 'register') ? text('') : group(tool('register', JSON.stringify({ items: spec }), 'register_work'))
     firstSeen.add(prompt)
     expect(definitions?.some(tool => tool.function.name === 'read_request_material')).toBe(prompt === 'Inspect shard 0')
@@ -559,7 +559,7 @@ it('accepts goals and explicit material-only requests, keeping the original impo
     request_key: randomUUID(), text: '', model_config_id: config.id, resource_ids: [], import_ids: [],
     learning_workspace: { delivery: 'material' }, ...options,
   }) as Status
-  s.complete.mockResolvedValue(text(''))
+  s.complete.mockResolvedValue(text('Ready to help.'))
   expect(() => request()).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }))
   const onlyTopic = request({ text: 'Explain how clocks work' })
   const upload = s.beginMaterial('A self-contained lesson about number lines.', 'Number lines')
@@ -595,7 +595,7 @@ it('parks only when the Agent waits for a specific import and resumes once after
   s.complete.mockResolvedValueOnce(group(tool('wait-for-upload', args, 'await_material_import'), tool('unrelated-read', '{}', 'content_list')))
   const waiting = request('Wait for the selected file', [pending.operation_id])
   await vi.waitFor(() => expect(s.status(waiting).run_state).toBe('waiting'))
-  s.complete.mockResolvedValueOnce(text(''))
+  s.complete.mockResolvedValueOnce(text('A reply to the different question.'))
   const independent = request('A different question', [])
   await vi.waitFor(() => expect(s.status(independent).run_state).toBe('completed'))
   const restored = s.reopen(true).mockImplementationOnce(async (_config, _key, messages) => {
@@ -891,25 +891,48 @@ it('keeps independent sidebar sends separate from the explicitly bound main repl
   expect(catalog()).toEqual(original)
 })
 
-it('does not auto-send unbound text or replace a registered clarification with a reply', async () => {
+it('routes final text to chat, keeping material writes and clarification waits explicit', async () => {
   const s = setup()
-  const request = (delivery: 'sidebar' | 'material') => s.host('request.submit', {
-    request_key: randomUUID(), text: 'Check the current subject', model_config_id: config.id, resource_ids: [], import_ids: [], learning_workspace: { delivery },
+  const request = (text: string) => s.host('request.submit', {
+    request_key: randomUUID(), text, model_config_id: config.id, resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material' },
   }) as Status
-  s.complete.mockResolvedValueOnce(text('Private final draft.'))
-  const mixed = request('material')
-  await vi.waitFor(() => expect(s.status(mixed).run_state).toBe('completed'))
-  expect(s.messages().filter(item => item.role === 'assistant')).toEqual([])
+  const catalog = () => (s.host('host.learning.materials', {}) as LearningMaterialPage).materials
+  const messages = () => s.messages().filter(item => item.role === 'assistant')
+  s.complete.mockImplementationOnce(async (_c, _k, _messages, tools) => {
+    expect(tools?.map(tool => tool.function.name)).toContain('publish_learning_material')
+    return text('Hello! What would you like to learn?')
+  })
+  const chat = request('Hello')
+  await vi.waitFor(() => expect(s.status(chat).run_state).toBe('completed'))
+  expect(s.flow(chat.run_id)).toMatchObject({ request: { reply: 'confirmed', delivered: 1 } })
+  expect(messages()).toMatchObject([{ request_id: chat.request_id, text: 'Hello! What would you like to learn?', delivery: 'learning-sidebar' }])
+  expect(catalog()).toEqual([])
+
+  s.complete.mockResolvedValueOnce({ ...group(tool('publish', JSON.stringify({ title: 'Study notes', text: 'Formal learning material.' }), 'publish_learning_material')),
+    text: 'Internal preamble for this tool call.' }).mockResolvedValueOnce(text('The notes are ready.'))
+  const published = request('Publish these notes')
+  await vi.waitFor(() => expect(s.status(published).run_state).toBe('completed'))
+  expect(catalog().map(item => item.title)).toEqual(['Study notes'])
+  expect((s.host('host.learning.fragment', { material_id: published.run_id }) as LearningFragment).blocks.map(block => block.fallback)).toEqual(['Formal learning material.'])
+  expect(messages().filter(item => item.request_id === published.request_id)).toMatchObject([
+    { delivery: 'learning-material', text: '学习材料已发布。' }, { delivery: 'learning-sidebar', text: 'The notes are ready.' },
+  ])
+
+  s.complete.mockResolvedValueOnce(text('  \n'))
+  const empty = request('Say something')
+  await vi.waitFor(() => expect(s.status(empty).run_state).toBe('blocked'))
+  expect(s.flow(empty.run_id)).toMatchObject({ request: { reason: 'HARNESS_EMPTY_ANSWER', delivered: 0 } })
+  expect(messages().some(item => item.request_id === empty.request_id)).toBe(false)
+
   s.complete.mockResolvedValueOnce(group(tool('question', JSON.stringify({ delivery: 'clarification', text: 'Which subject?', wait_for_answer: true }), 'deliver_learning_reply')))
-  const waiting = request('sidebar')
+  const waiting = request('Check the current subject')
   await vi.waitFor(() => expect(s.status(waiting).run_state).toBe('waiting'))
-  expect(s.complete).toHaveBeenCalledTimes(2)
-  expect(s.messages().filter(item => item.role === 'assistant')).toEqual([expect.objectContaining({ delivery: 'learning-clarification' })])
+  expect(s.complete).toHaveBeenCalledTimes(5)
+  expect(messages().filter(item => item.request_id === waiting.request_id)).toMatchObject([{ delivery: 'learning-clarification', text: 'Which subject?' }])
   expect(s.db().prepare(`SELECT count(*) FROM harness_delivery_receipts WHERE run_id=? AND slot_key='reply'`).pluck().get(waiting.run_id)).toBe(0)
   s.act('run.cancel', waiting.run_id)
   expect(s.status(waiting).run_state).toBe('cancelled')
-  expect(s.messages().filter(item => item.role === 'assistant')).toHaveLength(1)
-  expect(s.complete).toHaveBeenCalledTimes(2)
+  expect(s.complete).toHaveBeenCalledTimes(5)
 })
 
 it('reports an empty bound reply separately from pending, waiting, unbound and revoked results', async () => {
@@ -919,9 +942,10 @@ it('reports an empty bound reply separately from pending, waiting, unbound and r
   }) as Status
   const complete = (request: Status) => vi.waitFor(() => expect(s.status(request).run_state).toBe('completed'))
   s.complete.mockResolvedValueOnce(text('')).mockResolvedValueOnce(text(''))
-  const quiet = send('Known sidebar destination', 'sidebar'); await complete(quiet)
-  const mixed = send('No automatic destination', 'material'); await complete(mixed)
-  expect(s.flow(quiet.run_id).request).toMatchObject({ state: 'completed', reply: 'missing', delivered: 0, unknown: 0 })
+  const quiet = send('Known sidebar destination', 'sidebar')
+  const mixed = send('No explicit destination', 'material')
+  for (const request of [quiet, mixed]) await vi.waitFor(() => expect(s.status(request).run_state).toBe('blocked'))
+  expect(s.flow(quiet.run_id).request).toMatchObject({ state: 'blocked', reason: 'HARNESS_EMPTY_ANSWER', reply: 'missing', delivered: 0, unknown: 0 })
   expect(s.flow(mixed.run_id).request).not.toHaveProperty('reply')
   s.complete.mockResolvedValueOnce(group(read('get-source', resource))).mockImplementationOnce(async (_cfg, _key, messages) =>
     text(`It is marked here: ${result(messages, 'get-source').data.citation}.`))
@@ -950,12 +974,12 @@ it.each(['answer', 'clarify', 'stop'])('lets an authorized later Agent inspect d
     resource_ids: [], import_ids: [], learning_workspace: { delivery: 'sidebar' } }) as Status
   s.complete.mockResolvedValueOnce(text(''))
   const original = send()
-  await vi.waitFor(() => expect(s.status(original).run_state).toBe('completed'))
+  await vi.waitFor(() => expect(s.status(original).run_state).toBe('blocked'))
   for (let i = 0; i < 3; i++) expect(s.flow(original.run_id).request.reply).toBe('missing')
   expect(s.complete).toHaveBeenCalledOnce()
   s.complete.mockResolvedValueOnce(group(tool('inspect-delivery', JSON.stringify({ request_id: original.request_id }), 'read_delivery_outcome')))
     .mockImplementationOnce(async (_cfg, _key, messages) => {
-      expect(result(messages, 'inspect-delivery')).toMatchObject({ status: 'ok', data: { request_id: original.request_id, state: 'completed', reply: 'missing', confirmed: [] } })
+      expect(result(messages, 'inspect-delivery')).toMatchObject({ status: 'ok', data: { request_id: original.request_id, state: 'blocked', reply: 'missing', confirmed: [] } })
       if (choice === 'answer') return text('Here is a short explanation.')
       if (choice === 'clarify') return group(tool('clarify-then-end', JSON.stringify({ delivery: 'clarification', text: 'Which section?', finish: true }), 'deliver_learning_reply'))
       return text('')
@@ -1212,7 +1236,7 @@ it('discovers new content and imports in the same work and keeps older query sna
   for (let i = 0; i < 6; i++) {
     s.complete.mockResolvedValueOnce(text(''))
     const earlier = input()
-    await vi.waitFor(() => expect(s.status(earlier).run_state).toBe('completed'))
+    await vi.waitFor(() => expect(s.status(earlier).run_state).toBe('blocked'))
   }
   s.complete.mockResolvedValueOnce(group(step('empty', 'content_list'), step('before', 'list_request_materials'), step('history', 'recall_learning_history')))
     .mockImplementationOnce(async (_c, _k, messages) => {
@@ -1563,7 +1587,7 @@ it('leaves edit recovery and target choice with the workspace Agent', async () =
     expect(s.status(revision).run_state, JSON.stringify(s.status(revision))).toBe('completed')
   })
   expect(manifest().blocks.map(block => block.fallback)).toEqual(['Reference paragraph.', 'Revised paragraph with $a+b$.', 'A final example.'])
-  expect(s.messages().map(item => item.text)).not.toContain('Done. The referenced paragraph was preserved.')
+  expect(s.messages()).toContainEqual(expect.objectContaining({ delivery: 'learning-sidebar', text: 'Done. The referenced paragraph was preserved.' }))
 })
 
 it('keeps the same execution flow request through import, concurrent dispatch, and reverse completion', async () => {
@@ -2661,7 +2685,7 @@ it.each(['before wait', 'approved before restart', 'after restart', 'cancelled',
     })
     expect(s.db().prepare("SELECT count(*) FROM harness_attempts WHERE run_id=? AND state='active'").pluck().get(request.run_id)).toBe(0)
     expect(s.flow(approvalId!, 'approval').approval_summary?.type).toBe('plugin.invoke')
-    const restored = s.reopen(true).mockResolvedValueOnce(text('')).mockImplementationOnce(check).mockImplementationOnce(verification).mockImplementationOnce(final)
+    const restored = s.reopen(true).mockResolvedValueOnce(text('Independent reply.')).mockImplementationOnce(check).mockImplementationOnce(verification).mockImplementationOnce(final)
     expect(s.status(request).run_state).toBe('waiting')
     const other = submit('Independent request'); await vi.waitFor(() => expect(s.status(other).run_state).toBe('completed'))
     expect(wakeCount(request.run_id)).toBe(0)

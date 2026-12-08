@@ -41,6 +41,7 @@ adapter.complete = async (_config, _key, messages) => {
   }
   if (messages.some(item => item.tool_call_id === 'publish_learning_material' && JSON.parse(item.content!).status !== 'ok')) throw Error('Original publication did not reconcile')
   if (messages.some(item => item.tool_call_id === 'deliver_learning_reply')) return text('Following the exact clarification.')
+  if (messages.some(item => item.content?.includes('Independent conversation'))) return text('An independent reply.')
   return text()
 }
 service.configure({ type: 'model.configure', configuration: { id: model, wire_model_id: model, base_url: 'https://fixture.invalid/v1', context_tokens: 48000,
@@ -88,7 +89,7 @@ async function run() {
       const park = kernel.parkOnInputs.bind(kernel)
       kernel.parkOnInputs = (...args) => { const parked = park(...args); if (parked) freeze(args[0], args[1]); return parked }
     }
-    const request = submit('Original crash request', point === 'published' ? 'material' : 'sidebar')
+    const request = submit('Original crash request', point === 'published' || point === 'staged' ? 'material' : 'sidebar')
     await wait(request.request_id, point === 'waiting' ? 'waiting' : 'completed')
     return
   }
@@ -96,7 +97,7 @@ async function run() {
   const clar = db.prepare(`SELECT i.subject FROM harness_input_awaits i JOIN harness_work w ON w.id=i.work_id
     WHERE w.run_id=? AND i.kind='learning.clarification'`).pluck().get(original.run_id) as string | undefined
   if (clar && original.run_state === 'waiting') {
-    const unrelated = submit('Independent stop', 'material'); await wait(unrelated.request_id, 'completed')
+    const unrelated = submit('Independent conversation', 'material'); await wait(unrelated.request_id, 'completed')
     if (invoke<State>('request.status', { request_id: requestId }).run_state !== 'waiting') throw Error('Wrong input resolved the original wait')
     const request_key = randomUUID()
     const answer = { request_key, model_config_id: model, text: 'The original chapter', resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material', clarification_id: clar } }
