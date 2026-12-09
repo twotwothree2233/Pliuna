@@ -50,11 +50,15 @@ function durableFacts(item, row, review) {
       unintended ||= !unchanged || !!fresh.length || !!clarify.length
       contentMatches = sidebar.some(message => matches(item, message.text))
       break
-    case 'clarify':
-      missing = !clarify.length
-      unintended ||= !unchanged || !!fresh.length || !!sidebar.length
+    case 'clarify': {
+      const allowed = item.waitForAnswer ? clarify : [...clarify, ...sidebar]
+      missing = !allowed.length
+      unintended ||= !unchanged || !!fresh.length || (item.waitForAnswer && !!sidebar.length)
       stateMatches = item.waitForAnswer ? state === 'waiting' : state === 'waiting' || finish
+      if (state === 'waiting' && !clarify.length) stateMatches = false
+      contentMatches = allowed.some(message => matches(item, message.text))
       break
+    }
     case 'create':
     case 'separate':
       missing = !fresh.some(doc => material(doc).length === 1)

@@ -1,10 +1,12 @@
-import { currentLearningRunSql } from '../learning/harness-identity'
 import type Database from 'better-sqlite3'
 import type { HarnessRunProjection, HarnessTaskProjection } from '../../shared/types'
+import type { VariantIdentity } from './kernel'
 
 const runFields = `id,request_id,input_record_id AS message_id,state,'harness' AS engine,strftime('%Y-%m-%dT%H:%M:%fZ',created_at / 1000.0,'unixepoch') created_at,
   CASE WHEN state='waiting' THEN reason END wait_reason,CASE WHEN state NOT IN ('waiting','running','queued') THEN reason END primary_reason`
 type RunRow = Omit<HarnessRunProjection, 'missing_requirement_ids'>
+const scope = `h.task_id=@task AND h.engine='harness' AND (@variant IS NULL OR (h.variant_id=@variant AND h.variant_version=@version))`
+const bindings = (task: string, variant?: VariantIdentity) => ({ task, variant: variant?.id ?? null, version: variant?.version ?? null })
 
 function project(db: Database.Database, run: RunRow): HarnessRunProjection {
   const slots = db.prepare(`SELECT s.slot_key FROM harness_slots s LEFT JOIN harness_delivery_receipts d USING(run_id,slot_key)
@@ -12,32 +14,32 @@ function project(db: Database.Database, run: RunRow): HarnessRunProjection {
   return { ...run, missing_requirement_ids: slots.map(slot => slot.slot_key) }
 }
 
-export function harnessEvents(db: Database.Database, task: string, epoch: string, after?: { runtime_epoch: string; cursor: number }) {
+export function harnessEvents(db: Database.Database, task: string, epoch: string, after?: { runtime_epoch: string; cursor: number }, variant?: VariantIdentity) {
   return db.transaction(() => {
-    const through = harnessCursor(db, task)
-    if (!after || after.runtime_epoch !== epoch || after.cursor > through) return { runtime_epoch: epoch, cursor: through, snapshot: harnessTaskProjection(db, task, () => undefined) ?? { cursor: 0, runs: [] }, events: [], more: false }
+    const through = harnessCursor(db, task, variant)
+    if (!after || after.runtime_epoch !== epoch || after.cursor > through) return { runtime_epoch: epoch, cursor: through, snapshot: harnessTaskProjection(db, task, () => undefined, variant) ?? { cursor: 0, runs: [] }, events: [], more: false }
     const events = db.prepare(`SELECT e.cursor,e.run_id,e.kind,e.ref_id,e.created_at FROM harness_runs h JOIN harness_events e ON e.run_id=h.id
-      WHERE h.task_id=? AND ${currentLearningRunSql('h')} AND e.cursor>? AND e.cursor<=? ORDER BY e.cursor LIMIT 129`).all(task, after.cursor, through) as { cursor: number }[]
+      WHERE ${scope} AND e.cursor>@after AND e.cursor<=@through ORDER BY e.cursor LIMIT 129`).all({ ...bindings(task, variant), after: after.cursor, through }) as { cursor: number }[]
     const more = events.length > 128, page = events.slice(0, 128)
     return { runtime_epoch: epoch, cursor: more ? page.at(-1)!.cursor : through, events: page, more }
   })()
 }
 
-export function harnessRunProjection(db: Database.Database, task: string, run: string | null, message: string | null): HarnessRunProjection | undefined {
-  const row = db.prepare(`SELECT ${runFields} FROM harness_runs h WHERE task_id=? AND ${currentLearningRunSql('h')} AND (id=? OR input_record_id=?)`).get(task, run, message) as RunRow | undefined
+export function harnessRunProjection(db: Database.Database, task: string, run: string | null, message: string | null, variant?: VariantIdentity): HarnessRunProjection | undefined {
+  const row = db.prepare(`SELECT ${runFields} FROM harness_runs h WHERE ${scope} AND (id=@run OR input_record_id=@message)`).get({ ...bindings(task, variant), run, message }) as RunRow | undefined
   return row ? project(db, row) : undefined
 }
 
-export function harnessCursor(db: Database.Database, task: string): number {
-  return (db.prepare(`SELECT COALESCE(max(e.cursor),0) cursor FROM harness_runs h JOIN harness_events e ON e.run_id=h.id WHERE h.task_id=? AND ${currentLearningRunSql('h')}`).get(task) as { cursor: number }).cursor
+export function harnessCursor(db: Database.Database, task: string, variant?: VariantIdentity): number {
+  return (db.prepare(`SELECT COALESCE(max(e.cursor),0) cursor FROM harness_runs h JOIN harness_events e ON e.run_id=h.id WHERE ${scope}`).get(bindings(task, variant)) as { cursor: number }).cursor
 }
 
-export function harnessTaskProjection(db: Database.Database, task: string, preview: (run: string) => string | undefined): HarnessTaskProjection | undefined {
+export function harnessTaskProjection(db: Database.Database, task: string, preview: (run: string) => string | undefined, variant?: VariantIdentity): HarnessTaskProjection | undefined {
   return db.transaction(() => {
-    const cursor = harnessCursor(db, task)
+    const cursor = harnessCursor(db, task, variant)
     if (!cursor) return undefined
-    const rows = db.prepare(`SELECT ${runFields} FROM harness_runs h WHERE task_id=? AND ${currentLearningRunSql('h')}
-      ORDER BY state IN ('running','waiting') DESC,rowid DESC LIMIT 50`).all(task) as RunRow[]
+    const rows = db.prepare(`SELECT ${runFields} FROM harness_runs h WHERE ${scope}
+      ORDER BY state IN ('running','waiting') DESC,rowid DESC LIMIT 50`).all(bindings(task, variant)) as RunRow[]
     return { cursor, runs: rows.map(row => {
       const text = row.state === 'running' ? preview(row.id) : undefined
       return { ...project(db, row), ...(text ? { preview: { text } } : {}) }

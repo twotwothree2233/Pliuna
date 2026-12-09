@@ -35,7 +35,7 @@ import { LearningHarnessRuntime } from './learning/harness-runtime'
 import { authorityLearningVariant } from './learning/harness-variant'
 import { validPractice } from './learning/material-practice'
 import { LearningMaterials } from './learning/materials'
-import { exportLearningFeedback,verifyLearningFeedback,wakeLearningFeedback } from './learning/practice'
+import { exportLearningFeedback,learningFormFeedback,verifyLearningFeedback,wakeLearningFeedback } from './learning/practice'
 import { encodeLearningEditBody,learningBlockInput,learningMaterialEdits } from './learning/presentation'
 import type { LearningPublicationHost,PageCandidate,PublishedLearningPages } from './learning/publication'
 import { StructuredHandouts,handoutOperation } from './learning/structured-handout'
@@ -1392,7 +1392,7 @@ export class RuntimeStore {
       const manifest = chapters.manifest(taskId, v.id)
       return { id: v.id, revision: v.revision, state_revision: v.state_revision, draft: JSON.parse(v.draft_json), bundle: checked.bundle, presentation: { html: checked.html, css: checked.css, ...(error ? { error } : {}) }, ...(manifest && manifest.view_revision === v.revision ? { chapter_manifest: manifest } : {}) }
     })
-    const harness = harnessTaskProjection(this.db, taskId, run => this.learningHarness.preview(run))
+    const harness = harnessTaskProjection(this.db, taskId, run => this.learningHarness.preview(run), authorityLearningVariant.identity)
     const boardRecords = `AND (r.kind IN ('message.user','answer.submitted','material.imported','material.removed') OR ${confirmedHarnessAnswer})`
     return {
       runtime_epoch: this.epoch, task, task_archived: this.taskArchived(taskId), surface: { id: surface.id, revision: surface.revision, layout }, view_page: { offset, limit: 10, total },
@@ -1425,7 +1425,7 @@ export class RuntimeStore {
     const facts = json([
       this.one('SELECT revision FROM tasks WHERE id=?', task), this.taskArchived(task),
       this.db.prepare('SELECT revision,state_revision FROM views WHERE surface_id IN (SELECT id FROM surfaces WHERE task_id=?) ORDER BY id').all(task),
-      harnessCursor(this.db, task), this.learningHarness.previewVersion(task),
+      harnessCursor(this.db, task, authorityLearningVariant.identity), this.learningHarness.previewVersion(task),
       this.messageRequests(task),
       this.approvals(task),
       [...this.surfaceWaiters].filter(([, value]) => value.taskId === task).map(([key]) => key)
@@ -2260,6 +2260,15 @@ export class RuntimeStore {
       const checked = this.checkedBundle(r.task_id, this.bundle(history.bundle_resource_id), 'v-' + history.view_id)
       return { task_id: r.task_id, runtime_epoch: this.epoch, id: history.id, view_id: history.view_id, revision: history.view_revision, html: checked.html, css: checked.css }
     }
+    if (raw && typeof raw === 'object' && (raw as Row).type === 'host.learning.form-feedback') {
+      const r = raw as Row
+      if (Object.keys(r).some(key => !['type','task_id','answer_id','cursor'].includes(key)) || [r.task_id, r.answer_id].some(id => typeof id !== 'string' || !id || id.length > 200)
+        || r.cursor !== undefined && (typeof r.cursor !== 'string' || !r.cursor || r.cursor.length > 4096)) fail('INVALID_REQUEST', 'Invalid form feedback lookup')
+      this.task(r.task_id)
+      const feedback = learningFormFeedback(this.db, r.task_id, { answerId: r.answer_id })
+      if (!feedback) return null
+      return { message_id: feedback.message_id, ...this.queries.messageText(r.task_id, feedback.message_id, r.cursor) }
+    }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.run.activity') {
       const r = raw as Row
       if (Object.keys(r).sort().join(',') !== 'run_id,task_id,type' || typeof r.task_id !== 'string' || typeof r.run_id !== 'string') fail('INVALID_REQUEST', 'Invalid Run activity lookup')
@@ -2278,7 +2287,7 @@ export class RuntimeStore {
       if (Object.keys(r).some(key => !['type','task_id','after'].includes(key)) || typeof r.task_id !== 'string' || !r.task_id || r.task_id.length > 200 ||
         r.after !== undefined && (!r.after || Object.keys(r.after).sort().join(',') !== 'cursor,runtime_epoch' || typeof r.after.runtime_epoch !== 'string' || r.after.runtime_epoch.length > 200 || !Number.isSafeInteger(r.after.cursor) || r.after.cursor < 0)) fail('INVALID_REQUEST', 'Invalid harness event cursor')
       this.task(r.task_id)
-      return harnessEvents(this.db, r.task_id, this.epoch, r.after)
+      return harnessEvents(this.db, r.task_id, this.epoch, r.after, authorityLearningVariant.identity)
     }
     if (raw && typeof raw === 'object' && ['host.messages.page', 'host.messages.read'].includes((raw as Row).type)) {
       const r = raw as Row, page = r.type === 'host.messages.page'
@@ -2286,7 +2295,7 @@ export class RuntimeStore {
       if (Object.keys(r).some(key => !fields.includes(key)) || typeof r.task_id !== 'string' || !r.task_id || r.task_id.length > 200
         || [r.before, r.after, r.cursor].some(value => value !== undefined && (typeof value !== 'string' || !value || value.length > 4096))
         || (page ? r.before !== undefined && r.after !== undefined : typeof r.message_id !== 'string' || !r.message_id || r.message_id.length > 200)) fail('INVALID_REQUEST', 'Invalid task message lookup')
-      return page ? this.queries.messages(r.task_id, r.before, r.after) : this.queries.messageText(r.task_id, r.message_id, r.cursor)
+      return page ? this.queries.messages(r.task_id, r.before, r.after, authorityLearningVariant.identity) : this.queries.messageText(r.task_id, r.message_id, r.cursor)
     }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.learning.source') {
       const r = raw as Row

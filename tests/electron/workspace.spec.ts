@@ -1,5 +1,6 @@
-import { chooseModel, chooseTheme, openSettings } from '../helpers/settings-ui'
-import { _electron as electron, expect, test } from '@playwright/test'
+import { openPublishedContent, test } from '../helpers/desktop-learning-model'
+import { chooseTheme, openSettings } from '../helpers/settings-ui'
+import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -30,7 +31,7 @@ test('shared UI keeps task creation errors inside the dialog and preserves the n
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
-test('desktop workspace: exact theme geometry, real navigation, per-task composer and keyboard', async () => {
+test('desktop workspace: exact theme geometry, real navigation, per-task composer and keyboard', async ({ reflectionModel }) => {
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-workspace-'))
   const app = await electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory } })
   try {
@@ -94,10 +95,10 @@ test('desktop workspace: exact theme geometry, real navigation, per-task compose
     await expect(page.getByRole('dialog')).toHaveCount(0)
     await openSettings(page, '模型服务')
     await page.getByRole('button', { name: /^返回工作台/ }).click()
-    await chooseModel(page, 'fixture')
+    await reflectionModel(page)
     await page.getByLabel('想从哪里开始？').fill('请解释事务中的持久性')
     await page.getByRole('button', { name: /发送消息/ }).click()
-    await expect(page.getByRole('heading', { name: '思考与记录' })).toBeVisible()
+    await openPublishedContent(page); await expect(page.getByRole('heading', { name: '思考与记录' })).toBeVisible()
     await page.screenshot({ path: join(tmpdir(), 'pliuna-workspace-graphite.png') })
     await chooseTheme(page, 'paper')
     await page.screenshot({ path: join(tmpdir(), 'pliuna-workspace-paper.png') })

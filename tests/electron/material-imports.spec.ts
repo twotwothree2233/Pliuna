@@ -1,4 +1,7 @@
 import { _electron as electron,expect,test } from '@playwright/test'
+import { expectLatestLearningRun } from '../helpers/desktop-learning-model'
+import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { configureModel } from '../helpers/settings-ui'
 import { mkdtemp,rm,writeFile,readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -72,6 +75,16 @@ test('material discard uses explicit in-app confirmation without browser dialog 
 
 test('deleting a material excludes it from new requests and preserves existing references', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pliuna-material-delete-'))
+  const visibleToModel: string[][] = [], modelId = 'material-inventory'
+  const server = await modelServer(({ body }, res) => {
+    if (synthetic(body, res)) return
+    const last = body.messages.at(-1)
+    if (last.tool_call_id !== 'inventory') return toolStream(res, 'list_request_materials', {}, '', 'inventory')
+    const result = JSON.parse(last.content)
+    expect(result.status).toBe('ok')
+    visibleToModel.push(result.data.items.map((entry: { display_name: string }) => entry.display_name).sort())
+    return textStream(res, '材料目录已读取。')
+  })
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: join(root, 'data'), PLIUNA_WEB: '' } })
   let app = await launch(), page = await app.firstWindow()
   const request = (input: import('../../src/shared/types').HostRequest) => page.evaluate(input => window.pliuna.request(input), input)
@@ -99,9 +112,12 @@ test('deleting a material excludes it from new requests and preserves existing r
     const item = imports.items.find(row => row.display_name === '待删.txt')!
     const resource_id = item.resource.id
     const remove = { type: 'material.delete', task_id, resource_id, confirm: true } as const
-    const submit = { type: 'request.submit' as const, task_id, text: '材料范围验收', model_config_id: 'fixture', resource_ids: [], import_ids: [] }
-    const before = await call<{ request_id: string; materials: { id: string }[] }>(submit)
+    await configureModel(page, { id: modelId, url: server.url, key: 'isolated', model: modelId, context: 32_768 })
+    const submit = { type: 'request.submit' as const, task_id, text: '材料范围验收', model_config_id: modelId, resource_ids: [], import_ids: [] }
+    const before = await call<{ request_id: string; materials: { id: string }[] }>({ ...submit, resource_ids: [resource_id] })
     expect(before.materials.map(value => value.id)).toContain(resource_id)
+    await expectLatestLearningRun(page, 'completed')
+    expect(visibleToModel).toEqual([['待删.txt']])
 
     await row.getByRole('button', { name: /待删\.txt/ }).click()
     await expect(page.getByRole('region', { name: '材料正文' })).toContainText('HISTORICAL MATERIAL')
@@ -116,15 +132,20 @@ test('deleting a material excludes it from new requests and preserves existing r
     await expect(page.getByRole('region', { name: '材料正文' })).toHaveCount(0)
     expect(await readFile(source, 'utf8')).toBe('HISTORICAL MATERIAL')
     expect(await textNames()).toEqual(['保留.txt'])
-    const original = await call<{ materials: { id: string }[] }>({ type: 'request.status', task_id, request_id: before.request_id })
-    expect(original.materials.map(value => value.id)).toContain(resource_id)
-    expect((await call<{ materials: { display_name: string }[] }>(submit)).materials.map(value => value.display_name)).toEqual(['保留.txt'])
+    const original = await call<{ materials: { id: string; state: string }[] }>({ type: 'request.status', task_id, request_id: before.request_id })
+    expect(original.materials).toMatchObject([{ id: resource_id, state: 'removed' }])
+    await call(submit)
+    await expectLatestLearningRun(page, 'completed')
+    expect(visibleToModel).toEqual([['待删.txt'], ['保留.txt']])
     await expect(page.getByRole('button', { name: /导入记录/ })).toBeVisible()
     await page.getByRole('button', { name: /导入记录/ }).click()
     await expect(page.getByRole('region', { name: '导入操作' }).getByRole('button', { name: /待删\.txt.*已删除/ })).toBeVisible()
 
-    expect(await request({ ...submit, resource_ids: [resource_id] })).toMatchObject({ ok: false, error: { code: 'REQUEST_MATERIAL_REMOVED' } })
-    expect(await request({ ...submit, import_ids: [item.operation_id] })).toMatchObject({ ok: false, error: { code: 'REQUEST_MATERIAL_REMOVED' } })
+    for (const selection of [{ resource_ids: [resource_id] }, { import_ids: [item.operation_id] }]) {
+      expect(await call({ ...submit, ...selection })).toMatchObject({ materials: [{ id: resource_id, state: 'removed' }] })
+      await expectLatestLearningRun(page, 'completed')
+      expect(visibleToModel.at(-1)).toEqual([])
+    }
     expect(await call(remove)).toMatchObject({ removed: true })
     const other = await call<{ task: { id: string } }>({ type: 'task.create', title: '另一任务' })
     expect(await request({ ...remove, task_id: other.task.id })).toMatchObject({ ok: false, error: { code: 'IMPORT_NOT_FOUND' } })
@@ -135,6 +156,7 @@ test('deleting a material excludes it from new requests and preserves existing r
   } finally {
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().forEach(window => window.destroy())).catch(() => {})
     await app.close()
+    await server.close()
     await rm(root, { recursive: true, force: true })
   }
 })

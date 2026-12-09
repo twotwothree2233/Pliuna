@@ -191,7 +191,7 @@ export function ExecutionFlow({ taskId, epoch, focus, paused, onRemember, onNavi
       {value.located_todo && !value.todo.items.some(item => item.id === value.located_todo!.id) && control(value.located_todo, summary, todos[value.located_todo.kind])}
       {section('todo', value.todo, item => control(item, summary, todos[item.kind]))}
       {!failure && !detailFailure && summary.state === 'completed' && !summary.reply && !summary.unknown && !summary.delivered && empty('已结束 · 无正式交付')}
-      {section('delivery', value.delivery, item => <><span>{item.label ?? '成果'}</span>{item.result ? control(item.result, summary, item.result.kind === 'history' ? `打开版本 ${item.result.version}` : item.result.kind === 'material' ? '查看材料版本' : '查看正式回复') : <small>{item.confirmed ? '已交付 · 暂不可读' : item.required ? '未交付' : '可选 · 未交付'}</small>}</>)}
+      {section('delivery', value.delivery, item => <><span>{item.label ?? '成果'}</span>{item.result ? control(item.result, summary, item.result.kind === 'history' ? `打开版本 ${item.result.version}` : item.result.kind === 'material' ? '查看材料版本' : item.result.kind === 'form-feedback' ? '查看作答反馈' : '查看正式回复') : <small>{item.confirmed ? '已交付 · 暂不可读' : item.required ? '未交付' : '可选 · 未交付'}</small>}</>)}
       {section('operations', value.operations, item => <><span>结果待核对</span>{control(item, summary, '查看原操作')}</>)}
       {section('work', value.work, item => <><span>{item.label ?? (item.lane === 'background' ? '后台工作' : '工作')}</span><small>{item.reason && reasons.get(item.reason) || states[item.state]}</small></>)}
       {section('waits', value.waits, item => reasons.get(item.reason) ?? '等待中')}

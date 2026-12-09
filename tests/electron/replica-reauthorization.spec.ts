@@ -1,5 +1,6 @@
-import { chooseModel, openSettings } from '../helpers/settings-ui'
-import { _electron as electron, expect, test } from '@playwright/test'
+import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
+import { openSettings } from '../helpers/settings-ui'
+import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
@@ -7,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 const electronPath: string = createRequire(import.meta.url)('electron')
-for (const scenario of ['confirm', 'cancel', 'response-lost', 'input-conflict', 'backoff', 'exhausted'] as const) test('replica cleanup reauthorization desktop: ' + scenario, async () => {
+for (const scenario of ['confirm', 'cancel', 'response-lost', 'input-conflict', 'backoff', 'exhausted'] as const) test('replica cleanup reauthorization desktop: ' + scenario, async ({ reflectionModel }) => {
   test.setTimeout(90000)
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-reauthorization-desktop-'))
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory, PLIUNA_ENABLE_VIEW_REPLACEMENT: '1' } })
@@ -33,11 +34,11 @@ for (const scenario of ['confirm', 'cancel', 'response-lost', 'input-conflict', 
     await page.getByRole('button', { name: '创建第一个任务' }).click()
     await page.getByLabel('任务名称').fill('原清理重新授权')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
-    await chooseModel(page, 'fixture')
+    await reflectionModel(page)
     await page.getByLabel('想从哪里开始？').fill('正常发布')
-    await page.getByRole('button', { name: /发送消息/ }).click()
+    await page.getByRole('button', { name: /发送消息/ }).click(); await openPublishedContent(page)
     await expect(page.locator('.managed')).toHaveCount(1)
-    await expect(page.locator('.agent-status')).toContainText('已完成')
+    await expectLatestLearningRun(page, 'completed')
     await page.getByLabel('你的想法').fill('原副本草稿')
     await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
     await page.getByRole('button', { name: '提交答案', exact: true }).click()
@@ -79,6 +80,7 @@ for (const scenario of ['confirm', 'cancel', 'response-lost', 'input-conflict', 
     await call({ type: 'maintenance.restore', token: await begin(), point_id: active.id, database_sha256: active.database_sha256, inputs_saved: true, confirm_replace_newer_data: true })
     await restart()
     await page.getByRole('button', { name: /原清理重新授权/ }).click()
+    await page.getByRole('tab', { name: '内容', exact: true }).click()
     const before = await inspect(), original = before.journal.retirements.find((entry: any) => entry.id === preview.id)
     expect(before.journal.selected).not.toBe(original.selected)
     const status = await call({ type: 'maintenance.replica.status', operation_id: preview.id })

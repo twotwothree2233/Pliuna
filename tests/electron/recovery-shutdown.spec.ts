@@ -1,4 +1,5 @@
-import { _electron as electron, expect, test } from '@playwright/test'
+import { _electron as electron, expect } from '@playwright/test'
+import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
 import { mkdtemp, writeFile, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -66,7 +67,7 @@ import(${JSON.stringify(runtime)});`
   }
 })
 
-test('ordinary app quit drains accepted restore after renderer loss and restarts without replay',async()=>{
+test('ordinary app quit drains accepted restore after renderer loss and restarts without replay',async({reflectionModel})=>{
   test.setTimeout(60000)
   const work=await mkdtemp(join(tmpdir(),'pliuna-p2-app-')),root=join(work,'profile'),release=join(work,'release'),paused=join(work,'paused'),events=join(work,'events'),wrapper=join(work,'wrapper.cjs')
   const launch=()=>electron.launch({executablePath,args,env:{...process.env,NODE_OPTIONS:'',ELECTRON_RUN_AS_NODE:'',ELECTRON_RENDERER_URL:'',PLIUNA_TEST_DATA:root}})
@@ -74,9 +75,12 @@ test('ordinary app quit drains accepted restore after renderer loss and restarts
   const request=async(r:any)=>{const result=await page.evaluate(r=>window.pliuna.request(r),r);if(!result.ok)throw Error(result.error.code);return result.data as any}
   try{
     const task=(await request({type:'task.create',title:'P2 application lifecycle'})).task.id
-    await request({type:'request.submit',task_id:task,text:'synthetic fixture',model_config_id:'fixture',resource_ids:[],import_ids:[]})
     await page.getByRole('button',{name:/P2 application lifecycle/}).click()
-    await expect(page.locator('.agent-status')).toContainText('已完成')
+    await reflectionModel(page)
+    await page.getByLabel('想从哪里开始？').fill('synthetic exercise')
+    await page.getByRole('button',{name:/发送消息/}).click()
+    await openPublishedContent(page)
+    await expectLatestLearningRun(page,'completed')
     await page.getByLabel('你的想法').fill('P2_RESTART_PRESERVED')
     await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
     const token=(await request({type:'maintenance.begin'})).reservation.token
@@ -112,6 +116,7 @@ test('ordinary app quit drains accepted restore after renderer loss and restarts
     expect(restoreIndex).toBeGreaterThanOrEqual(0);expect(closedIndex).toBeGreaterThan(restoreIndex)
     app=await launch();page=await app.firstWindow()
     await page.getByRole('button',{name:/P2 application lifecycle/}).click()
+    await page.getByRole('tab',{name:'内容',exact:true}).click()
     await expect(page.getByLabel('你的想法')).toHaveValue('P2_RESTART_PRESERVED')
     const snapshot=await request({type:'task.snapshot',task_id:task})
     expect(snapshot.runs).toHaveLength(1);expect(snapshot.runs[0].state).toBe('completed')

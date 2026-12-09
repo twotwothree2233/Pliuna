@@ -1,6 +1,7 @@
 import type { MaterialPosition } from '../../shared/learning-guidance'
 import { type ReactNode, Fragment, useEffect, useRef, useState } from 'react'
-import type { Snapshot, View } from '../../shared/types'
+import type { LearningFormFeedbackPage, Snapshot, View } from '../../shared/types'
+import { renderContentMarkup } from '../../shared/formatted-content'
 import { hostRequest } from './ModelSettings'
 import { modelErrorMessage } from './model-errors'
 import { RunOutcome } from './RunOutcome'
@@ -151,6 +152,7 @@ export function RecordBrowser({ taskId, kind, label, initialId, initialRevision,
         <details className="record-raw"><summary>只读原记录</summary>{rawRecord}</details>
       </>}
     </> : parsed && kind === 'run' ? <><dl className="run-facts"><div><dt>状态</dt><dd>{stateLabel(String(parsed.state))}</dd></div><div><dt>开始</dt><dd>{formatTime(parsed.created_at)}</dd></div><div><dt>结束</dt><dd>{formatTime(parsed.ended_at) || '尚未结束'}</dd></div></dl><div className="run-reading-outcome"><h4>运行结果</h4><p>{parsed.primary_reason === 'fixture_complete' ? '开发夹具已结束；内容来自本机示例。' : parsed.primary_reason === 'model_stop' ? '模型已交还控制权。具体动作与交付结果可在下方核对。' : modelErrorMessage(parsed.primary_reason ?? parsed.wait_reason ?? '运行中')}</p><small className="mono">{parsed.primary_reason ?? parsed.wait_reason}</small></div><ReadDisclosure title="动作结果与用量"><RunOutcome taskId={taskId} run={{ id: selection.id, state: String(parsed.state ?? ''), primary_reason: parsed.primary_reason, wait_reason: parsed.wait_reason, budget_json: JSON.stringify(parsed.budget ?? {}) }} /></ReadDisclosure><details className="record-raw"><summary>只读原记录</summary>{rawRecord}</details></> : rawRecord}
+    {kind === 'answer' && <FormFeedback key={selection.id} taskId={taskId} answerId={selection.id} />}
     {kind === 'answer' && (onReturnToContent || onContinue) && <div className="inline-actions">{onReturnToContent && <button onClick={onReturnToContent}>回到当前内容</button>}{onContinue && <button disabled={continueDisabled} onClick={() => onContinue(selection.id)}>基于已保存作答继续</button>}</div>}
     {!materials && <>{windowed && <p className="notice">为限制内存，仅显示末尾 256K 字符；旧片段已读但不再显示，可重新查询原记录。</p>}
     {readCursor ? <><p className="muted">当前为 JSON 文本片段，不是完整对象。</p><button disabled={busy} onClick={() => void read(selection, true)}>继续读取全文</button></> : detail && <p role="status" className="record-caption">全文读取完成</p>}
@@ -223,11 +225,36 @@ export function TaskData({ snapshot }: { snapshot: Snapshot }) {
   </section>
 }
 
-export function AnswerHistory({ snapshot, onReturnToContent, onContinue, continueDisabled }: { snapshot: Snapshot; onReturnToContent(): void; onContinue(id: string): void; continueDisabled: boolean }) {
+function FormFeedback({ taskId, answerId }: { taskId: string; answerId: string }) {
+  const [page, setPage] = useState<LearningFormFeedbackPage | null>(null)
+  const [pending, setPending] = useState(true), [error, setError] = useState(false)
+  async function read(cursor?: string) {
+    setPending(true); setError(false)
+    try {
+      const next = await hostRequest<LearningFormFeedbackPage | null>({ type: 'host.learning.form-feedback', task_id: taskId, answer_id: answerId, ...(cursor ? { cursor } : {}) })
+      setPage(previous => next && previous?.message_id === next.message_id && cursor ? { ...next, text: previous.text + next.text } : next)
+    } catch { setError(true) }
+    finally { setPending(false) }
+  }
+  useEffect(() => { void read() }, [taskId, answerId])
+  if (!page && !pending && !error) return null
+  return <section aria-label="作答反馈">
+    <h5>作答反馈</h5>
+    {page && <div className="task-reply-text task-reply-markup formatted-content" dangerouslySetInnerHTML={{ __html: renderContentMarkup(page.text) }} />}
+    {pending && <p role="status">正在读取反馈…</p>}
+    {error && <p role="alert">反馈暂时无法读取。</p>}
+    {!pending && (error || page?.next_cursor) && <button type="button" onClick={() => void read(error ? undefined : page?.next_cursor ?? undefined)}>{error ? '重新读取反馈' : '继续读取反馈'}</button>}
+  </section>
+}
+
+export function AnswerHistory({ snapshot, onReturnToContent, onContinue, continueDisabled, initialId, onCloseTarget }: { snapshot: Snapshot; onReturnToContent(): void; onContinue(id: string): void; continueDisabled: boolean; initialId?: string; onCloseTarget(): void }) {
+  const targetHeading = useRef<HTMLHeadingElement>(null)
+  useEffect(() => { if (initialId) targetHeading.current?.focus() }, [initialId])
   return <section className="inspector history task-reading" aria-label="作答记录查看器">
-    <header className="task-page-heading"><h2>作答记录</h2><p>{snapshot.answer_total} 份正式提交 · 保留当时题目与答案</p></header>
+    <header className="task-page-heading"><h2 ref={targetHeading} tabIndex={-1}>作答记录</h2><p>{snapshot.answer_total} 份正式提交 · 保留当时题目与答案</p></header>
     {!snapshot.answer_total && <div className="empty-state"><h3>尚无正式作答</h3><p>完成内容中的练习并明确提交后，可以在这里回看。</p><button onClick={onReturnToContent}>前往内容</button></div>}
-    <RecordBrowser taskId={snapshot.task.id} kind="answer" label="全部作答" onReturnToContent={onReturnToContent} onContinue={onContinue} continueDisabled={continueDisabled} answers={snapshot.answers} />
+    {initialId && <button type="button" onClick={onCloseTarget}>查看全部作答</button>}
+    <RecordBrowser key={initialId ?? ''} taskId={snapshot.task.id} kind="answer" label={initialId ? '原作答' : '全部作答'} initialId={initialId} onReturnToContent={onReturnToContent} onContinue={onContinue} continueDisabled={continueDisabled} answers={snapshot.answers} />
   </section>
 }
 

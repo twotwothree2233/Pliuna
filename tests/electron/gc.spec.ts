@@ -1,12 +1,13 @@
+import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
 import { openTaskRecords } from '../helpers/workspace-ui'
-import { chooseModel, openSettings } from '../helpers/settings-ui'
-import { _electron as electron, expect, test } from '@playwright/test'
+import { openSettings } from '../helpers/settings-ui'
+import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, rm, readdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 const electronPath: string = createRequire(import.meta.url)('electron')
-for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 'gc-control-blocked', 'persisted-retry'] as const) test('isolated restricted GC desktop: ' + scenario, async () => {
+for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 'gc-control-blocked', 'persisted-retry'] as const) test('isolated restricted GC desktop: ' + scenario, async ({ reflectionModel }) => {
   test.setTimeout(60000)
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-gc-desktop-'))
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory, PLIUNA_ENABLE_VIEW_REPLACEMENT: '1' } })
@@ -27,9 +28,9 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
   }
   try {
     await page.getByRole('button', { name: '创建第一个任务' }).click(); await page.getByLabel('任务名称').fill('GC隔离验收'); await page.getByRole('button', { name: '创建任务', exact: true }).click()
-    await chooseModel(page, 'fixture')
-    await database('fail'); await page.getByLabel('想从哪里开始？').fill('失败发布'); await page.getByRole('button', { name: /发送消息/ }).click(); await expect(page.locator('.agent-status')).toContainText('失败'); await database('drop')
-    await page.getByLabel('想从哪里开始？').fill('正常发布'); await page.getByRole('button', { name: /发送消息/ }).click(); await expect(page.locator('.managed')).toHaveCount(1); await expect(page.locator('.agent-status')).toContainText('已完成')
+    await reflectionModel(page)
+    await database('fail'); await page.getByLabel('想从哪里开始？').fill('失败发布'); await page.getByRole('button', { name: /发送消息/ }).click(); await expectLatestLearningRun(page, 'failed'); await database('drop')
+    await page.getByLabel('想从哪里开始？').fill('正常发布'); await page.getByRole('button', { name: /发送消息/ }).click(); await openPublishedContent(page); await expect(page.locator('.managed')).toHaveCount(1); await expectLatestLearningRun(page, 'completed')
     await page.getByLabel('你的想法').fill('保留的已保存草稿'); await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
     await page.getByRole('button', { name: '提交答案', exact: true }).click(); await expect(page.locator('.managed').getByRole('status')).toContainText('提交成功')
     await page.getByLabel('想从哪里开始？').fill('不能自动发送的消息'); const before = await database(), files = await readdir(join(directory, 'resources'))
@@ -71,7 +72,7 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
       else { await expect(panel).toContainText('已确认删除 1 个'); expect(after.ops[0].phase).toBe('settled') }
       await panel.getByRole('button', { name: /^返回工作台/ }).click(); await expect(page.getByLabel('想从哪里开始？')).toHaveValue('不能自动发送的消息')
       await app.close(); app = await launch(); page = await app.firstWindow(); page.on('pageerror', e => errors.push(e.message))
-      await page.getByRole('button', { name: /GC隔离验收/ }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('保留的已保存草稿'); await openTaskRecords(page, '作答记录'); await expect(page.getByText('第 1 次提交')).toBeVisible()
+      await page.getByRole('button', { name: /GC隔离验收/ }).click(); await page.getByRole('tab', { name: '内容', exact: true }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('保留的已保存草稿'); await openTaskRecords(page, '作答记录'); await expect(page.getByText('第 1 次提交')).toBeVisible()
       expect((await database()).actions).toEqual(before.actions); expect((await database()).ops).toHaveLength(1)
     }
     expect(errors).toEqual([])

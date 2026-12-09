@@ -1,11 +1,12 @@
-import { chooseModel, openSettings } from '../helpers/settings-ui'
-import { _electron as electron, expect, test } from '@playwright/test'
+import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
+import { openSettings } from '../helpers/settings-ui'
+import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 const electronPath: string = createRequire(import.meta.url)('electron')
-for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 'startup-blocked'] as const) test('isolated restore desktop: ' + scenario, async () => {
+for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 'startup-blocked'] as const) test('isolated restore desktop: ' + scenario, async ({ reflectionModel }) => {
   test.setTimeout(60000)
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-restore-desktop-'))
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory, PLIUNA_ENABLE_VIEW_REPLACEMENT: '1' } })
@@ -16,13 +17,13 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
       const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3')
       const control = new Database(directory + '/restore-control.sqlite'), journal = JSON.parse(control.prepare('SELECT manifest FROM restore_control').get().manifest); control.close()
       const db = new Database(directory + '/' + journal.selected)
-      try { return { journal, drafts: db.prepare('SELECT draft_json FROM views').all(), answers: db.prepare('SELECT count(*) n FROM answers').get().n, runs: db.prepare('SELECT id,state,commit_valid FROM runs').all() } } finally { db.close() }
+      try { return { journal, drafts: db.prepare('SELECT draft_json FROM views').all(), answers: db.prepare('SELECT count(*) n FROM answers').get().n, runs: db.prepare('SELECT id,state FROM harness_runs ORDER BY rowid').all() } } finally { db.close() }
     }, directory)
   }
   try {
     await page.getByRole('button', { name: '创建第一个任务' }).click(); await page.getByLabel('任务名称').fill('恢复验收任务'); await page.getByRole('button', { name: '创建任务', exact: true }).click()
-    await chooseModel(page, 'fixture'); await page.getByLabel('想从哪里开始？').fill('fixture'); await page.getByRole('button', { name: /发送消息/ }).click()
-    await expect(page.locator('.managed')).toHaveCount(1); await expect(page.locator('.agent-status')).toContainText('已完成')
+    await reflectionModel(page); await page.getByLabel('想从哪里开始？').fill('fixture'); await page.getByRole('button', { name: /发送消息/ }).click(); await openPublishedContent(page)
+    await expect(page.locator('.managed')).toHaveCount(1); await expectLatestLearningRun(page, 'completed')
     await page.getByLabel('你的想法').fill('恢复点中的草稿'); await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
     await openSettings(page, '存储与恢复')
     let panel = page.getByRole('dialog', { name: '应用设置', exact: true })
@@ -80,13 +81,13 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
       } else {
         await expect(panel).toContainText('completed'); const after = await inspect()
         expect(after.answers).toBe(0); expect(JSON.parse(after.drafts[0].draft_json).response).toBe('恢复点中的草稿')
-        expect(after.journal.operations).toHaveLength(1); expect(after.runs.map((r: any) => r.id)).toEqual(before.runs.map((r: any) => r.id)); expect(after.runs.every((r: any) => r.commit_valid === 0)).toBe(true)
+        expect(after.journal.operations).toHaveLength(1); expect(before.runs).toHaveLength(1); expect(after.runs).toEqual(before.runs); expect(after.runs[0].state).toBe('completed')
         const selectedFile = after.journal.selected
         await panel.getByRole('button', { name: /^返回工作台/ }).click()
         await expect(page.getByLabel('恢复前未发送文本')).toContainText('绝不自动发送的恢复前消息')
-        await page.getByRole('button', { name: /恢复验收任务/ }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('恢复点中的草稿'); await expect(page.getByLabel('想从哪里开始？')).toHaveValue('')
+        await page.getByRole('button', { name: /恢复验收任务/ }).click(); await page.getByRole('tab', { name: '内容', exact: true }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('恢复点中的草稿'); await expect(page.getByLabel('想从哪里开始？')).toHaveValue('')
         await app.close(); app = await launch(); page = await app.firstWindow(); page.on('pageerror', e => errors.push(e.message))
-        await page.getByRole('button', { name: /恢复验收任务/ }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('恢复点中的草稿')
+        await page.getByRole('button', { name: /恢复验收任务/ }).click(); await page.getByRole('tab', { name: '内容', exact: true }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('恢复点中的草稿')
         expect((await inspect()).journal.selected).toBe(selectedFile); expect((await inspect()).answers).toBe(0)
       }
     }

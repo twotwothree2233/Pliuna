@@ -14,6 +14,7 @@ import { ContentService } from '../../src/runtime/harness/content-service'
 import { delegatedInput, workQuestionTools, workTools } from '../../src/runtime/harness/work-tools'
 import { operationStatusTool } from '../../src/runtime/harness/operation-tools'
 import { executionFlow } from '../../src/runtime/harness/execution-flow'
+import { harnessCursor, harnessEvents, harnessRunProjection, harnessTaskProjection } from '../../src/runtime/harness/projection'
 import type { FlowDetail, FlowResult } from '../../src/shared/execution-flow'
 import type { ToolResultRef } from '../../src/runtime/harness/tool-contract'
 import { ContractError, structuredError } from '../../src/shared/validation'
@@ -267,6 +268,25 @@ function admission(task: string, variant: HarnessVariant) {
   return { taskId: task, requestId: `request-${task}`, inputRecordId: `record-${task}`, requestKey: 'same-client-key',
     engine: 'harness' as const, targetId: 'new', generation: 1, variant: variant.identity }
 }
+
+it('projects different Harness variants and keeps each task and variant event stream isolated', () => {
+  const db = database(); upgradeCandidate(db)
+  db.prepare("INSERT INTO requests VALUES ('batch-a','a','queued','{}','{}','today')").run()
+  db.prepare("INSERT INTO records VALUES ('batch-input','a',2,'input','{}','today')").run()
+  const kernel = new HarnessKernel(db, [dialogue, batch])
+  const first = kernel.accept(admission('a', dialogue)), otherTask = kernel.accept(admission('b', batch))
+  const cursor = harnessCursor(db, 'a', dialogue.identity)
+  const second = kernel.accept({ ...admission('a', batch), requestId: 'batch-a', inputRecordId: 'batch-input', requestKey: 'batch-a', targetId: 'batch-target' })
+  expect(harnessTaskProjection(db, 'a', () => undefined)?.runs.map(run => run.id).sort()).toEqual([first.id, second.id].sort())
+  expect(harnessRunProjection(db, 'a', null, second.inputRecordId, batch.identity)?.id).toBe(second.id)
+  expect(harnessRunProjection(db, 'a', otherTask.id, null)).toBeUndefined()
+  const unchanged = harnessEvents(db, 'a', 'epoch', { runtime_epoch: 'epoch', cursor }, dialogue.identity)
+  expect(unchanged).toMatchObject({ cursor, events: [] })
+  const batchEvents = harnessEvents(db, 'a', 'epoch', { runtime_epoch: 'epoch', cursor }, batch.identity)
+  expect(batchEvents.events.map(event => (event as { run_id?: string }).run_id)).toEqual([second.id])
+  const resumed = harnessEvents(db, 'a', 'epoch2', { runtime_epoch: 'epoch', cursor }, batch.identity)
+  expect(resumed.snapshot?.runs.map(run => run.id)).toEqual([second.id])
+})
 
 it.each(['bound', 'unbound', 'child', 'preamble', 'empty', 'error'])('stages only an authorized final frame: %s', async mode => {
   const db = database(); upgradeCandidate(db)

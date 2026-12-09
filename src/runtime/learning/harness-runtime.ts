@@ -35,7 +35,7 @@ import { isCurrentLearningRun } from './harness-identity'
 import { authorityLearningVariant,explicitPreparationWork,learningContext,learningWorkspacePublicationWork,learningWorkspaceWork,tutoringReplySlot } from './harness-variant'
 import { MaterialPractice,materialPracticeContext } from './material-practice'
 import type { LearningMaterials } from './materials'
-import { confirmLearningFeedback,formalLearningAnswer,formalPracticeContext,type LearningFeedback } from './practice'
+import { confirmLearningFeedback,formalLearningAnswer,formalPracticeContext,learningFormFeedback,type LearningFeedback } from './practice'
 import { LearningPresentation,learningBlockInput,learningPresentationSchema,materialPresentationSchema,presentationText,publicExercise,type StoredLearningBlock } from './presentation'
 import { artifactSlot,deliveryKey,reconcileLearningPublication,workspacePageTools,type LearningPublicationHost } from './publication'
 import { learningDirectReply,learningDirectReplyDefinition } from './reply-tool'
@@ -285,6 +285,11 @@ export class LearningHarnessRuntime {
             if (!original) return
             this.assertSources(task, JSON.parse(original).learning_sources ?? [])
           }
+        }
+        if (body.delivery === 'learning-feedback') {
+          const feedback = learningFormFeedback(this.db, task, { messageId: ref.id })
+          if (feedback) return { kind: 'form-feedback', id: ref.id, answer_id: feedback.answer_id }
+          return
         }
         return { kind: 'message', id: ref.id, version: typeof ref.version === 'number' ? ref.version : 1 }
       }
@@ -591,7 +596,8 @@ export class LearningHarnessRuntime {
         const savedCheckpoint = this.kernel.readCheckpoint<ModelCheckpoint>(run, work)
         const delegated = this.kernel.workParent(run, work) !== undefined
         const directDelegation = this.kernel.delegationProtocol(run) === 'direct'
-        const terminalReply = work.key === learningWorkspaceWork && !delegated && !prep && !target?.restricted
+        // Guidance can restrict source reads without making the user's conversation private.
+        const terminalReply = work.key === learningWorkspaceWork && !delegated && !prep
         const declaredOutcome = this.kernel.declaredTurnOutcome(run)
         const practiceTools = !delegated ? feedbackBinding : undefined
         const canAwaitPracticeAnswer = practiceTools && (materialBinding ? !materialBinding.formative : 'view_id' in practiceTools)

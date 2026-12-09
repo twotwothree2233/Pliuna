@@ -51,6 +51,17 @@ it('checks insertion landmarks from the confirmed document independently of the 
   expect(deliveryFacts(item, { ...inserted, after: [doc('2', `${item.blocks[0]}\n\nNew detail.`)] })).toMatchObject({ status: 'fail', kind: 'wrong_content', delivery: 'delivered' })
 })
 
+it('accepts a durable ordinary clarification unless the case explicitly expects a waiting work item', () => {
+  const item = { action: 'clarify', terms: ['which note'] }
+  const row = { before: [], after: [], receipts: [{ id: 'reply', confirmed: true, result: { kind: 'message', id: 'm' } }],
+    replies: [{ id: 'm', text: 'Which note should I revise?', delivery: 'learning-sidebar' }], request: { run_state: 'completed' } }
+  expect(deliveryFacts(item, row)).toMatchObject({ status: 'pass', delivery: 'delivered' })
+  expect(deliveryFacts({ ...item, waitForAnswer: true }, row)).toMatchObject({ status: 'fail' })
+  expect(deliveryFacts(item, { ...row, request: { run_state: 'waiting' } })).toMatchObject({ status: 'fail', kind: 'wrong_state' })
+  expect(deliveryFacts(item, { ...row, replies: [{ ...row.replies[0], text: 'I edited the first one.' }] })).toMatchObject({ status: 'fail', kind: 'wrong_content' })
+  expect(deliveryFacts(item, { ...row, receipts: [] })).toMatchObject({ status: 'fail', delivery: 'not-delivered' })
+})
+
 it('requires a revision-bound review when a correction still contains the obsolete claim', () => {
   const item = { action: 'replace', terms: ['Sound'], forbidden: 'Sound travels through a vacuum' }
   const doc = (version: string, fallback: string) => ({ document_id: 'lesson', version, blocks: [{ id: 'body', fallback }] })

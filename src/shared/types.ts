@@ -37,6 +37,7 @@ export interface TaskMessagePage {
   items: TaskMessage[]; older_cursor: string | null; update_cursor: string; more_updates: boolean
 }
 export interface TaskMessageText { text: string; next_cursor: string | null }
+export type LearningFormFeedbackPage = TaskMessageText & { message_id: string }
 export type HostMessageRequest =
   | LearningHelpRequest
   | LearningPresentationRequest
@@ -47,6 +48,7 @@ export type HostMessageRequest =
   | { type: 'host.learning.material.source'; task_id: string; material_id: string; source_key: string }
   | { type: 'host.learning.material.help'; task_id: string; focus: LearningMaterialFocus; purpose?: MaterialHelpPurpose; model_config_id?: string; candidate_id?: string; operation_key?: string }
   | { type: 'host.learning.request'; task_id: string; request_key: string }
+  | { type: 'host.learning.form-feedback'; task_id: string; answer_id: string; cursor?: string }
   | { type: 'host.messages.page'; task_id: string; before?: string; after?: string }
   | { type: 'host.messages.read'; task_id: string; message_id: string; cursor?: string }
   | { type: 'host.learning.source'; task_id: string; message_id: string; source_key: string }

@@ -22,6 +22,7 @@ export type FlowTodo =
   | { kind: 'clarification'; id: string }
 export type FlowResult = { kind: 'message'; id: string; version: number } | { kind: 'history'; id: string; view_id: string; version: number }
   | { kind: 'material'; id: string; document_id: string; version: string; block_id?: string }
+  | { kind: 'form-feedback'; id: string; answer_id: string }
 export type FlowDelivery = { id: string; label?: string; required: boolean; confirmed: boolean; result?: FlowResult }
 export type FlowDependency = { id: string; slot: string; needs: string }
 export type FlowOperation = { id: string; kind: 'action' | 'call' | 'content' | 'tool'; state: 'unknown'; operation_key: string }
@@ -37,6 +38,6 @@ export type FlowSummary = {
 export type FlowPage<T> = { items: T[]; total: number; next_cursor: string | null; reset: boolean }
 type FlowScope = { task_id: string; runtime_epoch: string }
 export type FlowOverview = FlowScope & { mode: 'overview'; groups: Record<FlowGroup, FlowPage<FlowSummary>> }
-export type FlowDetail = FlowScope & { mode: 'detail' | 'locate'; request: FlowSummary; target: FlowTarget; located_todo?: FlowTodo; approval_summary?: FlowApprovalSummary; content_operation?: FlowContentOperation;
+export type FlowDetail = FlowScope & { mode: 'detail' | 'locate'; request: FlowSummary; target: FlowTarget; located_todo?: FlowTodo; located_result?: FlowResult; approval_summary?: FlowApprovalSummary; content_operation?: FlowContentOperation;
   work: FlowPage<FlowWork>; waits: FlowPage<FlowWait>; todo: FlowPage<FlowTodo>; delivery: FlowPage<FlowDelivery>;
   dependencies: FlowPage<FlowDependency>; operations: FlowPage<FlowOperation> }

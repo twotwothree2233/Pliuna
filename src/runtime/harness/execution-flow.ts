@@ -305,15 +305,17 @@ export function executionFlow(db: Database.Database, query: ExecutionFlowQuery, 
         THEN (SELECT json_group_array(DISTINCT json_extract(value,'$.type')) FROM json_each(request_json,'$.operations')) END) operations
       FROM actions WHERE id=? AND task_id=?`).get(located.action_id, params.task) as { type: string; target: string | null; operations: string | null } | undefined : undefined
     // A message or version only locates a run if its exact formal receipt still exists.
+    let locatedResult: FlowResult | undefined
     if (target.kind === 'history' || (target.kind === 'message' && target.id !== request.message_id)) {
       const reference = db.prepare(`SELECT * FROM (${deliveries}) WHERE history_id=@id OR message_id=@id OR business_ref=@id`).get({ ...bound, id: target.id }) as DeliveryRow | undefined
-      if (!reference || !delivery(reference, options.resolveResult).result) return unavailable()
+      locatedResult = reference && delivery(reference, options.resolveResult).result
+      if (!locatedResult) return unavailable()
     }
     const variant = db.prepare('SELECT variant_id FROM harness_runs WHERE id=?').pluck().get(owner.id)
     const operation = target.kind === 'operation' && !located ? db.prepare(`SELECT id,state,operation_key FROM harness_content_operations
       WHERE id=@id AND task_id=@task AND (principal=@run OR EXISTS(SELECT 1 FROM harness_work w WHERE w.run_id=@run AND w.id=principal))`)
       .get({ id: target.id, task: params.task, run: owner.id }) as FlowContentOperation | undefined : undefined
-    return { ...scope, mode: query.mode, request, target, ...(located ? { located_todo: todo(located) } : {}), ...(operation ? { content_operation: operation } : {}),
+    return { ...scope, mode: query.mode, request, target, ...(locatedResult ? { located_result: locatedResult } : {}), ...(located ? { located_todo: todo(located) } : {}), ...(operation ? { content_operation: operation } : {}),
       ...(approval ? { approval_summary: { type: approval.type, ...(approval.target ? { target: approval.target } : {}), ...(approval.operations ? { operations: JSON.parse(approval.operations) } : {}) } } : {}),
       work: readPage('work', `SELECT w.id,w.rowid at,w.kind,w.lane,w.state,${workReason} reason FROM harness_work w ${workErrors} WHERE w.run_id=@run`,
         ({ id, kind, lane, state, reason }: Omit<FlowWork, 'reason'> & { at: number; kind: string; reason: string | null }): FlowWork => ({ id, lane, state, ...(safeCode(reason) ? { reason: safeCode(reason) } : {}), ...(variant === 'learning' && phases.has(kind) ? { label: phases.get(kind) } : {}) })),

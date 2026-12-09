@@ -1,11 +1,12 @@
-import { chooseModel, openSettings } from '../helpers/settings-ui'
-import { _electron as electron, expect, test } from '@playwright/test'
+import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
+import { openSettings } from '../helpers/settings-ui'
+import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 const electronPath: string = createRequire(import.meta.url)('electron')
-for (const scenario of ['save-cancel-replace-delete', 'input-conflict', 'save-failure', 'unknown-result', 'answer-unknown', 'active-run'] as const) test('isolated recovery desktop: ' + scenario, async () => {
+for (const scenario of ['save-cancel-replace-delete', 'input-conflict', 'save-failure', 'unknown-result', 'answer-unknown', 'active-run'] as const) test('isolated recovery desktop: ' + scenario, async ({ reflectionModel }) => {
   test.setTimeout(60000)
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-recovery-desktop-'))
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory, PLIUNA_ENABLE_VIEW_REPLACEMENT: '1' } })
@@ -21,15 +22,29 @@ for (const scenario of ['save-cancel-replace-delete', 'input-conflict', 'save-fa
   }
   try {
     await page.getByRole('button', { name: '创建第一个任务' }).click(); await page.getByLabel('任务名称').fill('维护输入验收'); await page.getByRole('button', { name: '创建任务', exact: true }).click()
-    await chooseModel(page, 'fixture'); await page.getByLabel('想从哪里开始？').fill('fixture')
+    await reflectionModel(page); await page.getByLabel('想从哪里开始？').fill(scenario === 'active-run' ? 'held fixture' : 'fixture')
     if (scenario === 'active-run') {
       await page.getByRole('button', { name: /发送消息/ }).click()
-      const result = await page.evaluate(() => window.pliuna.request({ type: 'maintenance.begin' }))
-      expect(result.ok).toBe(false); if (!result.ok) expect(result.error.code).toBe('MAINTENANCE_EXECUTION_ACTIVE')
-      await expect(page.locator('.agent-status')).toContainText('已完成')
-    } else {
-      await page.getByRole('button', { name: /发送消息/ }).click(); await expect(page.locator('.managed')).toHaveCount(1); await expect(page.locator('.agent-status')).toContainText('已完成')
+      await expectLatestLearningRun(page, 'running')
+      const result = await page.evaluate(async () => {
+        const tasks = await window.pliuna.request({ type: 'host.tasks' })
+        if (!tasks.ok) throw Error(tasks.error.code)
+        const task_id = (tasks.data as { id: string }[])[0]!.id
+        const requests = await window.pliuna.request({ type: 'request.list', task_id })
+        if (!requests.ok) throw Error(requests.error.code)
+        const run_id = (requests.data as { items: { run_id: string }[] }).items[0]!.run_id
+        const maintenance = await window.pliuna.request({ type: 'maintenance.begin' })
+        await window.pliuna.request({ type: 'run.cancel', task_id, run_id })
+        return maintenance
+      })
+      expect(result).toMatchObject({ ok: false, error: { code: 'MAINTENANCE_EXECUTION_ACTIVE' } })
+      await expectLatestLearningRun(page, 'cancelled')
+      await page.getByLabel('想从哪里开始？').fill('发布练习')
     }
+    await page.getByRole('button', { name: /发送消息/ }).click()
+    await openPublishedContent(page)
+    await expect(page.locator('.managed')).toHaveCount(1)
+    await expectLatestLearningRun(page, 'completed')
     await page.getByLabel('你的想法').fill('已保存答案'); await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
     if (scenario === 'answer-unknown') await app.evaluate(({ ipcMain }) => {
       const original = (ipcMain as any)._invokeHandlers.get('pliuna:request'); let lost = false
@@ -93,7 +108,7 @@ for (const scenario of ['save-cancel-replace-delete', 'input-conflict', 'save-fa
       const next = await inspect(); expect(next.control.active.id).not.toBe(first.control.active.id); expect(next.control.retired).toContain(first.control.active.id)
       await panel.getByRole('button', { name: /^返回工作台/ }).click()
       await app.close(); app = await launch(); page = await app.firstWindow(); page.on('pageerror', e => errors.push(e.message))
-      await page.getByRole('button', { name: /维护输入验收/ }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('屏障保存的输入')
+      await page.getByRole('button', { name: /维护输入验收/ }).click(); await page.getByRole('tab', { name: '内容', exact: true }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('屏障保存的输入')
       expect((await inspect()).control.active.id).toBe(next.control.active.id)
       let confirmations = 0; page.on('dialog', async d => { confirmations++; if (confirmations === 2) await d.dismiss(); else await d.accept() })
       await page.getByLabel('任务管理', { exact: true }).click()

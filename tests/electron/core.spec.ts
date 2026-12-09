@@ -1,13 +1,14 @@
+import { test } from '../helpers/desktop-learning-model'
 import { openTaskRecords } from '../helpers/workspace-ui'
-import { chooseModel, chooseTheme } from '../helpers/settings-ui'
-import { _electron as electron, expect, test } from '@playwright/test'
+import { chooseTheme } from '../helpers/settings-ui'
+import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 const electronPath: string = createRequire(import.meta.url)('electron')
 
-test('core slice: task, fixture write, saved submission, data-only restart', async () => {
+test('core slice: task, Harness publication, saved submission, data-only restart', async ({ reflectionModel }) => {
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-electron-'))
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory } })
   let app = await launch()
@@ -20,9 +21,11 @@ test('core slice: task, fixture write, saved submission, data-only restart', asy
     await page.getByLabel('任务名称').fill('可追溯学习')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
     await expect(page.getByRole('button', { name: /发送消息/ })).toBeDisabled()
-    await chooseModel(page, 'fixture')
+    await reflectionModel(page)
     await page.getByLabel('想从哪里开始？').fill('请帮助理解原子事务')
     await page.getByRole('button', { name: /发送消息/ }).click()
+    await expect(page.getByLabel('想从哪里开始？')).toHaveValue('')
+    await page.getByRole('tab', { name: '内容', exact: true }).click()
     await expect(page.getByRole('heading', { name: '思考与记录' })).toBeVisible()
     const hostStyle = await page.getByRole('button', { name: '导出内容', exact: true }).evaluate(el => getComputedStyle(el).fontSize)
     expect(await page.getByRole('heading', { name: '思考与记录' }).evaluate(el => getComputedStyle(el).fontSize)).toBe('22px')

@@ -2935,7 +2935,17 @@ it('grades a previously submitted answer against its frozen question after failu
   expect(input.original_question.html).not.toContain('已经换版')
   expect(input.original_question.view_revision).toBe(view.revision)
   expect(input.submitted_answer).toEqual({ response: '原题的答案' })
-  expect(s.messages().filter(message => message.text.startsWith('原题反馈'))).toHaveLength(1)
+  const feedback = s.messages().filter(message => message.text.startsWith('原题反馈'))
+  expect(feedback).toHaveLength(1)
+  const result = { kind: 'form-feedback', id: feedback[0]!.id, answer_id }
+  expect(s.flow(retried.run_id).delivery.items).toContainEqual(expect.objectContaining({ id: 'practice-feedback', confirmed: true, result }))
+  expect(s.flow(feedback[0]!.id, 'message').located_result).toEqual(result)
+  const read = () => s.host('host.learning.form-feedback', { answer_id })
+  expect(read()).toEqual({ text: feedback[0]!.text, message_id: feedback[0]!.id, next_cursor: null })
+  expect(s.host('host.learning.form-feedback', { task_id: s.otherTask(), answer_id })).toBeNull()
+  s.reopen()
+  expect(s.flow(feedback[0]!.id, 'message').located_result).toEqual(result)
+  expect(read()).toMatchObject({ text: feedback[0]!.text, message_id: feedback[0]!.id })
 })
 
 it('reads original formal history and exports selected feedback while hiding legacy execution after reopening a mixed workspace', async () => {
@@ -3521,6 +3531,25 @@ it('keeps late replies and optional help on their original object after starting
   expect(learningView(s)?.help.example).toEqual({ state: 'missing' })
   expect(s.messages().find(item => item.text === '题甲补充答复')?.request_id).toBe(follow.request_id)
   expect(JSON.stringify(s.messages())).not.toContain('不应进入题乙的例子')
+})
+
+it('publishes ordinary text for a protected practice while keeping private help and drafts out of model context', async () => {
+  const s = setup(), { view, selection, draft } = await practiceForm(s)
+  const question = { view_id: view.id, revision: view.revision, form_id: selection.form_id }
+  const secret = 'PRIVATE_DRAFT', hint = '先找出哪些操作必须一起完成。'
+  draft(secret, view.state_revision)
+  s.complete.mockImplementationOnce(async (_config, _key, messages, tools) => {
+    expect(JSON.stringify(messages)).not.toContain(secret)
+    expect(tools?.map(item => item.function.name)).not.toContain('publish_learning_material')
+    return text(hint)
+  })
+  const run = s.host('request.submit', { request_key: randomUUID(), text: '这道题只给提示。', model_config_id: config.id, resource_ids: [], import_ids: [],
+    learning_guidance: { kind: 'new', mode: 'hint', question }, learning_workspace: { delivery: 'material' } }) as Status
+  await vi.waitFor(() => expect(s.status(run).run_state).toBe('completed'))
+  const reply = s.messages().filter(item => item.request_id === run.request_id && item.role === 'assistant')
+  expect(reply).toMatchObject([{ text: hint, delivery: 'learning-sidebar' }])
+  expect(s.flow(run.run_id).delivery.items).toMatchObject([{ id: 'reply', confirmed: true, result: { kind: 'message', id: reply[0]!.id } }])
+  expect(s.sync().snapshot!.answer_total).toBe(0)
 })
 
 it('gates a private answer behind the exact formal question, never the draft', async () => {

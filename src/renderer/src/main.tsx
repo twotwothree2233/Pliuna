@@ -358,6 +358,7 @@ function App() {
   const [queueKey, setQueueKey] = useState<string | null>(null)
   const [flowContent, setFlowContent] = useState<PublishedFlowContent | null>(null)
   const [flowPractice, setFlowPractice] = useState<{ key: string; target: FlowPractice } | null>(null)
+  const [flowAnswer, setFlowAnswer] = useState<{ key: string; answerId: string } | null>(null)
   const [flowRecord, setFlowRecord] = useState<{ key: string; action: FlowNavigation; source: FlowSummary; approval?: FlowApprovalSummary; operation?: FlowContentOperation } | null>(null)
   const [flowRecordPending, setFlowRecordPending] = useState(false)
   const [flowRecordStatus, setFlowRecordStatus] = useState('')
@@ -433,7 +434,7 @@ function App() {
     const unsent = [...composerDrafts.current.values(), text, title].filter(value => value.trim())
     setDetachedDrafts(old => [...new Set([...old, ...unsent])])
     composerDrafts.current.clear(); selected.current = null; generation.current++; taskQueryGeneration.current++; resetViewPage(0)
-    flushSync(() => { installSnapshot(null); setTaskQueue(null); setText(''); setTitle(''); setTab('surface'); setFlowFocus(null); setFlowRecord(null); setFlowContent(null); setFlowPractice(null) })
+    flushSync(() => { installSnapshot(null); setTaskQueue(null); setText(''); setTitle(''); setTab('surface'); setFlowFocus(null); setFlowRecord(null); setFlowContent(null); setFlowPractice(null); setFlowAnswer(null) })
     dirty.current.clear(); submissions.current.clear(); await refresh(); await reloadModels()
     if (flowTask) {
       try {
@@ -701,7 +702,7 @@ function App() {
   function changeSelection(taskId: string | null, archived = false) {
     if (selected.current) composerDrafts.current.set(selected.current, latestComposerText.current)
     generation.current++; selected.current = taskId; openedFromArchive.current = archived; resetViewPage(0)
-    installSnapshot(null); setTaskQueue(null); setFlowFocus(null); setAgentTarget(null); setQueueTarget(null); setQueueKey(null); setGuidance(undefined); setMaterialFocus(undefined); setClarification(undefined); setFlowRecord(null); setFlowContent(null); setFlowPractice(null); setText(taskId ? composerDrafts.current.get(taskId) ?? '' : ''); setTab('auto'); setError('')
+    installSnapshot(null); setTaskQueue(null); setFlowFocus(null); setAgentTarget(null); setQueueTarget(null); setQueueKey(null); setGuidance(undefined); setMaterialFocus(undefined); setClarification(undefined); setFlowRecord(null); setFlowContent(null); setFlowPractice(null); setFlowAnswer(null); setText(taskId ? composerDrafts.current.get(taskId) ?? '' : ''); setTab('auto'); setError('')
     if (taskId) workspace.current?.showContent()
   }
   async function select(taskId: string) {
@@ -835,7 +836,7 @@ function App() {
       : action.kind === 'clarification' ? { kind: 'message', id: action.id }
       : ['action','call','content','surface','tool'].includes(action.kind) ? { kind: 'operation', id: action.id }
       : action.kind === 'history' || action.kind === 'message' ? { kind: action.kind, id: action.id }
-      : action.kind === 'material' ? { kind: 'message', id: action.id }
+      : action.kind === 'material' || action.kind === 'form-feedback' ? { kind: 'message', id: action.id }
       : { kind: 'request', id: source.request_id }
     const check = await request<FlowDetail>({ type: 'host.execution.flow', task_id, mode: 'locate', target: locator })
     assertActive()
@@ -847,6 +848,9 @@ function App() {
       } else {
         setFlowRecordStatus(''); setFlowRecord({ key, action, source: check.request, approval: check.approval_summary })
       }
+    } else if (action.kind === 'form-feedback') {
+      if (check.located_result?.kind !== 'form-feedback' || check.located_result.id !== action.id || check.located_result.answer_id !== action.answer_id) throw Error('Feedback changed')
+      setFlowAnswer({ key, answerId: action.answer_id }); setTab('answers'); workspace.current?.showContent()
     } else if (action.kind === 'clarification' || action.kind === 'message') {
       if (action.kind === 'clarification' && check.located_todo?.kind !== 'clarification') throw Error('Clarification changed')
       setAgentTarget({ key, target: { messageId: action.id } }); workspace.current?.showAgent()
@@ -971,7 +975,7 @@ function App() {
     <div className="workspace-scroll" role="tabpanel" id="workspace-panel" hidden={tab === 'learning'} aria-labelledby={`tab-${tab === 'answers' || tab === 'data' ? 'execution' : tab === 'flow-content' ? 'surface' : tab}`}>
       {['execution', 'data', 'answers'].includes(tab) && <nav className="workspace-record-nav" aria-label="记录分类">{([
         ['execution', '执行记录'], ['data', '任务数据'], ['answers', '作答记录']
-      ] as const).map(([id, label]) => <button key={id} aria-pressed={tab === id} onClick={() => { if (canLeave()) setTab(id) }}>{label}</button>)}</nav>}
+      ] as const).map(([id, label]) => <button key={id} aria-pressed={tab === id} onClick={() => { if (canLeave()) { setFlowAnswer(null); setTab(id) } }}>{label}</button>)}</nav>}
       {tab === 'surface' && <div className="document">
         {snapshot.views.length > 1 && handouts.length !== snapshot.views.length && <nav className="content-directory" aria-label="内容目录">
           <label htmlFor="content-location">本页内容</label>
@@ -993,7 +997,7 @@ function App() {
       </div>}
       {tab === 'resources' && <Materials key={snapshot.task.id} taskId={snapshot.task.id} active={snapshot.task.state==='active'} onDirty={onDirty} onGuide={models.features?.learning_harness ? source => selectGuidance(snapshot.task.id, {kind:'new',mode:'explain',source}) : undefined} />}
       {tab === 'data' && <TaskData key={snapshot.task.id} snapshot={snapshot} />}
-      {tab === 'answers' && <AnswerHistory key={snapshot.task.id} snapshot={snapshot} continueDisabled={busy || Boolean(run) || !modelId || snapshot.task.state !== 'active'} onReturnToContent={() => { if (canLeave()) setTab('surface') }} onContinue={answerId => {
+      {tab === 'answers' && <AnswerHistory key={snapshot.task.id} snapshot={snapshot} initialId={flowAnswer?.key === flowKey ? flowAnswer.answerId : undefined} onCloseTarget={() => setFlowAnswer(null)} continueDisabled={busy || Boolean(run) || !modelId || snapshot.task.state !== 'active'} onReturnToContent={() => { if (canLeave()) setTab('surface') }} onContinue={answerId => {
         const feedback = models.features?.learning_harness
         if (!confirm(`将选中的正式作答发送给当前主模型？\n作答 ID：${answerId}`)) return
         if (feedback) openLearning()

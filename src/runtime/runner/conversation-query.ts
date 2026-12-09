@@ -4,6 +4,7 @@ import { ContractError } from '../../shared/validation'
 import { conversationBoundary, conversationRecordKinds, type ConversationBinding, type ConversationResult } from './conversation'
 import { runnerFailureReason } from './failure-reason'
 import { harnessRunProjection } from '../harness/projection'
+import type { VariantIdentity } from '../harness/kernel'
 import { materialRemoved } from '../material-removals'
 
 interface Cursors { read(binding: string, cursor: string): unknown; write(binding: string, value: unknown): string }
@@ -269,7 +270,7 @@ export function conversationPublicationRun(db: Database.Database, task: string, 
     .get({ task, request, revision }) as { id: string; state: string; wait_reason: string | null; primary_reason: string | null; commit_valid: number; publication_state: string | null } | undefined
 }
 
-export function conversationPage(db: Database.Database, task: string, cursors: Cursors, before?: string, after?: string, throughLimit?: number, limit = pageItems): TaskMessagePage {
+export function conversationPage(db: Database.Database, task: string, cursors: Cursors, before?: string, after?: string, throughLimit?: number, limit = pageItems, variant?: VariantIdentity): TaskMessagePage {
   return db.transaction(() => {
     const latest = Math.min(lastSequence(db, task), throughLimit ?? Number.MAX_SAFE_INTEGER)
     const pageSize = Math.min(limit, pageItems)
@@ -311,7 +312,7 @@ export function conversationPage(db: Database.Database, task: string, cursors: C
     let bytes = 0
     for (const { preview, bytes: fullSize, learning_object_id, delivery, learning_fragment, learning_document_id, learning_document_title, learning_history_id, learning_history_revision, ...row } of rows.slice(0, pageSize)) {
       const truncated = fullSize > preview.length
-      const harness = harnessRunProjection(db, task, row.run_id, row.role === 'user' ? row.id : null)
+      const harness = harnessRunProjection(db, task, row.run_id, row.role === 'user' ? row.id : null, variant)
       const execution = harness ?? executions.get({ task, run: row.run_id, role: row.role, message: row.id, request: row.request_id }) as Run | undefined
       if (!harness && execution?.state === 'failed') execution.primary_reason = runnerFailureReason(db, task, execution.id, execution.primary_reason)
       const request_state = row.role === 'user' && row.request_id ? requestState.get(task, row.request_id) as MessageRequestState | undefined : undefined

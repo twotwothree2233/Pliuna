@@ -8,7 +8,9 @@ import { join } from 'node:path'
 import type { FlowDetail, FlowOverview } from '../../src/shared/execution-flow'
 import type { HostRequest } from '../../src/shared/types'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
-import { closeSettings, openSettings } from '../helpers/settings-ui'
+import { reflectionBundle } from '../helpers/desktop-learning-model'
+import { chooseModel, closeSettings, configureModel, openSettings } from '../helpers/settings-ui'
+import { openTaskRecords } from '../helpers/workspace-ui'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
 const invoke = <T,>(page: Page, input: HostRequest) => page.evaluate(async query => {
@@ -40,6 +42,82 @@ async function freePort() {
 }
 
 const chooseTask = (page: Page, title: string) => page.locator('.task-row').filter({ hasText: title }).click()
+
+test('opens official form feedback beside the exact submitted answer and retains it after restart', async () => {
+  test.setTimeout(60_000)
+  const root = await mkdtemp(join(tmpdir(), 'pliuna-form-feedback-ui-'))
+  const model = 'form-feedback-ui', title = '托管练习反馈验收', answer = '任何一步失败时回滚。'
+  const feedback = '你指出了**回滚**，接下来请说明原子性的边界。'
+  const hint = '想一想：两次写入之间突然断电会怎样？'
+  const bundle = structuredClone(reflectionBundle)
+  bundle.state.initial = { response: '', prompt: '解释原子性。' }
+  const provider = await modelServer(({ body }, response) => {
+    if (synthetic(body, response)) return
+    if (body.messages.at(-1)?.role === 'tool') return textStream(response, '')
+    if (body.messages.some((message: { content?: string }) => message.content?.includes('"submitted_answer"'))) {
+      expect(body.messages.some((message: { content?: string }) => message.content?.includes(answer))).toBe(true)
+      return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: feedback }, '', 'official-feedback')
+    }
+    const prompt = body.messages.findLast((message: { role: string }) => message.role === 'user')?.content ?? ''
+    if (prompt === '给我一点提示') {
+      expect(body.messages.some((message: { content?: string }) => message.content?.includes('"learning_target"'))).toBe(true)
+      expect(body.tools.map((tool: { function: { name: string } }) => tool.function.name)).not.toContain('read_published_learning_page')
+      return textStream(response, hint)
+    }
+    return toolStream(response, 'publish_learning_pages', { pages: [{ slot: 'reflection', bundle, source_keys: [] }] }, '', 'form-for-feedback')
+  })
+  const launch = () => electron.launch({ executablePath, args: ['.'], env: { ...process.env, PLIUNA_TEST_DATA: root,
+    ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '' } })
+  let app: ElectronApplication | undefined
+  try {
+    app = await launch()
+    let page = await app.firstWindow()
+    await page.getByRole('button', { name: '创建第一个任务', exact: true }).click()
+    await page.getByLabel('任务名称').fill(title)
+    await page.getByRole('button', { name: '创建任务', exact: true }).click()
+    await configureModel(page, { id: model, url: provider.url, key: 'isolated', model, context: 32768 })
+    await chooseModel(page, model)
+    const task_id = (await invoke<{ id: string }[]>(page, { type: 'host.tasks' }))[0]!.id
+    const send = (text: string) => invoke<{ request_id: string }>(page, { type: 'request.submit', task_id, text,
+      request_key: randomUUID(), model_config_id: model, resource_ids: [], import_ids: [] })
+    const wait = (request_id: string) => expect.poll(() => invoke(page, { type: 'request.status', task_id, request_id })).toMatchObject({ run_state: 'completed' })
+    await wait((await send('制作练习')).request_id)
+    await page.getByRole('tab', { name: '内容', exact: true }).click()
+    const reply = page.locator('#pane-right')
+    await page.getByRole('button', { name: '对这道题提问', exact: true }).click()
+    await page.getByLabel('想从哪里开始？').fill('给我一点提示')
+    await page.getByRole('button', { name: '发送消息', exact: true }).click()
+    await expect(reply.getByText(hint, { exact: true })).toBeVisible()
+    await page.getByRole('tab', { name: '内容', exact: true }).click()
+    await page.getByLabel('你的想法').fill(answer)
+    await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
+    await page.getByRole('button', { name: '提交答案', exact: true }).click()
+    await expect(page.locator('.managed').getByRole('status')).toContainText('提交成功')
+    await openTaskRecords(page, '作答记录')
+    await page.getByText('第 1 次提交', { exact: true }).click()
+    page.once('dialog', dialog => dialog.accept())
+    await page.getByRole('button', { name: '基于已保存作答继续', exact: true }).click()
+    await openBoard(page)
+    const entry = board(page).locator('[data-flow-request]').filter({ hasText: '请根据原题和正式作答提供反馈' })
+    await expect(entry).toContainText('已交付 1 项')
+    await entry.locator('[data-flow-control="expand"]').click()
+    await entry.getByRole('button', { name: '查看作答反馈', exact: true }).click()
+    const assertFeedback = async () => {
+      const records = page.getByRole('region', { name: '作答记录查看器' })
+      await expect(records.locator('.record-values').first()).toContainText(answer)
+      const official = records.getByRole('region', { name: '作答反馈' })
+      await expect(official).toContainText('接下来请说明原子性的边界。')
+      await expect(official.locator('strong')).toHaveText('回滚')
+      await expect(page.locator('#pane-right')).not.toContainText('接下来请说明原子性的边界。')
+    }
+    await assertFeedback()
+    await app.close(); app = await launch(); page = await app.firstWindow()
+    await chooseTask(page, title)
+    await openTaskRecords(page, '作答记录')
+    await page.getByText('第 1 次提交', { exact: true }).click()
+    await assertFeedback()
+  } finally { await app?.close(); await provider.close(); await rm(root, { recursive: true, force: true }) }
+})
 
 test('shows declared outcome diagnostics beside the same material on desktop and Web reconnect', async () => {
   test.setTimeout(45_000)
@@ -104,7 +182,7 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
     publishedOnce++
     toolStream(response, 'publish_learning_material', { title: '已确认的讲义', text: '正式版本的正文。' }, '候选正文只进模型流', 'flow-material')
   })
-  let app: ElectronApplication | undefined, releaseHeld = () => {}
+  let app: ElectronApplication | undefined, routedWeb: Page | undefined, releaseHeld = () => {}
   const origin = `http://127.0.0.1:${port}`
   async function start() {
     app = await electron.launch({ executablePath, args: ['.'], env: { ...process.env, PLIUNA_TEST_DATA: root,
@@ -131,7 +209,7 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
       const window = new BrowserWindow({ show: true, width: 1440, height: 960, webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } })
       void window.loadURL(url)
     }, origin)
-    const web = await webEvent
+    const web = routedWeb = await webEvent
     const calls: HostRequest[] = [], errors: string[] = []
     web.on('pageerror', error => errors.push(error.message))
     desktop.on('pageerror', error => errors.push(error.message))
@@ -143,9 +221,10 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
       const input = route.request().postDataJSON() as HostRequest
       calls.push(input)
       if (omitApproval && input.type === 'sync.subscribe' && input.task_id === task) {
+        const hiddenApproval = omitApproval
         const response = await route.fetch(), envelope = await response.json()
         const fromSnapshot = (snapshot: { approvals?: { id: string }[] } | undefined) => {
-          if (snapshot?.approvals) snapshot.approvals = snapshot.approvals.filter(item => item.id !== omitApproval)
+          if (snapshot?.approvals) snapshot.approvals = snapshot.approvals.filter(item => item.id !== hiddenApproval)
         }
         fromSnapshot(envelope.data?.snapshot)
         for (const delta of envelope.data?.deltas ?? []) for (const change of delta.changes) fromSnapshot(change.value)
@@ -154,15 +233,18 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
       if (input.type !== 'host.execution.flow' || input.mode !== 'overview' || input.task_id !== task) return route.continue()
       concurrentOverview++; peakOverview = Math.max(peakOverview, concurrentOverview)
       try {
-        if (mode === 'offline') return await route.abort('internetdisconnected')
-        if (mode === 'error') return await route.fulfill({ json: { ok: false, error: { code: 'FLOW_READ_FAILED', message: 'fixture' } } })
-        const response = await route.fetch()
-        if (mode === 'hold') { heldReady = true; await gate }
-        else if (mode === 'old') {
-          const old = await response.json()
-          return await route.fulfill({ json: { ...old, data: { ...old.data, runtime_epoch: 'obsolete-generation' } } })
+        const requestMode = mode
+        if (requestMode === 'live') return await route.continue()
+        if (requestMode === 'offline') return await route.abort('internetdisconnected')
+        if (requestMode === 'error') return await route.fulfill({ json: { ok: false, error: { code: 'FLOW_READ_FAILED', message: 'fixture' } } })
+        const snapshot = await (await route.fetch()).json()
+        if (requestMode === 'old') return await route.fulfill({ json: { ...snapshot, data: { ...snapshot.data, runtime_epoch: 'obsolete-generation' } } })
+        heldReady = true; await gate
+        try { await route.fulfill({ json: snapshot }) }
+        catch (error) {
+          // Switching tasks may cancel the held overview before the delayed reply arrives.
+          if (!String(error).includes('Route is already handled!')) throw error
         }
-        await route.fulfill({ response })
       } finally { concurrentOverview-- }
     })
     await chooseTask(desktop, main)
@@ -236,6 +318,7 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
       } finally { db.close() }
     }, { root, approval, action })
     expect(expiredDecision).toBe('pending')
+    omitApproval = ''
     await expect(row(web, b.request_id).getByRole('button', { name: '查看正式回复' })).toBeEnabled()
     mode = 'offline'
     await expect(board(web).getByText('连接已断开，执行流程尚未更新。')).toBeVisible()
@@ -320,6 +403,7 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
     await expect(row(desktop, missing.request_id)).toHaveCount(0)
     expect((await locate(desktop)).delivery.items.filter(item => item.result?.kind === 'material')).toEqual(formal)
 
+    await web.unrouteAll({ behavior: 'wait' })
     await app!.close()
     const reopened = await start(); await chooseTask(reopened, main); await openBoard(reopened)
     await expander(reopened, p.request_id).click()
@@ -328,6 +412,7 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
     expect(publishedOnce).toBe(1)
   } finally {
     releaseHeld(); for (const response of held.values()) response.destroy()
+    if (routedWeb && !routedWeb.isClosed()) await routedWeb.unrouteAll({ behavior: 'ignoreErrors' })
     await app?.close().catch(() => {})
     await provider.close(); await rm(root, { recursive: true, force: true })
   }

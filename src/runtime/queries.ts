@@ -15,6 +15,7 @@ import { runnerFailureReason } from './runner/failure-reason'
 import { materialRemoved } from './material-removals'
 import { conversationPage, conversationText } from './runner/conversation-query'
 import { confirmedHarnessAnswer } from './runner/conversation'
+import type { VariantIdentity } from './harness/kernel'
 
 type Row = Record<string, any>
 type Query = Extract<ModelRequest, { type: 'list' | 'read' }>
@@ -90,8 +91,8 @@ export class ObjectQueries {
     return next
   }
   taskOrganizationChanged(): void { this.organizationVersion++ }
-  messages(task: string, before?: string, after?: string, through?: number, limit?: number) {
-    return conversationPage(this.db, task, { read: (binding, value) => this.position(value, binding), write: (binding, value) => this.token(binding, value) }, before, after, through, limit)
+  messages(task: string, before?: string, after?: string, variant?: VariantIdentity) {
+    return conversationPage(this.db, task, { read: (binding, value) => this.position(value, binding), write: (binding, value) => this.token(binding, value) }, before, after, undefined, undefined, variant)
   }
   messageText(task: string, id: string, cursor?: string) {
     return conversationText(this.db, task, id, { read: (binding, value) => this.position(value, binding), write: (binding, value) => this.token(binding, value) }, cursor)
