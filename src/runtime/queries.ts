@@ -61,6 +61,22 @@ export class ObjectQueries {
       return position
     } catch { return fail('INVALID_CURSOR', 'Cursor expired or belongs to another source, task, query or representation; restart this query') }
   }
+
+  exportAnswers(task: string, cursor?: string) {
+    const binding = hash(['export-answers', task]), previous = cursor ? this.position(cursor, binding) : null
+    const rows = this.db.prepare(`WITH submitted AS (
+      SELECT a.id,a.created_at,'view' AS kind FROM answers a JOIN view_history h ON h.id=a.view_history_id AND h.task_id=a.task_id
+      JOIN records m ON m.id=a.event_id AND m.task_id=a.task_id AND m.kind='answer.submitted' WHERE a.task_id=@task
+      UNION ALL
+      SELECT a.answer_id,strftime('%Y-%m-%dT%H:%M:%fZ',f.at / 1000.0,'unixepoch'),'material'
+      FROM learning_material_attempts a JOIN learning_facts f ON f.task_id=a.task_id AND f.id='formal:' || a.answer_id
+      WHERE a.task_id=@task AND a.kind='formal' AND a.answer_id IS NOT NULL AND a.body IS NOT NULL)
+      SELECT * FROM submitted WHERE @date IS NULL OR (created_at,id)>(@date,@id) ORDER BY created_at,id LIMIT 51`)
+      .all({ task, date: previous?.[0] ?? null, id: previous?.[1] ?? null }) as { id: string; created_at: string; kind: 'view' | 'material' }[]
+    const items = rows.slice(0, 50), last = items.at(-1)
+    return { items, next_cursor: last && rows.length > items.length ? this.token(binding, [last.created_at, last.id]) : null, consistency: 'live' }
+  }
+
   accounting(task: string, run: string, cursor?: string): unknown {
     this.requireRun(task, run)
     const binding = hash(['host-accounting-v1', task, run])

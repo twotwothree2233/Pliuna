@@ -4,6 +4,8 @@ import { ContractError } from '../shared/validation'
 import { resourceBody } from './resources'
 import type { ExportResource } from './export-control'
 
+export const exportImageByteLimit = 4 * 1024 * 1024
+
 export function bundleResources(db: Database.Database, task: string, bundle: Bundle): ExportResource[] {
   const names = new Set<string>()
   return bundle.references.map(ref => {
@@ -15,11 +17,11 @@ export function bundleResources(db: Database.Database, task: string, bundle: Bun
   })
 }
 export function imageUrl(root: string, resource: ExportResource): string {
-  if (!['image/png', 'image/jpeg'].includes(resource.media_type) || resource.byte_length > 4 * 1024 * 1024) throw new ContractError('UNSUPPORTED_IMAGE', 'Only bounded PNG/JPEG images are enabled')
+  if (!['image/png', 'image/jpeg'].includes(resource.media_type) || resource.byte_length > exportImageByteLimit) throw new ContractError('UNSUPPORTED_IMAGE', 'Only bounded PNG/JPEG images are enabled')
   return imageBodyUrl(resource, resourceBody(root, resource as any))
 }
 export function imageBodyUrl(resource: ExportResource, body: Buffer): string {
-  if (!['image/png', 'image/jpeg'].includes(resource.media_type) || resource.byte_length > 4 * 1024 * 1024) throw new ContractError('UNSUPPORTED_IMAGE', 'Only bounded PNG/JPEG images are enabled')
+  if (!['image/png', 'image/jpeg'].includes(resource.media_type) || resource.byte_length > exportImageByteLimit) throw new ContractError('UNSUPPORTED_IMAGE', 'Only bounded PNG/JPEG images are enabled')
   const png = resource.media_type === 'image/png' && body.subarray(0, 8).equals(Buffer.from([137,80,78,71,13,10,26,10]))
   const jpg = resource.media_type === 'image/jpeg' && body.length > 4 && body[0] === 255 && body[1] === 216 && body[2] === 255
   if (!png && !jpg) throw new ContractError('RESOURCE_CORRUPT', 'Image signature does not match its declared type')

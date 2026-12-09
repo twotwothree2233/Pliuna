@@ -10,7 +10,8 @@ export type ExportLearningBody = Exclude<LearningBlock, { kind: 'prediction' | '
 
 export type ExportLearningImage = { id: string; mime: 'image/png' | 'image/jpeg' }
 export type ReadableExportBlock = { id: string; title?: string; body: ExportLearningBody; citations: ExportCitation[];
-  image?: ExportLearningImage; missing_image?: true }
+  image?: ExportLearningImage; image_omission?: 'LEARNING_IMAGE_OMITTED' | 'LEARNING_IMAGE_FORMAT_UNSUPPORTED' | 'LEARNING_IMAGE_SIZE_LIMIT' }
+export type ExportPracticeQuestion = { body: Extract<ExportLearningBody, { kind: 'exercise' }>; citations: ExportCitation[] }
 type ExportLearningBlock = ReadableExportBlock
   | { id: string; body?: never }
 
@@ -29,6 +30,10 @@ const escape = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&l
 const list = (values: string[], ordered = false) => {
   const tag = ordered ? 'ol' : 'ul'
   return `<${tag}>${values.map(value => `<li>${escape(value)}</li>`).join('')}</${tag}>`
+}
+
+export function renderPracticeQuestion({ body, citations }: ExportPracticeQuestion): string {
+  return `<section><h3>${escape(body.label)}</h3>${renderContentMarkup(body.question, { sources: citations, staticSources: true }, true)}${body.choices ? list(body.choices, true) : ''}</section>`
 }
 
 export function* renderLearningExport(material: ExportLearningMaterial, imageUrl: (image: ExportLearningImage) => string,
@@ -57,8 +62,10 @@ export function* renderLearningExport(material: ExportLearningMaterial, imageUrl
         yield `<div class="formatted-content-scroll"><table><caption>${escape(data.label)}</caption><thead><tr>${data.columns.map(value => `<th scope="col">${escape(value)}</th>`).join('')}</tr></thead><tbody>${data.rows.map(row => `<tr>${row.map(value => `<td>${escape(value)}</td>`).join('')}</tr>`).join('')}</tbody></table></div>${markup(data.fallback)}`
         break
       case 'exercise':
+        yield renderPracticeQuestion({ body: data, citations: block.citations })
+        break
       case 'prediction':
-        yield `<section><h3>${escape(data.label)}</h3>${markup(data.kind === 'exercise' ? data.question : data.fallback)}${data.choices ? list(data.choices.map(item => typeof item === 'string' ? item : item.label), true) : ''}</section>`
+        yield `<section><h3>${escape(data.label)}</h3>${markup(data.fallback)}${list(data.choices.map(item => item.label), true)}</section>`
         break
       case 'groups': {
         const groups = (values: typeof data.inside) => list(values.map(item => `${item.label}：${item.count}`))
@@ -71,16 +78,18 @@ export function* renderLearningExport(material: ExportLearningMaterial, imageUrl
         break
       case 'image':
       case 'audio': {
-        let embedded = '', missing = block.missing_image === true
+        let embedded = '', omission = block.image_omission
         if (block.image) {
           try { embedded = `<img src="${escape(imageUrl(block.image))}" alt="${escape(data.label)}">` }
           catch (error) {
             if (!(error instanceof ContractError) || !['RESOURCE_MISSING', 'RESOURCE_CORRUPT', 'UNSUPPORTED_IMAGE', 'IMAGE_DIMENSION_LIMIT'].includes(error.code)) throw error
-            missing = true
+            omission = 'LEARNING_IMAGE_OMITTED'
           }
         }
-        if (missing) issue('LEARNING_IMAGE_OMITTED', block.id)
-        yield `<figure><figcaption>${escape(data.label)}</figcaption>${embedded}${!embedded ? `<p${missing ? ' class="omitted"' : ''}>${missing ? '原图不可用。' : ''}以下为文字替代。</p>` : ''}${markup(data.fallback)}${data.caption ? markup(data.caption) : ''}</figure>`
+        if (omission) issue(omission, block.id)
+        const reason = omission === 'LEARNING_IMAGE_FORMAT_UNSUPPORTED' ? '离线导出不支持原图格式。'
+          : omission === 'LEARNING_IMAGE_SIZE_LIMIT' ? '原图超过离线单图大小上限。' : omission ? '原图不可用。' : ''
+        yield `<figure><figcaption>${escape(data.label)}</figcaption>${embedded}${!embedded ? `<p${omission ? ' class="omitted"' : ''}>${reason}以下为文字替代。</p>` : ''}${markup(data.fallback)}${data.caption ? markup(data.caption) : ''}</figure>`
         break
       }
     }

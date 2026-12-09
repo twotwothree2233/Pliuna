@@ -95,6 +95,24 @@ export class MaterialPractice {
       WHERE f.task_id=? AND f.intent_key=? AND (? IS NULL OR f.request_id=?) ORDER BY f.rowid DESC LIMIT 1`).get(task, intent, request ?? null, request ?? null) as { id: string; text: string; request_id: string } | undefined
   }
 
+  exportAttempt(task: string, answerId: string) {
+    const row = this.db.prepare(`SELECT document_id,block_id,question_revision,body FROM learning_material_attempts
+      WHERE task_id=? AND answer_id=? AND kind='formal' AND body IS NOT NULL`).get(task, answerId) as (MaterialQuestion & { body: string }) | undefined
+    if (!row) return undefined
+    const { body, ...question } = row
+    return { question, response: JSON.parse(body) as PracticeResponse }
+  }
+
+  exportFeedback(task: string, target: { answerId: string } | { feedbackId: string }) {
+    return this.db.prepare(`SELECT a.answer_id,f.id AS message_id,f.text FROM learning_material_feedback f
+      JOIN learning_material_attempts a ON a.task_id=f.task_id AND a.intent_key=f.intent_key
+      JOIN harness_runs h ON h.task_id=f.task_id AND h.request_id=f.request_id AND h.engine='harness'
+      JOIN harness_delivery_receipts d ON d.run_id=h.id AND d.slot_key='practice-feedback' AND d.business_ref=f.id
+      WHERE f.task_id=? AND a.kind='formal' AND a.answer_id IS NOT NULL AND a.body IS NOT NULL
+        AND ${'answerId' in target ? 'a.answer_id' : 'f.id'}=? ORDER BY f.rowid DESC LIMIT 1`)
+      .get(task, 'answerId' in target ? target.answerId : target.feedbackId) as { answer_id: string; message_id: string; text: string } | undefined
+  }
+
   private validate(value: PracticeResponse, body: MaterialExercise, draft = false) {
     if (body.choices ? !('choice' in value) || value.choice >= body.choices.length : !('text' in value) || (!draft && !value.text.trim()))
       fail('INVALID_REQUEST', '请填写与原题匹配的答案。')

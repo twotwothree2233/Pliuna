@@ -17,7 +17,7 @@ import { captureEvidence,checkEvidence,historyValue,saveHistory } from './eviden
 import { ExportChecks,captureCheck,type CheckRunner } from './export-check'
 import { backgroundCheck } from './export-check-runner'
 import { exportCompositionIssue,exportCompositionSummary,type FrozenExportComposition } from './export-composition'
-import { ExportControl,type ExportJob,type ExportSelectionBindings } from './export-control'
+import { ExportControl,type ExportAnswerBinding,type ExportJob,type ExportSelectionBindings } from './export-control'
 import { generateExport,type ExportGeneration,type ExportInput,type ExportRunner } from './export-generation'
 import { runtimeFeatures,type RuntimeFeatures } from './features'
 import { newTestIdentityEncoding } from './file-format'
@@ -96,6 +96,7 @@ const now = () => new Date().toISOString()
 const json = JSON.stringify
 function fail(code: string, message: string): never { throw new ContractError(code, message) }
 type Row = Record<string, any>
+type SelectedExportAnswer = { binding: ExportAnswerBinding; input: ExportInput['answers'][number]; originalView?: { id: string; revision: number; history_id: string } }
 type ExecutionActionContext = PluginActionContext | { id: string; signal: AbortSignal; valid(): void; identity?: never; owner?: never; authorize?(request: unknown): void }
 type SurfaceWrite = Extract<ModelRequest, { type: 'write' }> & { input: Extract<Extract<ModelRequest, { type: 'write' }>['input'], { type: 'surface.update' }> }
 type SurfaceOperation = SurfaceWrite['input']['operations'][number]
@@ -1190,7 +1191,7 @@ export class RuntimeStore {
     const generated = generateExport({ root: this.root, title: this.task(task).title, resources: [...resources.values()], views: [{ bundle_id: view.bundle_resource_id, resource_ids: resourceIds, fragment_ids: bundle.export.filter(f => f.category === 'learning').map(f => f.id), citations: this.exportCitations(task, history.id), publication_pending: this.learningPublicationPending(task, historical ? view.view_id : view.id) }], answers: [] }, issue => diagnostics.push(issue))
     return { id: view.id, revision, view_id: historical ? view.view_id : view.id, history_id: history.id, selection: 'default-learning-only', complete: generated.issues.length === 0, issues: diagnostics, issue_codes: generated.issues, excluded_personal_fragments: bundle.export.filter(f => ['answer', 'feedback', 'mixed_personal'].includes(f.category)).map(f => f.id), notice: 'Checks this View revision only, not a saved file or semantic classification. No export job was created.' }
   }
-  private resolveExportSelection(r: Row): { rows: Row[]; selected: Row[]; materials: ExportMaterialBinding[]; resources: Map<string, any>; input: ExportInput; composition?: FrozenExportComposition } {
+  private resolveExportSelection(r: Row): { rows: Row[]; selected: SelectedExportAnswer[]; materials: ExportMaterialBinding[]; resources: Map<string, any>; input: ExportInput; composition?: FrozenExportComposition } {
     const hasMaterials = Object.hasOwn(r, 'material_selection'), uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
     const fields = Object.keys(r).filter(key => !['offset', 'feedback_ids', 'material_selection'].includes(key)).sort().join(',')
     if (!['answer_ids,task_id,type', 'answer_ids,task_id,type,view_ids', 'answer_ids,expected_revision,task_id,type,view_ids', 'answer_ids,expected_revision,fragment_selection,task_id,type,view_ids'].includes(fields) || (r.view_ids !== undefined && (!Array.isArray(r.view_ids) || !hasMaterials && !r.view_ids.length || r.view_ids.length > 50 || new Set(r.view_ids).size !== r.view_ids.length || r.view_ids.some((value: unknown) => typeof value !== 'string'))) || !Array.isArray(r.answer_ids) || r.answer_ids.length > 50 || new Set(r.answer_ids).size !== r.answer_ids.length || r.answer_ids.some((x: unknown) => typeof x !== 'string')) fail('INVALID_REQUEST', 'Invalid export selection')
@@ -1221,19 +1222,35 @@ export class RuntimeStore {
       v.learning_complete = v.fragments.length > 0 && bundle.export.filter(f => f.category === 'learning').every(fragment => v.fragments.some((selected: Row) => selected.id === fragment.id))
     })
     let answerBytes = 0
-    for (const answer of r.answer_ids) { answerBytes += this.one('SELECT length(CAST(value_json AS BLOB)) n FROM answers WHERE id=? AND task_id=?', answer, r.task_id).n; if (answerBytes > 8 * 1024 * 1024) fail('EXPORT_ANSWER_SIZE_LIMIT', 'Selected answer values exceed enabled 8 MiB limit; reduce the selection') }
+    const countAnswerBytes = (bytes: number) => {
+      answerBytes += bytes
+      if (answerBytes > 8 * 1024 * 1024) fail('EXPORT_ANSWER_SIZE_LIMIT', 'Selected answers and feedback exceed the enabled 8 MiB limit; reduce the selection')
+    }
+    const practice = this.learningHarness.practice
     const feedback = new Map<string, ReturnType<typeof exportLearningFeedback>>()
     for (const id of r.feedback_ids ?? []) {
-      const item = exportLearningFeedback(this.db, r.task_id, id, r.answer_ids)
-      answerBytes += Buffer.byteLength(item.text)
-      if (answerBytes > 8 * 1024 * 1024) fail('EXPORT_ANSWER_SIZE_LIMIT', 'Selected answers and feedback exceed the enabled 8 MiB limit; reduce the selection')
+      const item = practice.exportFeedback(r.task_id, { feedbackId: id }) ?? exportLearningFeedback(this.db, r.task_id, id, r.answer_ids)
+      if (!r.answer_ids.includes(item.answer_id) || feedback.has(item.answer_id)) fail('EXPORT_FEEDBACK_UNAVAILABLE', 'Select at most one confirmed feedback for each selected answer.')
+      countAnswerBytes(Buffer.byteLength(item.text))
       feedback.set(item.answer_id, item)
     }
-    const selected = r.answer_ids.map((answer: string) => {
+    const selected: SelectedExportAnswer[] = r.answer_ids.map((answer: string): SelectedExportAnswer => {
+      const item = feedback.get(answer), base = { answer_id: answer, ...(item ? { feedback_id: item.message_id } : {}) }
+      const attempt = practice.exportAttempt(r.task_id, answer)
+      if (attempt) {
+        const { question, response } = attempt, snapshot = this.learningHarness.questionForExport(r.task_id, question)
+        countAnswerBytes(Buffer.byteLength(json(response)))
+        return { binding: { ...base, question }, input: { practice_question: snapshot,
+          value: 'text' in response ? response.text : snapshot.body.choices?.[response.choice] ?? response,
+          label: `正式作答 · 原题版本 ${question.question_revision}`, feedback: item?.text } }
+      }
+      countAnswerBytes(this.one('SELECT length(CAST(value_json AS BLOB)) n FROM answers WHERE id=? AND task_id=?', answer, r.task_id).n)
       const row = this.one(`SELECT a.id,a.value_json,h.id history_id,h.view_id,h.view_revision,h.bundle_resource_id FROM answers a
         JOIN view_history h ON h.id=a.view_history_id AND h.task_id=a.task_id JOIN records m ON m.id=a.event_id AND m.task_id=a.task_id AND m.kind='answer.submitted'
         WHERE a.id=? AND a.task_id=?`, answer, r.task_id)
-      row.resource_ids = collect(row.history_id, row.bundle_resource_id); row.feedback = feedback.get(row.id); return row
+      return { binding: { ...base, history_id: row.history_id }, originalView: { id: row.view_id, revision: row.view_revision, history_id: row.history_id },
+        input: { bundle_id: row.bundle_resource_id, resource_ids: collect(row.history_id, row.bundle_resource_id), value: JSON.parse(row.value_json),
+          label: `正式作答 · 原题版本 ${row.view_revision}`, feedback: item?.text, citations: this.exportCitations(r.task_id, row.history_id) } }
     })
     if ([...resources.values()].reduce((bytes, resource) => bytes + resource.byte_length, 0) > 8 * 1024 * 1024) fail('EXPORT_RESOURCE_SIZE_LIMIT', 'Selected immutable resources exceed the enabled 8 MiB source limit; reduce the selection')
     const task = this.task(r.task_id)
@@ -1241,8 +1258,7 @@ export class RuntimeStore {
       root: this.root, title: task.title, resources: [...resources.values()], ...(documents.length ? { materials: documents.map(document => document.material) } : {}),
       views: rows.map(v => ({ bundle_id: v.bundle_resource_id, resource_ids: v.resource_ids, fragment_ids: v.fragments.map((f: Row) => f.id),
         citations: v.fragments.length ? this.exportCitations(r.task_id, v.history_id) : [], publication_pending: this.learningPublicationPending(r.task_id, v.id) })),
-      answers: selected.map(row => ({ bundle_id: row.bundle_resource_id, resource_ids: row.resource_ids, value: JSON.parse(row.value_json),
-        label: `正式作答 · 原题版本 ${row.view_revision}`, feedback: row.feedback?.text, citations: this.exportCitations(r.task_id, row.history_id) }))
+      answers: selected.map(answer => answer.input)
     }
     const composition = rows.length ? freezeExportComposition(this.db, this.epoch, r.task_id, rows.map(view => ({ id: view.id, revision: view.revision, bundle_resource_id: view.bundle_resource_id, learning_complete: view.learning_complete }))) : undefined
     if (composition) input.composition = composition
@@ -1250,13 +1266,13 @@ export class RuntimeStore {
   }
   private assertExportSelectionReadable(job: ExportJob): void {
     const fixed = job.snapshot as ExportSelectionBindings | null
-    if (fixed?.version !== 3 && fixed?.version !== 4) return
+    if (fixed?.version !== 3 && fixed?.version !== 4 && fixed?.version !== 5) return
     const verify = (history: Row, selected: boolean) => {
       this.collectExportResources(job.task_id, history.id, history.bundle_resource_id, new Map())
       if (selected) this.exportCitations(job.task_id, history.id)
     }
     try {
-      if (fixed.version === 4) for (const material of fixed.materials) {
+      if (fixed.version !== 3) for (const material of fixed.materials) {
         const { document_id, version } = material
         const current = this.learningHarness.materialForExport(job.task_id, { document_id, version }, true)
         if (!isDeepStrictEqual(material, current.binding)) fail('EXPORT_SOURCE_CHANGED', 'A material dependency changed')
@@ -1264,6 +1280,15 @@ export class RuntimeStore {
       }
       for (const view of fixed.views) verify(this.one('SELECT id,bundle_resource_id FROM view_history WHERE id=? AND task_id=? AND view_id=? AND view_revision=?', view.history_id, job.task_id, view.view_id, view.view_revision), view.fragments.length > 0)
       for (const answer of fixed.answers) {
+        if ('question' in answer) {
+          const practice = this.learningHarness.practice
+          const attempt = practice.exportAttempt(job.task_id, answer.answer_id)
+          if (!isDeepStrictEqual(attempt?.question, answer.question)) fail('EXPORT_SOURCE_CHANGED', 'A submitted answer no longer matches its original question')
+          this.learningHarness.questionForExport(job.task_id, answer.question)
+          if (answer.feedback_id && practice.exportFeedback(job.task_id, { feedbackId: answer.feedback_id })?.answer_id !== answer.answer_id)
+            fail('EXPORT_SOURCE_CHANGED', 'Feedback no longer matches the selected answer')
+          continue
+        }
         const history = this.one(`SELECT h.id,h.bundle_resource_id FROM answers a JOIN records m ON m.id=a.event_id AND m.task_id=a.task_id AND m.kind='answer.submitted'
           JOIN view_history h ON h.id=a.view_history_id AND h.task_id=a.task_id
           WHERE a.id=? AND a.task_id=? AND a.view_history_id=?`, answer.answer_id, job.task_id, answer.history_id)
@@ -1280,9 +1305,12 @@ export class RuntimeStore {
       const { document_id, version, title } = input.materials![issue.material_index]!
       return { ...issue, source: 'learning_material', document_id, version, title }
     }
-    const original = issue.answer_index !== undefined, source = original ? selected[issue.answer_index!]! : rows[issue.view_index]!
-    return { ...issue, source: original ? 'original_question' : 'current_view', view_id: original ? source.view_id : source.id,
-      revision: original ? source.view_revision : source.revision, history_id: source.history_id, ...(original ? { answer_id: source.id } : {}) }
+    if (issue.answer_index !== undefined) {
+      const answer = selected[issue.answer_index]!, source = answer.originalView!
+      return { ...issue, source: 'original_question', view_id: source.id, revision: source.revision, history_id: source.history_id, answer_id: answer.binding.answer_id }
+    }
+    const source = rows[issue.view_index]!
+    return { ...issue, source: 'current_view', view_id: source.id, revision: source.revision, history_id: source.history_id }
   }
   private exportRequest(r: Row): unknown {
     if (typeof r.task_id !== 'string') fail('INVALID_REQUEST', 'Export requires a task')
@@ -1290,9 +1318,9 @@ export class RuntimeStore {
     if (r.type === 'export.list' && Object.keys(r).sort().join(',') === 'task_id,type') return this.exports.list(r.task_id)
     if (r.type === 'export.answers') {
       if (Object.keys(r).some(key => !['type', 'task_id', 'cursor'].includes(key)) || r.cursor !== undefined && (typeof r.cursor !== 'string' || !r.cursor || r.cursor.length > 4096)) fail('INVALID_REQUEST', 'Invalid export answer directory')
-      const page = this.queries.query(r.task_id, 'export.answers', { type: 'list', input: { kind: 'answer', limit: 50, ...(r.cursor ? { cursor: r.cursor } : {}) } }) as { items: Row[]; next_cursor: string | null }
-      const feedback = this.db.prepare('SELECT message_id FROM learning_feedback_receipts WHERE task_id=? AND answer_id=?')
-      return { ...page, items: page.items.map(answer => ({ ...answer, feedback_id: (feedback.get(r.task_id, answer.id) as Row | undefined)?.message_id })) }
+      const page = this.queries.exportAnswers(r.task_id, r.cursor)
+      return { ...page, items: page.items.map(answer => ({ ...answer, feedback_id: (answer.kind === 'material'
+        ? this.learningHarness.practice.exportFeedback(r.task_id, { answerId: answer.id }) : learningFormFeedback(this.db, r.task_id, { answerId: answer.id }))?.message_id })) }
     }
     if (r.type === 'export.catalog') {
       if (Object.keys(r).sort().join(',') !== 'expected_revision,offset,task_id,type' || !Number.isSafeInteger(r.offset) || r.offset < 0 || !Number.isSafeInteger(r.expected_revision)) fail('INVALID_REQUEST', 'Invalid export directory')
@@ -1318,7 +1346,7 @@ export class RuntimeStore {
       if (Object.hasOwn(r, 'offset')) fail('INVALID_REQUEST', 'Start does not accept a diagnosis offset')
       if (this.exportChecks.busy()) fail('EXPORT_CHECK_BUSY', 'Cancel the active check and wait for worker exit before starting another')
       const request = JSON.parse(json(r)), resolved = this.resolveExportSelection(request)
-      const identity = (value: typeof resolved) => json([value.rows.map(v => [v.id, v.revision, v.history_id, v.fragments]), value.selected.map(v => [v.id, v.history_id, v.view_revision]), value.input, value.composition])
+      const identity = (value: typeof resolved) => json([value.rows.map(v => [v.id, v.revision, v.history_id, v.fragments]), value.selected.map(answer => answer.binding), value.input, value.composition])
       const source = identity(resolved), captured = captureCheck(resolved.input), fingerprint = captured.fingerprint, epoch = this.epoch
       return this.exportChecks.start(r.task_id, captured, () => {
         if (this.closed || this.epoch !== epoch) fail('EXPORT_SOURCE_CHANGED', 'Runtime generation changed')
@@ -1335,7 +1363,9 @@ export class RuntimeStore {
       if (Object.hasOwn(r, 'offset')) fail('INVALID_REQUEST', 'Export prepare does not accept a diagnosis offset')
       this.recovery.assertWrite()
       const { rows, selected, materials, resources, input, composition } = this.resolveExportSelection(r)
-      const task = this.task(r.task_id), job = this.exports.create(task.id, this.epoch, this.journal.selected(), [...resources.values()], { ...(materials.length ? { version: 4, materials } : { version: 3 }), title: task.title, views: rows.map(v => ({ view_id: v.id, history_id: v.history_id, view_revision: v.revision, fragments: v.fragments })), answer_ids: r.answer_ids, answers: selected.map(row => ({ answer_id: row.id, history_id: row.history_id, ...(row.feedback ? { feedback_id: row.feedback.message_id } : {}) })), ...(composition ? { runner: composition } : {}) })
+      const answers = selected.map(answer => answer.binding), task = this.task(r.task_id)
+      const version = answers.some(answer => 'question' in answer) ? { version: 5, materials } : materials.length ? { version: 4, materials } : { version: 3 }
+      const job = this.exports.create(task.id, this.epoch, this.journal.selected(), [...resources.values()], { ...version, title: task.title, views: rows.map(v => ({ view_id: v.id, history_id: v.history_id, view_revision: v.revision, fragments: v.fragments })), answer_ids: r.answer_ids, answers, ...(composition ? { runner: composition } : {}) })
       if (!this.exportRunner) {
         try { const result = generateExport(input), preview = this.exports.preview(job.id, result.html, result.issues); return { ...this.exports.public(job.id), html: preview.html } }
         catch (error) { this.exports.generationFailed(job.id, error instanceof ContractError ? error.code : 'EXPORT_GENERATION_FAILED'); throw error }
@@ -1345,7 +1375,7 @@ export class RuntimeStore {
         this.exportReaders.set(job.id, reader)
         void reader.generation.result.then(result => {
           if (!this.closed && !reader.cancelling && this.exports.get(job.id).phase === 'preparing') {
-            if (materials.length) this.assertExportSelectionReadable(job)
+            this.assertExportSelectionReadable(job)
             this.exports.preview(job.id, result.html, result.issues)
           }
         }).catch(error => {
@@ -1357,10 +1387,13 @@ export class RuntimeStore {
     if (typeof r.operation_id !== 'string') fail('INVALID_REQUEST', 'Export requires its original operation ID')
     const job = this.exports.get(r.operation_id)
     if (job.task_id !== r.task_id) fail('EXPORT_NOT_FOUND', 'Export is not in this task')
-    if (r.type === 'export.status' && Object.keys(r).sort().join(',') === 'operation_id,task_id,type') return this.exports.public(job.id)
+    if (r.type === 'export.status' && Object.keys(r).sort().join(',') === 'operation_id,task_id,type') {
+      if (job.phase === 'preview') this.assertExportSelectionReadable(job)
+      return this.exports.public(job)
+    }
     if (r.type === 'export.cancel' && Object.keys(r).sort().join(',') === 'operation_id,task_id,type') { const stopped = this.cancelExport(job.id); return stopped ? stopped.then(() => this.exports.public(job.id)) : this.exports.public(job.id) }
     if (r.type === 'export.preview' && Object.keys(r).sort().join(',') === 'operation_id,task_id,type' && job.phase === 'preview') {
-      this.assertExportSelectionReadable(job); return { ...this.exports.public(job.id), html: job.html }
+      this.assertExportSelectionReadable(job); return { ...this.exports.public(job), html: job.html }
     }
     if (r.type === 'export.internal.inspect' && Object.keys(r).sort().join(',') === 'operation_id,task_id,type' && job.phase === 'unknown' && job.destination) return { html: job.html, destination: job.destination }
     if (r.type === 'export.internal.resolve' && Object.keys(r).sort().join(',') === 'operation_id,phase,task_id,type' && ['saved', 'failed'].includes(r.phase)) { this.exports.resolve(job.id, r.phase); return this.exports.public(job.id) }

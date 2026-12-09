@@ -29,12 +29,13 @@ import { capacityPlan,rejectedContext } from '../model/capacity'
 import { normalizeToolInputJson } from '../model/json-normalization'
 import type { ModelLease,ModelService } from '../model/service'
 import { confirmedHarnessAnswer,type ConversationBinding } from '../runner/conversation'
+import { exportImageByteLimit } from '../view-resources'
 import { learningClarificationResult,learningQuestion,learningQuestionAnswer } from './clarifications'
 import { LearningContinuity } from './continuity'
 import { LearningGuidance,type BoundGuidance,type GuidanceEvidence,type Preparation } from './guidance'
 import { isCurrentLearningRun } from './harness-identity'
 import { authorityLearningVariant,explicitPreparationWork,learningContext,learningWorkspacePublicationWork,learningWorkspaceWork,tutoringReplySlot } from './harness-variant'
-import type { ExportLearningBody, ExportLearningMaterial, ExportMaterialBinding, ReadableExportBlock } from './material-export'
+import type { ExportLearningBody, ExportLearningMaterial, ExportMaterialBinding, ExportPracticeQuestion, ReadableExportBlock } from './material-export'
 import { MaterialPractice,materialPracticeContext } from './material-practice'
 import type { LearningMaterials } from './materials'
 import { confirmLearningFeedback,formalLearningAnswer,formalPracticeContext,learningFormFeedback,type LearningFeedback } from './practice'
@@ -220,14 +221,19 @@ export class LearningHarnessRuntime {
       })
   }
 
-  private readQuestion(task: string, question: MaterialQuestion) {
+  private readQuestion(task: string, question: MaterialQuestion, historical = false) {
     if (question.block_id === 'transfer' && question.question_revision === 1) {
       const value = this.guidance.transferSnapshot(task, question.document_id)
-      if (value) return { body: { kind: 'exercise' as const, label: '变式练习', question: value.text }, current: true, version: '1', origin: value.origin }
+      if (value) return { body: { kind: 'exercise' as const, label: '变式练习', question: value.text }, sources: [], current: true, version: '1', origin: value.origin }
     }
-    const owner = this.fragmentOwner(task, { material_id: question.document_id })
+    const owner = this.fragmentOwner(task, { material_id: question.document_id }, historical)
     const release = this.presentation.releaseOwner(task, question.document_id)!
     return { ...this.presentation.question(owner, question), origin: release.request_id }
+  }
+
+  questionForExport(task: string, question: MaterialQuestion): ExportPracticeQuestion {
+    const original = this.readQuestion(task, question, true)
+    return { body: publicExercise(original.body), citations: original.sources.map(source => this.exportCitation(task, source, false)) }
   }
 
   private currentMaterials(task: string, input: SavedLearningInput, fallback: readonly string[]): readonly string[] {
@@ -443,14 +449,14 @@ export class LearningHarnessRuntime {
     }).immediate()
   }
 
-  private fragmentOwner(task: string, selection: LearningFragmentOwner) {
+  private fragmentOwner(task: string, selection: LearningFragmentOwner, historical = false) {
     const resolve = () => {
       if (!this.db.prepare("SELECT 1 FROM tasks WHERE id=? AND state NOT IN ('deleting','stopping')").get(task))
         throw new ContractError('CONTENT_ACCESS_DENIED', 'The original task is no longer readable.')
       if ('object_id' in selection) return this.guidance.representation(task, selection.object_id, selection.candidate_id)
       if ('material_id' in selection) {
         if (!this.presentation.isMaterial(task, selection.material_id)) throw new ContractError('CONTENT_ACCESS_DENIED', 'The original material is no longer readable.')
-        const current = this.presentation.snapshot(task, selection.material_id)
+        const current = historical ? undefined : this.presentation.snapshot(task, selection.material_id)
         if (current && current.blocks.length > 1 && !current.blocks.some(block => block.parentId === current.rootId && this.canReadMaterialBlock(task, selection.material_id, block)))
           throw new ContractError('LEARNING_SOURCE_UNAVAILABLE', 'The material no longer has an accessible block.')
         return selection.material_id
@@ -487,7 +493,7 @@ export class LearningHarnessRuntime {
   }
 
   materialForExport(task: string, ref: LearningFragmentRef, historical = false) {
-    const owner = this.fragmentOwner(task, { material_id: ref.document_id })
+    const owner = this.fragmentOwner(task, { material_id: ref.document_id }, historical)
     if (!historical) this.presentation.assertVersion(owner, ref.version)
     const release = this.presentation.releaseOwner(task, ref.document_id)!
     const resources = new Map<string, ExportResource>()
@@ -500,12 +506,17 @@ export class LearningHarnessRuntime {
         : body.kind === 'prediction' ? { ...body, choices: body.choices.map(({ label }) => ({ label })) } : body
       const citations = (sources ?? []).map(source => this.exportCitation(task, source, false))
       const block: ReadableExportBlock = { id, title, body: visible, citations }
-      if (body.kind === 'image' && resource && (resource.mime === 'image/png' || resource.mime === 'image/jpeg')) {
-        let file: ExportResource | undefined
-        try { file = this.materials.exportImage(task, resource) }
-        catch (error) { if (!(error instanceof ContractError)) throw error }
-        if (file) { resources.set(file.id, file); block.image = { id: file.id, mime: resource.mime } }
-        else block.missing_image = true
+      if (body.kind === 'image') {
+        if (!resource) block.image_omission = 'LEARNING_IMAGE_OMITTED'
+        else if (resource.mime !== 'image/png' && resource.mime !== 'image/jpeg') block.image_omission = 'LEARNING_IMAGE_FORMAT_UNSUPPORTED'
+        else if (resource.byte_length > exportImageByteLimit) block.image_omission = 'LEARNING_IMAGE_SIZE_LIMIT'
+        else {
+          let file: ExportResource | undefined
+          try { file = this.materials.exportImage(task, resource) }
+          catch (error) { if (!(error instanceof ContractError)) throw error }
+          if (file) { resources.set(file.id, file); block.image = { id: file.id, mime: resource.mime } }
+          else block.image_omission = 'LEARNING_IMAGE_OMITTED'
+        }
       }
       material.blocks.push(block)
     }

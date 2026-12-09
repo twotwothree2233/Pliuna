@@ -1,21 +1,53 @@
-import { _electron as electron, expect, test, type ElectronApplication } from '@playwright/test'
+import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import type { LearningFragment, LearningMaterialPage } from '../../src/shared/learning-presentation'
+import { crc32 } from 'node:zlib'
+import type { LearningFragment, LearningFragmentRef, LearningMaterialPage } from '../../src/shared/learning-presentation'
 import type { HostRequest } from '../../src/shared/types'
 import { modelServer, textStream, toolStream } from '../helpers/model-server'
+
+const pngBytes = () => Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/XK0AAAAASUVORK5CYII=', 'base64')
+const launchExportApp = (root: string) => electron.launch({ executablePath: createRequire(import.meta.url)('electron') as string,
+  args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root, PLIUNA_WEB: '' } })
+const exportClient = (page: () => Page) => {
+  const request = (input: HostRequest) => page().evaluate(r => window.pliuna.request(r), input)
+  const call = async <T,>(input: HostRequest) => {
+    const result = await request(input)
+    if (!result.ok) throw Error(`${input.type}: ${result.error.code} ${result.error.message}`)
+    return result.data as T
+  }
+  return { request, call }
+}
+async function createExportTask(page: Page, modelUrl: string) {
+  const { call } = exportClient(() => page)
+  await call({ type: 'model.configure', configuration: { id: 'export-test', base_url: modelUrl, wire_model_id: 'wire', context_tokens: 48_000, compatibility_profile: 'chat-max-tokens' }, api_key: 'synthetic', confirm_memory_only: true })
+  await page.getByRole('button', { name: '创建第一个任务', exact: true }).click()
+  await page.getByLabel('任务名称').fill('Export acceptance')
+  await page.getByRole('button', { name: '创建任务', exact: true }).click()
+  return (await call<{ id: string }[]>({ type: 'host.tasks' }))[0]!.id
+}
+async function materialRequest(page: Page, task_id: string, text: string, import_ids: string[], current_material?: LearningFragmentRef) {
+  const { call } = exportClient(() => page)
+  const { request_id } = await call<{ request_id: string }>({ type: 'request.submit', task_id, text, model_config_id: 'export-test', request_key: randomUUID(),
+    resource_ids: [], import_ids, learning_workspace: { delivery: 'material', ...(current_material ? { current_material } : {}) } })
+  await expect.poll(async () => (await call<{ run_state: string }>({ type: 'request.status', task_id, request_id })).run_state).toBe('completed')
+}
 
 test('exports the fixed, authorized version of a new learning material to standalone HTML', async () => {
   test.setTimeout(60_000)
   const title = 'Offline material', first = 'Publish offline material', revise = 'Revise the first paragraph'
   let target: { documentId: string; version: string; blockId: string }
-  let imageKey: string
+  let imageKey: string, exerciseId: string
   const model = await modelServer(({ body }, response) => {
     const last = body.messages.at(-1)
+    if (body.messages.some((item: { content?: string }) => item.content?.startsWith('{"original_question"'))) {
+      if (last.role === 'tool') return textStream(response, '')
+      return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: 'PRIVATE_CONFIRMED_FEEDBACK' }, '', 'practice-feedback')
+    }
     if (last.role === 'tool') {
       if (last.tool_call_id === 'list-inputs') {
         const items = JSON.parse(last.content).data.items as { display_name: string; material_key: string }[]
@@ -34,7 +66,8 @@ test('exports the fixed, authorized version of a new learning material to standa
         ], finish: true }, '', 'publish-doc')
       }
       if (last.tool_call_id === 'read-before-edit') return toolStream(response, 'content_submit', { documentId: target.documentId, version: target.version,
-        edits: [{ type: 'replace', blockId: target.blockId, body: '## Revised explanation\n\nThe new text stays in the current version.' }] }, '', 'edit-doc')
+        edits: [{ type: 'replace', blockId: target.blockId, body: '## Revised explanation\n\nThe new text stays in the current version.' },
+          { type: 'replace', blockId: exerciseId, body: { kind: 'exercise', label: 'Revised exercise', question: 'Find the value of y.' } }] }, '', 'edit-doc')
       return textStream(response, '')
     }
     const goal = body.messages.findLast((item: { role: string; content?: string }) => item.role === 'user' && [first, revise].includes(item.content ?? ''))?.content
@@ -43,25 +76,14 @@ test('exports the fixed, authorized version of a new learning material to standa
     textStream(response, '')
   })
   const root = await mkdtemp(join(tmpdir(), 'pliuna-material-export-'))
-  const targetFile = join(root, 'offline.html'), withdrawnFile = join(root, 'withdrawn.html'), png = join(root, 'diagram.png')
-  await writeFile(png, Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/XK0AAAAASUVORK5CYII=', 'base64'))
-  const executablePath = createRequire(import.meta.url)('electron') as string
-  const launch = () => electron.launch({ executablePath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root, PLIUNA_WEB: '' } })
+  const targetFile = join(root, 'offline.html'), answersFile = join(root, 'answers.html'), withdrawnFile = join(root, 'withdrawn.html'), png = join(root, 'diagram.png')
+  await writeFile(png, pngBytes())
   let app: ElectronApplication | undefined
   try {
-    app = await launch()
+    app = await launchExportApp(root)
     let page = await app.firstWindow()
-    const request = (input: HostRequest) => page.evaluate(r => window.pliuna.request(r), input)
-    const call = async <T,>(input: HostRequest) => {
-      const result = await request(input)
-      if (!result.ok) throw Error(`${input.type}: ${result.error.code} ${result.error.message}`)
-      return result.data as T
-    }
-    await call({ type: 'model.configure', configuration: { id: 'export-test', base_url: model.url, wire_model_id: 'wire', context_tokens: 48_000, compatibility_profile: 'chat-max-tokens' }, api_key: 'synthetic', confirm_memory_only: true })
-    await page.getByRole('button', { name: '创建第一个任务', exact: true }).click()
-    await page.getByLabel('任务名称').fill('Export acceptance')
-    await page.getByRole('button', { name: '创建任务', exact: true }).click()
-    const { id: task_id } = (await call<{ id: string }[]>({ type: 'host.tasks' }))[0]!
+    const { request, call } = exportClient(() => page)
+    const task_id = await createExportTask(page, model.url)
     const library = () => call<{ items: { operation_id: string; state: string; resource: { id: string } }[] }>({ type: 'material.list', task_id })
     await app.evaluate(({ dialog }, file) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] }) }, png)
     const pick = await call<{ items: { operation_id: string }[] }>({ type: 'material.pick', task_id })
@@ -69,16 +91,21 @@ test('exports the fixed, authorized version of a new learning material to standa
     const text = await call<{ items: { operation_id: string }[] }>({ type: 'material.text', task_id, display_name: 'Source note', text: 'A source for the restricted explanation.' })
     const import_ids = [pick.items[0]!.operation_id, text.items[0]!.operation_id]
     await expect.poll(async () => (await library()).items.filter(item => import_ids.includes(item.operation_id) && item.state === 'success').length).toBe(2)
-    const submit = async (text: string, current_material?: { document_id: string; version: string }) => {
-      const { request_id } = await call<{ request_id: string }>({ type: 'request.submit', task_id, text, model_config_id: 'export-test', request_key: randomUUID(),
-        resource_ids: [], import_ids: current_material ? [] : import_ids, learning_workspace: { delivery: 'material', ...(current_material ? { current_material } : {}) } })
-      await expect.poll(async () => (await call<{ run_state: string }>({ type: 'request.status', task_id, request_id })).run_state).toBe('completed')
-    }
     const directory = () => call<LearningMaterialPage>({ type: 'host.learning.materials', task_id })
-    await submit(first)
+    await materialRequest(page, task_id, first, import_ids)
     const { document_id, version } = (await directory()).materials[0]!
     const fragment = await call<LearningFragment>({ type: 'host.learning.fragment', task_id, material_id: document_id })
     target = { documentId: document_id, version, blockId: fragment.blocks[0]!.id }
+    const exercise = fragment.blocks.find(block => block.kind === 'exercise')!
+    exerciseId = exercise.id
+    const question = { document_id, block_id: exercise.id, question_revision: exercise.revision }, intent_key = randomUUID()
+    const receipt = await call<{ answer_id: string }>({ type: 'host.learning.practice', task_id, action: 'submit', question, intent_key, response: { text: 'PRIVATE_SUBMITTED_RESPONSE' } })
+    await call({ type: 'host.learning.practice', task_id, action: 'draft', question, expected_revision: 0, response: { text: 'PRIVATE_UNSUBMITTED_DRAFT' } })
+    const feedback = await call<{ request_id: string }>({ type: 'request.submit', task_id, text: 'Assess the exact answer', model_config_id: 'export-test',
+      request_key: randomUUID(), resource_ids: [], import_ids: [], learning_feedback: { intent_key, material_question: question } })
+    await expect.poll(async () => (await call<{ run_state: string }>({ type: 'request.status', task_id, request_id: feedback.request_id })).run_state).toBe('completed')
+    const answerDirectory = await call<{ items: { id: string; feedback_id?: string }[] }>({ type: 'export.answers', task_id })
+    expect(answerDirectory.items).toEqual([expect.objectContaining({ id: receipt.answer_id, feedback_id: expect.any(String) })])
     const modelsAfterPublication = model.exchanges.length
 
     const panel = () => page.getByRole('dialog', { name: '导出离线材料' })
@@ -94,7 +121,21 @@ test('exports the fixed, authorized version of a new learning material to standa
     const save = () => panel().getByRole('button', { name: '选择位置并保存 HTML' }).click()
     const preview = () => page.frameLocator('iframe[title="固定快照离线预览"]')
     const jobs = () => call<{ id: string; phase: string }[]>({ type: 'export.list', task_id })
+    await app.evaluate(({ ipcMain }) => {
+      const handlers = (ipcMain as any)._invokeHandlers, original = handlers.get('pliuna:request')
+      let release!: () => void
+      const wait = new Promise<void>(resolve => { release = resolve })
+      const gate = (ipcMain as any).previewGate = { entered: false, release }
+      handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
+        if (input.type === 'export.preview' && !gate.entered) { gate.entered = true; await wait; handlers.set('pliuna:request', original) }
+        return original(event, input)
+      })
+    })
     await open(); await inspect('完整性检查通过'); await prepare()
+    await expect.poll(() => app!.evaluate(({ ipcMain }) => (ipcMain as any).previewGate.entered)).toBe(true)
+    await expect(panel().getByRole('button', { name: '选择位置并保存 HTML' })).toBeDisabled()
+    await expect(panel().locator('iframe')).toHaveCount(0)
+    await app.evaluate(({ ipcMain }) => (ipcMain as any).previewGate.release())
     await expect(preview().getByRole('heading', { name: 'Original explanation' })).toBeVisible()
     await expect(preview().getByRole('cell', { name: '12 cm', exact: true })).toBeVisible()
     await expect(preview().locator('math mfrac')).toHaveCount(1)
@@ -102,7 +143,7 @@ test('exports the fixed, authorized version of a new learning material to standa
     expect(model.exchanges).toHaveLength(modelsAfterPublication)
     const original = (await jobs())[0]!
 
-    await submit(revise, { document_id, version })
+    await materialRequest(page, task_id, revise, [], { document_id, version })
     expect((await directory()).materials[0]!.version).not.toBe(version)
     await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, targetFile)
     await save()
@@ -127,14 +168,36 @@ test('exports the fixed, authorized version of a new learning material to standa
     await (await app.browserWindow(offline)).evaluate(window => window.destroy())
 
     await panel().getByRole('button', { name: '关闭导出' }).click()
+    await open()
+    await panel().getByText('可选：附带已提交作答（已选 0 份）', { exact: true }).click()
+    const answerBox = panel().getByRole('checkbox', { name: new RegExp(receipt.answer_id.slice(0, 8)) })
+    const feedbackBox = panel().getByRole('checkbox', { name: '附带此作答的反馈' })
+    await expect(answerBox).not.toBeChecked()
+    await expect(feedbackBox).toBeDisabled()
+    await answerBox.check(); await feedbackBox.check(); await prepare()
+    await expect(preview().getByText('Find the value of y.')).toBeVisible()
+    await expect(preview().getByText('Find the value of x.')).toBeVisible()
+    await expect(preview().getByText('PRIVATE_SUBMITTED_RESPONSE')).toBeVisible()
+    await expect(preview().getByText('PRIVATE_CONFIRMED_FEEDBACK')).toBeVisible()
+    await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, answersFile)
+    await save()
+    await expect(panel().getByRole('status').filter({ hasText: '导出状态：saved' })).toBeVisible()
+    const answersHtml = await readFile(answersFile, 'utf8')
+    expect(answersHtml).toContain('Find the value of x.')
+    expect(answersHtml).toContain('PRIVATE_CONFIRMED_FEEDBACK')
+    expect(answersHtml).not.toMatch(/PRIVATE_UNSUBMITTED_DRAFT|PRIVATE_RUBRIC|PRIVATE_SOLUTION/)
+    await panel().getByRole('button', { name: '关闭导出' }).click()
+
     await open(); await prepare()
     await expect(preview().getByRole('heading', { name: 'Revised explanation' })).toBeVisible()
     await expect(preview().getByRole('heading', { name: 'Restricted explanation' })).toBeVisible()
+    const withdrawn = (await jobs())[0]!
     await call({ type: 'material.delete', task_id, resource_id: (await library()).items.find(item => item.operation_id === import_ids[1])!.resource.id, confirm: true })
-    await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, withdrawnFile)
-    await save()
     await expect(panel().getByRole('alert')).toContainText('EXPORT_SOURCE_CHANGED')
     await expect(panel().locator('iframe')).toHaveCount(0)
+    await expect(panel().getByRole('button', { name: '选择位置并保存 HTML' })).toBeDisabled()
+    await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, withdrawnFile)
+    expect(await request({ type: 'export.save', task_id, operation_id: withdrawn.id, partial: false })).toMatchObject({ ok: false, error: { code: 'EXPORT_SOURCE_CHANGED' } })
     await expect(readFile(withdrawnFile)).rejects.toMatchObject({ code: 'ENOENT' })
     await panel().getByRole('button', { name: '取消并释放本次快照' }).click()
     await inspect('存在遗漏，完整导出受阻')
@@ -144,8 +207,135 @@ test('exports the fixed, authorized version of a new learning material to standa
     await expect(preview().getByText('RESTRICTED_BLOCK', { exact: false })).toHaveCount(0)
     await expect(panel().getByRole('button', { name: '选择位置并保存 HTML' })).toBeDisabled()
     const interrupted = (await jobs())[0]!
-    await app.close(); app = await launch(); page = await app.firstWindow()
+    await app.close(); app = await launchExportApp(root); page = await app.firstWindow()
     await expect.poll(jobs).toEqual(expect.arrayContaining([expect.objectContaining({ id: original.id, phase: 'saved' }), expect.objectContaining({ id: interrupted.id, phase: 'interrupted' })]))
+  } finally {
+    await app?.close().catch(() => {}); await model.close(); await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('keeps a frozen version readable when only a later revision used the withdrawn source', async () => {
+  const first = 'Publish the independent draft', revise = 'Replace the paragraph with one based on the source'
+  let target: { documentId: string; version: string; blockId: string }
+  const model = await modelServer(({ body }, response) => {
+    const last = body.messages.at(-1)
+    if (last.tool_call_id === 'list-inputs') {
+      const { material_key } = JSON.parse(last.content).data.items[0]
+      return toolStream(response, 'read_request_material', { material_key }, '', 'read-source')
+    }
+    if (last.tool_call_id === 'read-source') {
+      const { source_key } = JSON.parse(last.content).data
+      return toolStream(response, 'content_submit', { documentId: target.documentId, version: target.version,
+        edits: [{ type: 'replace', blockId: target.blockId, body: { kind: 'markdown', text: `NEW_SOURCED_TEXT [[${source_key}]]`, source_keys: [source_key] } }] }, '', 'edit-doc')
+    }
+    if (last.role === 'tool') return textStream(response, '')
+    const goal = body.messages.findLast((item: { role: string; content?: string }) => item.role === 'user' && [first, revise].includes(item.content ?? ''))?.content
+    if (goal === first) return toolStream(response, 'publish_learning_material', { title: 'Independent material', blocks: [{ kind: 'markdown', text: 'OLD_INDEPENDENT_TEXT' }], finish: true }, '', 'publish-doc')
+    if (goal === revise) return toolStream(response, 'list_request_materials', {}, '', 'list-inputs')
+    textStream(response, '')
+  })
+  const root = await mkdtemp(join(tmpdir(), 'pliuna-material-export-historical-'))
+  let app: ElectronApplication | undefined
+  try {
+    app = await launchExportApp(root)
+    const page = await app.firstWindow(), { call, request } = exportClient(() => page)
+    const task_id = await createExportTask(page, model.url)
+    const directory = () => call<LearningMaterialPage>({ type: 'host.learning.materials', task_id })
+    const library = () => call<{ items: { operation_id: string; state: string; resource: { id: string } }[] }>({ type: 'material.list', task_id })
+    await materialRequest(page, task_id, first, [])
+    const { document_id, version } = (await directory()).materials[0]!
+    const fragment = () => call<LearningFragment>({ type: 'host.learning.fragment', task_id, material_id: document_id })
+    target = { documentId: document_id, version, blockId: (await fragment()).blocks[0]!.id }
+    const job = await call<{ id: string }>({ type: 'export.prepare', task_id, answer_ids: [], material_selection: [{ document_id, version }] })
+    const jobRequest = { task_id, operation_id: job.id }
+    await expect.poll(async () => (await call<{ phase: string }>({ type: 'export.status', ...jobRequest })).phase).toBe('preview')
+
+    const text = await call<{ items: { operation_id: string }[] }>({ type: 'material.text', task_id, display_name: 'New source', text: 'Only the new version uses this source.' })
+    const operation = text.items[0]!.operation_id
+    const imported = async () => (await library()).items.find(item => item.operation_id === operation)
+    await expect.poll(async () => (await imported())?.state).toBe('success')
+    await materialRequest(page, task_id, revise, [operation], { document_id, version })
+    expect((await fragment()).blocks[0]!.fallback).toContain('NEW_SOURCED_TEXT')
+    await call({ type: 'material.delete', task_id, resource_id: (await imported())!.resource.id, confirm: true })
+    expect(await request({ type: 'host.learning.fragment', task_id, material_id: document_id })).toMatchObject({ ok: false, error: { code: 'LEARNING_SOURCE_UNAVAILABLE' } })
+    const preview = await call<{ html: string }>({ type: 'export.preview', ...jobRequest })
+    expect(preview.html).toContain('OLD_INDEPENDENT_TEXT')
+    expect(preview.html).not.toContain('NEW_SOURCED_TEXT')
+    const targetFile = join(root, 'independent.html')
+    await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, targetFile)
+    expect(await call({ type: 'export.save', ...jobRequest, partial: false })).toMatchObject({ phase: 'saved' })
+    expect(await readFile(targetFile, 'utf8')).toContain('OLD_INDEPENDENT_TEXT')
+  } finally {
+    await app?.close().catch(() => {}); await model.close(); await rm(root, { recursive: true, force: true })
+  }
+})
+
+function largePng(value: number) {
+  const png = pngBytes(), text = Buffer.alloc(4 * 1024 * 1024 + 256 * 1024, value)
+  text.write('Comment\0')
+  const chunkBody = Buffer.concat([Buffer.from('tEXt'), text]), length = Buffer.alloc(4), checksum = Buffer.alloc(4)
+  length.writeUInt32BE(text.length); checksum.writeUInt32BE(crc32(chunkBody))
+  return Buffer.concat([png.subarray(0, -12), length, chunkBody, checksum, png.subarray(-12)])
+}
+
+test('reports oversized and unsupported images and saves their text alternatives', async () => {
+  const images = [
+    { name: 'first.png', body: largePng(65), fallback: 'First image description.' },
+    { name: 'second.png', body: largePng(66), fallback: 'Second image description.' },
+    { name: 'small.gif', body: Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64'), fallback: 'GIF description.' },
+    { name: 'small.webp', body: Buffer.from('UklGRhoAAABXRUJQVlA4TA0AAAAvAAAAEAcQERGIiP4HAA==', 'base64'), fallback: 'WebP description.' },
+  ]
+  const model = await modelServer(({ body }, response) => {
+    const last = body.messages.at(-1)
+    if (last.tool_call_id === 'list-inputs') {
+      const items = JSON.parse(last.content).data.items as { display_name: string; material_key: string }[]
+      return toolStream(response, 'publish_learning_material', { title: 'Material with images', blocks: [
+        { kind: 'markdown', text: 'The explanation remains exportable.' },
+        ...images.map(({ name, fallback }) => ({ kind: 'image', label: name, fallback, material_key: items.find(item => item.display_name === name)!.material_key })),
+      ], finish: true }, '', 'publish-doc')
+    }
+    if (last.role === 'user') return toolStream(response, 'list_request_materials', {}, '', 'list-inputs')
+    textStream(response, '')
+  })
+  const root = await mkdtemp(join(tmpdir(), 'pliuna-material-export-fallbacks-'))
+  let app: ElectronApplication | undefined
+  try {
+    const files = await Promise.all(images.map(async image => { const file = join(root, image.name); await writeFile(file, image.body); return file }))
+    app = await launchExportApp(root)
+    const page = await app.firstWindow(), { call } = exportClient(() => page)
+    const task_id = await createExportTask(page, model.url)
+    await app.evaluate(({ dialog }, filePaths) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths }) }, files)
+    const pick = await call<{ items: { operation_id: string }[] }>({ type: 'material.pick', task_id })
+    const importIds = pick.items.map(item => item.operation_id)
+    await expect.poll(async () => (await call<{ items: { operation_id: string; state: string }[] }>({ type: 'material.list', task_id })).items
+      .filter(item => importIds.includes(item.operation_id) && item.state === 'success').length).toBe(4)
+    await materialRequest(page, task_id, 'Publish a note with the selected images', importIds)
+    const { document_id } = (await call<LearningMaterialPage>({ type: 'host.learning.materials', task_id })).materials[0]!
+    const live = await call<LearningFragment>({ type: 'host.learning.fragment', task_id, material_id: document_id })
+    expect(live.blocks.filter(block => block.kind === 'image' && block.available)).toHaveLength(4)
+
+    await page.getByRole('button', { name: '导出内容', exact: true }).click()
+    const panel = page.getByRole('dialog', { name: '导出离线材料' })
+    await expect(panel.getByRole('checkbox', { name: 'Material with images' })).toBeChecked()
+    await panel.getByRole('button', { name: '检查当前导出选择' }).click()
+    await expect(panel.getByRole('status').filter({ hasText: /存在遗漏.*4 项诊断/ })).toBeVisible()
+    await expect(panel.getByText(/LEARNING_IMAGE_SIZE_LIMIT/)).toHaveCount(2)
+    await expect(panel.getByText(/LEARNING_IMAGE_FORMAT_UNSUPPORTED/)).toHaveCount(2)
+    await panel.getByRole('button', { name: '固定快照并预览' }).click()
+    const preview = page.frameLocator('iframe[title="固定快照离线预览"]')
+    for (const { fallback } of images) await expect(preview.getByText(fallback)).toBeVisible()
+    await expect(preview.getByRole('img')).toHaveCount(0)
+    const save = panel.getByRole('button', { name: '选择位置并保存 HTML' })
+    await expect(save).toBeDisabled()
+    await panel.getByRole('checkbox', { name: '我确认部分导出，文件内保留遗漏提示' }).check()
+    const targetFile = join(root, 'fallbacks.html')
+    await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, targetFile)
+    await save.click()
+    await expect(panel.getByRole('status').filter({ hasText: '导出状态：saved' })).toBeVisible()
+    const html = await readFile(targetFile, 'utf8')
+    expect(html).toContain('The explanation remains exportable.')
+    expect(html).toContain('部分导出 · 遗漏清单')
+    for (const { fallback } of images) expect(html).toContain(fallback)
   } finally {
     await app?.close().catch(() => {}); await model.close(); await rm(root, { recursive: true, force: true })
   }

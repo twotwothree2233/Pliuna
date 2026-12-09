@@ -3,9 +3,11 @@ import { hostRequest } from './ModelSettings'
 import type { ExportSelection, Snapshot } from '../../shared/types'
 import type { LearningFragmentRef, LearningMaterial, LearningMaterialPage } from '../../shared/learning-presentation'
 type CatalogFragment = { id: string; category: string; selectable: boolean; personal_binding?: { answer_id: string; view_history_id: string } }
+const sourceChanged = (error: unknown) => error instanceof Error && 'code' in error && error.code === 'EXPORT_SOURCE_CHANGED'
 export function ExportPanel({ snapshot, close }: { snapshot: Snapshot; close(): void }) {
   const [job, setJob] = useState<any>(null), [busy, setBusy] = useState(false), [error, setError] = useState(''), [partial, setPartial] = useState(false), [answers, setAnswers] = useState<string[]>([]), [history, setHistory] = useState<any[]>([])
   const [check, setCheck] = useState<any>(null)
+  const [loadedPreview, setLoadedPreview] = useState<string>()
   const [feedbackIds, setFeedbackIds] = useState<string[]>([])
   const [inspection, setInspection] = useState<any>(null)
   const checkEpoch = useRef(0), checkId = useRef<string | null>(null)
@@ -95,23 +97,47 @@ export function ExportPanel({ snapshot, close }: { snapshot: Snapshot; close(): 
   async function status(id: string) {
     const epoch = queryEpoch.current
     const next = await hostRequest<any>({ type: 'export.status', task_id, operation_id: id })
-    if (next.phase === 'preview' && alive.current && epoch === queryEpoch.current) setJob(next)
     const result = next.phase === 'preview' ? await hostRequest<any>({ type: 'export.preview', task_id, operation_id: id }) : next
     if (alive.current && epoch === queryEpoch.current) setJob(result)
   }
+  function previewError(error: unknown, id?: string) {
+    queryEpoch.current++
+    setJob((old: any) => old && (!id || old.id === id) ? { ...old, html: undefined, sourceInvalid: old.sourceInvalid || sourceChanged(error) } : old)
+    setLoadedPreview(undefined)
+    setError(String(error))
+  }
   useEffect(() => {
-    if (job?.phase !== 'preparing') return
+    const { id, phase, html } = job ?? {}
+    if (!(phase === 'preparing' && !busy) && !(phase === 'preview' && html)) return
     let active = true, timer: ReturnType<typeof setTimeout>
-    const poll = async () => { try { if (active) await status(job.id) } catch (e) { if (active) setError(String(e)) }; if (active) timer = setTimeout(poll, 500) }
-    timer = setTimeout(poll, 100)
+    const epoch = queryEpoch.current, current = () => active && alive.current && epoch === queryEpoch.current
+    const poll = async () => {
+      if (!current()) return
+      try {
+        if (phase === 'preparing') {
+          await status(id)
+          if (current()) setError('')
+        }
+        else {
+          const next = await hostRequest<any>({ type: 'export.status', task_id, operation_id: id })
+          if (current() && next.phase !== 'preview') { setLoadedPreview(undefined); setJob(next) }
+        }
+      } catch (error) {
+        if (!current()) return
+        if (phase === 'preview' || sourceChanged(error)) { previewError(error, id); return }
+        setError(String(error))
+      }
+      if (current()) timer = setTimeout(poll, phase === 'preparing' ? 500 : 1000)
+    }
+    timer = setTimeout(poll, phase === 'preparing' ? 100 : 1000)
     return () => { active = false; clearTimeout(timer) }
-  }, [job?.id, job?.phase])
+  }, [task_id, job?.id, job?.phase, Boolean(job?.html), busy])
   async function act(work: () => Promise<void>) {
     queryEpoch.current++; setBusy(true); setError('')
     try { await work(); await reload() }
     catch (e) {
-      if (e instanceof Error && 'code' in e && e.code === 'EXPORT_SOURCE_CHANGED') setJob((old: any) => old && { ...old, html: undefined, sourceInvalid: true })
-      setError(String(e))
+      if (sourceChanged(e)) previewError(e)
+      else setError(String(e))
     } finally { queryEpoch.current++; setBusy(false) }
   }
   async function dismiss() {
@@ -141,9 +167,9 @@ export function ExportPanel({ snapshot, close }: { snapshot: Snapshot; close(): 
         setFeedbackIds(old => checked ? [...old, id] : old.filter(value => value !== id))
       }} />附带此作答的反馈</label>}
     </div>)}{answerCursor && <button disabled={busy} onClick={() => void act(() => loadAnswers(true))}>加载更多可选作答</button>}</details><button disabled={!canPrepare || inspection?.exited === false} onClick={() => void inspectSelection()}>检查当前导出选择</button>{inspection && <section aria-label="后台预检状态"><p role="status">预检状态：{({ starting: '启动中', checking: '检查中', cancelling: '取消中，等待线程退出', cancelled: '已取消，线程已退出', ready: '检查完成', failed: '检查失败', invalidated: '来源已变化，请重新检查' } as Record<string, string>)[inspection.phase]}{inspection.phase === 'checking' ? '；可继续选择或关闭面板' : ''}</p><button disabled={inspection.phase !== 'checking'} onClick={() => void cancelInspection().catch(e => setError(String(e)))}>取消本次检查</button></section>}{visibleCheck && <section aria-label="导出选择检查"><p role="status">{visibleCheck.complete ? '完整性检查通过' : '存在遗漏，完整导出受阻'} · {visibleCheck.issue_count} 项诊断</p><p>包含已选作答的冻结原题；修改当前内容不会修改旧原题。检查不创建作业，保存前仍会重新核验。</p><ul>{visibleCheck.issues.map((issue: any, i: number) => <li key={i}>{issue.source === 'composition' ? '成稿范围' : issue.source === 'learning_material' ? issue.title : <>{issue.source === 'original_question' ? '冻结原题' : '当前内容'} · View {issue.view_id} · 版本 {issue.revision} · 历史 {issue.history_id}</>} · {issue.code}{issue.block_id ? ` · 段落 ${issue.block_id}` : ''}{issue.fragment_id ? ` · 片段 ${issue.fragment_id}` : ''}{issue.element_id ? ` · 元素 ${issue.element_id}` : ''}{issue.node_path !== undefined ? ` · 节点 ${issue.node_path}` : ''}</li>)}</ul>{visibleCheck.next_offset !== null && <button disabled={busy} onClick={() => void act(() => inspectSelection(visibleCheck.next_offset))}>加载更多诊断</button>}</section>}<button disabled={!canPrepare} onClick={() => void act(async () => { setJob(await hostRequest({ type: 'export.prepare', ...selection })); setPartial(false) })}>固定快照并预览</button></>}
-    {job && <><p role="status">导出状态：{job.phase} · {job.bytes ?? 0} 字节{job.phase === 'failed' && job.reason ? ` · ${job.reason}` : ''}</p>{job.selection && <p>已固定范围版本 {job.selection.composition_version ?? '尚未建立'} · {job.selection.state === 'complete' ? '完整工作版' : '部分工作版'} · {job.selection.unresolved_count} 项缺项 · {job.selection.omitted_count} 个未完整选择片段</p>}{job.html && <iframe title="固定快照离线预览" sandbox="" srcDoc={job.html} style={{ width: '100%', height: 300, border: '1px solid var(--line)' }} />}
+    {job && <><p role="status">导出状态：{job.phase} · {job.bytes ?? 0} 字节{job.phase === 'failed' && job.reason ? ` · ${job.reason}` : ''}</p>{job.selection && <p>已固定范围版本 {job.selection.composition_version ?? '尚未建立'} · {job.selection.state === 'complete' ? '完整工作版' : '部分工作版'} · {job.selection.unresolved_count} 项缺项 · {job.selection.omitted_count} 个未完整选择片段</p>}{job.html && <iframe key={job.id} title="固定快照离线预览" sandbox="" srcDoc={job.html} onLoad={() => setLoadedPreview(job.id)} style={{ width: '100%', height: 300, border: '1px solid var(--line)' }} />}
       {job.issues?.length > 0 && <><p className="error">完整导出被以下遗漏阻止：</p><ul>{job.issues.map((issue: string, i: number) => <li key={i}>{issue}</li>)}</ul><label><input type="checkbox" checked={partial} onChange={e => setPartial(e.target.checked)} />我确认部分导出，文件内保留遗漏提示</label></>}
-      <button disabled={busy || job.phase !== 'preview' || job.sourceInvalid || Boolean(job.issues?.length && !partial)} onClick={() => void act(async () => { const next = await hostRequest<any>({ type: 'export.save', task_id, operation_id: job.id, partial }); if (!next.cancelled) setJob(next) })}>选择位置并保存 HTML</button>
+      <button disabled={busy || job.phase !== 'preview' || !job.html || loadedPreview !== job.id || job.sourceInvalid || Boolean(job.issues?.length && !partial)} onClick={() => void act(async () => { const next = await hostRequest<any>({ type: 'export.save', task_id, operation_id: job.id, partial }); if (!next.cancelled) setJob(next) })}>选择位置并保存 HTML</button>
       <button disabled={busy} onClick={() => void act(async () => { await status(job.id) })}>查询原导出结果</button>
       <button disabled={busy || !['preview', 'preparing', 'interrupted'].includes(job.phase)} onClick={() => void act(async () => { await hostRequest({ type: 'export.cancel', task_id, operation_id: job.id }); setJob(null) })}>取消并释放本次快照</button>
     </>}

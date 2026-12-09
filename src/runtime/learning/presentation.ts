@@ -405,11 +405,11 @@ export class LearningPresentation {
   question(owner: Owner, question: MaterialQuestion) {
     const current = this.current(owner), block = current.blocks.find(item => item.id === question.block_id && item.parentId === root)
     if (question.document_id !== owner.documentId || block && question.question_revision > block.revision) return changed()
-    const { body } = this.stored(current, question.block_id, question.question_revision)
+    const { body, sources } = this.stored(current, question.block_id, question.question_revision)
     const recorded = { id: question.block_id, parentId: root, kind: body.kind, positionRevision: block?.positionRevision ?? 1, revision: question.question_revision }
     if (owner.readable && !owner.readable(recorded)) return denied()
     if (body.kind !== 'exercise') return denied()
-    return { body, current: block?.revision === question.question_revision, version: current.version }
+    return { body, sources: sources ?? this.sourceRefs(owner.taskId, owner.documentId), current: block?.revision === question.question_revision, version: current.version }
   }
 
   questionVersions(owner: Owner, blockId: string, except: number) {

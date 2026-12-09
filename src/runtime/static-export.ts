@@ -3,7 +3,7 @@ import type { Bundle } from '../shared/contracts.generated'
 import { checkBundle, getField } from './managed'
 import { ContractError } from '../shared/validation'
 import { checkExportFragments } from './export-fragments'
-import { renderLearningExport, type ExportLearningImage, type ExportLearningMaterial } from './learning/material-export'
+import { renderLearningExport, renderPracticeQuestion, type ExportLearningImage, type ExportLearningMaterial, type ExportPracticeQuestion } from './learning/material-export'
 
 type Node = DefaultTreeAdapterMap['node']
 type Element = DefaultTreeAdapterMap['element']
@@ -13,7 +13,7 @@ export interface ExportIssue { code: string; view_index: number; answer_index?: 
 const escape = (value: string): string => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 const banned = new Set(['input', 'textarea', 'select', 'button'])
 const isolated = (scope: string, html: string, css: string): string => `<section style="contain:layout paint;isolation:isolate;overflow:hidden"><template shadowrootmode="open"><style>${css.replace(/<\/style/gi, '<\\/style')}</style><div data-view="${scope}">${html}</div></template></section>`
-export function staticDocument(title: string, views: StaticView[], answers: { value: unknown; label: string; feedback?: string; question?: StaticView }[] = [], prefix = 'export', diagnose?: (issue: ExportIssue) => void,
+export function staticDocument(title: string, views: StaticView[], answers: { value: unknown; label: string; feedback?: string; question?: StaticView; practiceQuestion?: ExportPracticeQuestion }[] = [], prefix = 'export', diagnose?: (issue: ExportIssue) => void,
   learning?: { materials: ExportLearningMaterial[]; imageUrl(image: ExportLearningImage): string }): { styles: string[]; body: string; html: string; issues: string[] } {
   const issues: string[] = [], pieces: string[] = [], styles: string[] = []
   let imageBytes = 0, outputBytes = 0
@@ -133,8 +133,11 @@ export function staticDocument(title: string, views: StaticView[], answers: { va
       add(pieces, `<section><h2>${escape(answer.label)} · 原题</h2><div class="original-question">${original.body}</div></section>`)
       add(styles, ...original.styles)
       issues.push(...original.issues.map(issue => `Original question ${index + 1}: ${issue}`))
+    } else if (answer.practiceQuestion) {
+      add(pieces, `<section><h2>${escape(answer.label)} · 原题</h2>${renderPracticeQuestion(answer.practiceQuestion)}</section>`)
     }
-    add(pieces, `<section><h2>${escape(answer.label)}</h2><pre>${escape(JSON.stringify(answer.value, null, 2))}</pre></section>`)
+    const response = answer.practiceQuestion && typeof answer.value === 'string' ? answer.value : JSON.stringify(answer.value, null, 2)
+    add(pieces, `<section><h2>${escape(answer.label)}</h2><pre>${escape(response)}</pre></section>`)
     if (answer.feedback !== undefined) add(pieces, `<section><h2>${escape(answer.label)} · 反馈</h2><pre>${escape(answer.feedback)}</pre></section>`)
   }
   const omitted = issues.length ? `<aside><h2>部分导出 · 遗漏清单</h2><ul>${issues.map(i => `<li>${escape(i)}</li>`).join('')}</ul></aside>` : ''
