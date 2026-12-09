@@ -5,6 +5,7 @@ import MarkdownIt from 'markdown-it'
 type SourceLabel = { key: string; label: string; page?: number }
 export type ContentMarkup = {
   sources?: readonly SourceLabel[]
+  staticSources?: boolean
   invalidMath?(formula: string, reason: string): never
 }
 
@@ -48,6 +49,7 @@ markdown.renderer.rules.learning_source = (tokens, index, _options, env: Content
   const key = tokens[index]!.content, source = env.sources?.find(item => item.key === key)
   if (!source) return '［来源不可用］'
   const label = source.page ? `${source.label} · 第 ${source.page} 页` : source.label
+  if (env.staticSources) return `<cite>${escape(label)}</cite>`
   return `<button type="button" class="conversation-source" data-learning-source="${escape(key)}">${escape(label)}</button>`
 }
 

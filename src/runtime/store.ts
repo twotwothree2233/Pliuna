@@ -35,6 +35,7 @@ import { LearningHarnessRuntime } from './learning/harness-runtime'
 import { authorityLearningVariant } from './learning/harness-variant'
 import { validPractice } from './learning/material-practice'
 import { LearningMaterials } from './learning/materials'
+import type { ExportMaterialBinding } from './learning/material-export'
 import { exportLearningFeedback,learningFormFeedback,verifyLearningFeedback,wakeLearningFeedback } from './learning/practice'
 import { encodeLearningEditBody,learningBlockInput,learningMaterialEdits } from './learning/presentation'
 import type { LearningPublicationHost,PageCandidate,PublishedLearningPages } from './learning/publication'
@@ -73,6 +74,7 @@ import { ReplicaRetirement } from './replicas'
 import { RequestQueue } from './request-queue'
 import { ResourceCleanupManager } from './resource-cleanup'
 import { digest,resourceBody,resourceValue } from './resources'
+import type { ExportIssue } from './static-export'
 import { RestoreJournal } from './restore-journal'
 import { runActivity } from './run-activity'
 import { ChapterState } from './runner/chapter-state'
@@ -1188,14 +1190,20 @@ export class RuntimeStore {
     const generated = generateExport({ root: this.root, title: this.task(task).title, resources: [...resources.values()], views: [{ bundle_id: view.bundle_resource_id, resource_ids: resourceIds, fragment_ids: bundle.export.filter(f => f.category === 'learning').map(f => f.id), citations: this.exportCitations(task, history.id), publication_pending: this.learningPublicationPending(task, historical ? view.view_id : view.id) }], answers: [] }, issue => diagnostics.push(issue))
     return { id: view.id, revision, view_id: historical ? view.view_id : view.id, history_id: history.id, selection: 'default-learning-only', complete: generated.issues.length === 0, issues: diagnostics, issue_codes: generated.issues, excluded_personal_fragments: bundle.export.filter(f => ['answer', 'feedback', 'mixed_personal'].includes(f.category)).map(f => f.id), notice: 'Checks this View revision only, not a saved file or semantic classification. No export job was created.' }
   }
-  private resolveExportSelection(r: Row): { rows: Row[]; selected: Row[]; resources: Map<string, any>; input: ExportInput; composition?: FrozenExportComposition } {
-    if (!['answer_ids,task_id,type', 'answer_ids,task_id,type,view_ids', 'answer_ids,expected_revision,task_id,type,view_ids', 'answer_ids,expected_revision,fragment_selection,task_id,type,view_ids'].includes(Object.keys({ ...r, type: 'export.prepare' }).filter(key => key !== 'offset' && key !== 'feedback_ids').sort().join(',')) || (r.view_ids !== undefined && (!Array.isArray(r.view_ids) || !r.view_ids.length || r.view_ids.length > 50 || new Set(r.view_ids).size !== r.view_ids.length || r.view_ids.some((value: unknown) => typeof value !== 'string'))) || !Array.isArray(r.answer_ids) || r.answer_ids.length > 50 || new Set(r.answer_ids).size !== r.answer_ids.length || r.answer_ids.some((x: unknown) => typeof x !== 'string')) fail('INVALID_REQUEST', 'Invalid explicit answer selection')
+  private resolveExportSelection(r: Row): { rows: Row[]; selected: Row[]; materials: ExportMaterialBinding[]; resources: Map<string, any>; input: ExportInput; composition?: FrozenExportComposition } {
+    const hasMaterials = Object.hasOwn(r, 'material_selection'), uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
+    const fields = Object.keys(r).filter(key => !['offset', 'feedback_ids', 'material_selection'].includes(key)).sort().join(',')
+    if (!['answer_ids,task_id,type', 'answer_ids,task_id,type,view_ids', 'answer_ids,expected_revision,task_id,type,view_ids', 'answer_ids,expected_revision,fragment_selection,task_id,type,view_ids'].includes(fields) || (r.view_ids !== undefined && (!Array.isArray(r.view_ids) || !hasMaterials && !r.view_ids.length || r.view_ids.length > 50 || new Set(r.view_ids).size !== r.view_ids.length || r.view_ids.some((value: unknown) => typeof value !== 'string'))) || !Array.isArray(r.answer_ids) || r.answer_ids.length > 50 || new Set(r.answer_ids).size !== r.answer_ids.length || r.answer_ids.some((x: unknown) => typeof x !== 'string')) fail('INVALID_REQUEST', 'Invalid export selection')
+    if (hasMaterials && (!Array.isArray(r.material_selection) || !r.material_selection.length || r.material_selection.length + (r.view_ids?.length ?? 0) > 50 || new Set(r.material_selection.map((ref: Row) => ref?.document_id)).size !== r.material_selection.length || r.material_selection.some((ref: Row) =>
+      !ref || typeof ref !== 'object' || Object.keys(ref).sort().join(',') !== 'document_id,version' || typeof ref.document_id !== 'string' || !uuid.test(ref.document_id) || typeof ref.version !== 'string' || !uuid.test(ref.version)))) fail('INVALID_REQUEST', 'Select published materials by document and version')
     if (r.feedback_ids !== undefined && (!Array.isArray(r.feedback_ids) || r.feedback_ids.length > r.answer_ids.length || new Set(r.feedback_ids).size !== r.feedback_ids.length || r.feedback_ids.some((value: unknown) => typeof value !== 'string' || value.length > 200))) fail('INVALID_REQUEST', 'Invalid explicit feedback selection')
-    if (r.fragment_selection !== undefined && (!Array.isArray(r.fragment_selection) || r.fragment_selection.length !== r.view_ids.length || new Set(r.fragment_selection.map((s: Row) => s?.view_id)).size !== r.view_ids.length || r.fragment_selection.some((s: Row) => !s || Object.keys(s).sort().join(',') !== 'fragment_ids,view_id' || !r.view_ids.includes(s.view_id) || !Array.isArray(s.fragment_ids) || new Set(s.fragment_ids).size !== s.fragment_ids.length || s.fragment_ids.some((id: unknown) => typeof id !== 'string')))) fail('INVALID_REQUEST', 'Fragment selection must cover each explicitly selected View exactly once')
+    if (r.fragment_selection !== undefined && (!Array.isArray(r.view_ids) || !Array.isArray(r.fragment_selection) || r.fragment_selection.length !== r.view_ids.length || new Set(r.fragment_selection.map((s: Row) => s?.view_id)).size !== r.view_ids.length || r.fragment_selection.some((s: Row) => !s || Object.keys(s).sort().join(',') !== 'fragment_ids,view_id' || !r.view_ids.includes(s.view_id) || !Array.isArray(s.fragment_ids) || new Set(s.fragment_ids).size !== s.fragment_ids.length || s.fragment_ids.some((id: unknown) => typeof id !== 'string')))) fail('INVALID_REQUEST', 'Fragment selection must cover each explicitly selected View exactly once')
     if (r.expected_revision !== undefined && (!Number.isSafeInteger(r.expected_revision) || this.one('SELECT revision FROM surfaces WHERE task_id=?', r.task_id).revision !== r.expected_revision)) fail('VERSION_CONFLICT', 'Surface changed; reopen the export selection')
-    const rows: Row[] = r.view_ids ? r.view_ids.map((view: string) => this.one('SELECT v.*,h.id history_id FROM views v JOIN surfaces s ON s.id=v.surface_id JOIN view_history h ON h.view_id=v.id AND h.view_revision=v.revision WHERE s.task_id=? AND v.id=?', r.task_id, view)) : this.db.prepare('SELECT v.*,h.id history_id FROM views v JOIN surfaces s ON s.id=v.surface_id JOIN view_history h ON h.view_id=v.id AND h.view_revision=v.revision WHERE s.task_id=? ORDER BY v.rowid LIMIT 51').all(r.task_id) as Row[]
-    if (!rows.length || rows.length > 50) fail('EXPORT_VIEW_LIMIT', 'Select a task with 1–50 current Views')
+    const rows: Row[] = r.view_ids ? r.view_ids.map((view: string) => this.one('SELECT v.*,h.id history_id FROM views v JOIN surfaces s ON s.id=v.surface_id JOIN view_history h ON h.view_id=v.id AND h.view_revision=v.revision WHERE s.task_id=? AND v.id=?', r.task_id, view)) : hasMaterials ? [] : this.db.prepare('SELECT v.*,h.id history_id FROM views v JOIN surfaces s ON s.id=v.surface_id JOIN view_history h ON h.view_id=v.id AND h.view_revision=v.revision WHERE s.task_id=? ORDER BY v.rowid LIMIT 51').all(r.task_id) as Row[]
+    if ((!rows.length && !hasMaterials) || rows.length > 50) fail('EXPORT_VIEW_LIMIT', 'Select 1–50 published materials or Views')
     const resources = new Map<string, any>()
+    const documents = (r.material_selection as import('../shared/learning-presentation').LearningFragmentRef[] | undefined ?? []).map(ref => this.learningHarness.materialForExport(r.task_id, ref))
+    for (const document of documents) for (const resource of document.resources) resources.set(resource.id, resource)
     const collect = (history: string, bundleId: string): string[] => {
       return this.collectExportResources(r.task_id, history, bundleId, resources)
     }
@@ -1230,24 +1238,30 @@ export class RuntimeStore {
     if ([...resources.values()].reduce((bytes, resource) => bytes + resource.byte_length, 0) > 8 * 1024 * 1024) fail('EXPORT_RESOURCE_SIZE_LIMIT', 'Selected immutable resources exceed the enabled 8 MiB source limit; reduce the selection')
     const task = this.task(r.task_id)
     const input: ExportInput = {
-      root: this.root, title: task.title, resources: [...resources.values()],
+      root: this.root, title: task.title, resources: [...resources.values()], ...(documents.length ? { materials: documents.map(document => document.material) } : {}),
       views: rows.map(v => ({ bundle_id: v.bundle_resource_id, resource_ids: v.resource_ids, fragment_ids: v.fragments.map((f: Row) => f.id),
         citations: v.fragments.length ? this.exportCitations(r.task_id, v.history_id) : [], publication_pending: this.learningPublicationPending(r.task_id, v.id) })),
       answers: selected.map(row => ({ bundle_id: row.bundle_resource_id, resource_ids: row.resource_ids, value: JSON.parse(row.value_json),
         label: `正式作答 · 原题版本 ${row.view_revision}`, feedback: row.feedback?.text, citations: this.exportCitations(r.task_id, row.history_id) }))
     }
-    const composition = freezeExportComposition(this.db, this.epoch, r.task_id, rows.map(view => ({ id: view.id, revision: view.revision, bundle_resource_id: view.bundle_resource_id, learning_complete: view.learning_complete })))
+    const composition = rows.length ? freezeExportComposition(this.db, this.epoch, r.task_id, rows.map(view => ({ id: view.id, revision: view.revision, bundle_resource_id: view.bundle_resource_id, learning_complete: view.learning_complete }))) : undefined
     if (composition) input.composition = composition
-    return { rows, selected, resources, input, ...(composition ? { composition } : {}) }
+    return { rows, selected, materials: documents.map(document => document.binding), resources, input, ...(composition ? { composition } : {}) }
   }
   private assertExportSelectionReadable(job: ExportJob): void {
     const fixed = job.snapshot as ExportSelectionBindings | null
-    if (fixed?.version !== 3) return
+    if (fixed?.version !== 3 && fixed?.version !== 4) return
     const verify = (history: Row, selected: boolean) => {
       this.collectExportResources(job.task_id, history.id, history.bundle_resource_id, new Map())
       if (selected) this.exportCitations(job.task_id, history.id)
     }
     try {
+      if (fixed.version === 4) for (const material of fixed.materials) {
+        const { document_id, version } = material
+        const current = this.learningHarness.materialForExport(job.task_id, { document_id, version }, true)
+        if (!isDeepStrictEqual(material, current.binding)) fail('EXPORT_SOURCE_CHANGED', 'A material dependency changed')
+        for (const resource of current.resources) if (!isDeepStrictEqual(job.resources.find(item => item.id === resource.id), resource)) fail('EXPORT_SOURCE_CHANGED', 'A material image changed')
+      }
       for (const view of fixed.views) verify(this.one('SELECT id,bundle_resource_id FROM view_history WHERE id=? AND task_id=? AND view_id=? AND view_revision=?', view.history_id, job.task_id, view.view_id, view.view_revision), view.fragments.length > 0)
       for (const answer of fixed.answers) {
         const history = this.one(`SELECT h.id,h.bundle_resource_id FROM answers a JOIN records m ON m.id=a.event_id AND m.task_id=a.task_id AND m.kind='answer.submitted'
@@ -1260,6 +1274,15 @@ export class RuntimeStore {
       if (error instanceof ContractError) fail('EXPORT_SOURCE_CHANGED', 'An original selection is no longer available. Cancel this preview and confirm a new selection.')
       throw error
     }
+  }
+  private exportDiagnostic(issue: ExportIssue, { rows, selected, input }: ReturnType<RuntimeStore['resolveExportSelection']>): ExportIssue & Row {
+    if (issue.material_index !== undefined) {
+      const { document_id, version, title } = input.materials![issue.material_index]!
+      return { ...issue, source: 'learning_material', document_id, version, title }
+    }
+    const original = issue.answer_index !== undefined, source = original ? selected[issue.answer_index!]! : rows[issue.view_index]!
+    return { ...issue, source: original ? 'original_question' : 'current_view', view_id: original ? source.view_id : source.id,
+      revision: original ? source.view_revision : source.revision, history_id: source.history_id, ...(original ? { answer_id: source.id } : {}) }
   }
   private exportRequest(r: Row): unknown {
     if (typeof r.task_id !== 'string') fail('INVALID_REQUEST', 'Export requires a task')
@@ -1284,12 +1307,9 @@ export class RuntimeStore {
     }
     if (r.type === 'export.check') {
       if (r.offset !== undefined && (!Number.isSafeInteger(r.offset) || r.offset < 0)) fail('INVALID_REQUEST', 'Invalid export diagnosis offset')
-      const { rows, selected, input, composition } = this.resolveExportSelection(r)
+      const resolved = this.resolveExportSelection(r), { input, composition } = resolved
       const issues: Row[] = []
-      const generated = generateExport(input, issue => {
-        const original = issue.answer_index !== undefined, source = original ? selected[issue.answer_index!]! : rows[issue.view_index]!
-        issues.push({ ...issue, source: original ? 'original_question' : 'current_view', view_id: original ? source.view_id : source.id, revision: original ? source.view_revision : source.revision, history_id: source.history_id, ...(original ? { answer_id: source.id } : {}) })
-      })
+      const generated = generateExport(input, issue => issues.push(this.exportDiagnostic(issue, resolved)))
       for (const code of exportCompositionIssue(composition)) issues.push({ code, source: 'composition' })
       const offset = r.offset ?? 0
       return { complete: generated.issues.length === 0 && !exportCompositionIssue(composition).length, selection_hash: createHash('sha256').update(json([input, issues, generated.issues, composition])).digest('hex'), issues: issues.slice(offset, offset + 50), issue_count: issues.length, offset, next_offset: offset + 50 < issues.length ? offset + 50 : null, ...(composition ? { selection: exportCompositionSummary(composition) } : {}), notice: 'Read-only check of this exact selection, including frozen original questions. No job or pin was created. Actual export validates again.' }
@@ -1300,14 +1320,12 @@ export class RuntimeStore {
       const request = JSON.parse(json(r)), resolved = this.resolveExportSelection(request)
       const identity = (value: typeof resolved) => json([value.rows.map(v => [v.id, v.revision, v.history_id, v.fragments]), value.selected.map(v => [v.id, v.history_id, v.view_revision]), value.input, value.composition])
       const source = identity(resolved), captured = captureCheck(resolved.input), fingerprint = captured.fingerprint, epoch = this.epoch
-      const current = resolved.rows.map(v => ({ view_id: v.id, revision: v.revision, history_id: v.history_id }))
-      const originals = resolved.selected.map(v => ({ view_id: v.view_id, revision: v.view_revision, history_id: v.history_id, answer_id: v.id }))
       return this.exportChecks.start(r.task_id, captured, () => {
         if (this.closed || this.epoch !== epoch) fail('EXPORT_SOURCE_CHANGED', 'Runtime generation changed')
         this.task(request.task_id)
         const next = this.resolveExportSelection(request)
         if (identity(next) !== source || captureCheck(next.input).fingerprint !== fingerprint) fail('EXPORT_SOURCE_CHANGED', 'Selection or verified resource source changed')
-      }, result => ({ ...result, complete: result.complete && !exportCompositionIssue(resolved.composition).length, issue_codes: [...result.issue_codes, ...exportCompositionIssue(resolved.composition)], ...(resolved.composition ? { selection: exportCompositionSummary(resolved.composition) } : {}), issues: [...result.issues.map(issue => ({ ...issue, source: issue.answer_index === undefined ? 'current_view' : 'original_question', ...(issue.answer_index === undefined ? current[issue.view_index] : originals[issue.answer_index]) })), ...exportCompositionIssue(resolved.composition).map(code => ({ code, view_index: -1, source: 'composition' }))] }))
+      }, result => ({ ...result, complete: result.complete && !exportCompositionIssue(resolved.composition).length, issue_codes: [...result.issue_codes, ...exportCompositionIssue(resolved.composition)], ...(resolved.composition ? { selection: exportCompositionSummary(resolved.composition) } : {}), issues: [...result.issues.map(issue => this.exportDiagnostic(issue, resolved)), ...exportCompositionIssue(resolved.composition).map(code => ({ code, view_index: -1, source: 'composition' }))] }))
     }
     if (r.type === 'export.check.status' || r.type === 'export.check.cancel') {
       if (Object.keys(r).filter(key => key !== 'offset').sort().join(',') !== 'check_id,task_id,type' || typeof r.check_id !== 'string' || (r.offset !== undefined && (r.type !== 'export.check.status' || !Number.isSafeInteger(r.offset) || r.offset < 0))) fail('INVALID_REQUEST', 'Invalid ephemeral check lookup')
@@ -1316,8 +1334,8 @@ export class RuntimeStore {
     if (r.type === 'export.prepare') {
       if (Object.hasOwn(r, 'offset')) fail('INVALID_REQUEST', 'Export prepare does not accept a diagnosis offset')
       this.recovery.assertWrite()
-      const { rows, selected, resources, input, composition } = this.resolveExportSelection(r)
-      const task = this.task(r.task_id), job = this.exports.create(task.id, this.epoch, this.journal.selected(), [...resources.values()], { version: 3, title: task.title, views: rows.map(v => ({ view_id: v.id, history_id: v.history_id, view_revision: v.revision, fragments: v.fragments })), answer_ids: r.answer_ids, answers: selected.map(row => ({ answer_id: row.id, history_id: row.history_id, ...(row.feedback ? { feedback_id: row.feedback.message_id } : {}) })), ...(composition ? { runner: composition } : {}) })
+      const { rows, selected, materials, resources, input, composition } = this.resolveExportSelection(r)
+      const task = this.task(r.task_id), job = this.exports.create(task.id, this.epoch, this.journal.selected(), [...resources.values()], { ...(materials.length ? { version: 4, materials } : { version: 3 }), title: task.title, views: rows.map(v => ({ view_id: v.id, history_id: v.history_id, view_revision: v.revision, fragments: v.fragments })), answer_ids: r.answer_ids, answers: selected.map(row => ({ answer_id: row.id, history_id: row.history_id, ...(row.feedback ? { feedback_id: row.feedback.message_id } : {}) })), ...(composition ? { runner: composition } : {}) })
       if (!this.exportRunner) {
         try { const result = generateExport(input), preview = this.exports.preview(job.id, result.html, result.issues); return { ...this.exports.public(job.id), html: preview.html } }
         catch (error) { this.exports.generationFailed(job.id, error instanceof ContractError ? error.code : 'EXPORT_GENERATION_FAILED'); throw error }
@@ -1326,7 +1344,10 @@ export class RuntimeStore {
         const reader = { generation: this.exportRunner(input), cancelling: false }
         this.exportReaders.set(job.id, reader)
         void reader.generation.result.then(result => {
-          if (!this.closed && !reader.cancelling && this.exports.get(job.id).phase === 'preparing') this.exports.preview(job.id, result.html, result.issues)
+          if (!this.closed && !reader.cancelling && this.exports.get(job.id).phase === 'preparing') {
+            if (materials.length) this.assertExportSelectionReadable(job)
+            this.exports.preview(job.id, result.html, result.issues)
+          }
         }).catch(error => {
           if (!this.closed && !reader.cancelling) this.exports.generationFailed(job.id, error instanceof ContractError ? error.code : 'EXPORT_GENERATION_FAILED')
         }).finally(() => { if (!reader.cancelling) this.exportReaders.delete(job.id) }).catch(() => {})

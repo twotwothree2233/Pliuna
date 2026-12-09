@@ -227,6 +227,12 @@ export class LearningMaterials {
     return { resource_id: id, version: row.sha256, byte_length: row.byte_length, mime }
   }
 
+  exportImage(task: string, resource: LearningMediaResource): Material | undefined {
+    const current = this.media(task, resource.resource_id, 'image')
+    if (!current || current.version !== resource.version || current.mime !== resource.mime || current.byte_length !== resource.byte_length) return undefined
+    return this.active(task, resource.resource_id)
+  }
+
   mediaChunk(task: string, resource: LearningMediaResource, offset: number, authorize: () => void) {
     const invalid = () => fail('LEARNING_SOURCE_UNAVAILABLE', 'The bound media is unavailable in its original version.')
     const valid = () => {

@@ -8,14 +8,14 @@ import { entryExistsSync as existsSync,flushDirectorySync,flushFileSync,managedR
 import { protectPrivatePath } from '../platform/permissions'
 import { ContractError } from '../shared/validation'
 import { exportCompositionIssue, exportCompositionSummary, validateExportComposition, withExportComposition, type FrozenExportComposition } from './export-composition'
+import type { ExportMaterialBinding } from './learning/material-export'
 
 export interface ExportResource { id: string; storage_key: string; sha256: string; byte_length: number; media_type: string; display_name: string }
 export type ExportPhase = 'preparing' | 'preview' | 'saving' | 'saved' | 'cancelled' | 'failed' | 'interrupted' | 'unknown'
 export type ExportSelectionBindings = {
-  version: 3
   views: { history_id: string; view_id: string; view_revision: number; fragments: { id: string }[] }[]
   answers: { answer_id: string; history_id: string; feedback_id?: string }[]
-}
+} & ({ version: 3 } | { version: 4; materials: ExportMaterialBinding[] })
 export interface ExportJob {
   version: IdentityEncoding; id: string; task_id: string; epoch: string; selected: string; created_at: string;
   phase: ExportPhase; resources: ExportResource[]; snapshot: unknown; issues: string[]; html: string | null;
@@ -72,10 +72,14 @@ export class ExportControl {
     if (snapshot && typeof snapshot === 'object' && 'version' in snapshot) {
       const keys = (value: any, expected: string) => !!value && typeof value === 'object' && Object.keys(value).sort().join(',') === expected
       const unique = (values: unknown[]) => values.every(v => typeof v === 'string' && uuid.test(v)) && new Set(values).size === values.length
-      const runner = snapshot.version === 2 || snapshot.version === 3 && Object.hasOwn(snapshot, 'runner')
-      const expected = ['answer_ids', 'title', 'version', 'views', ...(runner ? ['runner'] : []), ...(snapshot.version === 3 ? ['answers'] : [])].sort().join(',')
-      if (!keys(snapshot, expected) || ![1, 2, 3].includes(snapshot.version) || typeof snapshot.title !== 'string' || !Array.isArray(snapshot.views) || !snapshot.views.length || snapshot.views.length > 50 || !Array.isArray(snapshot.answer_ids) || snapshot.answer_ids.length > 50 || !unique(snapshot.answer_ids) || !unique(snapshot.views.map((v: any) => v?.view_id))) fail()
-      if (snapshot.version === 3 && (!Array.isArray(snapshot.answers) || snapshot.answers.length !== snapshot.answer_ids.length || snapshot.answers.some((answer: any, index: number) =>
+      const modern = snapshot.version === 3 || snapshot.version === 4, material = snapshot.version === 4
+      const runner = snapshot.version === 2 || modern && Object.hasOwn(snapshot, 'runner')
+      const expected = ['answer_ids', 'title', 'version', 'views', ...(runner ? ['runner'] : []), ...(modern ? ['answers'] : []), ...(material ? ['materials'] : [])].sort().join(',')
+      if (!keys(snapshot, expected) || ![1, 2, 3, 4].includes(snapshot.version) || typeof snapshot.title !== 'string' || !Array.isArray(snapshot.views) || !material && !snapshot.views.length || snapshot.views.length > 50 || !Array.isArray(snapshot.answer_ids) || snapshot.answer_ids.length > 50 || !unique(snapshot.answer_ids) || !unique(snapshot.views.map((v: any) => v?.view_id))) fail()
+      if (material && (!Array.isArray(snapshot.materials) || !snapshot.materials.length || snapshot.materials.length + snapshot.views.length > 50 || !unique(snapshot.materials.map((item: any) => item?.document_id)) || snapshot.materials.some((item: any) =>
+        !keys(item, 'document_id,image_ids,omitted_block_ids,version') || typeof item.version !== 'string' || !uuid.test(item.version) || !Array.isArray(item.image_ids) || !unique(item.image_ids) || item.image_ids.some((id: string) => !job.resources.some(resource => resource?.id === id)) ||
+        !Array.isArray(item.omitted_block_ids) || new Set(item.omitted_block_ids).size !== item.omitted_block_ids.length || item.omitted_block_ids.some((id: unknown) => typeof id !== 'string' || !id)))) fail()
+      if (modern && (!Array.isArray(snapshot.answers) || snapshot.answers.length !== snapshot.answer_ids.length || snapshot.answers.some((answer: any, index: number) =>
         !keys(answer, answer?.feedback_id === undefined ? 'answer_id,history_id' : 'answer_id,feedback_id,history_id') || answer.answer_id !== snapshot.answer_ids[index] || typeof answer.history_id !== 'string' || !uuid.test(answer.history_id) ||
         (answer.feedback_id !== undefined && (typeof answer.feedback_id !== 'string' || !uuid.test(answer.feedback_id)))))) fail()
       if (runner) {

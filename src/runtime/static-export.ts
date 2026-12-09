@@ -3,19 +3,27 @@ import type { Bundle } from '../shared/contracts.generated'
 import { checkBundle, getField } from './managed'
 import { ContractError } from '../shared/validation'
 import { checkExportFragments } from './export-fragments'
+import { renderLearningExport, type ExportLearningImage, type ExportLearningMaterial } from './learning/material-export'
 
 type Node = DefaultTreeAdapterMap['node']
 type Element = DefaultTreeAdapterMap['element']
 export interface ExportCitation { key: string; label: string; page?: number; start: number; end: number }
 export interface StaticView { bundle: Bundle; resolve(name: string): string; fragment_ids?: string[]; citations?: ExportCitation[]; publication_pending?: boolean }
-export interface ExportIssue { code: string; view_index: number; answer_index?: number; fragment_id?: string; element_id?: string; node_path?: string; tag?: string }
+export interface ExportIssue { code: string; view_index: number; answer_index?: number; material_index?: number; block_id?: string; fragment_id?: string; element_id?: string; node_path?: string; tag?: string }
 const escape = (value: string): string => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
 const banned = new Set(['input', 'textarea', 'select', 'button'])
 const isolated = (scope: string, html: string, css: string): string => `<section style="contain:layout paint;isolation:isolate;overflow:hidden"><template shadowrootmode="open"><style>${css.replace(/<\/style/gi, '<\\/style')}</style><div data-view="${scope}">${html}</div></template></section>`
-export function staticDocument(title: string, views: StaticView[], answers: { value: unknown; label: string; feedback?: string; question?: StaticView }[] = [], prefix = 'export', diagnose?: (issue: ExportIssue) => void): { styles: string[]; body: string; html: string; issues: string[] } {
+export function staticDocument(title: string, views: StaticView[], answers: { value: unknown; label: string; feedback?: string; question?: StaticView }[] = [], prefix = 'export', diagnose?: (issue: ExportIssue) => void,
+  learning?: { materials: ExportLearningMaterial[]; imageUrl(image: ExportLearningImage): string }): { styles: string[]; body: string; html: string; issues: string[] } {
   const issues: string[] = [], pieces: string[] = [], styles: string[] = []
   let imageBytes = 0, outputBytes = 0
   const add = (target: string[], ...values: string[]) => { for (const value of values) { outputBytes += Buffer.byteLength(value); if (outputBytes > 16 * 1024 * 1024) throw new ContractError('EXPORT_SIZE_LIMIT', 'Enabled export size limit is 16 MiB; reduce the selection'); target.push(value) } }
+  if (learning) for (const [index, material] of learning.materials.entries()) {
+    for (const part of renderLearningExport(material, learning.imageUrl, (code, block_id) => {
+      issues.push(`${material.title}：${code}${block_id ? ` · ${block_id}` : ''}`)
+      diagnose?.({ code, view_index: -1, material_index: index, ...(block_id ? { block_id } : {}) })
+    })) add(pieces, part)
+  }
   views.forEach((view, index) => {
     if (view.publication_pending) {
       issues.push('LEARNING_PUBLICATION_PARTIAL')
@@ -130,7 +138,7 @@ export function staticDocument(title: string, views: StaticView[], answers: { va
     if (answer.feedback !== undefined) add(pieces, `<section><h2>${escape(answer.label)} · 反馈</h2><pre>${escape(answer.feedback)}</pre></section>`)
   }
   const omitted = issues.length ? `<aside><h2>部分导出 · 遗漏清单</h2><ul>${issues.map(i => `<li>${escape(i)}</li>`).join('')}</ul></aside>` : ''
-  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)}</title><style>body{max-width:960px;margin:40px auto;padding:0 24px;font-family:serif;line-height:1.7}img{max-width:100%;height:auto}pre{white-space:pre-wrap;overflow-wrap:anywhere}.omitted,aside{border:1px solid #976b25;padding:12px}</style></head><body><h1>${escape(title)}</h1>${pieces.join('\n')}${omitted}</body></html>`
+  const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escape(title)}</title><style>body{max-width:960px;margin:40px auto;padding:0 24px;font-family:serif;line-height:1.7}img{max-width:100%;height:auto}pre{white-space:pre-wrap;overflow-wrap:anywhere}.omitted,aside{border:1px solid #976b25;padding:12px}${learning ? '.export-learning-material{overflow-wrap:anywhere}.export-learning-material+article{margin-top:2rem}.export-learning-material figure{margin:1rem 0}.export-learning-material caption{font-weight:600;text-align:left}.export-learning-material table{border-collapse:collapse}.export-learning-material th,.export-learning-material td{border:1px solid #bbb;padding:.35em .65em;text-align:left}.formatted-content-scroll{overflow-x:auto}' : ''}</style></head><body><h1>${escape(title)}</h1>${pieces.join('\n')}${omitted}</body></html>`
   if (Buffer.byteLength(html) > 16 * 1024 * 1024) throw new ContractError('EXPORT_SIZE_LIMIT', 'Enabled export size limit is 16 MiB; reduce the selection')
   return { html, issues, body: pieces.join('\n'), styles }
 }

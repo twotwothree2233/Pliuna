@@ -10,6 +10,7 @@ import type { ReadingAnchor } from '../../shared/learning-practice'
 import type { LearningFragmentOwner,LearningFragmentRef,LearningMaterialFocus,LearningMediaResource,LearningPresentationRequest,MaterialQuestion } from '../../shared/learning-presentation'
 import type { SourceRef } from '../../shared/types'
 import { ContractError,structuredError } from '../../shared/validation'
+import type { ExportResource } from '../export-control'
 import type { ContentService } from '../harness/content-service'
 import { executionFlow } from '../harness/execution-flow'
 import { HarnessKernel,type HarnessRun,type InputOwner,type InputReference,type InputReply,type Lane,type WaitKey } from '../harness/kernel'
@@ -33,6 +34,7 @@ import { LearningContinuity } from './continuity'
 import { LearningGuidance,type BoundGuidance,type GuidanceEvidence,type Preparation } from './guidance'
 import { isCurrentLearningRun } from './harness-identity'
 import { authorityLearningVariant,explicitPreparationWork,learningContext,learningWorkspacePublicationWork,learningWorkspaceWork,tutoringReplySlot } from './harness-variant'
+import type { ExportLearningBody, ExportLearningMaterial, ExportMaterialBinding, ReadableExportBlock } from './material-export'
 import { MaterialPractice,materialPracticeContext } from './material-practice'
 import type { LearningMaterials } from './materials'
 import { confirmLearningFeedback,formalLearningAnswer,formalPracticeContext,learningFormFeedback,type LearningFeedback } from './practice'
@@ -482,6 +484,33 @@ export class LearningHarnessRuntime {
       }
       return [{ ...material, sources: material.sources.filter(ref => available.has(ref.key)) }]
     }) }
+  }
+
+  materialForExport(task: string, ref: LearningFragmentRef, historical = false) {
+    const owner = this.fragmentOwner(task, { material_id: ref.document_id })
+    if (!historical) this.presentation.assertVersion(owner, ref.version)
+    const release = this.presentation.releaseOwner(task, ref.document_id)!
+    const resources = new Map<string, ExportResource>()
+    const material: ExportLearningMaterial = { ...ref, title: release.title, publication_pending: release.published_units < release.required_units, blocks: [] }
+    const binding: ExportMaterialBinding = { ...ref, omitted_block_ids: [], image_ids: [] }
+    for (const { id, title, value, sources } of this.presentation.exportBlocks(owner, ref.version)) {
+      if (!value) { binding.omitted_block_ids.push(id); material.blocks.push({ id }); continue }
+      const { body, resource } = value
+      const visible: ExportLearningBody = body.kind === 'exercise' ? publicExercise(body)
+        : body.kind === 'prediction' ? { ...body, choices: body.choices.map(({ label }) => ({ label })) } : body
+      const citations = (sources ?? []).map(source => this.exportCitation(task, source, false))
+      const block: ReadableExportBlock = { id, title, body: visible, citations }
+      if (body.kind === 'image' && resource && (resource.mime === 'image/png' || resource.mime === 'image/jpeg')) {
+        let file: ExportResource | undefined
+        try { file = this.materials.exportImage(task, resource) }
+        catch (error) { if (!(error instanceof ContractError)) throw error }
+        if (file) { resources.set(file.id, file); block.image = { id: file.id, mime: resource.mime } }
+        else block.missing_image = true
+      }
+      material.blocks.push(block)
+    }
+    binding.image_ids = [...resources.keys()]
+    return { material, binding, resources: [...resources.values()] }
   }
 
   present(request: LearningPresentationRequest) {
@@ -1597,8 +1626,8 @@ export class LearningHarnessRuntime {
 
   pagePosition(task: string, id: string, version: string, page: number) { return this.materials.positionForPage(task, id, version, page) }
 
-  exportCitation(task: string, ref: SourceRef) {
-    const { source } = this.materials.source(task, ref, true)
+  exportCitation(task: string, ref: SourceRef, historical = true) {
+    const { source } = this.materials.source(task, ref, historical)
     return { key: ref.key, label: source.display_name, page: ref.pdf?.page, start: ref.start_offset, end: ref.end_offset }
   }
 

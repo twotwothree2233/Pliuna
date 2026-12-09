@@ -6,11 +6,13 @@ import { staticDocument, type ExportCitation, type ExportIssue } from './static-
 import { ContractError } from '../shared/validation'
 import { isBundleMediaType } from '../shared/branding'
 import type { FrozenExportComposition } from './export-composition'
+import type { ExportLearningMaterial } from './learning/material-export'
 
 export interface ExportInput {
   root: string; title: string; resources: ExportResource[]; views: { bundle_id: string; resource_ids: string[]; fragment_ids?: string[]; citations?: ExportCitation[]; publication_pending?: boolean }[];
   answers: { bundle_id: string; resource_ids: string[]; value: unknown; label: string; feedback?: string; citations?: ExportCitation[] }[]
   composition?: FrozenExportComposition
+  materials?: ExportLearningMaterial[]
 }
 export interface ExportResult { html: string; issues: string[] }
 export interface ExportGeneration { result: Promise<ExportResult>; stop(): Promise<void> }
@@ -33,6 +35,11 @@ export function generateExportBody(input: Omit<ExportInput, 'root'>, body: (reso
     }
     return { bundle, resolve }
   }
-  const result = staticDocument(input.title, input.views.map(v => ({ ...load(v.bundle_id, v.resource_ids), fragment_ids: v.fragment_ids, citations: v.citations, publication_pending: v.publication_pending })), input.answers.map(a => ({ value: a.value, label: a.label, feedback: a.feedback, question: { ...load(a.bundle_id, a.resource_ids), citations: a.citations } })), 'export', diagnose)
+  const result = staticDocument(input.title, input.views.map(v => ({ ...load(v.bundle_id, v.resource_ids), fragment_ids: v.fragment_ids, citations: v.citations, publication_pending: v.publication_pending })), input.answers.map(a => ({ value: a.value, label: a.label, feedback: a.feedback, question: { ...load(a.bundle_id, a.resource_ids), citations: a.citations } })), 'export', diagnose,
+    input.materials?.length ? { materials: input.materials, imageUrl: ({ id, mime }) => {
+      const resource = resources.get(id)
+      if (!resource || ![mime, 'application/octet-stream'].includes(resource.media_type)) throw new ContractError('EXPORT_HISTORY_INVALID', 'Material image is not bound to the fixed resource')
+      return imageBodyUrl({ ...resource, media_type: mime }, body(resource))
+    } } : undefined)
   return { html: result.html, issues: result.issues }
 }

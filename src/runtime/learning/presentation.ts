@@ -266,8 +266,8 @@ export class LearningPresentation {
   }
 
   releaseOwner(task: string, document: string) {
-    return this.db.prepare('SELECT request_id, learning_object_id FROM learning_material_releases WHERE task_id=? AND document_id=?')
-      .get(task, document) as { request_id: string; learning_object_id: string | null } | undefined
+    return this.db.prepare('SELECT request_id, learning_object_id, title, published_units, required_units FROM learning_material_releases WHERE task_id=? AND document_id=?')
+      .get(task, document) as { request_id: string; learning_object_id: string | null; title: string; published_units: number; required_units: number } | undefined
   }
 
   documentIds(task: string): string[] {
@@ -435,6 +435,16 @@ export class LearningPresentation {
     const block = snapshot.blocks.find(block => block.id === id && block.parentId === root) ?? denied()
     if (owner.readable && !owner.readable(block)) return denied()
     return this.stored(snapshot, block.id, block.revision)
+  }
+
+  *exportBlocks(owner: Owner, version: string) {
+    const snapshot = this.publishedVersion(owner, version)
+    for (const block of snapshot.blocks) {
+      if (block.parentId !== snapshot.rootId) continue
+      if (owner.readable && !owner.readable(block)) { yield { id: block.id }; continue }
+      const value = this.stored(snapshot, block.id, block.revision)
+      yield { id: block.id, title: block.title, value, sources: value.sources ?? this.sourceRefs(owner.taskId, owner.documentId) }
+    }
   }
 }
 
