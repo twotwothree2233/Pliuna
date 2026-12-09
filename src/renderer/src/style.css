@@ -771,7 +771,6 @@ summary { cursor:pointer; line-height:1.8 }
 .agent-learning-thread .conversation-actions button:hover,.agent-receipt-link:hover { text-decoration:underline }
 .learning-scroll { overflow-anchor:none }
 .learning-reading { max-width:calc(var(--reading) + (2 * var(--content-inset))); margin-inline:auto; padding:20px var(--content-inset) 32px }
-.learning-reading > .learning-continuity { margin:0 0 18px; padding-inline:0; font-size:calc(12px * var(--text-scale)) }
 .learning-turn { min-width:0; padding-block:12px 22px }
 .learning-turn + .learning-turn { border-top:1px solid var(--line) }
 .learning-turn > header { display:flex; align-items:center; gap:8px; margin-bottom:8px; color:var(--muted); font-size:calc(12px * var(--text-scale)) }

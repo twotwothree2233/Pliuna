@@ -14,11 +14,10 @@
 .learning-count-bar { display: flex; gap: .2rem; }
 .learning-count-bar span { flex-basis: 0; min-inline-size: 1.5rem; text-align: center; padding: .28rem; border: 1px solid currentColor; border-radius: .25rem; font-variant-numeric: tabular-nums; }
 .learning-medium button[aria-pressed="true"] { border-color: currentColor; font-weight: 600; }
-.learning-continuity { padding: .65rem var(--agent-content-inset, 1rem); }
-.learning-continuity summary { width: fit-content; cursor: pointer; }
-.learning-continuity-body { display: grid; gap: .7rem; margin-block-start: .7rem; }
-.learning-continuity h4 { margin-block: .65rem .3rem; }
-.learning-continuity .inline-actions, .learning-practice-actions .inline-actions { flex-wrap: wrap; }
+.learning-continuity-body { display: grid; gap: .7rem; }
+.learning-continuity-body h4 { margin-block: .65rem .3rem; }
+.learning-continuity-body .inline-actions, .learning-help .inline-actions { flex-wrap: wrap; }
+.agent-message > .learning-help { margin-block: .5rem 0; font-size: calc(12px * var(--text-scale)); }
 .learning-review-list { margin: 0; padding: 0; list-style: none; }
 .learning-review-list li + li, .learning-practice-actions { border-block-start: 1px solid var(--line, currentColor); margin-block-start: .6rem; padding-block-start: .6rem; }
 .learning-review-list p { margin: .35rem 0; overflow-wrap: anywhere; }

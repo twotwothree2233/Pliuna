@@ -7,6 +7,7 @@ import { MaterialBinaryPreview } from './MaterialBinaryPreview'
 import { WorkspaceIcon } from './WorkspaceIcon'
 import type { FlowApproval } from './ExecutionFlow'
 import { LearningPresentation, useLearningFragment } from './LearningPresentation'
+import { LearningHelp } from './LearningHelp'
 
 export function isPublicationReceipt(message: TaskMessage) {
   return message.delivery === 'learning-artifact' || message.kind === 'conversation.delivery'
@@ -35,10 +36,11 @@ async function readAgentMessages(taskId: string, items: TaskMessage[]): Promise<
   }))
 }
 
-export function TaskReply({ snapshot, scroll, visible, locate, execution }: {
+export function TaskReply({ snapshot, scroll, visible, locate, execution, tutoring }: {
   snapshot: Snapshot; scroll: RefObject<HTMLDivElement | null>
   visible: boolean
   locate?: FlowApproval | { messageId: string }
+  tutoring?: { modelId: string; revision: number; continueWith(objectId: string): void }
   execution: {
     underMessage(message: TaskMessage, visible: ReadonlyMap<string, TaskMessage>): ReactNode
     unplaced(visible: ReadonlyMap<string, TaskMessage>): ReactNode
@@ -166,12 +168,16 @@ export function TaskReply({ snapshot, scroll, visible, locate, execution }: {
 
   const byId = new Map(visibleItems.map(item => [item.id, item]))
   const resolved = new Set(items.filter(item => item.role === 'user').map(item => item.reference_message_id))
+  const helpPlaced = new Set<string>()
   return <section className="task-reply" aria-label="任务对话">
     {error && <p role="alert" className="conversation-error">{error} <button onClick={() => { setError(''); setRetry(value => value + 1) }}>重试</button></p>}
     {!visibleItems.length && !error && <p className="agent-ready">{ready ? '还没有学习请求。' : '正在读取请求…'}</p>}
     {older && <button type="button" className="conversation-history" disabled={loading} onClick={() => void history()}>{loading ? '正在读取…' : '加载更早消息'}</button>}
     {visibleItems.map(message => {
       const learningReceipt = materialReceipt(message)
+      const objectId = message.learning_guidance_origin && message.learning_object_id
+      const showHelp = objectId && tutoring && snapshot.task.state === 'active' && !helpPlaced.has(objectId)
+      if (showHelp) helpPlaced.add(objectId)
       const label = message.role === 'user' ? '学习请求' : message.delivery === 'learning-clarification' ? 'Agent 需要确认' : message.delivery === 'learning-action' ? '操作结果' : message.delivery === 'learning-material' ? '学习材料回执' : isPublicationReceipt(message) ? '发布回执' : 'Agent 消息'
       return <article key={message.id} ref={node => { if (node) shown.current.set(message.id, node); else shown.current.delete(message.id) }} tabIndex={-1} className="agent-message" data-author={message.role} data-delivery={message.delivery} aria-label={label}>
           {learningReceipt ? <button type="button" className="agent-receipt-link" onClick={() => execution.openMaterial(learningReceipt, message.learning_document_id)}><WorkspaceIcon name="doc" /><span>{message.learning_document_title || '查看学习材料'}</span></button> :
@@ -179,6 +185,8 @@ export function TaskReply({ snapshot, scroll, visible, locate, execution }: {
           {isPublicationReceipt(message) && <button type="button" className="conversation-reference" onClick={() => message.learning_page && execution.openPage ? execution.openPage(message.learning_page) : execution.openContent()}>查看已发布内容</button>}
           {message.delivery === 'learning-clarification' && execution.replyToQuestion && snapshot.task.state === 'active' &&
             (resolved.has(message.id) ? <small>已回答</small> : <button type="button" className="conversation-reference" onClick={() => execution.replyToQuestion?.(message.id)}>回答此问题</button>)}
+          {showHelp && <LearningHelp taskId={taskId} objectId={objectId} modelId={tutoring.modelId} revision={tutoring.revision}
+            visible={visible} onContinue={() => tutoring.continueWith(objectId)} />}
           {execution.underMessage(message, byId)}
       </article>
     })}

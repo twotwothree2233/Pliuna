@@ -288,10 +288,13 @@ export function conversationPage(db: Database.Database, task: string, cursors: C
       low = position
     }
     const forward = after !== undefined
-    type Row = Omit<TaskMessage, 'text' | 'truncated' | 'learning_page'> & { preview: Buffer; bytes: number; learning_history_id?: string; learning_history_revision?: number }
+    type Row = Omit<TaskMessage, 'text' | 'truncated' | 'learning_page' | 'learning_guidance_origin'> & { preview: Buffer; bytes: number; learning_history_id?: string; learning_history_revision?: number; learning_guidance_origin: number }
     const rows = db.prepare(`SELECT r.id,r.sequence,r.created_at,r.kind,CASE WHEN ${user} THEN 'user' ELSE 'assistant' END AS role,
       ${request} AS request_id,${run} AS run_id,${replyTo} AS reply_to,${referencedMessage} AS reference_message_id,
       COALESCE(${field('learning_object_id')}, (SELECT json_extract(q.input_json,'$.learning_guidance.object_id') FROM requests q WHERE q.task_id=r.task_id AND q.id=${request})) AS learning_object_id,
+      CASE WHEN r.kind='harness.answer' AND ${field('delivery')} IN ('learning-sidebar','learning-text') THEN EXISTS (
+        SELECT 1 FROM requests q WHERE q.task_id=r.task_id AND q.id=${request} AND json_extract(q.input_json,'$.guidance_selection.kind')='new'
+      ) END AS learning_guidance_origin,
       CASE WHEN r.kind='harness.answer' THEN ${field('delivery')} END AS delivery,
       ${materialDocument} AS learning_document_id,l.title AS learning_document_title,
       CASE WHEN r.kind='conversation.delivery' THEN ${field('learning_page.history_id')} END AS learning_history_id,
@@ -310,14 +313,14 @@ export function conversationPage(db: Database.Database, task: string, cursors: C
       FROM records r,json_each(${payload},'$.sources') s JOIN task_resources t ON t.task_id=r.task_id AND t.resource_id=json_extract(s.value,'$.resource_id')
       JOIN resources m ON m.id=t.resource_id AND m.sha256=json_extract(s.value,'$.version') WHERE r.task_id=? AND r.id=? AND r.task_id=json_extract(s.value,'$.task_id') ORDER BY s.key`)
     let bytes = 0
-    for (const { preview, bytes: fullSize, learning_object_id, delivery, learning_fragment, learning_document_id, learning_document_title, learning_history_id, learning_history_revision, ...row } of rows.slice(0, pageSize)) {
+    for (const { preview, bytes: fullSize, learning_object_id, learning_guidance_origin, delivery, learning_fragment, learning_document_id, learning_document_title, learning_history_id, learning_history_revision, ...row } of rows.slice(0, pageSize)) {
       const truncated = fullSize > preview.length
       const harness = harnessRunProjection(db, task, row.run_id, row.role === 'user' ? row.id : null, variant)
       const execution = harness ?? executions.get({ task, run: row.run_id, role: row.role, message: row.id, request: row.request_id }) as Run | undefined
       if (!harness && execution?.state === 'failed') execution.primary_reason = runnerFailureReason(db, task, execution.id, execution.primary_reason)
       const request_state = row.role === 'user' && row.request_id ? requestState.get(task, row.request_id) as MessageRequestState | undefined : undefined
       const sources = row.kind === 'harness.answer' ? (sourceLabels.all(task, row.id) as { key: string; label: string; page: number | null }[]).map(item => ({ key: item.key, label: item.label, ...(item.page !== null ? { page: item.page } : {}) })) : []
-      const item = { ...row, ...(learning_object_id ? { learning_object_id } : {}), ...(delivery ? { delivery } : {}), ...(learning_fragment ? { learning_fragment: true as const } : {}), ...(learning_document_id ? { learning_document_id } : {}),
+      const item = { ...row, ...(learning_object_id ? { learning_object_id } : {}), ...(learning_guidance_origin ? { learning_guidance_origin: true as const } : {}), ...(delivery ? { delivery } : {}), ...(learning_fragment ? { learning_fragment: true as const } : {}), ...(learning_document_id ? { learning_document_id } : {}),
         ...(learning_document_title ? { learning_document_title } : {}),
         ...(learning_history_id && learning_history_revision ? { learning_page: { history_id: learning_history_id, revision: learning_history_revision } } : {}),
         ...(harness ? { run_id: harness.id } : {}), text: decode(preview, truncated).text, truncated, ...(execution ? { execution } : {}), ...(request_state ? { request_state } : {}), ...(sources.length ? { sources } : {}) }

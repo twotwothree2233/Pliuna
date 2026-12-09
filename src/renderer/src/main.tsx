@@ -1,5 +1,7 @@
 import { MaterialExercisePane, questionKey, type SelectedExercise } from './MaterialExercise'
 import type { GuidanceSelection } from '../../shared/learning-guidance'
+import type { LearningResume } from '../../shared/learning-continuity'
+import type { LearningMaterialPage } from '../../shared/learning-presentation'
 import type { LearningFragmentRef, LearningMaterialFocus } from '../../shared/learning-presentation'
 import { applicationPreference } from '../../shared/branding'
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
@@ -931,6 +933,21 @@ function App() {
     if (!snapshot || !canLeave(true)) return
     setMaterialTarget({ task: snapshot.task.id, location: { requestId, documentId } }); setTab('learning'); workspace.current?.showContent()
   }
+  async function locateLearningPoint(point: LearningResume) {
+    if (!snapshot) return
+    const task_id = snapshot.task.id, turn = generation.current
+    const question = point.material_question
+    const page = !question && point.origin_request_id ? await request<LearningMaterialPage>({ type: 'host.learning.materials', task_id, request_id: point.origin_request_id }) : undefined
+    if (turn !== generation.current || installedSnapshot.current?.runtime_epoch !== snapshot.runtime_epoch) return
+    const material = page && point.origin_request_id ? page.materials[0] : undefined
+    if (question || material) {
+      if (!canLeave(true)) return
+      const location = question ? { documentId: question.document_id, blockId: question.block_id, questionRevision: question.question_revision } : { documentId: material!.document_id }
+      setMaterialTarget({ task: task_id, location }); setTab('learning'); workspace.current?.showContent()
+    } else if (point.origin_message_id) {
+      setAgentTarget({ key: flowKey, target: { messageId: point.origin_message_id } }); workspace.current?.showAgent()
+    } else throw Error('Learning location unavailable')
+  }
   async function openLearningPage(page: NonNullable<TaskMessage['learning_page']>) {
     if (!snapshot || !canLeave(true)) return
     const { task: {id: task_id}, runtime_epoch } = snapshot, turn = generation.current
@@ -1016,7 +1033,9 @@ function App() {
       </AgentDialog>}
       {tab === 'execution' && <ExecutionHistory key={snapshot.task.id} snapshot={snapshot} />}
     </div></> : <div className="workspace-scroll"><section className="workspace-start"><header><span className="eyebrow">本地工作空间</span><h1>{tasks.length ? '选择任务' : '尚无任务'}</h1><p>{tasks.length ? '从左侧选择已有任务，或新建任务。打开任务不会自动运行 Agent。' : '先配置主模型，再创建任务并发送消息。内容、任务数据、作答和执行记录分别保存。'}</p></header><div className="start-actions"><button className="primary" onClick={newTask}>{tasks.length ? '新建任务' : '创建第一个任务'}</button><button onClick={() => void settings('models')}>配置模型与审批</button></div><dl className="workspace-readiness"><div><dt>主模型</dt><dd>{readyModels.length ? `${readyModels.length} 个已配置` : '未配置 · 不自动联网'}</dd></div><div><dt>审批</dt><dd>{models.approval.mode === 'manual' ? '手动批准具体动作' : '独立辅助审批'}</dd></div><div><dt>可用入口</dt><dd>任务内容 / 数据 / 材料 / 作答 / 请求与执行记录</dd></div><div><dt>计算能力</dt><dd>Monty · 通过工具发现可用性</dd></div></dl></section></div>}</>}
-    agent={<><AgentPanel onOpenMaterial={openMaterial} onOpenPage={page => void openLearningPage(page)} onReplyToQuestion={snapshot ? id => { selectExercise(undefined); setMaterialFocus(undefined); setClarification({ task: snapshot.task.id, id }); focusComposer() } : undefined} key={flowKey || 'no-task'} snapshot={snapshot} run={run} locate={agentTarget?.key === flowKey ? agentTarget.target : undefined} queue={taskQueue} openQueue={openQueue} busy={busy} onOpenContent={openPublished} onFlow={openFlow} act={act} onConfirmSurface={update => void completeSurface(update, true)} onShowFlow={() => openFlow()} />{requestComposer}</>}
+    agent={<><AgentPanel onOpenMaterial={openMaterial} onOpenPage={page => void openLearningPage(page)} onReplyToQuestion={snapshot ? id => { selectExercise(undefined); setMaterialFocus(undefined); setClarification({ task: snapshot.task.id, id }); focusComposer() } : undefined} key={flowKey || 'no-task'} snapshot={snapshot} run={run} locate={agentTarget?.key === flowKey ? agentTarget.target : undefined} queue={taskQueue} openQueue={openQueue} busy={busy} onOpenContent={openPublished} onFlow={openFlow} act={act} onConfirmSurface={update => void completeSurface(update, true)} onShowFlow={() => openFlow()} modelId={modelId} learning={snapshot && models.features?.learning_harness ? {
+      locate: locateLearningPoint, continueWith: object_id => { selectExercise(undefined); setClarification(undefined); setMaterialFocus(undefined); selectGuidance(snapshot.task.id, { kind: 'continue', object_id }) },
+    } : undefined} />{requestComposer}</>}
     footer={<><span className={connected ? 'online' : ''}>{connected ? '● 运行时已连接' : '○ 未连接运行时'}</span><span>本地运行</span><span>{snapshot ? `${snapshot.views.length} 个内容单元 · ${snapshot.task_data.total} 个数据对象 · ${snapshot.answer_total} 份作答` : `${tasks.length} 个本地任务`}</span></>}
   >
     {exportOpen && snapshot && <DialogFocus><ExportPanel snapshot={snapshot} close={() => setExportOpen(false)} /></DialogFocus>}

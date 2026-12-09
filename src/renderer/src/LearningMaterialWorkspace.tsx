@@ -9,7 +9,6 @@ import { learningBlockAnchor, learningSectionAnchor, LearningPresentation, useLe
 import { LearningHelp } from './LearningHelp'
 import type { ReadingAnchor } from '../../shared/learning-practice'
 import { MaterialExerciseBlock, type SelectedExercise } from './MaterialExercise'
-import { LearningContinuityPanel } from './LearningContinuity'
 import { MaterialBinaryPreview } from './MaterialBinaryPreview'
 import { WorkspaceIcon } from './WorkspaceIcon'
 
@@ -184,10 +183,6 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
         <div className="learning-reading material-reading" aria-label="学习材料">
           {documentId && material ? <MaterialDocument key={documentId} material={material} fragment={fragment} markup={parsed.markup} taskId={taskId} cursor={cursor} modelId={modelId} writable={writable && !historical} onAsk={historical ? undefined : onAsk} onAnswer={historical ? undefined : onAnswer} blockTarget={location} />
             : unavailable && <p role="status">这份材料已不可用。请从目录选择其他材料。</p>}
-          {materials.length > 0 && <LearningContinuityPanel taskId={taskId} enabled={writable} revision={cursor} locate={point => {
-            const q = point.material_question
-            choose(q ? { documentId: q.document_id, blockId: q.block_id, questionRevision: q.question_revision } : { requestId: point.origin_request_id })
-          }} />}
         </div>
       </div>
     </div>

@@ -26,6 +26,7 @@ export interface TaskMessage {
   request_state?: MessageRequestState
   sources?: { key: string; label: string; page?: number }[]
   learning_object_id?: string
+  learning_guidance_origin?: true
   delivery?: LearningDeliveryKind
   learning_fragment?: true
   learning_document_id?: string

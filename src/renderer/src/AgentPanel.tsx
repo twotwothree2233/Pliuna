@@ -10,10 +10,12 @@ import { RequestUsage, TaskUsageAction } from './RequestUsage'
 import { RecordBrowser, viewTitle } from './TaskInspector'
 import type { RequestQueueState } from './task-status'
 import { TaskReply } from './TaskReply'
+import { LearningContinuityPanel } from './LearningContinuity'
+import type { LearningResume } from '../../shared/learning-continuity'
 import { useAgentVisible } from './WorkspaceLayout'
 import { formatDeliveryNotice, harnessBlockedNotice, modelErrorMessage } from './model-errors'
 
-type Tool = 'details' | 'stop' | 'usage' | null
+type Tool = 'details' | 'stop' | 'usage' | 'learning' | null
 export function runStatus(run?: Run) {
   if (!run) return '就绪'
   if (run.state === 'running' || run.state === 'waiting') return ({ approval: '等待你批准', paused: '已暂停', surface_host: '正在检查内容更新', context_compacting: '正在整理上下文', model_queue: '等待服务名额', model_generating: '正在生成', ending_cleanup: '正在结束执行' } as Record<string, string>)[run.wait_reason ?? ''] ?? '正在执行'
@@ -30,7 +32,7 @@ function discardLabel(update: SurfaceUpdate, views: Snapshot['views']) {
   return index >= 0 ? `${operation}：《${viewTitle(views[index]!, index)}》` : operation
 }
 
-export function AgentPanel({ snapshot, run, locate, busy, queue, openQueue, act, onShowFlow, onFlow, onConfirmSurface, onOpenContent, onOpenMaterial, onOpenPage, onReplyToQuestion }: {
+export function AgentPanel({ snapshot, run, locate, busy, queue, openQueue, act, onShowFlow, onFlow, onConfirmSurface, onOpenContent, onOpenMaterial, onOpenPage, onReplyToQuestion, modelId, learning }: {
   snapshot: Snapshot | null; run?: Run; locate?: FlowApproval | { messageId: string }; busy: boolean
   queue: RequestQueueState | null; openQueue(): void
   act(request: HostRequest): Promise<void>; onShowFlow(): void
@@ -39,11 +41,14 @@ export function AgentPanel({ snapshot, run, locate, busy, queue, openQueue, act,
   onOpenMaterial(requestId: string, documentId?: string): void
   onOpenPage?(page: NonNullable<TaskMessage['learning_page']>): void
   onReplyToQuestion?(id: string): void
+  modelId: string
+  learning?: { continueWith(objectId: string): void; locate(point: LearningResume): Promise<void> }
   onFlow(target: FlowTarget): void
 }) {
   const visible = useAgentVisible()
   const [tool, setTool] = useState<Tool>(null), [menu, setMenu] = useState(false), [detailTab, setDetailTab] = useState<'process' | 'usage' | 'raw'>('process')
   const [selectedRun, setSelectedRun] = useState<Run | null>(null)
+  const [learningRevision, setLearningRevision] = useState(0)
   const menuRoot = useRef<HTMLDivElement>(null), chatScroll = useRef<HTMLDivElement>(null)
   const current = run ?? snapshot?.runs[0]
   const pending = snapshot?.approvals.filter(p => p.decision === 'pending' && p.validity === 'valid') ?? []
@@ -119,6 +124,7 @@ export function AgentPanel({ snapshot, run, locate, busy, queue, openQueue, act,
           choices[event.key === 'Home' ? 0 : event.key === 'End' ? choices.length - 1 : (index + (event.key === 'ArrowDown' ? 1 : -1) + choices.length) % choices.length]?.focus()
         } }}>
         {<button role="menuitem" onClick={() => { setMenu(false); onShowFlow() }}>执行流程</button>}
+        {learning && <button role="menuitem" onClick={() => open('learning')}>学习记录与复习</button>}
         {current && <button role="menuitem" onClick={() => { setDetailTab('process'); open('details') }}>本次请求详情</button>}<button role="menuitem" onClick={() => { setMenu(false); openQueue() }}>请求队列</button>
         {<button role="menuitem" onClick={() => open('usage')}>任务模型用量</button>}
       </div>}</div>}
@@ -128,14 +134,19 @@ export function AgentPanel({ snapshot, run, locate, busy, queue, openQueue, act,
     </section>}
     <div ref={chatScroll} className="agent-state-scroll agent-learning-thread" data-agent-view="chat">
       {snapshot ? <>
-        <TaskReply snapshot={snapshot} scroll={chatScroll} visible={visible} locate={locate} execution={{ underMessage, openContent: onOpenContent, openMaterial: onOpenMaterial, openPage: onOpenPage, replyToQuestion: onReplyToQuestion, unplaced: visible => {
+        <TaskReply snapshot={snapshot} scroll={chatScroll} visible={visible} locate={locate} tutoring={learning && { modelId, revision: (snapshot.record_total ?? snapshot.records.length) + learningRevision, continueWith: learning.continueWith }} execution={{ underMessage, openContent: onOpenContent, openMaterial: onOpenMaterial, openPage: onOpenPage, replyToQuestion: onReplyToQuestion, unplaced: visible => {
           const remaining = approvals.filter(p => !approvalMessage(p, visible))
           return remaining.length ? <section className="conversation-approvals" aria-label="待审批操作">{remaining.map(approvalCard)}</section> : null
         } }} />
       </> : <p className="agent-ready">先选择或新建任务。</p>}
     </div>
     {tool === 'usage' && snapshot && <TaskUsageAction taskId={snapshot.task.id} epoch={snapshot.runtime_epoch} closeDialog={() => setTool(null)} />}
-    {tool && tool !== 'usage' && snapshot && <AgentDialog key={tool} title={titles[tool]} close={() => setTool(null)}>
+    {tool === 'learning' && snapshot && learning && <AgentDialog title="学习记录与复习" close={() => setTool(null)}>
+      <LearningContinuityPanel taskId={snapshot.task.id} enabled={snapshot.task.state === 'active'} revision={snapshot.harness?.cursor} locate={async point => {
+        await learning.locate(point); setLearningRevision(value => value + 1); setTool(null)
+      }} />
+    </AgentDialog>}
+    {(tool === 'details' || tool === 'stop') && snapshot && <AgentDialog key={tool} title={titles[tool]} close={() => setTool(null)}>
       {tool === 'details' && detailRun && <><nav className="agent-detail-tabs" aria-label="请求详情"><button aria-pressed={detailTab === 'process'} onClick={() => setDetailTab('process')}>过程与结果</button><button aria-pressed={detailTab === 'usage'} onClick={() => setDetailTab('usage')}>用量</button><button aria-pressed={detailTab === 'raw'} onClick={() => setDetailTab('raw')}>原记录</button></nav>{detailTab === 'process' && <>{detailIsHarness && <button type="button" onClick={() => { setTool(null); onFlow({ kind: 'run', id: detailRun.id }) }}>查看此执行流程</button>}<RunOutcome run={detailRun} taskId={snapshot.task.id} showUsage={false} /></>}{detailTab === 'usage' && <RequestUsage key={`${snapshot.runtime_epoch}:${detailRun.id}`} taskId={snapshot.task.id} runId={detailRun.id} />}{detailTab === 'raw' && <RecordBrowser taskId={snapshot.task.id} kind="run" label="本次运行" initialId={detailRun.id} />}</>}
       {tool === 'stop' && <><p>已经保存的回复和数据保留。停止后不自动重试。</p><div className="agent-dialog-actions"><button onClick={() => setTool(null)}>继续执行</button><button disabled={busy || !detailRun || !['running', 'waiting'].includes(detailRun.state)} onClick={() => { if (detailRun) void act({ type: 'run.cancel', task_id: snapshot.task.id, run_id: detailRun.id }); setTool(null) }}>停止本次执行</button></div></>}
     </AgentDialog>}

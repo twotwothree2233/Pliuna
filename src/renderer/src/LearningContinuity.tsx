@@ -49,11 +49,10 @@ const localDate = (timestamp: number) => {
 }
 type OpenReview = { available: boolean; explanation?: string; question?: string; attempted?: boolean; point?: LearningResume }
 
-export function LearningContinuityPanel({ taskId, enabled, locate, revision }: { taskId: string; enabled: boolean; locate(point: LearningResume): void; revision?: number }) {
-  const [value, setValue] = useState<LearningContinuityView | null>(null), [error, setError] = useState(''), [open, setOpen] = useState(false)
+export function LearningContinuityPanel({ taskId, enabled, locate, revision }: { taskId: string; enabled: boolean; locate(point: LearningResume): Promise<void>; revision?: number }) {
+  const [value, setValue] = useState<LearningContinuityView | null>(null), [error, setError] = useState('')
   const [editNote, setEditNote] = useState<string>(), [editing, setEditing] = useState<{ id: string; date: string }>(), [review, setReview] = useState<{ plan: LearningReview; mode: 'recall' | 'direct'; data: OpenReview }>(), [attempt, setAttempt] = useState('')
   const command = useLearningCommand(taskId), currentReview = useRef(0)
-  const details = useRef<HTMLDetailsElement>(null)
   const reload = () => hostRequest<LearningContinuityView>({ type: 'host.learning.continuity', task_id: taskId, action: 'view' }).then(value => { setValue(value); setError('') }, () => setError('暂时无法读取学习记录。'))
   useEffect(() => {
     let current = true, timer: ReturnType<typeof setTimeout>
@@ -62,11 +61,11 @@ export function LearningContinuityPanel({ taskId, enabled, locate, revision }: {
         const view = await hostRequest<LearningContinuityView>({ type: 'host.learning.continuity', task_id: taskId, action: 'view' })
         if (current) { setValue(view); setError('') }
       } catch { if (current) setError('暂时无法读取学习记录。') }
-      if (current) timer = setTimeout(read, open ? 3500 : 15000)
+      if (current) timer = setTimeout(read, 3500)
     }
     void read()
     return () => { current = false; clearTimeout(timer) }
-  }, [open, taskId, revision])
+  }, [taskId, revision])
   useEffect(() => {
     if (review && value && !value.reviews.some(item => item.id === review.plan.id && item.revision === review.plan.revision && item.available)) {
       currentReview.current++; setReview(undefined)
@@ -84,11 +83,18 @@ export function LearningContinuityPanel({ taskId, enabled, locate, revision }: {
       if (version === currentReview.current) { setReview({ plan, mode, data }); if (review?.plan.id !== plan.id) setAttempt(''); setError('') }
     } catch (reason) { if (version === currentReview.current) setError(message(reason)); await reload() }
   }
-  const due = value?.reviews.filter(entry => entry.status === 'due').length ?? 0
-  return <details ref={details} className="learning-continuity" onToggle={event => setOpen(event.currentTarget.open)}>
-    <summary>学习记录与复习{due > 0 ? ` · ${due} 项待复习` : ''}</summary>
-    {open && <div className="learning-continuity-body">
+  const [locating, setLocating] = useState(false), [navigationError, setNavigationError] = useState(false)
+  async function go(point: LearningResume, resume = false) {
+    setLocating(true); setNavigationError(false)
+    try {
+      if (resume && !await act({ action: 'resume.open', object_id: point.object_id })) return
+      await locate(point)
+    } catch { setNavigationError(true) }
+    finally { setLocating(false) }
+  }
+  return <div className="learning-continuity-body">
       {(error || command.notice) && <p role="status">{error || command.notice}</p>}
+      {navigationError && <p role="status">暂时无法定位原学习内容。</p>}
       {(command.pending || savedKey(commandKey(taskId))) && <button disabled={command.busy} onClick={() => void command.check().then(reload)}>核对原操作</button>}
       {value && <>
         <label>本任务的辅导偏好 <select value={value.preference ?? ''} disabled={!enabled || command.busy} onChange={event => void act({ action: 'preference.save', mode: (event.target.value || null) as typeof value.preference })}>
@@ -97,7 +103,7 @@ export function LearningContinuityPanel({ taskId, enabled, locate, revision }: {
         {value.resume && <section aria-label="续学点"><h4>续学点</h4>{editNote === undefined ? <p>{value.resume.note || '已保存学习位置'}</p>
           : <label>续学备注 <input maxLength={240} value={editNote} onChange={event => setEditNote(event.target.value)} /></label>}
           {!value.resume.available && <p>材料权限或版本已变化。原对话仍可查看。</p>}
-          <div className="inline-actions"><button disabled={!enabled || !value.resume.available || command.busy} onClick={() => { const point = value.resume!; void act({ action: 'resume.open', object_id: point.object_id }).then(ok => { if (ok) { if (details.current) details.current.open = false; locate(point) } }) }}>回到续学点</button>
+          <div className="inline-actions"><button disabled={!enabled || !value.resume.available || command.busy || locating} onClick={() => void go(value.resume!, true)}>回到续学点</button>
             <button disabled={!enabled || !value.resume.available || command.busy} onClick={() => { const point = value.resume!; if (editNote === undefined) setEditNote(point.note); else void act({ action: 'resume.save', object_id: point.object_id, note: editNote }).then(ok => { if (ok) setEditNote(undefined) }) }}>{editNote === undefined ? '编辑备注' : '保存备注'}</button>
             <button disabled={!enabled || command.busy} onClick={() => void act({ action: 'resume.remove' })}>移除续学点</button></div>
         </section>}
@@ -123,7 +129,7 @@ export function LearningContinuityPanel({ taskId, enabled, locate, revision }: {
                   : review.data.attempted || review.mode === 'direct' ? <p>目前没有可揭晓的解释。</p>
                     : <><label>先回忆，再对照<textarea rows={3} value={attempt} onChange={event => setAttempt(event.target.value)} /></label>
                       <button disabled={!enabled || !attempt.trim() || command.busy} onClick={() => void act({ action: 'review.recall', ...ref, response: attempt }).then(ok => { if (ok) void openReview(plan, 'recall') })}>记录回忆并对照</button></>}
-                <div className="inline-actions">{review.data.point?.material_question && <button onClick={() => { if (details.current) details.current.open = false; locate(review.data.point!) }}>定位原题</button>}<button onClick={() => { currentReview.current++; setReview(undefined) }}>关闭复习</button>
+                <div className="inline-actions">{review.data.available && (review.data.point?.material_question || review.data.point?.origin_message_id) && <button disabled={locating} onClick={() => void go(review.data.point!)}>定位原题</button>}<button onClick={() => { currentReview.current++; setReview(undefined) }}>关闭复习</button>
                   {active && <button disabled={!enabled || command.busy || !review.data.available || review.mode === 'recall' && !review.data.attempted} onClick={() => void act({ action: 'review.complete', ...ref })}>结束本次复习</button>}</div>
               </div>}
             </li>
@@ -135,8 +141,7 @@ export function LearningContinuityPanel({ taskId, enabled, locate, revision }: {
           {fact.result && fact.result !== 'unassessed' && <p>本次反馈：{({ correct: '正确', partial: '部分正确', incorrect: '需要修正' })[fact.result]}</p>}
         </li>)}</ul></section>}
       </>}
-    </div>}
-  </details>
+  </div>
 }
 
 export function LearningPracticeActions({ taskId, objectId, modelId, transfer, refresh }: { taskId: string; objectId: string; modelId: string; transfer: boolean; refresh?(): void }) {
