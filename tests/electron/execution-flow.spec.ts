@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { FlowDetail, FlowOverview } from '../../src/shared/execution-flow'
 import type { HostRequest } from '../../src/shared/types'
-import { learningPlanStream, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { closeSettings, openSettings } from '../helpers/settings-ui'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
@@ -40,38 +40,74 @@ async function freePort() {
 }
 
 const chooseTask = (page: Page, title: string) => page.locator('.task-row').filter({ hasText: title }).click()
-async function openFromMessage(page: Page, text: string) {
-  const chat = page.getByRole('region', { name: '请求执行', exact: true })
-  if (!(await chat.isVisible())) await page.getByRole('button', { name: '打开Agent 栏' }).click()
-  await expect(chat.getByRole('article', { name: '学习请求' }).first()).toBeVisible()
-  const message = chat.getByRole('article', { name: '学习请求' }).filter({ hasText: text })
-  const older = chat.getByRole('button', { name: '加载更早消息' })
-  for (let i = 0; i < 3 && !(await message.isVisible()) && await older.isVisible(); i++) {
-    await older.click()
-    await expect(chat.getByRole('button', { name: '正在读取…', exact: true })).toHaveCount(0)
-  }
-  await message.getByRole('button', { name: '执行详情' }).click({ timeout: 5000 })
-}
+
+test('shows declared outcome diagnostics beside the same material on desktop and Web reconnect', async () => {
+  test.setTimeout(45_000)
+  const root = await mkdtemp(join(tmpdir(), 'pliuna-declared-flow-ui-')), port = await freePort(), model = 'declared-flow', title = '收尾协议验收'
+  const origin = `http://127.0.0.1:${port}`
+  let modelCalls = 0
+  const provider = await modelServer(({ body }, response) => {
+    if (synthetic(body, response)) return
+    if (++modelCalls === 1) return toolStream(response, 'publish_learning_material', { title: '正式材料', text: '这里是已经发布的学习正文。' }, '未发布的草稿', 'formal')
+    expect(body.messages.some((message: { tool_call_id?: string }) => message.tool_call_id === 'formal')).toBe(true)
+    return textStream(response, '')
+  })
+  let app: ElectronApplication | undefined
+  try {
+    app = await electron.launch({ executablePath, args: ['.'], env: { ...process.env, PLIUNA_TEST_DATA: root,
+      PLIUNA_AGENT_TURN_OUTCOME: 'declared-v1', PLIUNA_WEB: 'desktop', PLIUNA_WEB_PORT: String(port), ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '' } })
+    const desktop = await app.firstWindow()
+    await invoke(desktop, { type: 'model.configure', configuration: { id: model, base_url: provider.url, wire_model_id: model, context_tokens: 48_000, max_output_tokens: 2048,
+      compatibility_profile: 'chat-max-tokens' }, api_key: 'isolated', confirm_memory_only: true })
+    await desktop.getByRole('button', { name: '创建第一个任务', exact: true }).click()
+    await desktop.getByLabel('任务名称').fill(title)
+    await desktop.getByRole('button', { name: '创建任务', exact: true }).click()
+    await expect(desktop.locator('.task-heading')).toContainText(title)
+    const task_id = (await invoke<{ id: string }[]>(desktop, { type: 'host.tasks' }))[0]!.id
+    const request = await invoke<{ request_id: string; run_id: string }>(desktop, { type: 'request.submit', task_id, request_key: randomUUID(), text: '生成并介绍材料', model_config_id: model,
+      resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material' } })
+    await expect.poll(() => invoke(desktop, { type: 'request.status', task_id, request_id: request.request_id })).toMatchObject({ run_state: 'blocked', run_reason: 'HARNESS_OUTCOME_UNDECLARED' })
+    const window = app.waitForEvent('window')
+    await app.evaluate(({ BrowserWindow }, url) => { void new BrowserWindow({ width: 1440, height: 960 }).loadURL(url) }, origin)
+    const web = await window
+    const show = async (page: Page) => {
+      await openBoard(page)
+      const entry = row(page, request.request_id)
+      await expect(entry).toHaveCount(1)
+      await expect(entry).toContainText('1 项收尾未完成')
+      await expect(entry).toContainText('已交付 1 项')
+      await expect(entry).not.toContainText(/私有草稿|未发布的草稿|已经发布的学习正文|未发送回复/)
+      if (await expander(page, request.request_id).getAttribute('aria-expanded') !== 'true') await expander(page, request.request_id).click()
+      await expect(entry.getByRole('button', { name: '查看材料版本' })).toHaveCount(1)
+      await expect(entry.getByText('收尾未完成', { exact: true })).toBeVisible()
+    }
+    await show(desktop)
+    await chooseTask(web, title); await show(web)
+    await web.reload(); await chooseTask(web, title); await show(web)
+    await row(web, request.request_id).getByRole('button', { name: '查看材料版本' }).click()
+    await expect(web.getByText('这里是已经发布的学习正文。', { exact: true })).toBeVisible()
+    expect(modelCalls).toBe(2)
+  } finally { await app?.close(); await provider.close(); await rm(root, { recursive: true, force: true }) }
+})
 
 test('the same Harness board works in desktop and Web across concurrency, reconnect and restart', async () => {
   test.setTimeout(90000)
   const root = await mkdtemp(join(tmpdir(), 'pliuna-flow-ui-')), model = 'flow-fixture', port = await freePort()
-  const first = '第一条：解释读写冲突', second = '第二条：解释超时', publish = '制作两份独立讲义', main = '新版流程验收', idle = '另一个空任务'
+  const first = '第一条：解释读写冲突', second = '第二条：解释超时', publish = '制作一份讲义', main = '新版流程验收', idle = '另一个空任务'
   const held = new Map<string, ServerResponse>()
   let publishedOnce = 0
   const provider = await modelServer(({ body }, response) => {
-    if (synthetic(body, response) || learningPlanStream(body, response, prompt => prompt === publish
-      ? { mode: 'publication', groups: [{ kind: 'page', page_count: 2 }] } : { mode: 'dialogue' })) return
-    const prompt = body.messages.findLast((message: { role: string }) => message.role === 'user')?.content ?? ''
+    if (synthetic(body, response)) return
+    const prompt = body.messages.findLast((message: { role: string; content?: string }) => message.role === 'user' && [first, second, publish].includes(message.content ?? ''))?.content ?? ''
     if (prompt === first || prompt === second) { held.set(prompt, response); return }
-    if (prompt !== publish || body.messages.at(-1)?.role === 'tool') { textStream(response, '剩余成果未生成。'); return }
+    if (prompt !== publish || body.messages.some((message: { tool_call_id?: string }) => message.tool_call_id === 'flow-material')) { textStream(response, prompt === publish ? '' : '学习回复'); return }
     publishedOnce++
-    toolStream(response, 'publish_learning_content', { pages: [{ slot: 'page/a', title: '已确认的第一份讲义', paragraphs: ['正式版本的正文。'] }] }, '候选正文只进模型流', 'flow-partial')
+    toolStream(response, 'publish_learning_material', { title: '已确认的讲义', text: '正式版本的正文。' }, '候选正文只进模型流', 'flow-material')
   })
   let app: ElectronApplication | undefined, releaseHeld = () => {}
   const origin = `http://127.0.0.1:${port}`
   async function start() {
-    app = await electron.launch({ executablePath, args: ['.'], env: { ...process.env, PLIUNA_TEST_DATA: root, PLIUNA_ENABLE_LEARNING_HARNESS: '1',
+    app = await electron.launch({ executablePath, args: ['.'], env: { ...process.env, PLIUNA_TEST_DATA: root,
       PLIUNA_WEB: 'desktop', PLIUNA_WEB_PORT: String(port), ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '' } })
     const page = await app.firstWindow()
     await page.setViewportSize({ width: 1440, height: 960 })
@@ -141,7 +177,7 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
     const firstInput = () => call<{ request_id: string; run_id: string }>({ type: 'request.submit', task_id: task, request_key: randomUUID(), text: first,
       model_config_id: model, resource_ids: [], import_ids: [] })
     const send = (text: string) => call<{ request_id: string; run_id: string }>({ type: 'request.submit', task_id: task, request_key: randomUUID(), text,
-      model_config_id: model, resource_ids: [], import_ids: [] })
+      model_config_id: model, resource_ids: [], import_ids: [], ...(text === publish ? { learning_workspace: { delivery: 'material' as const } } : {}) })
     const a = await firstInput(), b = await send(second)
     await expect.poll(() => held.size).toBe(2)
     await expect(section(web, '进行中').locator('[data-flow-request]')).toHaveCount(2)
@@ -226,23 +262,22 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
     mode = 'live'; releaseHeld()
     await expect(board(web).locator('[data-flow-request]')).toHaveCount(0)
     expect(calls.some(input => input.type === 'host.execution.flow' && input.task_id === other)).toBe(true)
-    expect(calls.every(input => input.type !== 'host.runner.flow')).toBe(true)
+    expect(calls.every(input => String(input.type) !== 'host.runner.flow')).toBe(true)
     textStream(held.get(first)!, '第一条正式回复'); held.delete(first)
     const p = await send(publish)
     const locate = (page: Page) => invoke<FlowDetail>(page, { type: 'host.execution.flow', task_id: task, mode: 'locate', target: { kind: 'request', id: p.request_id } })
-    await expect.poll(async () => (await locate(desktop)).request.state).toBe('partial')
-    const formal = (await locate(desktop)).delivery.items.filter(item => item.result?.kind === 'history')
+    await expect.poll(async () => (await locate(desktop)).request.state).toBe('completed')
+    const formal = (await locate(desktop)).delivery.items.filter(item => item.result?.kind === 'material')
     expect(formal).toHaveLength(1)
     await openBoard(desktop); await expander(desktop, p.request_id).click()
-    await expect(row(desktop, p.request_id)).toContainText('部分完成')
-    await expect(row(desktop, p.request_id)).toContainText('未交付')
+    await expect(row(desktop, p.request_id)).toContainText('已完成')
+    await expect(row(desktop, p.request_id)).toContainText('已交付 1 项')
     await expect(board(desktop)).not.toContainText('候选正文只进模型流')
     await desktop.setViewportSize({ width: 1880, height: 960 })
     await expectWorkspaceReadingWidth(section(desktop, '最近结束').getByRole('heading', { name: /^最近结束 / }))
-    await row(desktop, p.request_id).getByRole('button', { name: '打开版本 1' }).click()
-    await expect(desktop.getByRole('heading', { name: '已确认的第一份讲义', exact: true })).toBeVisible()
-    await expectWorkspaceReadingWidth(desktop.locator('.execution-flow-history > header'))
-    await desktop.getByRole('button', { name: '返回执行流程' }).click()
+    await row(desktop, p.request_id).getByRole('button', { name: '查看材料版本' }).click()
+    await expect(desktop.getByText('正式版本的正文。', { exact: true })).toBeVisible()
+    await openBoard(desktop)
     await desktop.setViewportSize({ width: 1440, height: 960 })
     await expect(expander(desktop, p.request_id)).toHaveAttribute('aria-expanded', 'true')
     expect((await call<FlowOverview>({ type: 'host.execution.flow', task_id: task, mode: 'overview' })).groups.ended.items.map(item => item.request_id).sort())
@@ -262,9 +297,9 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
     await chooseTask(web, main); await openBoard(web)
     await expect(section(web, '最近结束').getByRole('heading', { name: '最近结束 16' })).toBeVisible()
     await expect(row(web, b.request_id)).toHaveCount(0)
-    await openFromMessage(web, second)
+    await section(web, '最近结束').getByRole('button', { name: '下一页最近结束请求' }).click()
+    await expander(web, b.request_id).click()
     await expect(expander(web, b.request_id)).toHaveAttribute('aria-expanded', 'true')
-    await expect(expander(web, b.request_id)).toBeFocused()
     await row(web, b.request_id).getByRole('button', { name: '执行记录', exact: true }).click()
     const record = web.getByRole('dialog', { name: '原执行记录' })
     await expect(record).toBeVisible()
@@ -272,9 +307,9 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
     await row(web, b.request_id).getByRole('button', { name: '原消息', exact: true }).click()
     await expect(web.getByRole('article', { name: '学习请求' }).filter({ hasText: second })).toBeFocused()
     await row(web, b.request_id).getByRole('button', { name: '查看正式回复' }).click()
-    await expect(web.getByRole('main').getByRole('article', { name: 'Agent的消息' }).filter({ hasText: '第二条正式回复' })).toBeFocused()
+    await expect(web.getByRole('article', { name: 'Agent 消息' }).filter({ hasText: '第二条正式回复' })).toBeFocused()
     expect(errors).toEqual([])
-    await openFromMessage(desktop, '置于较后的完成请求 12')
+    await expander(desktop, missing.request_id).click()
     await expect(expander(desktop, missing.request_id)).toHaveAttribute('aria-expanded', 'true')
     await openSettings(desktop, '存储与恢复')
     desktop.once('dialog', confirm => confirm.accept())
@@ -283,13 +318,13 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
     await closeSettings(desktop)
     await expect(board(desktop).getByText('此执行在当前工作区不可用。', { exact: true })).toBeVisible()
     await expect(row(desktop, missing.request_id)).toHaveCount(0)
-    expect((await locate(desktop)).delivery.items.filter(item => item.result?.kind === 'history')).toEqual(formal)
+    expect((await locate(desktop)).delivery.items.filter(item => item.result?.kind === 'material')).toEqual(formal)
 
     await app!.close()
     const reopened = await start(); await chooseTask(reopened, main); await openBoard(reopened)
-    await openFromMessage(reopened, publish)
-    await expect(row(reopened, p.request_id).getByRole('button', { name: '打开版本 1' })).toBeVisible()
-    expect((await locate(reopened)).delivery.items.filter(item => item.result?.kind === 'history')).toEqual(formal)
+    await expander(reopened, p.request_id).click()
+    await expect(row(reopened, p.request_id).getByRole('button', { name: '查看材料版本' })).toBeVisible()
+    expect((await locate(reopened)).delivery.items.filter(item => item.result?.kind === 'material')).toEqual(formal)
     expect(publishedOnce).toBe(1)
   } finally {
     releaseHeld(); for (const response of held.values()) response.destroy()

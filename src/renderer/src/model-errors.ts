@@ -72,6 +72,7 @@ const hints: Record<string, string> = {
   ROLE_FORMAT_TEST_FAILED: '审批样例未返回约定 JSON。角色保持关闭，不从说明文字中提取或修复。',
   MODEL_INCOMPLETE: '流式输出未完整结束。旧记录未区分终止原因；未执行残缺工具。',
   MODEL_OUTPUT_TOKEN_LIMIT: '服务报告达到生成 token 上限。未执行残缺工具；请核对服务的实际输出上限。',
+  MODEL_OUTPUT_LIMIT_REQUIRED: '服务要求显式设置单次输出上限。请按该服务的模型容量填写后重试。',
   MODEL_STREAM_MISSING_DONE: '响应流结束时缺少完整的 [DONE]。未执行工具；请检查模型服务或代理。',
   MODEL_STREAM_INVALID_FINISH: '服务未返回有效的结束状态，或结束状态与工具数据不一致。未执行工具。',
   MODEL_REFUSAL: '服务拒绝生成或拦截了输出。未执行残缺工具。',

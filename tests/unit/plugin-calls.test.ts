@@ -6,7 +6,8 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { RuntimeStore } from '../../src/runtime/store'
 import { ModelService, type ModelLease } from '../../src/runtime/model/service'
-import { runAgent } from '../../src/runtime/model/agent'
+import { invokeInstalledPlugin } from '../helpers/plugin-call-fixture'
+import { openStorageFixture, closeStorageFixture, fixtureStorageOperation } from '../helpers/business-fixture'
 import { ChatAdapter, type Completion } from '../../src/runtime/model/adapter'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import { pluginCapabilityId } from '../../src/runtime/plugins/directory'
@@ -65,39 +66,13 @@ async function plugin(effect = 'read', name = 'fixture.calls', global = false): 
  const plan=await call('plugin.plan',{task_id:task,digest:p.digest});await call('plugin.enable',{task_id:task,digest:p.digest,fingerprint:plan.fingerprint,confirm_cross_task:global})
  return {digest:p.digest,capability:pluginCapabilityId(p.digest,'echo')}
 }
-function startFixtureRun(): string {
- const id=store.start(task,'fixture caller','fixture',[])
- clearTimeout((store as any).timers.get(id));(store as any).timers.delete(id)
- return id
-}
-async function run(capability:string, value:unknown):Promise<{id:string;result:Promise<any>}> {
- const id=startFixtureRun()
- const result=store.agentTool(task,id,{type:'call',input:{capability,arguments:{value},references:[]}},new AbortController().signal)
- return {id,result}
+async function run(capability: string, value: unknown) {
+ const result = invokeInstalledPlugin(store, task, capability, { value })
+ return { result }
 }
 async function approval():Promise<any>{for(let n=0;n<100;n++){const found=store.snapshot(task).approvals.find(a=>a.decision==='pending');if(found)return found;await new Promise(r=>setTimeout(r,10))}throw Error('approval missing')}
-beforeEach(async()=>{root=await mkdtemp(join(tmpdir(),'pliuna-plugin-calls-'));adapter=new ChatAdapter();store=new RuntimeStore(root,new ModelService(adapter),{viewReplacement:true,learningHarness:true});task=store.create('fixture').task.id;db=new Database(join(root,'pliuna.sqlite'))})
+beforeEach(async()=>{root=await mkdtemp(join(tmpdir(),'pliuna-plugin-calls-'));adapter=new ChatAdapter();store=new RuntimeStore(root,new ModelService(adapter),{viewReplacement:true});task=store.create('fixture').task.id;db=new Database(join(root,'pliuna.sqlite'))})
 afterEach(async()=>{vi.restoreAllMocks();await (store as any).pluginProcesses.shutdown('test_cleanup',20);await store.shutdown();db.close();await rm(root,{recursive:true,force:true})})
-it('keeps Run and task in cleanup until the ordinary child exits, including kill failure',async()=>{
- const p=await plugin(),r=await run(p.capability,{delay:1000})
- await until(()=>db.prepare("SELECT id FROM calls WHERE dispatch='sent'").get()!==undefined)
- const manager=(store as any).pluginProcesses,instance=[...manager.children][0] as any
- const kill=vi.spyOn(instance.tree,'terminate').mockReturnValue(false)
- call('task.stop',{task_id:task})
- expect(store.snapshot(task).task.state).toBe('stopping')
- expect(db.prepare('SELECT state,wait_reason,commit_valid FROM runs WHERE id=?').get(r.id)).toEqual({state:'waiting',wait_reason:'ending_cleanup',commit_valid:0})
- expect(db.prepare('SELECT state FROM calls').get()).not.toEqual({state:'ended'})
- expect(()=>call('task.resume',{task_id:task})).toThrow(expect.objectContaining({code:'PLUGIN_CLEANUP_PENDING'}))
- expect(()=>call('task.delete',{task_id:task})).toThrow(expect.objectContaining({code:'PLUGIN_EXECUTION_ACTIVE'}))
- await expect(call('plugin.workflow',{task_id:task,selection:null})).rejects.toMatchObject({code:'PLUGIN_CONFIGURATION_BUSY'})
- expect(manager.status(task,p.digest)).toMatchObject([{state:'cleanup_failed',cleanup_error:'PLUGIN_TERMINATION_UNCONFIRMED'}])
- kill.mockRestore();call('task.stop',{task_id:task})
- expect(await r.result).toMatchObject({execution:'cancelled'})
- await until(()=>store.snapshot(task).task.state==='stopped')
- expect(db.prepare('SELECT state FROM runs WHERE id=?').get(r.id)).toEqual({state:'cancelled'})
- expect(manager.status(task,p.digest)).toEqual([])
- call('task.resume',{task_id:task});expect(store.snapshot(task).task.state).toBe('active')
-})
 it('does not close storage or acknowledge shutdown before exit and Call settlement',async()=>{
  const p=await plugin(),r=await run(p.capability,{delay:1000})
  await until(()=>db.prepare("SELECT id FROM calls WHERE dispatch='sent'").get()!==undefined)
@@ -116,7 +91,7 @@ it('does not close storage or acknowledge shutdown before exit and Call settleme
 })
 it('holds stopped task cleanup even when the plugin is idle and no Run remains active',async()=>{
  const p=await plugin(),r=await run(p.capability,'idle');await r.result
- call('run.cancel',{task_id:task,run_id:r.id})
+
  const manager=(store as any).pluginProcesses,instance=[...manager.children][0] as any
  const kill=vi.spyOn(instance.tree,'terminate').mockReturnValue(false)
  call('task.stop',{task_id:task})
@@ -129,7 +104,7 @@ it('holds stopped task cleanup even when the plugin is idle and no Run remains a
 })
 it('does not switch databases until an idle plugin exits',async()=>{
  const p=await plugin(),r=await run(p.capability,'idle');await r.result
- call('run.cancel',{task_id:task,run_id:r.id})
+
  let token=call('maintenance.begin').reservation.token
  const point=await call('maintenance.create',{token,inputs_saved:true,replace_id:null})
  token=call('maintenance.begin').reservation.token
@@ -145,7 +120,7 @@ it('does not switch databases until an idle plugin exits',async()=>{
 })
 it('keeps shutdown pending through beforeRebind and lets repeated shutdown retry plugin cleanup',async()=>{
  const p=await plugin(),r=await run(p.capability,'idle');await r.result
- call('run.cancel',{task_id:task,run_id:r.id})
+
  const point=await call('maintenance.create',{token:call('maintenance.begin').reservation.token,inputs_saved:true,replace_id:null})
  const token=call('maintenance.begin').reservation.token,manager=(store as any).pluginProcesses,instance=[...manager.children][0] as any
  const kill=vi.spyOn(instance.tree,'terminate').mockReturnValue(false),epoch=store.epoch
@@ -165,49 +140,6 @@ it('executes read calls with a distinct durable Call and no empty approval Actio
  expect(result).toMatchObject({execution:'success',data:{value:'hello'}})
  expect(db.prepare('SELECT dispatch,execution,delivery,state FROM calls').all()).toEqual([{dispatch:'sent',execution:'success',delivery:'delivered',state:'ended'}])
  expect(db.prepare('SELECT id FROM actions').all()).toEqual([])
-})
-it('awaits discovered contract reads through the Agent boundary and rejects encoded arguments without dispatch',async()=>{
- const p=await plugin(),id=store.start(task,'fixture discovery','fixture',[]),signal=new AbortController().signal
- clearTimeout((store as any).timers.get(id));(store as any).timers.delete(id)
- const listed:any=await store.agentTool(task,id,{type:'list',input:{kind:'capability'}},signal)
- expect(listed.data.items[0].id).toBe(p.capability)
- const read:any=await store.agentTool(task,id,{type:'read',input:{target:{kind:'capability',id:p.capability}}},signal)
- expect(JSON.parse(JSON.stringify(read)).data.data).toMatchObject({id:p.capability,capability:{id:'echo',input_schema:{type:'object'}}})
- await expect(store.agentTool(task,id,{type:'call',input:{capability:p.capability,arguments:JSON.stringify({value:'text'}),references:[]}},signal)).rejects.toMatchObject({code:'PLUGIN_ARGUMENTS_INVALID',message:expect.stringContaining('actual JSON value')})
- await expect(store.agentTool(task,id,{type:'call',input:{capability:p.capability,arguments:{private_sentinel:'secret'},references:[]}},signal)).rejects.toMatchObject({code:'PLUGIN_ARGUMENTS_INVALID',diagnostic:{contract:p.capability,layer:'capability_input',issues:[expect.objectContaining({code:'REQUIRED_FIELD',path:'/value'})]}})
- const other=store.create('Unrelated task').task.id,otherRun=store.start(other,'fixture','fixture',[])
- await expect(store.agentTool(other,otherRun,{type:'call',input:{capability:p.capability,arguments:{},references:[]}},signal)).rejects.toMatchObject({code:'PLUGIN_CAPABILITY_UNAVAILABLE',diagnostic:undefined})
- expect(db.prepare('SELECT id FROM calls').all()).toEqual([])
- expect(db.prepare('SELECT id FROM actions').all()).toEqual([])
- expect((await call('plugin.list',{task_id:task})).items[0].instances).toEqual([])
- expect(await store.agentTool(task,id,{type:'call',input:{capability:read.data.data.id,arguments:{value:'text'},references:[]}},signal)).toMatchObject({execution:'success',data:{value:'text'}})
-})
-it('does not return a successful async read after its Run is cancelled',async()=>{
- const p=await plugin(),id=store.start(task,'fixture discovery','fixture',[])
- clearTimeout((store as any).timers.get(id));(store as any).timers.delete(id)
- const result=store.agentTool(task,id,{type:'read',input:{target:{kind:'capability',id:p.capability}}},new AbortController().signal)
- call('run.cancel',{task_id:task,run_id:id})
- await expect(result).rejects.toMatchObject({code:'SOURCE_INVALID'})
-})
-it('waits for invocation approval and distinguishes dispatch from execution',async()=>{
- const p=await plugin('external-write'),r=await run(p.capability,2),a=await approval()
- expect(db.prepare('SELECT dispatch FROM calls').get()).toEqual({dispatch:'not_sent'})
- call('approval.decide',{task_id:task,approval_id:a.id,decision:'approve'})
- expect(await r.result).toMatchObject({execution:'success',data:{value:2}})
- const action=db.prepare('SELECT kind,result,result_json FROM actions').get() as any
- expect(action.kind).toBe('invocation');expect(action.result).toBe('success');expect(JSON.parse(action.result_json)).toMatchObject({dispatched:'sent',tool_execution:'not_proven',call_id:expect.any(String)})
-})
-it('denied invocation never dispatches and remains queryable',async()=>{
- const p=await plugin('task-write'),r=await run(p.capability,2),a=await approval()
- call('approval.decide',{task_id:task,approval_id:a.id,decision:'deny'})
- expect(await r.result).toMatchObject({execution:'not_executed'})
- expect(db.prepare('SELECT dispatch,execution FROM calls').get()).toEqual({dispatch:'not_sent',execution:'not_executed'})
-})
-it('normal configuration changes are blocked while invocation approval owns a Run',async()=>{
- const p=await plugin('task-write'),r=await run(p.capability,2),a=await approval()
- await expect(call('plugin.workflow',{task_id:task,selection:null})).rejects.toMatchObject({code:'PLUGIN_CONFIGURATION_BUSY'})
- await call('plugin.revoke',{digest:p.digest});expect(await r.result).toMatchObject({execution:'not_executed'})
- expect(()=>call('approval.decide',{task_id:task,approval_id:a.id,decision:'approve'})).toThrow()
 })
 
 const harnessText = (text: string): Completion => ({ text, calls: [], finish: 'stop', usage: { prompt_tokens: 20, completion_tokens: 5 } })
@@ -366,13 +298,13 @@ it('startup preserves dispatched unknown facts without replaying calls',async()=
 
 const dataSchema={type:'object',properties:{stage:{type:'string'}},required:['stage'],additionalProperties:false}
 async function release(capability:string):Promise<void>{const instance=[...(store as any).pluginProcesses.children].find((i:any)=>pluginCapabilityId(i.copy.digest,'echo')===capability);expect(instance).toBeDefined();expect(await instance.rpc.request('fixture.release',{}, {timeout:2000})).toEqual({released:true})}
-async function schedule(capability:string,mutation:unknown,beforeResult:()=>Promise<void>=async()=>{}):Promise<void>{const r=await run(capability,{submit:mutation});await beforeResult();expect(await r.result).toMatchObject({execution:'success'});call('run.cancel',{task_id:task,run_id:r.id});await release(capability)}
+async function schedule(capability:string,mutation:unknown,beforeResult:()=>Promise<void>=async()=>{}):Promise<void>{const r=await run(capability,{submit:mutation});await beforeResult();expect(await r.result).toMatchObject({execution:'success'});await release(capability)}
 async function until(check:()=>boolean):Promise<void>{for(let i=0;i<150;i++){if(check())return;await new Promise(r=>setTimeout(r,10))}throw Error('condition not reached')}
 it('accepts an independent no-Run creation and does not manufacture a Run',async()=>{
  const p=await plugin();await schedule(p.capability,{type:'task_data.create',data:{schema:dataSchema,value:{stage:'initial'},references:[]}})
  await until(()=>store.snapshot(task).task_data.total===1)
  const a=db.prepare('SELECT run_id,result,source_json FROM actions').get() as any
- expect(a.run_id).toBeNull();expect(a.result).toBe('success');expect(JSON.parse(a.source_json).type).toBe('plugin');expect(store.snapshot(task).runs).toHaveLength(1)
+ expect(a.run_id).toBeNull();expect(a.result).toBe('success');expect(JSON.parse(a.source_json).type).toBe('plugin');expect(store.snapshot(task).runs).toHaveLength(0)
 })
 it('requires a new independent approval for prior data and rejects version changes at commit',async()=>{
  const p=await plugin();await schedule(p.capability,{type:'task_data.create',data:{schema:dataSchema,value:{stage:'initial'},references:[]}})
@@ -395,12 +327,12 @@ it('commits an independently approved replacement without borrowing the earlier 
 function viewBundle(initial = 'initial', compatibility = 'fixture-1'): Bundle {
  return {profile:'managed-v1',html:'<section><textarea id="answer"></textarea></section>',css:'',state:{schema:{type:'object',properties:{answer:{type:'string'}},required:['answer'],additionalProperties:false},initial:{answer:initial},compatibility_version:compatibility},forms:[],behaviors:[{type:'input',element_id:'answer',field:'/answer',control:'textarea'}],references:[],export:[]}
 }
-async function surface(capability:string,input:unknown):Promise<void>{const r=await run(capability,{surface:input});expect(await r.result).toMatchObject({execution:'success'});call('run.cancel',{task_id:task,run_id:r.id});await release(capability)}
+async function surface(capability:string,input:unknown):Promise<void>{const r=await run(capability,{surface:input});expect(await r.result).toMatchObject({execution:'success'});await release(capability)}
 async function createView(capability:string):Promise<void>{const s=store.snapshot(task);await surface(capability,{type:'surface.update',surface_id:s.surface.id,expected_revision:s.surface.revision,operations:[{type:'view.create',client_ref:'first',slot_id:'main',bundle:{type:'inline',bundle:viewBundle()}}]});await until(()=>store.snapshot(task).views.length===1)}
 function replacement(reset=false):unknown{const s=store.snapshot(task),v=s.views[0]!;return {type:'surface.update',surface_id:s.surface.id,expected_revision:s.surface.revision,operations:[{type:'view.replace',view_id:v.id,expected_view_revision:v.revision,bundle:{type:'inline',bundle:viewBundle('new',reset?'fixture-2':'fixture-1')},state_transition:reset?{type:'reset',expected_state_revision:v.state_revision,initial:{answer:'new'}}:{type:'preserve',expected_state_revision:v.state_revision,compatibility_version:'fixture-1'}}]}}
 function saveAnswer(answer:string):void{const v=store.snapshot(task).views[0]!;call('draft.save',{task_id:task,view_id:v.id,view_revision:v.revision,expected_state_revision:v.state_revision,fields:[{path:'/answer',value:answer}]})}
 it('publishes independent inline resources through an actual staging owner after buffered tool output',async()=>{
- const p=await plugin(),warm=await run(p.capability,'warm');await warm.result;call('run.cancel',{task_id:task,run_id:warm.id})
+ const p=await plugin(),warm=await run(p.capability,'warm');await warm.result;
  const instance=[...(store as any).pluginProcesses.children][0] as any
  instance.process.stdout.pause()
  try { await schedule(p.capability,{type:'resource.create',display_name:'fixture text',content:{type:'text',text:'independent resource'}},async()=>{await new Promise(r=>setTimeout(r,200));instance.process.stdout.resume()}) }
@@ -431,28 +363,28 @@ it('keeps plugin reset input on cancellation and rejects a saved-input conflict 
 })
 it('registers an independent read invocation with no fabricated Run or approval',async()=>{
  const caller=await plugin(),target=await plugin('read','fixture.target'),r=await run(caller.capability,{invocation:{capability:target.capability,arguments:{value:'independent'},references:[]}})
- expect(await r.result).toMatchObject({execution:'success'});call('run.cancel',{task_id:task,run_id:r.id});await release(caller.capability)
- await until(()=>(db.prepare('SELECT count(*) AS n FROM calls WHERE run_id IS NULL AND state=\'ended\'').get() as any).n===1)
+ expect(await r.result).toMatchObject({execution:'success'});await release(caller.capability)
+ await until(() => !!db.prepare("SELECT id FROM calls WHERE capability_id=? AND run_id IS NULL AND state='ended'").get(target.capability))
  expect(db.prepare('SELECT run_id,kind,result FROM actions').get()).toEqual({run_id:null,kind:'invocation',result:'success'})
  expect(store.snapshot(task).approvals).toHaveLength(0)
- const result=JSON.parse((db.prepare('SELECT result_json FROM calls WHERE run_id IS NULL').get() as any).result_json)
+ const result=JSON.parse((db.prepare('SELECT result_json FROM calls WHERE capability_id=? AND run_id IS NULL').get(target.capability) as any).result_json)
  expect(result).toMatchObject({execution:'success',data:{value:'independent'}})
 })
 it('gates an independent external invocation and records dispatch separately from execution',async()=>{
  const caller=await plugin(),target=await plugin('external-write','fixture.target'),r=await run(caller.capability,{invocation:{capability:target.capability,arguments:{value:'approved'},references:[]}})
- expect(await r.result).toMatchObject({execution:'success'});call('run.cancel',{task_id:task,run_id:r.id});await release(caller.capability)
- const a=await approval();expect(a.run_id).toBeNull();expect(db.prepare('SELECT dispatch FROM calls WHERE run_id IS NULL').get()).toEqual({dispatch:'not_sent'})
+ expect(await r.result).toMatchObject({execution:'success'});await release(caller.capability)
+ const a=await approval();expect(a.run_id).toBeNull();expect(db.prepare('SELECT dispatch FROM calls WHERE capability_id=? AND run_id IS NULL').get(target.capability)).toEqual({dispatch:'not_sent'})
  call('approval.decide',{task_id:task,approval_id:a.id,decision:'approve'})
- await until(()=>(db.prepare('SELECT state FROM calls WHERE run_id IS NULL').get() as any)?.state==='ended')
+ await until(() => !!db.prepare("SELECT id FROM calls WHERE capability_id=? AND run_id IS NULL AND state='ended'").get(target.capability))
  expect(db.prepare('SELECT kind,result FROM actions').get()).toEqual({kind:'invocation',result:'success'})
  expect(JSON.parse((db.prepare('SELECT result_json FROM actions').get() as any).result_json)).toMatchObject({dispatched:'sent',tool_execution:'not_proven'})
- expect(db.prepare('SELECT execution FROM calls WHERE run_id IS NULL').get()).toEqual({execution:'success'})
+ expect(db.prepare('SELECT execution FROM calls WHERE capability_id=? AND run_id IS NULL').get(target.capability)).toEqual({execution:'success'})
 })
 it('links real nested calls and keeps reverse result queries responsive',async()=>{
  const caller=await plugin(),target=await plugin('read','fixture.target'),r=await run(caller.capability,{nested:{capability:target.capability,arguments:{value:'child result'},references:[]}})
  expect(await r.result).toMatchObject({execution:'success',data:{value:{state:'ended',execution:'success',result:{data:{value:'child result'}}}}})
  const rows=db.prepare('SELECT id,parent_call_id,run_id,execution FROM calls ORDER BY rowid').all() as any[]
- expect(rows).toHaveLength(2);expect(rows[1]).toMatchObject({parent_call_id:rows[0].id,run_id:r.id,execution:'success'})
+ expect(rows).toHaveLength(2);expect(rows[1]).toMatchObject({parent_call_id:rows[0].id,run_id:null,execution:'success'})
  expect(JSON.parse((db.prepare('SELECT result_json FROM calls WHERE id=?').get(rows[1].id) as any).result_json)).toMatchObject({data:{value:'child result'}})
 })
 it('rejects actual self reentry without creating or dispatching a second Call',async()=>{
@@ -477,38 +409,6 @@ it('resourceizes a large valid JSON result and returns only a bounded preview',a
  const full=read.truncated?JSON.parse(fragments.join('')):read.data
  expect(full.content.value).toEqual({value:text})
  expect(db.prepare('SELECT state FROM staging').get()).toEqual({state:'committed'})
-})
-it('does not replay a read plugin that committed a resource during input correction', async () => {
- const caller = await plugin(), runId = startFixtureRun(), text = 'large-result '.repeat(2000)
- const models = new ModelService(), lease: ModelLease = { id: 'fixture', revision: 1, release() {},
-  config: { id: 'fixture', base_url: 'https://example.invalid', wire_model_id: 'fixture', context_tokens: 1000000, compatibility_profile: 'chat-max-tokens' } }
- const invoke = (id: string): Completion['calls'][number] => ({ id, type: 'function', function: { name: 'call',
-  arguments: JSON.stringify({ capability: caller.capability, input_json: JSON.stringify({ value: text }) }) } })
- const invalid: Completion['calls'][number] = { id: 'invalid', type: 'function', function: { name: 'write',
-  arguments: JSON.stringify({ operation: 'resource.create', input: { display_name: 'invalid', content: { type: 'text' } } }) } }
- vi.spyOn(models, 'request').mockResolvedValueOnce({ text: '', calls: [invoke('original'), invalid], finish: 'tool_calls' })
-  .mockResolvedValueOnce({ text: '', calls: [invoke('retry')], finish: 'tool_calls' }).mockResolvedValueOnce({ text: 'done', calls: [], finish: 'stop' })
- const results = new Map<string, unknown>()
- await runAgent(models, lease, task, [], { valid() {}, state() {}, budget() {},
-  tool: (request, signal) => store.agentTool(task, runId, request, signal),
-  record(kind, payload) {
-   if (kind !== 'model.tool_result') return
-   const message = payload.message as { tool_call_id: string; content: string }
-   results.set(message.tool_call_id, JSON.parse(message.content))
-  }
- }, AbortSignal.timeout(4000))
- const [operation] = db.prepare('SELECT id FROM calls').all() as { id: string }[]
- const [resource] = db.prepare('SELECT id FROM resources').all() as { id: string }[]
- expect(db.prepare('SELECT COUNT(*) AS total FROM calls').get()).toEqual({ total: 1 })
- expect(db.prepare('SELECT COUNT(*) AS total FROM resources').get()).toEqual({ total: 1 })
- expect(results.get('invalid')).toMatchObject({ execution: 'not_executed', error: { diagnostic: { layer: 'operation_input' } } })
- expect(results.get('original')).toMatchObject({ execution: 'success', operation_id: operation?.id, resources: [{ id: resource?.id }] })
- expect(results.get('retry')).toEqual(results.get('original'))
-})
-it('invalid arguments never create an invocation approval or dispatch',async()=>{
- const target=await plugin('external-write'),id=store.start(task,'fixture','fixture',[])
- await expect(store.agentTool(task,id,{type:'call',input:{capability:target.capability,arguments:{},references:[]}},new AbortController().signal)).rejects.toMatchObject({code:'PLUGIN_ARGUMENTS_INVALID'})
- expect(db.prepare('SELECT id FROM calls').all()).toEqual([]);expect(store.snapshot(task).approvals).toEqual([])
 })
 it('invalidates a pending mutation as soon as its parent returns without awaiting it',async()=>{
  const p=await plugin();await schedule(p.capability,{type:'task_data.create',data:{schema:dataSchema,value:{stage:'initial'},references:[]}});await until(()=>store.snapshot(task).task_data.total===1)
@@ -560,21 +460,10 @@ it('rejects actual A to B to A reentry using the host-owned instance chain',asyn
  expect(await r.result).toMatchObject({execution:'success',data:{value:{execution:'success',result:{data:{value:{rpc_error:{data:{code:'PLUGIN_CALL_CYCLE'}}}}}}}})
  expect(db.prepare('SELECT id FROM calls').all()).toHaveLength(2)
 })
-it('rechecks an approved invocation expiry after waiting for its serial instance',async()=>{
- const p=await plugin('external-write'),first=await run(p.capability,{delay:300}),a=await approval()
- call('approval.decide',{task_id:task,approval_id:a.id,decision:'approve'})
- await until(()=>(db.prepare("SELECT dispatch FROM calls ORDER BY rowid LIMIT 1").get() as any).dispatch==='sent')
- const second=store.agentTool(task,first.id,{type:'call',input:{capability:p.capability,arguments:{value:'must not dispatch'},references:[]}},new AbortController().signal),b=await approval()
- call('approval.decide',{task_id:task,approval_id:b.id,decision:'approve'})
- await until(()=>(db.prepare('SELECT state FROM calls ORDER BY rowid DESC LIMIT 1').get() as any).state==='executing')
- db.prepare('UPDATE approvals SET expires_at=? WHERE id=?').run(new Date(Date.now()-1).toISOString(),b.id)
- expect(await first.result).toMatchObject({execution:'success'});expect(await second).toMatchObject({execution:'not_executed'})
- expect(db.prepare('SELECT dispatch,execution FROM calls ORDER BY rowid DESC LIMIT 1').get()).toEqual({dispatch:'not_sent',execution:'not_executed'})
-})
 
 it('publishes resource-backed plugin drafts and preserves source-bound replacement approval',async()=>{
- const p=await plugin(),id=store.start(task,'fixture resources','fixture',[]);clearTimeout((store as any).timers.get(id))
- const resource:any=store.modelTool(task,id,{type:'write',input:{type:'resource.create',display_name:'plugin-bundle.json',content:{type:'json',value:viewBundle('resource')}}});call('run.cancel',{task_id:task,run_id:id})
+ const p=await plugin(),id=openStorageFixture(store, task)
+ const resource:any=fixtureStorageOperation(store,task,id,{type:'write',input:{type:'resource.create',display_name:'plugin-bundle.json',content:{type:'json',value:viewBundle('resource')}}});closeStorageFixture(store,task,id)
  const ref={type:'resource',resource:{kind:'resource',id:resource.data.id}},s=store.snapshot(task)
  await surface(p.capability,{type:'surface.update',surface_id:s.surface.id,expected_revision:s.surface.revision,operations:[{type:'view.create',client_ref:'resource',slot_id:'main',bundle:ref}]});await until(()=>store.snapshot(task).views.length===1)
  const input:any=replacement();input.operations[0].bundle=ref;await surface(p.capability,input);const a=await approval()

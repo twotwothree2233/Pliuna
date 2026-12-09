@@ -21,15 +21,15 @@ export function rejectedContext(config: ModelConfiguration, messages: ChatMessag
   const input_bytes = Buffer.byteLength(JSON.stringify({ messages, tools }))
   components.envelope = input_bytes - Object.values(components).reduce((sum, value) => sum + value, 0)
   const plan = capacityPlan(config, messages, tools)
-  return new ContextRejectedError(code, { model_id: config.id, stage, code, measurement: plan.measurement, context_tokens: config.context_tokens, input_bytes, estimated_input: plan.estimated_input, available_input: plan.available_input, output_reserve: plan.output_reserve, safety_reserve: 0, estimation_overhead: 256, components })
+  return new ContextRejectedError(code, { model_id: config.id, stage, code, measurement: plan.measurement, context_tokens: config.context_tokens ?? null, input_bytes, estimated_input: plan.estimated_input, available_input: plan.available_input, output_reserve: plan.output_reserve, safety_reserve: 0, estimation_overhead: 256, components })
 }
 
 export class ContextRejectedError extends ModelError {
-  constructor(code: string, readonly diagnostic: { model_id: string; stage: RejectionStage; code: string; measurement: 'serialized-utf8-estimate'; context_tokens: number; input_bytes: number; estimated_input: number; available_input: number; output_reserve: number | null; safety_reserve: number; estimation_overhead: number; components: Record<'rules' | 'tools' | 'history' | 'summary' | 'current' | 'tool_results' | 'envelope', number> }, formatDiagnostic?: import('../../shared/input-diagnostic').InputDiagnostic) { super(code, false, false, undefined, undefined, formatDiagnostic) }
+  constructor(code: string, readonly diagnostic: { model_id: string; stage: RejectionStage; code: string; measurement: 'serialized-utf8-estimate'; context_tokens: number | null; input_bytes: number; estimated_input: number; available_input: number | null; output_reserve: number | null; safety_reserve: number; estimation_overhead: number; components: Record<'rules' | 'tools' | 'history' | 'summary' | 'current' | 'tool_results' | 'envelope', number> }, formatDiagnostic?: import('../../shared/input-diagnostic').InputDiagnostic) { super(code, false, false, undefined, undefined, formatDiagnostic) }
 }
 
-export function inputCapacity(config: ModelConfiguration): number {
-  return config.context_tokens
+export function inputCapacity(config: ModelConfiguration): number | null {
+  return config.context_tokens ?? null
 }
 
 export function serializedInput(messages: ChatMessage[], tools?: ToolDefinition[]): number {
@@ -38,5 +38,5 @@ export function serializedInput(messages: ChatMessage[], tools?: ToolDefinition[
 
 export function capacityPlan(config: ModelConfiguration, messages: ChatMessage[], tools?: ToolDefinition[]) {
   const estimated_input = serializedInput(messages, tools), available_input = inputCapacity(config)
-  return { estimated_input, available_input, remaining: available_input - estimated_input, output_reserve: config.max_output_tokens ?? null, fits: estimated_input <= available_input, needsCompaction: estimated_input >= available_input - Math.ceil(available_input * defaults.context.safety_fraction), measurement: 'serialized-utf8-estimate' as const }
+  return { estimated_input, available_input, remaining: available_input === null ? null : available_input - estimated_input, output_reserve: config.max_output_tokens ?? null, fits: available_input === null || estimated_input <= available_input, needsCompaction: available_input !== null && estimated_input >= available_input - Math.ceil(available_input * defaults.context.safety_fraction), measurement: 'serialized-utf8-estimate' as const }
 }

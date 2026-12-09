@@ -3,7 +3,6 @@ import type { ArtifactIndex, CollatorFeedback, CollatorIssue, ContributionInvent
 import { ContractError } from '../../shared/validation'
 import { isDeepStrictEqual } from 'node:util'
 import type { RunnerArtifactState } from './artifact-state'
-import type { Collator } from './collator'
 import type { RunnerCompositionState } from './composition-state'
 import type { RunnerWorkState } from './work-state'
 import { requestDelivery } from './delivery-state'
@@ -12,7 +11,7 @@ type Goal = { request_id: string; intent_revision: number }
 type FeedbackOwner = Extract<ExecutionScope, { purpose: 'composition' }>
 type Recipient = CollatorFeedback['reports'][number]['recipient']
 type Recorder = (task: string, kind: string, payload: unknown) => string
-type Evidence = ReturnType<Collator['feedback']>
+type Evidence = { result: CollatorFeedback; issues: CollatorIssue[] }
 type Row = { id: string; payload_json: string }
 
 export interface RepairRequest extends Goal {

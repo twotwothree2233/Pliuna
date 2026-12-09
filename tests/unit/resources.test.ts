@@ -1,3 +1,4 @@
+import { closeStorageFixture, fixtureStorageAction, fixturePluginStorageAction, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync, unlinkSync, readFileSync, symlinkSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -10,15 +11,14 @@ let store: RuntimeStore, db: Database.Database, directory: string, task: Snapsho
 beforeEach(() => {
   vi.useFakeTimers(); directory = mkdtempSync(join(tmpdir(), 'pliuna-resources-')); store = new RuntimeStore(directory)
   task = store.create('资源隔离'); other = store.create('另一个任务'); db = new Database(join(directory, 'pliuna.sqlite'))
-  run = store.start(task.task.id, 'test', 'fixture', [])
+  run = openStorageFixture(store, task.task.id)
 })
 afterEach(() => { vi.restoreAllMocks(); db.close(); store.close(); rmSync(directory, { recursive: true, force: true }); vi.useRealTimers() })
-const create = (content: unknown, display_name = '资源'): any => store.modelTool(task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name, content } })
+const create = (content: unknown, display_name = '资源'): any => fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name, content } })
 const read = (id: string, extra = {}, taskId = task.task.id): any => store.handle({ type: 'task.query', task_id: taskId, query: { type: 'read', input: { target: { kind: 'resource', id }, ...extra } } })
 const list = (extra = {}, taskId = task.task.id): any => store.handle({ type: 'task.query', task_id: taskId, query: { type: 'list', input: { kind: 'resource', ...extra } } })
 const ref = (id: string, name = 'source') => ({ name, target: { kind: 'resource', id } })
-const data = (references: unknown[], value = 'value'): Promise<any> => store.agentTool(task.task.id, run, { type: 'write', input: { type: 'task_data.create', data: { schema: { type: 'string' }, value, references } } }, new AbortController().signal)
-function nextRun() { store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: run }); run = store.start(task.task.id, 'next', 'fixture', []) }
+const data = (references: unknown[], value = 'value'): Promise<any> => fixtureStorageAction(store, task.task.id, run, { type: 'write', input: { type: 'task_data.create', data: { schema: { type: 'string' }, value, references } } }, new AbortController().signal)
 
 it.each([null, true, 42, 'JSON-looking {"a":1}', [1, '中😀'], { a: [true, null], text: '中文😀' }])('preserves actual JSON resource value %j', value => {
   const result = create({ type: 'json', value }); expect(result.execution).toBe('success')
@@ -47,7 +47,7 @@ it('treats duplicate valid submissions as independent immutable resources and re
   const original = store.handle({ type: 'task.query', task_id: task.task.id, query: { type: 'read', input: { target: { kind: 'action', id: a.operation_id } } } }) as any
   expect(original.data.result_data.data.id).toBe(a.data.id)
   expect(() => create({ type: 'text', text: 'changed' }, '').data).toThrow()
-  expect(() => store.modelTool(task.task.id, run, { type: 'write', input: { type: 'resource.replace', id: a.data.id, value: 'changed' } })).toThrow()
+  expect(() => fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'resource.replace', id: a.data.id, value: 'changed' } })).toThrow()
   expect(read(a.data.id).data.content.text).toBe('same')
   expect(list().items).toHaveLength(2)
 })
@@ -82,8 +82,8 @@ it('atomically registers explicit resource references but never interprets ID-li
 it('rejects duplicate names, missing/cross-task targets, resource revisions and excess references', async () => {
   const resource = create({ type: 'text', text: 'good' }), before = db.prepare('SELECT count(*) n FROM actions').get()
   for (const refs of [[ref(resource.data.id), ref(resource.data.id)], [ref('missing')], [{ name: 'mutable', target: { kind: 'task_data', id: 'any', expected_revision: 1 } }], [{ name: 'r', target: { kind: 'resource', id: resource.data.id, expected_revision: 1 } }], Array.from({ length: 257 }, (_, i) => ref(resource.data.id, String(i)))]) await expect(data(refs)).rejects.toThrow()
-  const otherRun = store.start(other.task.id, 'other', 'fixture', [])
-  await expect(store.agentTool(other.task.id, otherRun, { type: 'write', input: { type: 'task_data.create', data: { schema: { type: 'string' }, value: 'x', references: [ref(resource.data.id)] } } }, new AbortController().signal)).rejects.toThrow('within this task')
+  const otherRun = openStorageFixture(store, other.task.id)
+  await expect(fixtureStorageAction(store, other.task.id, otherRun, { type: 'write', input: { type: 'task_data.create', data: { schema: { type: 'string' }, value: 'x', references: [ref(resource.data.id)] } } }, new AbortController().signal)).rejects.toThrow('within this task')
   expect(db.prepare('SELECT count(*) n FROM actions').get()).toEqual(before)
 })
 it('rolls back data, reference registry and events together if reference persistence fails', async () => {
@@ -97,13 +97,13 @@ it('rolls back data, reference registry and events together if reference persist
 })
 it.each(['approve', 'deny', 'cancel', 'damage'] as const)('keeps reference replacement bound to original approval: %s', async decision => {
   const first = create({ type: 'text', text: 'old' }), second = create({ type: 'text', text: 'new' }), object = await data([ref(first.data.id)])
-  nextRun()
-  const pending = store.agentTool(task.task.id, run, { type: 'write', input: { type: 'task_data.replace', id: object.data.id, expected_revision: 1, value: 'updated', references: [ref(second.data.id)] } }, new AbortController().signal)
+  const controller = new AbortController()
+  const pending = fixturePluginStorageAction(store, task.task.id, { type: 'write', input: { type: 'task_data.replace', id: object.data.id, expected_revision: 1, value: 'updated', references: [ref(second.data.id)] } }, controller.signal)
   const settled = pending.then(value => ({ value }), error => ({ error }))
   const approval = store.snapshot(task.task.id).approvals[0]!
   expect(JSON.parse((db.prepare('SELECT references_json FROM task_data').get() as any).references_json)[0].target.id).toBe(first.data.id)
   if (decision === 'damage') unlinkSync(join(directory, 'resources', second.data.id))
-  if (decision === 'cancel') store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: run })
+  if (decision === 'cancel') controller.abort()
   else store.handle({ type: 'approval.decide', task_id: task.task.id, approval_id: approval.id, decision: decision === 'deny' ? 'deny' : 'approve' })
   const outcome = await settled
   expect('value' in outcome).toBe(decision === 'approve')
@@ -128,7 +128,8 @@ it('preserves committed resources/references on restart and retains deleted-task
   store.close(); store = new RuntimeStore(directory)
   expect(read(resource.data.id).data.content.text).toBe('persisted')
   expect(db.prepare('SELECT count(*) n FROM object_references').get()).toEqual({ n: 1 })
-  expect(store.snapshot(task.task.id).runs[0]!.state).toBe('interrupted')
+  expect(store.snapshot(task.task.id).runs).toEqual([])
+  expect(db.prepare('SELECT state FROM runs WHERE id=?').pluck().get(run)).toBe('interrupted')
   store.handle({ type: 'task.delete', task_id: other.task.id }); expect(read(resource.data.id).data.content.text).toBe('persisted')
   store.handle({ type: 'task.delete', task_id: task.task.id }); expect(readdirSync(join(directory, 'resources'))).toEqual([resource.data.id]); expect((store.handle({ type: 'maintenance.resource.list' }) as any).items).toHaveLength(1)
 })

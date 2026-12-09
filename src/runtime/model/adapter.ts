@@ -4,18 +4,31 @@ import { jsonDiagnostic, jsonIssue, jsonLocation } from './json-diagnostic'
 import { diagnosticContext, inputDiagnostic, issue, type InputDiagnostic, type InputIssue } from '../../shared/input-diagnostic'
 import { modelRequestDeadline } from './limits'
 import { normalizeToolInputJson, toolInputJsonDepth } from './json-normalization'
+import { constants as bufferConstants } from 'node:buffer'
 
 const terminalUsageWaitMs = 250
 
 export interface ToolCall { id: string; type: 'function'; function: { name: string; arguments: string } }
 export interface ChatMessage { role: 'system' | 'user' | 'assistant' | 'tool'; content: string | null; tool_calls?: ToolCall[]; tool_call_id?: string }
 export interface ToolDefinition { type: 'function'; function: { name: string; description: string; parameters: unknown } }
-export interface Completion { request_link?: import('./request-evidence').RequestLink; text: string; calls: ToolCall[]; finish: 'stop' | 'tool_calls'; usage?: ProviderTokenUsage }
+export interface Completion { request_link?: import('./request-evidence').RequestLink; text: string; calls: ToolCall[]; callIssues?: Record<number, InputIssue>; finish: 'stop' | 'tool_calls'; usage?: ProviderTokenUsage }
+export const invalidWireToolName = 'invalid_tool_call'
 export type ToolBatchPolicy = 'legacy' | 'individual-receipts'
+export type ModelToolChoice = 'required'
+export const outcomeUnsupported = 'HARNESS_OUTCOME_TRANSPORT_UNSUPPORTED'
 export interface ModelCandidate { id: string; context_tokens?: number; max_output_tokens?: number; conflicts: string[] }
 export interface ModelCatalogue { models: ModelCandidate[]; source: 'service'; fetched_at: string }
+export type ModelCapacityFault = { layer: 'model-transport'; resource: 'sse-event' | 'response-bytes' | 'retained-response'; source: 'host-string-storage' | 'model-configuration'; limit_bytes: number; observed_bytes: number; affected: 'current-response' }
 export class ModelError extends Error {
-  constructor(readonly code: string, readonly partial = false, readonly retryable = false, readonly usage?: Completion['usage'], readonly inputDiagnostic?: string, readonly formatDiagnostic?: InputDiagnostic) { super(inputDiagnostic ? `${code}: ${inputDiagnostic}` : code) }
+  constructor(readonly code: string, readonly partial = false, readonly retryable = false, readonly usage?: Completion['usage'], readonly inputDiagnostic?: string, readonly formatDiagnostic?: InputDiagnostic, readonly capacity?: ModelCapacityFault) { super(inputDiagnostic ? `${code}: ${inputDiagnostic}` : code) }
+}
+const transportLimit = (resource: ModelCapacityFault['resource'], limit_bytes: number, observed_bytes: number) => {
+  const source = resource === 'response-bytes' ? 'model-configuration' : 'host-string-storage'
+  const problem = { ...issue('SIZE_LIMIT', `/${resource}`, `At most ${limit_bytes} bytes`, 'Use the configured transport capacity or request the result in smaller pieces.'), observed: observed_bytes }
+  return new ModelError(resource === 'sse-event' ? 'MODEL_FRAME_LIMIT' : 'MODEL_OUTPUT_LIMIT', false, false, undefined,
+    `model-transport/${resource}: ${observed_bytes} > ${limit_bytes} bytes (${source}); current response only`,
+    inputDiagnostic(diagnosticContext('model.transport', 'host_response', 'stop'), [problem]),
+    { layer: 'model-transport', resource, source, limit_bytes, observed_bytes, affected: 'current-response' })
 }
 export class ToolBatchError extends ModelError {
   constructor(code: string, usage: Completion['usage'], legacy: string | undefined, diagnostic: InputDiagnostic, readonly rejectedTools: readonly string[]) {
@@ -32,6 +45,13 @@ function contextOverflow(error: unknown): boolean {
   if (['context_length_exceeded', 'context_window_exceeded', 'max_context_length_exceeded'].includes(error.code) || ['context_length_exceeded', 'context_window_exceeded'].includes(error.type)) return true
   return typeof error.message === 'string' && /maximum context length|context (?:length|window).*(?:exceed|too (?:long|large))|exceed.*(?:context length|context window)/i.test(error.message)
 }
+function requiresOutputLimit(error: unknown): boolean {
+  if (!object(error)) return false
+  const field = /\bmax_(?:completion_)?tokens\b/u
+  const required = /\b(?:required|missing|must be (?:set|provided))\b/i
+  return field.test(String(error.param ?? '')) && (['missing_required_parameter', 'missing_parameter'].includes(error.code ?? error.type) || required.test(String(error.message ?? '')))
+    || typeof error.message === 'string' && field.test(error.message) && required.test(error.message)
+}
 function object(v: unknown): v is Record<string, any> { return !!v && typeof v === 'object' && !Array.isArray(v) }
 export function endpoint(base: string, route: string): string {
   let url: URL
@@ -40,8 +60,16 @@ export function endpoint(base: string, route: string): string {
   url.pathname = url.pathname.replace(/\/$/, '') + '/' + route
   return url.href
 }
+/** Results of the streamed transport probe, scoped to the tested gateway path. */
+export function supportsRequiredActions(config: Pick<ModelConfiguration, 'base_url' | 'wire_model_id' | 'compatibility_profile'>): boolean {
+  return /^http:\/\/127\.0\.0\.1:3425\/v1\/?$/u.test(config.base_url)
+    && config.compatibility_profile === 'chat-max-tokens'
+    && ['gettokens/glm5.3-flash', 'gettokens/deepseek-v4.1-flash'].includes(config.wire_model_id)
+}
 export class ChatAdapter {
-  constructor(private readonly transport: typeof fetch = fetch) {}
+  // JSON and SQLite checkpoint serialization require representable strings. Bound
+  // actual bytes of retained data; discarded frames don't consume this budget.
+  constructor(private readonly transport: typeof fetch = fetch, private readonly stringBytes = bufferConstants.MAX_STRING_LENGTH) {}
   async discover(config: Pick<ModelConfiguration, 'base_url'>, key: string, signal: AbortSignal): Promise<string[]> {
     return (await this.catalogue(config, key, signal)).models.map(model => model.id)
   }
@@ -100,7 +128,8 @@ export class ChatAdapter {
       throw new ModelError(signal.aborted ? 'MODEL_CANCELLED' : 'MODEL_NETWORK_ERROR')
     }
   }
-  async complete(config: ModelConfiguration, key: string, messages: ChatMessage[], tools: ToolDefinition[] | undefined, signal: AbortSignal, onText?: (text: string) => void, outputLimit = config.max_output_tokens, toolBatch: ToolBatchPolicy = 'legacy'): Promise<Completion> {
+  async complete(config: ModelConfiguration, key: string, messages: ChatMessage[], tools: ToolDefinition[] | undefined, signal: AbortSignal, onText?: (text: string) => void, outputLimit = config.max_output_tokens, toolBatch: ToolBatchPolicy = 'legacy', toolChoice?: ModelToolChoice): Promise<Completion> {
+    if (toolChoice === 'required' && (!supportsRequiredActions(config) || !tools?.length)) throw new ModelError(outcomeUnsupported)
     let partial = false, usage: Completion['usage'], upstream: ModelError | undefined
     const terminalDrain = new AbortController()
     let terminalTimer: ReturnType<typeof setTimeout> | undefined
@@ -114,13 +143,16 @@ export class ChatAdapter {
         method: 'POST', headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) }, redirect: 'error', signal,
         body: JSON.stringify({ model: config.wire_model_id, messages, stream: true, stream_options: { include_usage: true },
           ...(outputLimit === undefined ? {} : { [config.compatibility_profile === 'chat-max-tokens' ? 'max_tokens' : 'max_completion_tokens']: outputLimit }),
-          ...(tools ? { tools, tool_choice: 'auto' } : {}) })
+          ...(tools ? { tools, tool_choice: toolChoice ?? 'auto' } : {}) })
       })
       if (!response.ok) {
         if ([400, 413, 422].includes(response.status)) {
           let body: unknown
           try { body = JSON.parse(await boundedText(response, signal)) } catch { /* Never expose provider error bodies. */ }
           if (object(body) && contextOverflow(body.error)) throw new ModelError('MODEL_CONTEXT_LENGTH_EXCEEDED')
+          if (outputLimit === undefined && object(body) && requiresOutputLimit(body.error)) throw new ModelError('MODEL_OUTPUT_LIMIT_REQUIRED')
+          if (toolChoice === 'required' && object(body) && object(body.error) && body.error.param === 'tool_choice')
+            throw new ModelError('MODEL_ACTION_CONSTRAINT_REJECTED')
         } else await response.body?.cancel()
         throw this.httpError(response.status)
       }
@@ -128,7 +160,13 @@ export class ChatAdapter {
       let text = '', finish: Completion['finish'] | undefined, done = false
       const calls = new Map<number, ToolCall>()
       const callIds = new Set<string>()
-      for await (const frame of sse(response, AbortSignal.any([signal, terminalDrain.signal]), config.limits?.response_bytes)) {
+      const callIssues = new Map<number, InputIssue>()
+      let retainedBytes = 0
+      const retain = (value: string) => {
+        retainedBytes += Buffer.byteLength(value)
+        if (retainedBytes > this.stringBytes) throw transportLimit('retained-response', this.stringBytes, retainedBytes)
+      }
+      for await (const frame of sse(response, AbortSignal.any([signal, terminalDrain.signal]), this.stringBytes, config.limits?.response_bytes)) {
         if (done) throw new ModelError('TRAILING_STREAM_DATA', partial)
         if (frame === '[DONE]') { done = true; break }
         let chunk: unknown
@@ -144,6 +182,7 @@ export class ChatAdapter {
         }
         if (chunk.error) {
           if (contextOverflow(chunk.error)) throw new ModelError('MODEL_CONTEXT_LENGTH_EXCEEDED', partial, false, usage)
+          if (outputLimit === undefined && requiresOutputLimit(chunk.error)) throw new ModelError('MODEL_OUTPUT_LIMIT_REQUIRED', partial, false, usage)
           const server = object(chunk.error) && (chunk.error.type === 'server_error' || chunk.error.code === 'internal_server_error')
           rejectAfterUsage(server ? 'MODEL_PROVIDER_SERVER_ERROR' : 'MODEL_PROVIDER_ERROR')
           continue
@@ -158,7 +197,7 @@ export class ChatAdapter {
         if (delta.role !== undefined && delta.role !== 'assistant') throw new ModelError('INCOMPATIBLE_ROLE', partial)
         if (delta.content !== undefined && delta.content !== null) {
           if (typeof delta.content !== 'string' || finish) throw new ModelError('INCOMPATIBLE_STREAM', partial)
-          if (delta.content) { partial = true; text += delta.content; onText?.(text) }
+          if (delta.content) { partial = true; retain(delta.content); text += delta.content; onText?.(text) }
         }
         if (delta.tool_calls !== undefined) {
           if (!Array.isArray(delta.tool_calls) || finish) throw new ModelError('UNEXPECTED_TOOL_CALL', partial)
@@ -170,20 +209,27 @@ export class ChatAdapter {
                 { ...issue('INVALID_TOOL_CALL', path, expected, 'No call was executed. Stop this incomplete or untrusted provider batch.'), document: 'tool_batch' }
               ]))
             }
-            if (!object(part) || !Number.isInteger(part.index) || part.index < 0 || part.index >= defaults.model.tool_calls) reject('INVALID_TOOL_DELTA', `/tool_calls/${deltaIndex}/index`, `A tool index from 0 through ${defaults.model.tool_calls - 1}`)
+            if (!object(part) || !Number.isSafeInteger(part.index) || part.index < 0) reject('INVALID_TOOL_DELTA', `/tool_calls/${deltaIndex}/index`, 'A non-negative safe integer tool index')
             const path = `/tool_calls/${part.index}`
+            const invalid = (code: string, path: string, expected: string) => {
+              if (toolBatch === 'legacy') reject(code, path, expected)
+              if (!callIssues.has(part.index)) callIssues.set(part.index, { ...issue(code, path, expected, 'This call was not executed. Resubmit only this call if it is still needed.'), document: 'tool_batch' })
+            }
             let call = calls.get(part.index)
-            if (!call) { call = { id: '', type: 'function', function: { name: '', arguments: '' } }; calls.set(part.index, call) }
+            if (!call) {
+              call = { id: '', type: 'function', function: { name: '', arguments: '' } }
+              retain(JSON.stringify(call)); calls.set(part.index, call)
+            }
             if (part.id !== undefined) {
               if (typeof part.id !== 'string' || !part.id || part.id.length > 200 || (call.id && call.id !== part.id) || (!call.id && callIds.has(part.id))) reject('INVALID_TOOL_ID', `${path}/id`, 'A stable tool ID unique to this batch, 1–200 characters')
-              if (!call.id) { call.id = part.id; callIds.add(part.id) }
+              if (!call.id) { retain(part.id); call.id = part.id; callIds.add(part.id) }
             }
-            if (part.type !== undefined && part.type !== 'function') reject('INVALID_TOOL_TYPE', `${path}/type`, 'function')
+            if (part.type !== undefined && part.type !== 'function') invalid('INVALID_TOOL_TYPE', `${path}/type`, 'function')
             if (part.function !== undefined) {
-              if (!object(part.function)) reject('INVALID_TOOL_DELTA', `${path}/function`, 'A function object')
-              for (const k of ['name', 'arguments'] as const) if (part.function[k] !== undefined) {
-                if (typeof part.function[k] !== 'string') reject('INVALID_TOOL_DELTA', `${path}/function/${k}`, 'A string fragment')
-                call.function[k] += part.function[k]
+              if (!object(part.function)) invalid('INVALID_TOOL_DELTA', `${path}/function`, 'A function object')
+              else for (const k of ['name', 'arguments'] as const) if (part.function[k] !== undefined) {
+                if (typeof part.function[k] !== 'string') invalid('INVALID_TOOL_DELTA', `${path}/function/${k}`, 'A string fragment')
+                else { retain(part.function[k]); call.function[k] += part.function[k] }
               }
             }
           }
@@ -208,13 +254,18 @@ export class ChatAdapter {
       if (!finish || (finish === 'stop' && calls.size) || (finish === 'tool_calls' && !calls.size)) throw new ModelError('MODEL_STREAM_INVALID_FINISH', partial)
       const ordered = [...calls].sort(([a], [b]) => a - b)
       if (toolBatch === 'individual-receipts') {
+        const issues: Record<number, InputIssue> = {}
         for (const [position, [index, call]] of ordered.entries()) {
-          const path = `/tool_calls/${position}`
-          if (index !== position) throw rejectedToolBatch('INVALID_TOOL_CALL', `${path}/index`, `The next sequential index ${position}`, usage)
+          const path = `/tool_calls/${index}`
           if (!call.id) throw rejectedToolBatch('INVALID_TOOL_CALL', `${path}/id`, 'A nonempty unique call ID', usage)
-          if (!/^[a-zA-Z0-9_-]{1,64}$/.test(call.function.name)) throw rejectedToolBatch('INVALID_TOOL_CALL', `${path}/function/name`, 'An offered tool name using letters, digits, underscores or hyphens', usage)
+          let problem = callIssues.get(index)
+          if (!/^[a-zA-Z0-9_-]{1,64}$/.test(call.function.name)) {
+            problem ??= { ...issue('INVALID_TOOL_CALL', `${path}/function/name`, 'An offered tool name using letters, digits, underscores or hyphens', 'Choose a tool from the offered list. This call was not executed.'), document: 'tool_batch' }
+            call.function.name = invalidWireToolName
+          }
+          if (problem) issues[position] = problem
         }
-        return { text, calls: ordered.map(([, call]) => call), finish, usage }
+        return { text, calls: ordered.map(([, call]) => call), ...(Object.keys(issues).length ? { callIssues: issues } : {}), finish, usage }
       }
       if (ordered.length && !tools?.length) {
         if (ordered.some(([index, call], position) => index !== position || !call.id)) throw new ModelError('INVALID_TOOL_CALL', true)
@@ -269,35 +320,42 @@ export class ChatAdapter {
       if (signal.aborted && signal.reason !== modelRequestDeadline) throw new ModelError('MODEL_CANCELLED', partial, false, usage)
       const e = upstream ?? caught
       if (e instanceof ToolBatchError) throw e
-      if (e instanceof ModelError) throw new ModelError(e.code, partial || e.partial, !partial && e.retryable, usage ?? e.usage, e.inputDiagnostic, e.formatDiagnostic)
+      if (e instanceof ModelError) throw new ModelError(e.code, partial || e.partial, !partial && e.retryable, usage ?? e.usage, e.inputDiagnostic, e.formatDiagnostic, e.capacity)
       throw new ModelError(signal.aborted ? 'MODEL_CANCELLED' : partial ? 'MODEL_STREAM_INTERRUPTED' : 'MODEL_NETWORK_ERROR', partial, !partial && !signal.aborted, usage)
     } finally { clearTimeout(terminalTimer) }
   }
 }
-async function* sse(response: Response, signal: AbortSignal, maximum?: number): AsyncGenerator<string> {
+async function* sse(response: Response, signal: AbortSignal, stringBytes: number, maximum?: number): AsyncGenerator<string> {
   const reader = response.body!.getReader(), decoder = new TextDecoder('utf-8', { fatal: true })
   const cancel = () => { void reader.cancel().catch(() => {}) }
   signal.addEventListener('abort', cancel, { once: true })
-  let buffer = '', bytes = 0, data: string[] = []
+  let bytes = 0, lineBytes = 0, dataBytes = 0, pieces: Uint8Array[] = [], data: string[] = []
   try {
     while (true) {
       if (signal.aborted) throw new ModelError('MODEL_CANCELLED')
       const item = await reader.read()
       if (signal.aborted) throw new ModelError('MODEL_CANCELLED')
-      if (item.done) { buffer += decoder.decode(); if (buffer || data.length) throw new ModelError('MODEL_STREAM_MISSING_DONE'); break }
+      if (item.done) { if (lineBytes || data.length) throw new ModelError('MODEL_STREAM_MISSING_DONE'); break }
       bytes += item.value.byteLength
-      if (maximum !== undefined && bytes > maximum) throw new ModelError('MODEL_OUTPUT_LIMIT')
-      buffer += decoder.decode(item.value, { stream: true })
-      let newline: number
-      while ((newline = buffer.indexOf('\n')) >= 0) {
-        const line = buffer.slice(0, newline).replace(/\r$/, ''); buffer = buffer.slice(newline + 1)
-        if (Buffer.byteLength(line) > defaults.model.frame_bytes) throw new ModelError('MODEL_FRAME_LIMIT')
-        if (!line) { if (data.length) { yield data.join('\n'); data = [] } }
-        else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''))
-        else if (!line.startsWith(':') && !/^(event|id|retry):/.test(line)) throw new ModelError('INCOMPATIBLE_STREAM')
-        if (Buffer.byteLength(data.join('\n')) > defaults.model.frame_bytes) throw new ModelError('MODEL_FRAME_LIMIT')
+      if (maximum !== undefined && bytes > maximum) throw transportLimit('response-bytes', maximum, bytes)
+      for (let start = 0; start < item.value.length;) {
+        const newline = item.value.indexOf(10, start)
+        const end = newline < 0 ? item.value.length : newline
+        const part = item.value.subarray(start, end)
+        lineBytes += part.length
+        if (lineBytes > stringBytes) throw transportLimit('sse-event', stringBytes, lineBytes)
+        if (newline < 0) { if (part.length) pieces.push(part.slice()); break }
+        const line = decoder.decode(pieces.length ? Buffer.concat([...pieces, part], lineBytes) : part).replace(/\r$/, '')
+        pieces = []; lineBytes = 0; start = end + 1
+        if (!line) {
+          if (data.length) { const event = data.join('\n'); data = []; dataBytes = 0; yield event }
+        } else if (line.startsWith('data:')) {
+          const value = line.slice(5).replace(/^ /, '')
+          dataBytes += Buffer.byteLength(value) + (data.length ? 1 : 0)
+          if (dataBytes > stringBytes) throw transportLimit('sse-event', stringBytes, dataBytes)
+          data.push(value)
+        } else if (!line.startsWith(':') && !/^(event|id|retry):/.test(line)) throw new ModelError('INCOMPATIBLE_STREAM')
       }
-      if (Buffer.byteLength(buffer) > defaults.model.frame_bytes) throw new ModelError('MODEL_FRAME_LIMIT')
     }
   } finally { signal.removeEventListener('abort', cancel); await reader.cancel().catch(() => {}); reader.releaseLock() }
 }

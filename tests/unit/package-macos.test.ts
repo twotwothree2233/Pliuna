@@ -35,7 +35,7 @@ it('accepts only explicit output and optional external guide arguments', () => {
 
 it('records runtime assets but does not enumerate repository prose', () => {
   const files = sourceManifest(process.cwd()).map((entry: { path: string }) => entry.path)
-  expect(files).toEqual(expect.arrayContaining(['src/shared/contracts/core.schema.json', 'src/shared/contracts/001-core.sql', 'src/shared/contracts/development-defaults.json', 'src/runtime/model/prompts/agent-v0.1.txt', 'reference-plugins/pdf-text/vendor/LICENSE']))
+  expect(files).toEqual(expect.arrayContaining(['src/shared/contracts/core.schema.json', 'src/shared/contracts/001-core.sql', 'src/shared/contracts/development-defaults.json', 'src/runtime/model/prompts/approval-v0.1.txt', 'reference-plugins/pdf-text/vendor/LICENSE']))
   expect(files.some((path: string) => path.startsWith('docs/') || path.startsWith('.agents/') || path.endsWith('.md'))).toBe(false)
 })
 

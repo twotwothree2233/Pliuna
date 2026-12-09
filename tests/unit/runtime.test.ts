@@ -1,3 +1,4 @@
+import { closeStorageFixture, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -9,8 +10,13 @@ const paths: string[] = [], stores: RuntimeStore[] = []
 function open(path = mkdtempSync(join(tmpdir(), 'pliuna-test-'))) { if (!paths.includes(path)) paths.push(path); const store = new RuntimeStore(path); stores.push(store); return { path, store } }
 function task(store: RuntimeStore) { return store.handle({ type: 'task.create', title: '核心链路' }) as Snapshot }
 async function surface(store: RuntimeStore, taskId: string) {
-  store.handle({ type: 'task.submit', task_id: taskId, text: '解释一个概念', model_config_id: 'fixture', attachments: [] })
-  await vi.advanceTimersByTimeAsync(160)
+  const source = openStorageFixture(store, taskId), { surface } = store.snapshot(taskId)
+  const bundle = { profile: 'managed-v1', html: '<label for="response">Answer</label><input id="response"><button id="send" type="button">Send</button>', css: '',
+    state: { schema: { type: 'object', properties: { response: { type: 'string', minLength: 1 } }, required: ['response'], additionalProperties: false }, initial: { response: '' }, compatibility_version: 'reflection' },
+    forms: [{ id: 'reflection', fields: ['/response'] }], behaviors: [{ type: 'input', element_id: 'response', field: '/response', control: 'text' }, { type: 'submit', element_id: 'send', form_id: 'reflection' }], references: [], export: [] }
+  try { fixtureStorageOperation(store, taskId, source, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision,
+    operations: [{ type: 'view.create', client_ref: 'fixture', slot_id: 'main', bundle: { type: 'inline', bundle } }] } }) }
+  finally { closeStorageFixture(store, taskId, source) }
   return store.snapshot(taskId)
 }
 afterEach(() => { for (const s of stores.splice(0)) { try { s.close() } catch {} }; for (const p of paths.splice(0)) rmSync(p, { recursive: true, force: true }); vi.useRealTimers() })
@@ -36,17 +42,8 @@ describe('runtime persistence and transaction invariants', () => {
     expect(() => store.handle({ type: 'task.snapshot', task_id: t.task.id, sql: 'SELECT *' })).toThrow()
     expect(() => store.handle({ type: 'task.snapshot', task_id: 'unknown' })).toThrow()
   })
-  it('enforces one unfinished Run and cancellation revokes old write permission', () => {
-    vi.useFakeTimers(); const { store } = open(), t = task(store)
-    const run = store.start(t.task.id, 'question', 'fixture', [])
-    expect(() => store.start(t.task.id, 'question', 'fixture', [])).toThrow(expect.objectContaining({ code: 'RUN_BUSY' }))
-    store.handle({ type: 'run.cancel', task_id: t.task.id, run_id: run })
-    expect(() => store.modelTool(t.task.id, run, { type: 'read', input: { target: { kind: 'surface', id: t.surface.id } } })).toThrow('commit permission')
-    expect(store.snapshot(t.task.id).views).toHaveLength(0)
-  })
   it('publishes bundle, saves raw draft, and commits identical answers independently', async () => {
     vi.useFakeTimers(); const { store } = open(), t = task(store), s = await surface(store, t.task.id), v = s.views[0]!
-    expect(s.runs[0]!.state).toBe('completed')
     expect(store.handle({ type: 'operation.list', task_id: t.task.id, limit: 10 })).toMatchObject([{ result: 'success', state: 'ended' }])
     const save = { type: 'draft.save', task_id: t.task.id, view_id: v.id, view_revision: 1, expected_state_revision: 1, fields: [{ path: '/response', value: '我的回答' }] }
     expect(store.handle(save)).toEqual({ state_revision: 2 })
@@ -63,7 +60,7 @@ describe('runtime persistence and transaction invariants', () => {
     vi.useFakeTimers(); const { store } = open(), t = task(store), other = task(store), s = await surface(store, t.task.id), v = s.views[0]!
     const save = { type: 'draft.save', task_id: other.task.id, view_id: v.id, view_revision: 1, expected_state_revision: 1, fields: [{ path: '/response', value: 'bad' }] }
     expect(() => store.handle(save)).toThrow('not found')
-    expect(() => store.handle({ ...save, task_id: t.task.id, fields: [{ path: '/prompt', value: 'overwrite' }] })).toThrow('not user editable')
+    expect(() => store.handle({ ...save, task_id: t.task.id, fields: [{ path: '/prompt', value: 'overwrite' }] })).toThrow('Unknown fixed field: /prompt')
   })
   it('invalid formal answers do not create answers or events', async () => {
     vi.useFakeTimers(); const { store } = open(), t = task(store), s = await surface(store, t.task.id), v = s.views[0]!
@@ -76,18 +73,21 @@ describe('runtime persistence and transaction invariants', () => {
     store.handle({ type: 'task.stop', task_id: t.task.id })
     store.handle({ type: 'draft.save', task_id: t.task.id, view_id: v.id, view_revision: 1, expected_state_revision: 1, fields: [{ path: '/response', value: 'stopped answer' }] })
     store.handle({ type: 'answer.submit', task_id: t.task.id, view_id: v.id, view_revision: 1, expected_state_revision: 2, form_id: 'reflection' })
-    expect(() => store.start(t.task.id, 'again', 'fixture', [])).toThrow('resume')
+    expect(() => store.handle({ type: 'request.submit', task_id: t.task.id, text: 'again', model_config_id: 'fixture', resource_ids: [], import_ids: [] })).toThrow(expect.objectContaining({ code: 'REQUEST_TASK_INACTIVE' }))
     store.handle({ type: 'task.resume', task_id: t.task.id })
-    expect(store.snapshot(t.task.id).runs).toHaveLength(1)
+    expect(store.snapshot(t.task.id).runs).toHaveLength(0)
   })
   it('restarts with data only and marks unfinished Runs interrupted', async () => {
     vi.useFakeTimers(); const { store, path } = open(), t = task(store)
     await surface(store, t.task.id)
-    store.start(t.task.id, 'unfinished', 'fixture', [])
+    const unfinished = openStorageFixture(store, t.task.id)
     const epoch = store.epoch; store.close(); stores.splice(stores.indexOf(store), 1)
     const next = open(path).store
     expect(next.epoch).not.toBe(epoch)
-    expect(next.snapshot(t.task.id).runs[0]).toMatchObject({ state: 'interrupted', primary_reason: 'runtime_restart' })
+    expect(next.snapshot(t.task.id).runs).toEqual([])
+    const restored = new Database(join(path, 'pliuna.sqlite'))
+    expect(restored.prepare('SELECT state, primary_reason FROM runs WHERE id=?').get(unfinished)).toEqual({ state: 'interrupted', primary_reason: 'runtime_restart' })
+    restored.close()
     await vi.advanceTimersByTimeAsync(500)
     expect(next.snapshot(t.task.id).views).toHaveLength(1)
   })
@@ -104,7 +104,7 @@ describe('runtime persistence and transaction invariants', () => {
     vi.useFakeTimers(); const { store, path } = open(), t = task(store)
     const db = new Database(join(path, 'pliuna.sqlite'))
     db.exec("CREATE TRIGGER fail_view BEFORE INSERT ON views BEGIN SELECT RAISE(ABORT,'injected view failure'); END")
-    await surface(store, t.task.id)
+    await expect(surface(store, t.task.id)).rejects.toThrow()
     expect(store.snapshot(t.task.id).views).toHaveLength(0)
     expect(store.snapshot(t.task.id).surface.revision).toBe(1)
     expect(store.handle({ type: 'operation.list', task_id: t.task.id, limit: 10 })).toMatchObject([{ result: 'not_executed' }])

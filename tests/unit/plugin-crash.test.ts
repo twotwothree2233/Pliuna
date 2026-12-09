@@ -20,8 +20,10 @@ for (const boundary of ['sent', 'prepared', 'committed']) it('plugin SIGKILL at 
   const root = fs.mkdtempSync(join(tmpdir(), 'pliuna-plugin-crash-'))
   let store: RuntimeStore | undefined = new RuntimeStore(root); const task = store.create('isolated').task.id; store.close(); store = undefined
   const child = fork(executable, [root, task, boundary], { env: { ...process.env, NODE_PATH: join(process.cwd(), 'node_modules') }, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] }), exit = once(child, 'exit')
+  let errors = ''
+  child.stderr!.on('data', data => { errors += data })
   try {
-    await new Promise<void>((resolve, reject) => { const timer = setTimeout(() => reject(Error('Boundary timeout')), 10000); child.once('message', () => { clearTimeout(timer); resolve() }); child.once('exit', () => { clearTimeout(timer); reject(Error('Fixture exited before boundary')) }) })
+    await new Promise<void>((resolve, reject) => { const timer = setTimeout(() => reject(Error('Boundary timeout: ' + errors)), 10000); child.once('message', () => { clearTimeout(timer); resolve() }); child.once('exit', () => { clearTimeout(timer); reject(Error('Fixture exited before boundary: ' + errors)) }) })
     child.kill('SIGKILL'); await exit
     const files = fs.readdirSync(join(root, 'resources')); store = new RuntimeStore(root)
     expect(fs.readdirSync(join(root, 'resources'))).toEqual(files)
@@ -29,7 +31,7 @@ for (const boundary of ['sent', 'prepared', 'committed']) it('plugin SIGKILL at 
     try {
       expect(db.prepare('SELECT state,dispatch,execution,commit_valid FROM calls').all()).toEqual([{ state: 'ended', dispatch: 'sent', execution: boundary === 'committed' ? 'success' : 'unknown', commit_valid: 0 }])
       expect(db.prepare('SELECT id FROM resources').all()).toHaveLength(boundary === 'committed' ? 1 : 0)
-      expect(db.prepare('SELECT id FROM runs').all()).toHaveLength(1)
+      expect(db.prepare('SELECT id FROM runs').all()).toHaveLength(0)
       if (boundary === 'prepared') {
         expect(db.prepare('SELECT state FROM staging').get()).toEqual({ state: 'prepared' })
         expect(JSON.parse((db.prepare("SELECT detail_json FROM cleanup_jobs WHERE owner_kind='staging'").get() as any).detail_json)).toMatchObject({ assessment: 'review', reason: 'OWNER_UNCERTAIN' })

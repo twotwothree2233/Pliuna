@@ -9,7 +9,7 @@ import { expect, it } from 'vitest'
 import { ContractError } from '../../src/shared/validation'
 import { ContentService } from '../../src/runtime/harness/content-service'
 import { recordSnapshot, storedRecord } from '../helpers/structured-record'
-import type { ContentConfirmation } from '../../src/runtime/harness/structured-content'
+import type { ContentAuthority, ContentConfirmation } from '../../src/runtime/harness/structured-content'
 
 it.each(['registered', 'committed', 'waiting'])('recovers the original operation and receipt after SIGKILL at %s', async point => {
   const dir = mkdtempSync(join(tmpdir(), 'harness-restart-')), path = join(dir, 'test.sqlite')
@@ -137,4 +137,57 @@ it.each(['applied', 'not applied', 'unknown'] as const)('recovers persistent cro
       expect(await reopened.submit(sibling, current, run('independent'))).toMatchObject({ state: 'committed' })
     }
   } finally { db.close(); remote.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+it.each(['saved', 'confirmed', 'unavailable'] as const)('returns the original landing after restart using %s evidence', async evidence => {
+  const dir = mkdtempSync(join(tmpdir(), 'insertion-proof-')), file = join(dir, 'history.sqlite')
+  let db = new Database(file), blocked: string | undefined
+  const authority: ContentAuthority = { taskId: 'task', principal: 'owner', valid() {}, allows: (action, _, block) => action !== 'read' || !block || block.id !== blocked }
+  const open = () => {
+    const record = storedRecord(db)
+    db.exec('CREATE TABLE IF NOT EXISTS test_insert_proof (id TEXT PRIMARY KEY, proof TEXT NOT NULL)')
+    const service = new ContentService(db, [{ ...record.adapter,
+      commit(intent, prepared) {
+        const result = record.adapter.commit!(intent, prepared)
+        db.prepare('INSERT INTO test_insert_proof VALUES (?,?)').run(intent.operationId, JSON.stringify({ version: result.snapshot.version, businessRef: result.businessRef,
+          ...(evidence === 'unavailable' ? {} : { landings: result.landings }) }))
+        return result
+      },
+      confirm({ operationId }) {
+        const proof = db.prepare('SELECT proof FROM test_insert_proof WHERE id=?').pluck().get(operationId) as string | undefined
+        return proof ? JSON.parse(proof) : 'not_applied'
+      },
+    }])
+    return { record, service }
+  }
+  const run = (operationKey: string) => ({ operationKey, signal: new AbortController().signal, valid() {} })
+  try {
+    const { record, service } = open(), snapshot = recordSnapshot()
+    record.seed(snapshot, { first: 'A', second: 'B' }); service.index.install(snapshot, null)
+    const left = service.read(authority, { documentId: 'notes', blockId: 'first' })
+    const positionRef = left.positions!.find(position => position.side === 'after')!.positionRef
+    const input = { documentId: 'notes', version: '1', readRefs: [left.readRef!], edits: [{ type: 'insert' as const, positionRef, body: 'C' }] }
+    const committed = await service.submit(authority, input, run('original'))
+    expect(committed).toMatchObject({ state: 'committed', document: { version: '2' }, insertions: [{ state: 'available', context: { next: { node: { blockId: 'second' } } } }] })
+    if (committed.state !== 'committed') throw Error('expected commit')
+    const inserted = committed.landings![0]!.blockId
+    const next = recordSnapshot('3', ['first', 'other', inserted, 'second'])
+    record.seed(next, { first: 'A', other: 'newer version', [inserted]: 'C', second: 'B' }); service.index.install(next, '2')
+    if (evidence !== 'saved') db.prepare("UPDATE harness_content_operations SET state='committing', outcome=? WHERE id=?")
+      .run(JSON.stringify({ state: 'committing', operationId: committed.operationId }), committed.operationId)
+    db.close(); db = new Database(file)
+    const reopened = open().service
+    const restored = reopened.status(authority, committed.operationId)
+    if (evidence === 'unavailable') expect(restored).toMatchObject({ state: 'committed', document: { version: '2' }, insertions: [{ edit: 0, state: 'unavailable' }] })
+    else expect(restored).toEqual(committed)
+    expect(await reopened.submit(authority, input, run('original'))).toEqual(restored)
+    blocked = 'first'
+    if (evidence !== 'unavailable') expect(reopened.status(authority, committed.operationId)).toMatchObject({ state: 'committed', insertions: [{ context: { previous: { kind: 'unavailable' } } }] })
+    blocked = inserted
+    const redacted = await reopened.submit(authority, input, run('original'))
+    expect(redacted).toMatchObject({ state: 'committed', document: { version: '2' }, insertions: [{ edit: 0, state: 'unavailable' }] })
+    expect(redacted).not.toHaveProperty('landings')
+    expect(db.prepare('SELECT COUNT(*) FROM test_insert_proof').pluck().get()).toBe(1)
+    expect(reopened.index.get(snapshot)?.version).toBe('3')
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }) }
 })

@@ -2275,41 +2275,6 @@
           "type": "object",
           "properties": {
             "type": {
-              "const": "task.submit"
-            },
-            "task_id": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200
-            },
-            "text": {
-              "type": "string"
-            },
-            "model_config_id": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200
-            },
-            "attachments": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/target"
-              }
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "text",
-            "model_config_id",
-            "attachments"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
               "const": "task.stop"
             },
             "task_id": {
@@ -3807,6 +3772,7 @@
             "type": {
               "const": "request.submit"
             },
+            "conversation_reference_id": { "type": "string", "minLength": 1, "maxLength": 200 },
             "learning_workspace": {
               "type": "object",
               "additionalProperties": false,
@@ -4092,190 +4058,6 @@
             "confirm"
           ],
           "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "const": "context.status"
-            },
-            "task_id": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200
-            }
-          },
-          "required": [
-            "type",
-            "task_id"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "const": "context.compact"
-            },
-            "task_id": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200
-            },
-            "model_config_id": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200
-            },
-            "confirm_cost": {
-              "const": true
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "model_config_id",
-            "confirm_cost"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "const": "chapters.map"
-            },
-            "task_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "view_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "expected_view_revision": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 9007199254740991
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "view_id",
-            "expected_view_revision"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "const": "chapter.update"
-            },
-            "source_request_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "task_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "input_event_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "update_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "view_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "view_revision": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 9007199254740991
-            },
-            "state_revision": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 9007199254740991
-            },
-            "region_ids": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/runner_id"
-              },
-              "maxItems": 256,
-              "minItems": 1,
-              "tsType": "string[]"
-            },
-            "text": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 65536
-            },
-            "model_config_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "tree_operations": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/runner_content_operation_plan"
-              },
-              "minItems": 1,
-              "maxItems": 256,
-              "tsType": "ContentOperationPlan[]"
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "input_event_id",
-            "update_id",
-            "view_id",
-            "view_revision",
-            "state_revision",
-            "region_ids",
-            "text",
-            "model_config_id"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "const": "chapter.cancel"
-            },
-            "task_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "update_id": {
-              "$ref": "#/$defs/runner_id"
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "update_id"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "const": "chapter.status"
-            },
-            "task_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "update_id": {
-              "$ref": "#/$defs/runner_id"
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "update_id"
-          ],
-          "additionalProperties": false
         }
       ]
     },
@@ -4376,7 +4158,6 @@
         "id",
         "base_url",
         "wire_model_id",
-        "context_tokens",
         "compatibility_profile"
       ],
       "additionalProperties": false
@@ -5937,8 +5718,17 @@
           "minimum": 1
         },
         "context_tokens": {
-          "type": "integer",
+          "type": ["integer", "null"],
           "minimum": 0
+        },
+        "capacity_source": {
+          "type": "object",
+          "properties": {
+            "context": { "enum": ["unknown", "manual", "service", "models.dev", "legacy", "configured"] },
+            "output": { "enum": ["service-default", "manual", "service", "models.dev", "legacy", "configured"] }
+          },
+          "required": ["context", "output"],
+          "additionalProperties": false
         },
         "components": {
           "type": "object",
@@ -6518,7 +6308,7 @@
           "const": "serialized-utf8-estimate"
         },
         "context_tokens": {
-          "type": "integer",
+          "type": ["integer", "null"],
           "minimum": 0
         },
         "input_bytes": {
@@ -6530,7 +6320,7 @@
           "minimum": 0
         },
         "available_input": {
-          "type": "integer"
+          "type": ["integer", "null"]
         },
         "output_reserve": {
           "type": [

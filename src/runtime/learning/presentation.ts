@@ -7,7 +7,7 @@ import { ContractError, structuredError } from '../../shared/validation'
 import { diagnosticContext, issue, schemaIssues, type InputIssue } from '../../shared/input-diagnostic'
 import { parseContentMarkup } from '../../shared/formatted-content'
 import { ContentService } from '../harness/content-service'
-import type { BlockMetadata, ContentAdapter, ContentIntent, ContentSnapshot } from '../harness/structured-content'
+import type { BlockMetadata, ContentAdapter, ContentInlineContext, ContentIntent, ContentLanding, ContentRange, ContentSnapshot } from '../harness/structured-content'
 
 export const learningFragmentAdapter = 'learning-fragment'
 const adapter = learningFragmentAdapter, root = 'fragment'
@@ -72,6 +72,30 @@ type RevisionInputs = { resolve(key: string, kind: 'image' | 'audio'): LearningM
 const markdownBoundaries = (text: string, revision: number) => parseContentMarkup(text).headings.flatMap(heading =>
   heading.before === undefined || heading.start === undefined || heading.end === undefined ? [] : [{ id: `section-${revision}-${heading.line}`, title: heading.title, depth: heading.depth, line: heading.line, before: heading.before, start: heading.start, end: heading.end }])
 
+function markdownLocations(text: string, sections: ReturnType<typeof markdownBoundaries>) {
+  const ancestors: typeof sections = []
+  const paths = sections.map(section => {
+    while (ancestors.length && ancestors.at(-1)!.depth >= section.depth) ancestors.pop()
+    ancestors.push(section)
+    return ancestors.map(item => item.title.slice(0, 90))
+  })
+  const lines = [0, ...Array.from(text.matchAll(/\r\n?|\n/g), match => match.index + match[0].length)]
+  const floor = (size: number, offset: number, at: (index: number) => number) => {
+    let low = 0, high = size
+    while (low < high) { const middle = (low + high) >>> 1; if (at(middle) <= offset) low = middle + 1; else high = middle }
+    return low - 1
+  }
+  const location = (offset: number) => ({ offset, line: floor(lines.length, offset, i => lines[i]!) + 1,
+    headingPath: paths[floor(sections.length, offset, i => sections[i]!.before)] ?? [] })
+  const sides = (start: number, end: number): ContentInlineContext => {
+    let before = start - 1, after = end
+    while (before >= 0 && /\s/u.test(text[before]!)) before--
+    while (after < text.length && /\s/u.test(text[after]!)) after++
+    return { previous: start === 0 ? 'start' : location(Math.max(0, before)), next: end === text.length ? 'end' : location(after) }
+  }
+  return { location, sides }
+}
+
 export class LearningPresentation {
   private readonly content: ContentService
   constructor(private readonly db: Database.Database) {
@@ -90,6 +114,8 @@ export class LearningPresentation {
         task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, document_id TEXT NOT NULL, operation_id TEXT NOT NULL,
         request_id TEXT NOT NULL, version TEXT NOT NULL, receipt_id TEXT NOT NULL, PRIMARY KEY(task_id,operation_id));
       CREATE INDEX IF NOT EXISTS learning_material_revision_request ON learning_material_revisions(task_id,request_id);`)
+    const fields = db.pragma('table_info(learning_material_revisions)') as { name: string }[]
+    if (!fields.some(field => field.name === 'landings')) db.exec('ALTER TABLE learning_material_revisions ADD COLUMN landings TEXT')
     this.content = new ContentService(db, [])
   }
 
@@ -122,7 +148,8 @@ export class LearningPresentation {
           const position = boundary[edit.position], source = prior.body.text
           const eol = source.includes('\r\n') ? '\r\n' : '\n'
           const text = source.slice(0, position) + (position ? eol.repeat(2) : '') + addition.text + (position < source.length ? eol.repeat(2) : '') + source.slice(position)
-          return { edit, old, next: [{ ...next[0]!, body: { ...prior.body, text } }], retained: prior.sources, offset: position + (position ? eol.length * 2 : 0) }
+          const start = position + (position ? eol.length * 2 : 0)
+          return { edit, old, next: [{ ...next[0]!, body: { ...prior.body, text } }], retained: prior.sources, range: { start, end: start + addition.text.length, unit: 'utf16' as const } }
         }
         if (old?.kind === 'exercise' && edit.type === 'replace') {
           const prior = this.stored(current, old.id, old.revision).body
@@ -137,11 +164,25 @@ export class LearningPresentation {
     return { id: adapter, operations: snapshot => snapshot.operations.length ? learningMaterialEdits : [], positions: (snapshot, block) => {
       if (block.parentId !== root || block.kind !== 'markdown') return []
       const { body } = this.stored(snapshot, block.id, block.revision)
-      return body.kind === 'markdown' ? markdownBoundaries(body.text, block.revision).flatMap(section => [
-        { label: `Before heading at line ${section.line}: ${section.title}`, placement: { blockId: block.id, boundaryId: section.id, position: 'before' as const } },
-        { label: `After heading at line ${section.line}: ${section.title}`, placement: { blockId: block.id, boundaryId: section.id, position: 'start' as const } },
-        { label: `At end of section from line ${section.line}: ${section.title}`, placement: { blockId: block.id, boundaryId: section.id, position: 'end' as const } },
-      ]) : []
+      if (body.kind !== 'markdown') return []
+      const sections = markdownBoundaries(body.text, block.revision), locations = markdownLocations(body.text, sections)
+      return sections.flatMap(section => ([
+        ['before', 'before-heading', `Before heading at line ${section.line}: ${section.title}`],
+        ['start', 'body-start', `After heading at line ${section.line}: ${section.title}`],
+        ['end', 'section-end', `At end of section from line ${section.line}: ${section.title}`],
+      ] as const).map(([position, type, label]) => {
+        const offset = section[position]
+        return { label, placement: { blockId: block.id, boundaryId: section.id, position }, inline: {
+          ...locations.sides(offset, offset), boundary: { ...locations.location(offset), headingPath: locations.location(section.before).headingPath, type, id: section.id },
+        } }
+      }))
+    }, previewText: (snapshot, block) => {
+      const { body } = this.stored(snapshot, block.id, block.revision)
+      return { body: alternatives(body), format: 'text/markdown' }
+    }, landingContext: (snapshot, block, range: ContentRange) => {
+      const { body } = this.stored(snapshot, block.id, block.revision)
+      if (body.kind !== 'markdown' || range.end > body.text.length) return
+      return markdownLocations(body.text, markdownBoundaries(body.text, block.revision)).sides(range.start, range.end)
     }, read: (snapshot, block) => {
       if (block.parentId !== root) return invalid('CONTENT_ACCESS_DENIED')
       const { body, resource } = this.stored(snapshot, block.id, block.revision)
@@ -180,8 +221,8 @@ export class LearningPresentation {
       }
       const blocks = [...current.blocks]
       const insertedAfter = new Map<string, string>()
-      const landings: import('../harness/structured-content').ContentLanding[] = []
-      for (const [sequence, { edit, old, next, retained, offset }] of edits.entries()) {
+      const landings: ContentLanding[] = []
+      for (const [sequence, { edit, old, next, retained, range }] of edits.entries()) {
         let at = 'blockId' in edit ? blocks.findIndex(block => block.id === edit.blockId) : -1
         if ('blockId' in edit && at < 1) return editError(sequence, 'blockId', 'CONTENT_EDIT_INVALID', 'The target must exist at this step.')
         if (edit.type === 'remove') { blocks.splice(at, 1); continue }
@@ -198,16 +239,20 @@ export class LearningPresentation {
           ? { ...persist(block, old.id, old.revision + 1, at - 1, sequence, old.title, retained), positionRevision: old.positionRevision }
           : persist(block, `revision-${operationId}-${sequence}-${i}`, 1, at + i - 1, sequence))
         blocks.splice(at, inplace ? 1 : 0, ...entries)
-        if (edit.type === 'insert') for (const entry of entries) landings.push({ edit: sequence, blockId: entry.id, ...(offset === undefined ? {} : { offset }) })
+        if (edit.type === 'insert' || edit.type === 'move') for (const entry of entries) landings.push({ edit: sequence, blockId: entry.id, ...(range === undefined ? {} : { offset: range.start, range }) })
         if (follows && entries.length) insertedAfter.set(follows, entries.at(-1)!.id)
       }
       const version = randomUUID(), firstTarget = edits.find(item => item.edit.type !== 'remove')?.old?.id
       const businessRef = receipt(intent, request, version, landings[0]?.blockId ?? firstTarget)
       this.db.prepare('UPDATE learning_material_releases SET sources=? WHERE task_id=? AND document_id=?').run(JSON.stringify([...refs.values()]), taskId, documentId)
-      this.db.prepare('INSERT INTO learning_material_revisions VALUES (?,?,?,?,?,?)').run(taskId, documentId, operationId, request, version, businessRef)
+      this.db.prepare('INSERT INTO learning_material_revisions (task_id,document_id,operation_id,request_id,version,receipt_id,landings) VALUES (?,?,?,?,?,?,?)')
+        .run(taskId, documentId, operationId, request, version, businessRef, landings.length ? JSON.stringify(landings) : null)
       return { snapshot: { ...current, version, blocks }, businessRef, landings }
-    }, confirm: ({ address, operationId }) => this.db.prepare(`SELECT version, receipt_id AS businessRef FROM learning_material_revisions
-      WHERE task_id=? AND document_id=? AND operation_id=?`).get(address.taskId, address.documentId, operationId) as { version: string; businessRef: string } | undefined ?? 'not_applied' }
+    }, confirm: ({ address, operationId }) => {
+      const row = this.db.prepare(`SELECT version, receipt_id AS businessRef, landings FROM learning_material_revisions
+        WHERE task_id=? AND document_id=? AND operation_id=?`).get(address.taskId, address.documentId, operationId) as { version: string; businessRef: string; landings: string | null } | undefined
+      return row ? { version: row.version, businessRef: row.businessRef, ...(row.landings ? { landings: JSON.parse(row.landings) as ContentLanding[] } : {}) } : 'not_applied'
+    } }
   }
 
   revision(task: string, request: string) {

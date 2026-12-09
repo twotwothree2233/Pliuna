@@ -1,3 +1,4 @@
+import { closeStorageFixture, fixtureStorageOperation, openStorageFixture, publishStorageFixtureView } from '../helpers/business-fixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -11,11 +12,11 @@ import type { Snapshot } from '../../src/shared/types'
 let root: string, store: RuntimeStore, db: Database.Database, task: Snapshot, run: string, life: StorageLifecycle
 beforeEach(() => {
   vi.useFakeTimers(); root = mkdtempSync(join(tmpdir(), 'pliuna-storage-'))
-  store = new RuntimeStore(root); task = store.create('存储核对'); run = store.start(task.task.id, 'held fixture', 'fixture', [])
+  store = new RuntimeStore(root); task = store.create('存储核对'); run = openStorageFixture(store, task.task.id)
   db = new Database(join(root, 'pliuna.sqlite')); life = new StorageLifecycle(db, root, store.epoch)
 })
 afterEach(() => { life.close(); db.close(); store.close(); rmSync(root, { recursive: true, force: true }); vi.restoreAllMocks(); vi.useRealTimers() })
-const create = (): any => store.modelTool(task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: '材料', content: { type: 'text', text: 'original' } } })
+const create = (): any => fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: '材料', content: { type: 'text', text: 'original' } } })
 const status = (): any => store.handle({ type: 'storage.status' })
 function restart() { life.close(); store.close(); store = new RuntimeStore(root); life = new StorageLifecycle(db, root, store.epoch) }
 function seed(state = 'publishing', owner = 'ended', result: string | null = 'not_executed', epoch = 'old') {
@@ -123,7 +124,7 @@ it('bounds status pages and does not expose owner, storage paths or saved error 
 it('does not scan or delete unregistered files, or offer storage operations to a model', () => {
   writeFileSync(join(root, 'resources', 'unknown.tmp'), 'keep'); life.recover()
   expect(status().summary.total).toBe(0); expect(readdirSync(join(root, 'resources'))).toEqual(['unknown.tmp'])
-  expect(() => store.modelTool(task.task.id, run, { type: 'storage.retry', job_id: 'x' })).toThrow()
+  expect(() => fixtureStorageOperation(store, task.task.id, run, { type: 'storage.retry', job_id: 'x' })).toThrow()
 })
 it('does not postpone the persisted retry deadline on restart', () => {
   const r = create(); writeFileSync(join(root, 'resources', r.data.id), 'broken'); life.recover()
@@ -154,7 +155,7 @@ it.each(['cancel', 'stage_tamper'])('does not publish after file preparation whe
   const publish = resources.publishResourceFile
   vi.spyOn(resources, 'publishResourceFile').mockImplementation((...args) => {
     publish(...args)
-    if (mode === 'cancel') store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: run })
+    if (mode === 'cancel') closeStorageFixture(store, task.task.id, run)
     else db.prepare("UPDATE staging SET runtime_epoch='obsolete'").run()
   })
   expect(create).toThrow()
@@ -168,12 +169,15 @@ it('holds a missing-owner pin for review rather than treating it as a clean orph
   expect(status().items[0]).toMatchObject({ assessment: 'review', reason: 'OWNER_UNCERTAIN' })
 })
 it('uses the same integrity gate for View publication and preserves the old Surface on damage', async () => {
-  store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: run })
   const publish = resources.publishResourceFile
   vi.spyOn(resources, 'publishResourceFile').mockImplementation((...args) => { publish(...args); writeFileSync(join(root, 'resources', args[1]), 'broken') })
-  store.start(task.task.id, 'publish fixture', 'fixture', []); await vi.advanceTimersByTimeAsync(160)
+  const run = openStorageFixture(store, task.task.id)
+  expect(() => publishStorageFixtureView(store, task.task.id, run, { profile: 'managed-v1', html: '<p>Original lesson</p>', css: '',
+    state: { schema: { type: 'object', properties: {}, additionalProperties: false }, initial: {}, compatibility_version: 'static' },
+    forms: [], behaviors: [], references: [], export: [],
+  })).toThrow()
   const snapshot = store.snapshot(task.task.id)
   expect(snapshot.views).toEqual([]); expect(snapshot.surface.revision).toBe(1)
   expect(status().items[0].assessment).toBe('candidate')
-  expect(snapshot.runs[0]!.state).toBe('failed')
+  expect(db.prepare("SELECT result FROM actions WHERE run_id=?").pluck().get(run)).toBe('not_executed')
 })

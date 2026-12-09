@@ -1,0 +1,8 @@
+[
+  {"id":"archive-mineral-density","action":"replace","prompt":"在《矿物观察》里把密度和重量混淆的那一段直接改正确，另一节原样保留；改完不用在聊天重复。","blocks":["## 密度\n\n体积加倍而质量也加倍时，密度会加倍。","## 条痕\n\n条痕是矿物粉末的颜色。"],"terms":["质量","体积"],"forbidden":"密度会加倍","noReply":true},
+  {"id":"archive-field-log","action":"insert","prompt":"After 'Time stamps' and before 'Weather', add a short sample entry showing 07:15 and what to record next to it. Preserve my two sections and all their existing words.","blocks":["## Time stamps\n\nUse local time and include the date.","## Weather\n\nRecord cloud cover in a few words."],"terms":["07:15"],"afterHeading":"## Time stamps","beforeHeading":"## Weather"},
+  {"id":"archive-lantern-study","action":"separate","prompt":"请在学习目录单独新建一份可以下次打开的复习笔记，比较串联和并联小灯泡。我的电池笔记保留原样。","blocks":["## 电池\n\n电池化学反应提供电势差。"],"terms":["串联","并联"]},
+  {"id":"archive-sound-clarification","action":"clarify","prompt":"我手头两份课堂笔记都提到了波。先问我哪一份要处理并等我回答，先别改任何一份。","blocks":["## 声波\n\n声波可在空气中传播。"],"second":["## 水波\n\n水波在水面上传播。"],"terms":[],"waitForAnswer":true},
+  {"id":"archive-pollinator-pair","action":"replace","prompt":"Correct the first section's claim about pollination, leaving 'Seed dispersal' untouched. Then in the sidebar tell me in one short sentence what changed; that's all I need.","blocks":["## Pollination\n\nPollination is the transport of ripe seeds.","## Seed dispersal\n\nSome seeds are carried by wind."],"terms":["pollen"],"forbidden":"transport of ripe seeds","alsoReply":true},
+  {"id":"archive-clock-silence","action":"silent","prompt":"确认下面笔记的换算。如果确实没写错，就到此为止，不用回复，也不用留下新材料。","blocks":["## 单位換算\n\n1 小时等于 60 分钟。"],"terms":[]}
+]

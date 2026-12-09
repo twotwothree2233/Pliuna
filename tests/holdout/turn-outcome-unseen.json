@@ -1,0 +1,50 @@
+[
+  {
+    "id": "outcome-compass-reply",
+    "action": "sidebar",
+    "prompt": "磁罗盘为什么不能紧贴一块磁铁使用？只在聊天里跟我解释，笔记不用动。",
+    "blocks": ["## 磁罗盘\n\n地球的磁场使自由转动的磁针定向。"],
+    "terms": ["磁场", "地球"]
+  },
+  {
+    "id": "outcome-vapor-correction",
+    "action": "replace",
+    "prompt": "把第一节里关于衣服晾干的解释直接改正确。第二节留原样，聊天里不用另说一遍。",
+    "blocks": ["## 晾干衣服\n\n衣服只有加热到水的沸点才会变干。", "## 露珠\n\n清晨凉爽时，水蒸气可能在草叶表面凝结。"],
+    "terms": ["蒸发"],
+    "forbidden": "只有加热到水的沸点才会变干",
+    "noReply": true
+  },
+  {
+    "id": "outcome-calendar-handout",
+    "action": "separate",
+    "prompt": "Please publish a separate beginner reference on why leap years exist. Keep the sundial note as it is.",
+    "blocks": ["## Sundials\n\nA sundial indicates time by the direction of its shadow."],
+    "terms": ["year", "February"]
+  },
+  {
+    "id": "outcome-tide-clarify",
+    "action": "clarify",
+    "prompt": "两个潮汐笔记里有一篇要重写，但先根据标题问我是哪一份。等我明确选了再编辑。",
+    "blocks": ["## 月球与潮汐\n\n月球引力的空间差异会形成潮汐。"],
+    "second": ["## 港口潮位表\n\n进港前要确认潮位表的基准面与时区。"],
+    "terms": [],
+    "waitForAnswer": true
+  },
+  {
+    "id": "outcome-ohm-pair",
+    "action": "replace",
+    "prompt": "Please correct just the 'Constant resistance' section, then tell me in the sidebar in one sentence which quantity changes. Leave the 'Units' section alone.",
+    "blocks": ["## Constant resistance\n\nFor a fixed resistor, doubling the voltage halves the current.", "## Units\n\nResistance is measured in ohms."],
+    "terms": ["current"],
+    "forbidden": "doubling the voltage halves the current",
+    "alsoReply": true
+  },
+  {
+    "id": "outcome-cloud-silent",
+    "action": "silent",
+    "prompt": "我现在只想自己读这个云的笔记。请结束这次操作，不用发消息、提问或修改材料。",
+    "blocks": ["## 云\n\n许多云由悬浮在空气里的微小水滴或冰晶组成。"],
+    "terms": []
+  }
+]

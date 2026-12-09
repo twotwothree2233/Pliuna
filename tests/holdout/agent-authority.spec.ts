@@ -11,6 +11,7 @@ import type { LearningBlock, LearningFragment, LearningMaterialPage, MaterialQue
 import type { PracticeState } from '../../src/shared/learning-practice'
 import type { FlowDetail } from '../../src/shared/execution-flow'
 import { modelServer } from '../helpers/model-server'
+import { acceptanceCapacity } from '../helpers/acceptance-capacity'
 
 type Input = { id: string; kind: 'question' | 'sources' | 'publication' | 'feedback'; cluster: number; prompt: string; anchors: string[];
   materials?: { name: string; text: string }[]; question?: string; answer?: string; feedback?: string }
@@ -21,7 +22,7 @@ type Turn = { state: string; reason?: string; firstMs: number | null; elapsedMs:
   wire: Wire[]; usage?: RunUsageSummary | null; errors: { tool?: string; code: unknown }[]; denied: number; summariesAfterPages?: boolean }
 type Row = { id: string; kind: Input['kind']; cluster: number; turns: Turn[]; submitted?: boolean; error?: string }
 const mode = process.env.PLIUNA_LEARNING_HOLDOUT === 'agent-authority'
-const model = 'gettokens/deepseek-v4.1-flash', configuration = { context_tokens: 96_000, max_output_tokens: 8_192, compatibility_profile: 'chat-max-tokens' as const }
+const model = 'gettokens/deepseek-v4.1-flash'
 const ended = new Set(['completed', 'partial', 'blocked', 'failed', 'cancelled', 'interrupted'])
 const empty = (): Official => ({ pages: [], replies: [], citations: [] })
 
@@ -37,10 +38,11 @@ for (const arm of ['baseline', 'candidate'] as const) test(`agent authority froz
   if (ids.size !== rows.length || new Set(rows.map(row => row.kind)).size !== 4) throw Error('Invalid frozen suite')
   await mkdir(recordDir, { recursive: true, mode: 0o700 })
   const file = join(recordDir, `${arm}.json`)
-  const report = { version, arm, model, configuration, rows: [] as Row[] }
+  const { configuration, group: capacityGroup, sources: capacitySources } = acceptanceCapacity()
+  const report = { version, arm, model, configuration, capacityGroup, capacitySources, rows: [] as Row[] }
   try {
     const saved = JSON.parse(await readFile(file, 'utf8')) as typeof report
-    if (saved.version !== version || saved.arm !== arm || saved.model !== model || JSON.stringify(saved.configuration) !== JSON.stringify(configuration) ||
+    if (saved.version !== version || saved.arm !== arm || saved.model !== model || saved.capacityGroup !== capacityGroup || JSON.stringify(saved.configuration) !== JSON.stringify(configuration) ||
       saved.rows.some(row => !ids.has(row.id)) || new Set(saved.rows.map(row => row.id)).size !== saved.rows.length) throw Error('Existing result belongs to a different suite')
     report.rows = saved.rows
   } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error }
@@ -170,7 +172,6 @@ for (const arm of ['baseline', 'candidate'] as const) test(`agent authority froz
             }
             if (performance.now() - start > 3_600_000) {
               censored = true
-              if (final.run_id) await call({ type: 'run.cancel', task_id, run_id: final.run_id }).catch(() => {})
               break
             }
             for (const pending of current.approvals.filter(item => !seen.has(item.id) && item.validity === 'valid' && item.decision === 'pending' && item.handling === 'awaiting_human')) {

@@ -1,3 +1,4 @@
+import { acceptanceCapacity } from '../helpers/acceptance-capacity'
 import { _electron as electron, expect, test, type ElectronApplication } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -62,7 +63,8 @@ for (const version of ['baseline', 'candidate'] as const) test(`${development ? 
   if (!baseline || !candidate || resolve(baseline) === resolve(candidate) || !key) throw Error('Set two distinct built app roots and PLIUNA_REVIEW_GATEWAY_KEY')
   const appRoot = resolve(version === 'baseline' ? baseline : candidate)
   const root = await mkdtemp(join(tmpdir(), 'pliuna-holdout-'))
-  const cases: unknown[] = [], report = { revision: suite.revision, version, model, configuration: { context_tokens: 96_000, max_output_tokens: 8_192, compatibility_profile: 'chat-max-tokens' as const }, cases }
+  const { configuration, group: capacityGroup, sources: capacitySources } = acceptanceCapacity()
+  const cases: unknown[] = [], report = { revision: suite.revision, version, model, configuration, capacityGroup, capacitySources, cases }
   const save = () => writeFile(info.outputPath('result.json'), JSON.stringify(report, null, 2), { mode: 0o600 })
   let app: ElectronApplication | undefined
   try {
@@ -106,8 +108,7 @@ for (const version of ['baseline', 'candidate'] as const) test(`${development ? 
             if ((final as typeof final & { state?: string }).state === 'rejected') break
             if (Date.now() - started > observationMs) {
               timedOut = true
-              await call({ type: 'request.cancel', task_id, request_id: accepted.request_id }).catch(() => undefined)
-              final = await status(); break
+              break
             }
             const current = await snapshot()
             for (const pending of current.approvals.filter(item => !seen.has(item.id) && item.validity === 'valid' && item.decision === 'pending' && item.handling === 'awaiting_human')) {

@@ -42,6 +42,41 @@ export function installHarnessSchema(db: Database.Database): void {
       dependency_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
       PRIMARY KEY(work_id,dependency_id)
     );
+    CREATE TABLE IF NOT EXISTS harness_work_candidates (
+      id TEXT PRIMARY KEY,
+      work_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
+      operation_key TEXT NOT NULL,
+      body_json TEXT NOT NULL CHECK(json_valid(body_json)),
+      grants_json TEXT NOT NULL CHECK(json_valid(grants_json)),
+      UNIQUE(work_id,operation_key)
+    );
+    CREATE TABLE IF NOT EXISTS harness_work_questions (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL REFERENCES harness_runs(id) ON DELETE CASCADE,
+      child_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
+      parent_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
+      ask_operation TEXT NOT NULL,
+      question TEXT NOT NULL,
+      grants_json TEXT NOT NULL CHECK(json_valid(grants_json)),
+      notified INTEGER NOT NULL DEFAULT 0,
+      state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','answered','closed')),
+      answer TEXT,
+      reason TEXT,
+      reply_operation TEXT,
+      UNIQUE(child_id,ask_operation),
+      UNIQUE(parent_id,reply_operation)
+    );
+    CREATE INDEX IF NOT EXISTS harness_parent_questions ON harness_work_questions(parent_id,state,notified);
+    CREATE TABLE IF NOT EXISTS harness_question_responses (
+      id TEXT PRIMARY KEY,
+      question_id TEXT NOT NULL REFERENCES harness_work_questions(id) ON DELETE CASCADE,
+      parent_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
+      operation_key TEXT NOT NULL,
+      action TEXT NOT NULL CHECK(action IN ('progress','answer','close')),
+      body TEXT,
+      UNIQUE(parent_id,operation_key)
+    );
+    CREATE INDEX IF NOT EXISTS harness_question_response_lookup ON harness_question_responses(question_id,action);
     CREATE INDEX IF NOT EXISTS harness_work_dependants ON harness_work_dependencies(dependency_id);
     CREATE TABLE IF NOT EXISTS harness_work_awaits (
       work_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
@@ -118,9 +153,20 @@ export function installHarnessSchema(db: Database.Database): void {
       kind TEXT NOT NULL,
       subject TEXT NOT NULL,
       state TEXT NOT NULL CHECK(state IN ('open','resolved','closed')),
+      operation_key TEXT,
       UNIQUE(work_id,kind,subject)
     );
     CREATE UNIQUE INDEX IF NOT EXISTS harness_one_open_wait ON harness_waits(work_id) WHERE state='open';
+    CREATE TABLE IF NOT EXISTS harness_input_handoffs (
+      id TEXT PRIMARY KEY,
+      work_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
+      wait_id TEXT NOT NULL REFERENCES harness_waits(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL,
+      subject TEXT NOT NULL,
+      input_id TEXT NOT NULL,
+      accepted_round INTEGER,
+      UNIQUE(work_id,kind,subject)
+    );
     CREATE TABLE IF NOT EXISTS harness_mailbox (
       work_id TEXT NOT NULL REFERENCES harness_work(id) ON DELETE CASCADE,
       kind TEXT NOT NULL,
@@ -194,9 +240,11 @@ export function installHarnessSchema(db: Database.Database): void {
       WHERE json_extract(source_json,'$.type')='learning.publication';
   `)
     const fields = new Set((db.pragma('table_info(harness_operation_state)') as { name: string }[]).map(column => column.name))
-    for (const [name, type] of Object.entries({ contract_version: 'INTEGER', effect: 'TEXT', evidence_json: 'TEXT', result_json: 'TEXT' }))
+    for (const [name, type] of Object.entries({ contract_version: 'INTEGER', effect: 'TEXT', evidence_json: 'TEXT', result_json: 'TEXT', attempt_id: 'TEXT' }))
       if (!fields.has(name)) db.exec(`ALTER TABLE harness_operation_state ADD COLUMN ${name} ${type}`)
     if (!(db.pragma('table_info(harness_delivery_receipts)') as { name: string }[]).some(field => field.name === 'result_ref'))
       db.exec('ALTER TABLE harness_delivery_receipts ADD COLUMN result_ref TEXT CHECK(result_ref IS NULL OR json_valid(result_ref))')
+    if (!(db.pragma('table_info(harness_waits)') as { name: string }[]).some(field => field.name === 'operation_key'))
+      db.exec('ALTER TABLE harness_waits ADD COLUMN operation_key TEXT')
   }).immediate()
 }

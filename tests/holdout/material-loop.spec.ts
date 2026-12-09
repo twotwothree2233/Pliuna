@@ -1,3 +1,4 @@
+import { acceptanceCapacity } from '../helpers/acceptance-capacity'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -17,7 +18,6 @@ const suite = batch === 'v1' ? 'cases.json' : `cases-${batch}.json`
 const allCases = JSON.parse(await readFile(new URL(`./material-loop/${suite}`, import.meta.url), 'utf8')) as Case[]
 const cases = allCases.filter(item => !process.env.PLIUNA_MATERIAL_LOOP_DIAGNOSE || item.id === process.env.PLIUNA_MATERIAL_LOOP_DIAGNOSE)
 const revision = `learning-material-loop-holdout-${batch}`, model = 'gettokens/deepseek-v4.1-flash', model_config_id = 'material-loop-holdout'
-const configuration = { context_tokens: 96_000, max_output_tokens: 8_192, compatibility_profile: 'chat-max-tokens' as const }
 const done = new Set(['completed', 'failed', 'blocked', 'cancelled', 'partial', 'interrupted'])
 const html = (source: string) => {
   const visit = (node: DefaultTreeAdapterMap['node']): string => 'value' in node ? node.value : 'childNodes' in node ? node.childNodes.map(visit).join(' ') : ''
@@ -39,7 +39,8 @@ for (const variant of ['baseline', 'candidate'] as const) test(`${variant} mater
     ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root, PLIUNA_ENABLE_LEARNING_HARNESS: '1', PLIUNA_ENABLE_VIEW_REPLACEMENT: '1',
     PLIUNA_ENABLE_LEARNING_MATERIAL_WORKSPACE: variant === 'candidate' ? '1' : '0', PLIUNA_TEST_RUNNER: 'legacy',
   } })
-  const report = { revision, version: variant, model, configuration, cases: [] as { id: string; scenario: string; turns: Turn[]; error?: string }[] }
+  const { configuration, group: capacityGroup, sources: capacitySources } = acceptanceCapacity()
+  const report = { revision, version: variant, model, configuration, capacityGroup, capacitySources, cases: [] as { id: string; scenario: string; turns: Turn[]; error?: string }[] }
   const save = () => writeFile(info.outputPath('result.json'), JSON.stringify(report, null, 2), { mode: 0o600 })
   try {
     const desktop = await app.firstWindow()

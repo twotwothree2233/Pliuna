@@ -6,13 +6,12 @@ import { learningBaselineToolTrace } from './learning-baseline-tool-trace'
 const model = 'deepseek-v4.1-flash'
 const providerRevision = 'deepseek-v4-1-flash-1017'
 const modelId = 'learning-baseline-main'
-const outputLimit = 8192
 const authorization = 'Bearer isolated-learning-baseline'
 
 interface Usage { prompt_tokens: number; completion_tokens: number }
 interface Exchange {
   status: number | null; provider_model: string | null; usage: Usage | null
-  estimated_input: number; reserved_output: number; settled: boolean; started_ms: number; ended_ms?: number
+  estimated_input: number; reserved_output: number | null; settled: boolean; started_ms: number; ended_ms?: number
   protocol: { finishes: string[]; call_delta: boolean; reasoning_delta: boolean; done: boolean }; transport_failure?: string
   tool_results: (ReturnType<ReturnType<typeof learningBaselineToolTrace>['receipts']>[number]['observation'] & { issue_paths?: string[] })[]
   call_frames: { index: number; tool?: string; argument_bytes: number }[]
@@ -52,7 +51,7 @@ export async function learningBaselineModel(profile: string) {
   const saved = settings.connections?.find((item: { configuration: { id: string; wire_model_id: string } }) =>
     item.configuration.id === 'test' && item.configuration.wire_model_id === model)
   const config = saved?.configuration
-  if (!config || config.compatibility_profile !== 'chat-max-tokens' || config.context_tokens !== 240000) throw Error('BASELINE_CONFIGURATION_CHANGED')
+  if (!config || config.compatibility_profile !== 'chat-max-tokens') throw Error('BASELINE_CONFIGURATION_CHANGED')
   const upstream = approvedLearningBaselineUpstream(config.base_url, process.env.PLIUNA_LEARNING_BASELINE_APPROVED_ORIGIN)
   const auth = JSON.parse(await readFile(join(profile, 'auth.json'), 'utf8'))
   const key: unknown = auth.credentials?.[(settings.channels?.find((item: { id: string }) => item.id === config.channel_id) ?? saved)?.credential]
@@ -75,15 +74,15 @@ export async function learningBaselineModel(profile: string) {
         chunks.push(chunk)
       }
       const raw = Buffer.concat(chunks), body = JSON.parse(raw.toString('utf8'))
-      const reserved_output = body.max_tokens
+      const reserved_output = body.max_tokens ?? null
       if (body.model !== model || body.stream !== true || !Array.isArray(body.messages)
-        || !Number.isSafeInteger(reserved_output) || reserved_output < 1 || reserved_output > outputLimit) {
+        || reserved_output !== null && (!Number.isSafeInteger(reserved_output) || reserved_output < 1)) {
         response.writeHead(400).end(); return
       }
       // Use the legacy host's conservative UTF-8 bytes + envelope estimate as
       // the admission reserve until the provider reports actual usage.
       const estimated_input = raw.length + 256
-      if (active !== current || !current.admit(estimated_input, reserved_output)) {
+      if (active !== current || !current.admit(estimated_input, reserved_output ?? 0)) {
         current.denied++
         response.writeHead(429).end(); return
       }
@@ -100,7 +99,7 @@ export async function learningBaselineModel(profile: string) {
         protocol: { finishes: [], call_delta: false, reasoning_delta: false, done: false }, tool_results, call_frames: [], finished_calls: [] }
       current.exchanges.push(item)
       const upstreamResponse = await fetch(upstream, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(65000)]),
+        method: 'POST', redirect: 'error', signal: abort.signal,
         headers: { authorization: 'Bearer ' + key, 'content-type': 'application/json' }, body: raw
       })
       item.status = upstreamResponse.status
@@ -188,8 +187,8 @@ export async function learningBaselineModel(profile: string) {
   await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve) })
   const port = (server.address() as { port: number }).port
   return {
-    configuration: { id: modelId, base_url: `http://127.0.0.1:${port}/v1`, wire_model_id: model, context_tokens: config.context_tokens as number,
-      max_output_tokens: outputLimit, compatibility_profile: 'chat-max-tokens' as const, limits: { request_timeout_ms: 60000 } },
+    configuration: { id: modelId, base_url: `http://127.0.0.1:${port}/v1`, wire_model_id: model, ...(config.context_tokens === undefined ? {} : { context_tokens: config.context_tokens as number }),
+      ...(config.max_output_tokens === undefined ? {} : { max_output_tokens: config.max_output_tokens as number }), compatibility_profile: 'chat-max-tokens' as const, ...(config.limits === undefined ? {} : { limits: config.limits }) },
     apiKey: 'isolated-learning-baseline', providerRevision,
     begin(maxCalls: number, maxTokens: number, started = performance.now()) { active = group(maxCalls, maxTokens, started); return active },
     end() { active = undefined },
@@ -205,7 +204,7 @@ function group(maxCalls: number, maxTokens: number, started: number) {
     snapshot() { return { maxCalls, maxTokens, exchanges, denied: this.denied } },
     admit(input: number, output: number) {
       const committed = exchanges.reduce((sum, item) => sum + (item.settled && item.usage
-        ? item.usage.prompt_tokens + item.usage.completion_tokens : item.estimated_input + item.reserved_output), 0)
+        ? item.usage.prompt_tokens + item.usage.completion_tokens : item.estimated_input + (item.reserved_output ?? 0)), 0)
       return exchanges.length < maxCalls && committed + input + output <= maxTokens
         && !exchanges.some(item => item.provider_model === 'unexpected')
     }

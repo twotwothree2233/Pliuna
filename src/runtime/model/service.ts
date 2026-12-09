@@ -362,7 +362,7 @@ export class ModelService {
     if (!binding || binding.id !== target || binding.revision !== entry.revision || binding.base_url !== entry.config.base_url) throw new ContractError('COMPACTION_CONFIGURATION_CHANGED', 'Compaction service changed; explicitly select and confirm it again before sending history')
     return this.acquire(target, 'compaction')
   }
-  async request(lease: ModelLease, task: string, messages: ChatMessage[], tools: ToolDefinition[] | undefined, signal: AbortSignal, onText?: (text: string) => void, outputLimit?: number, onStart?: () => void, purpose: RequestPurpose = 'main', onRequest?: (link: RequestLink) => void, toolBatch?: import('./adapter').ToolBatchPolicy): Promise<Completion> {
+  async request(lease: ModelLease, task: string, messages: ChatMessage[], tools: ToolDefinition[] | undefined, signal: AbortSignal, onText?: (text: string) => void, outputLimit?: number, onStart?: () => void, purpose: RequestPurpose = 'main', onRequest?: (link: RequestLink) => void, toolBatch?: import('./adapter').ToolBatchPolicy, toolChoice?: import('./adapter').ModelToolChoice): Promise<Completion> {
     const owner = captureExecutionScope(lease.owner, task)
     const requestId = randomUUID()
     const entry = this.entry(lease.id)
@@ -375,8 +375,8 @@ export class ModelService {
       if (evidenceId) onRequest?.({ request_id: requestId, evidence_event_id: evidenceId })
       const result = await this.send(entry, task, signal, inner => {
         onStart?.(); record('dispatched'); dispatched = true
-        return toolBatch === undefined ? this.adapter.complete(lease.config, entry.key, messages, tools, inner, onText, outputLimit)
-          : this.adapter.complete(lease.config, entry.key, messages, tools, inner, onText, outputLimit, toolBatch)
+        return toolBatch === undefined && toolChoice === undefined ? this.adapter.complete(lease.config, entry.key, messages, tools, inner, onText, outputLimit)
+          : this.adapter.complete(lease.config, entry.key, messages, tools, inner, onText, outputLimit, toolBatch, toolChoice)
       }, lease.lane, lease.parallelChannel)
       record('completed', result.usage ?? null)
       return evidenceId ? { ...result, request_link: { request_id: requestId, evidence_event_id: evidenceId } } : result

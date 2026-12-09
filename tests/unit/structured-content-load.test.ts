@@ -3,7 +3,7 @@ import { performance } from 'node:perf_hooks'
 import { expect, it } from 'vitest'
 import { ContractError } from '../../src/shared/validation'
 import { ContentService } from '../../src/runtime/harness/content-service'
-import { runModelWork, type CallReceipt, type ModelCheckpoint, type ToolScope } from '../../src/runtime/harness/model-turn'
+import { immediateToolScope, runModelWork, type CallReceipt, type ModelCheckpoint } from '../../src/runtime/harness/model-turn'
 import type { Completion } from '../../src/runtime/model/adapter'
 import type { ContentConfirmation } from '../../src/runtime/harness/structured-content'
 import { recordSnapshot, storedRecord } from '../helpers/structured-record'
@@ -39,7 +39,7 @@ it('accepts 16 concurrent fixture agents with the shared tool, conflict, and rec
     record.seed(snapshot, Object.fromEntries(blocks.map(block => [block, block]))); service.index.install(snapshot, null)
     const observed = new Map<number, { state: string; operationId: string; document?: { version: string }; code?: string }>()
     const run = async (number: number) => {
-      const blockId = blocks[number < 8 ? number : number <= 9 ? 8 : number === 14 ? 9 : number === 15 ? 10 : 11]!
+      const blockId = blocks[number <= 9 ? number : number === 14 ? 9 : number === 15 ? 10 : 11]!
       const reader = number >= 10 && number <= 13, text = number === 15 ? 'unknown effect' : `agent ${number}`
       const authority = { taskId: snapshot.taskId, principal: `agent-${number}`, valid() {}, allows: (action: string) => !reader || action !== 'write' }
       const signal = new AbortController().signal
@@ -60,6 +60,11 @@ it('accepts 16 concurrent fixture agents with the shared tool, conflict, and rec
             if (++arrived === 16) open()
             await allRead
             if (reader) return done
+            if (number === 8 || number === 9) {
+              const candidate = read.positions.find((option: { side: string }) => option.side === (number === 8 ? 'after' : 'before'))
+              expect(candidate.context).toMatchObject({ previous: { node: { blockId: 'entry-8' } }, next: { node: { blockId: 'entry-9' } } })
+              return call('content_submit', { documentId: doc.documentId, version: doc.version, readRefs: [read.readRef], edits: [{ type: 'insert', positionRef: candidate.positionRef, body: text }] })
+            }
             return call('content_submit', { documentId: doc.documentId, version: doc.version, readRefs: [read.readRef], edits: [{ type: 'replace', blockId, body: text }] })
           }
           const outcome = results.get('content_status') ?? results.get('content_submit')
@@ -80,7 +85,7 @@ it('accepts 16 concurrent fixture agents with the shared tool, conflict, and rec
         execute: async (tool: typeof tools[number], input: Readonly<Record<string, unknown>>, signal: AbortSignal, operationKey: string) => {
           const since = performance.now(), name = tool.definition.function.name, list = name === 'content_list'
           if (list) { await enter(); queued.push(performance.now() - since) }
-          const scope: ToolScope = { operationKey, valid() {}, waitingValid() {}, wait: (_key, work) => work(), review: () => { throw new Error('Unexpected review') } }
+          const scope = immediateToolScope({ operationKey }, () => {})
           try {
             const response = await tool.run(input, signal, scope)
             if (name === 'content_read') reading.push(performance.now() - since)
@@ -96,14 +101,17 @@ it('accepts 16 concurrent fixture agents with the shared tool, conflict, and rec
     expect(arrived).toBe(16)
     expect([...observed.values()].filter(result => result.state === 'committed')).toHaveLength(10)
     expect([observed.get(8), observed.get(9)].map(result => result!.state).sort()).toEqual(['committed', 'not_applied'])
-    expect([observed.get(8), observed.get(9)].find(result => result!.state !== 'committed')).toMatchObject({ code: 'CONTENT_EDIT_CONFLICT' })
+    const pair = [observed.get(8), observed.get(9)]
+    const winner = pair.find(result => result!.state === 'committed')!
+    expect(winner).toMatchObject({ insertions: [{ context: { previous: { node: { blockId: 'entry-8' } }, next: { node: { blockId: 'entry-9' } } } }] })
+    expect(pair.find(result => result!.state !== 'committed')).toMatchObject({ code: 'CONTENT_EDIT_CONFLICT', suggestion: expect.stringContaining('content_find') })
     expect(observed.get(14)).toMatchObject({ state: 'committed' })
     expect(observed.get(15)).toMatchObject({ state: 'not_applied', code: 'CONTENT_NOT_APPLIED' })
     expect(recovered).toBe(1); expect(unknownDispatches).toBe(1); expect(decisions.size).toBe(11)
     const final = service.index.get(snapshot)!
     expect(final.version).toBe('11')
     expect(record.readBody(final)).toEqual({ ...Object.fromEntries(blocks.slice(0, 8).map((block, i) => [block, `agent ${i}`])),
-      'entry-8': `agent ${observed.get(8)!.state === 'committed' ? 8 : 9}`, 'entry-9': 'agent 14', 'entry-10': 'entry-10', 'entry-11': 'entry-11' })
+      'entry-8': 'entry-8', [`${winner.operationId}:0`]: `agent ${observed.get(8)!.state === 'committed' ? 8 : 9}`, 'entry-9': 'agent 14', 'entry-10': 'entry-10', 'entry-11': 'entry-11' })
     expect(db.prepare('SELECT state,COUNT(*) AS count FROM harness_content_operations GROUP BY state ORDER BY state').all()).toEqual([{ state: 'committed', count: 10 }, { state: 'not_applied', count: 2 }])
     expect(db.prepare('SELECT COUNT(*) FROM test_content_notes').pluck().get()).toBe(11)
     console.info('structured-content fixture timings (ms)', JSON.stringify({ firstToolQueue: sample(queued), read: sample(reading), submit: sample(submitting) }))

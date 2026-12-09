@@ -74,8 +74,6 @@
     "file_bytes": 268435456
   },
   "model": {
-    "frame_bytes": 1048576,
-    "tool_calls": 32,
     "no_output_retries": 1,
     "retry_delay_ms": 1000,
     "catalogue_bytes": 2097152

@@ -12,7 +12,7 @@ export type ExecutionFlowQuery = { type: 'host.execution.flow'; task_id: string 
 )
 export type FlowState = 'queued' | 'running' | 'waiting' | 'paused' | 'completed' | 'partial' | 'blocked' | 'failed' | 'cancelled'
 export type FlowWorkState = 'ready' | 'running' | 'waiting' | 'completed' | 'blocked' | 'failed' | 'cancelled'
-export type FlowWork = { id: string; lane: 'foreground' | 'background'; state: FlowWorkState; label?: string }
+export type FlowWork = { id: string; lane: 'foreground' | 'background'; state: FlowWorkState; label?: string; reason?: string }
 export type FlowWait = { id: string; work_id: string; reason: string }
 export type FlowTodo =
   | { kind: 'approval'; id: string; action_id: string; expires_at: string }
@@ -31,7 +31,7 @@ export type FlowReply = 'pending' | 'confirmed' | 'missing' | 'unavailable'
 export type FlowSummary = {
   request_id: string; run_id: string; message_id: string; created_at: string; excerpt: string; group: FlowGroup
   state: FlowState; reason?: string; running: number; waiting: number; todo_count: number; first_todo?: FlowTodo
-  delivered: number; missing: number; unknown: number; can_pause: boolean; can_resume: boolean
+  delivered: number; missing: number; unknown: number; undeclared?: number; can_pause: boolean; can_resume: boolean
   reply?: FlowReply
 }
 export type FlowPage<T> = { items: T[]; total: number; next_cursor: string | null; reset: boolean }

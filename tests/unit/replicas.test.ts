@@ -1,3 +1,4 @@
+import { closeStorageFixture, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import * as platformFiles from '../../src/platform/files'
 import { beforeEach, afterEach, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
@@ -23,9 +24,9 @@ beforeEach(context => { if (context.task.name === 'new control format is rejecte
 afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks(); vi.useRealTimers(); store.close(); fs.rmSync(root, { recursive: true, force: true }) })
 async function obsolete(): Promise<string> { const old = (await point()).active; await point(); return 'recovery/' + old.id + '.sqlite' }
 function resource(text = 'unchanged'): string {
-  vi.useFakeTimers(); const run = store.start(task, 'held', 'fixture', [])
-  const value = store.modelTool(task, run, { type: 'write', input: { type: 'resource.create', display_name: '材料', content: { type: 'text', text } } }) as any
-  store.handle({ type: 'run.cancel', task_id: task, run_id: run }); vi.useRealTimers(); return value.data.id
+  vi.useFakeTimers(); const run = openStorageFixture(store, task)
+  const value = fixtureStorageOperation(store, task, run, { type: 'write', input: { type: 'resource.create', display_name: '材料', content: { type: 'text', text } } }) as any
+  closeStorageFixture(store, task, run); vi.useRealTimers(); return value.data.id
 }
 function prepare(file: string): { token: string; p: any } { const token = begin(); return { token, p: preview(digest(Buffer.from(file)), token) } }
 it('protects current generation and active point without invalidation and does not expose internal names', async () => {

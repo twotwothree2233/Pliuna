@@ -38,23 +38,27 @@ test('keeps published learning material in the center across desktop and two Web
   const materialReads: string[] = []
   const observedScopes = new Map<string, string[]>()
   const initial = new Promise<void>(resolve => { release = resolve })
+  const sidebarInput = `Sidebar\n\n${'Keep all of my request in the conversation. '.repeat(26)}\n\nEnd of my request.`
+  const sidebarAnswer = `AUTHORIZED_SIDEBAR\n\n${'Compare the marked intervals before comparing the total lengths. '.repeat(18)}\n\nEnd of the Agent response.`
   const upstream = await modelServer(async ({ body }, response) => {
-    let input = body.messages.at(-1)?.content as string
+    const resumedInput = body.messages.find((item: { content?: string }) => item.content?.startsWith('{"resumed_input"'))
+    const lastTurnMessage = body.messages.findLast((item: { content?: string }) => !item.content?.startsWith('{"resumed_input"'))
+    let input = lastTurnMessage?.content as string
     const exercise = body.messages.find((item: { content?: string }) => item.content?.startsWith('{"original_question"'))?.content
     if (exercise) {
       feedbackCalls++
       const answer = JSON.parse(exercise)
-      if (body.messages.at(-1)?.tool_call_id === 'practice-feedback') return textStream(response, '')
+      if (lastTurnMessage?.tool_call_id === 'practice-feedback') return textStream(response, '')
       if (answer.submission === 'not_submitted') return toolStream(response, 'await_learning_answer', {}, '', 'wait-exact-answer')
       return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: answer.original_question.question.startsWith('Which') ? 'Feedback stays with the original scale.' : 'Your interpretation uses the right comparison.' }, '', 'practice-feedback')
     }
     const prep = body.messages.find((item: { content?: string }) => item.content?.startsWith('{"learning_target"'))?.content
-    if (prep && JSON.parse(prep).learning_target === 'hint') return body.messages.at(-1)?.tool_call_id === 'help-candidate' ? textStream(response, '')
+    if (prep && JSON.parse(prep).learning_target === 'hint') return lastTurnMessage?.tool_call_id === 'help-candidate' ? textStream(response, '')
       : toolStream(response, 'deliver_learning_reply', { delivery: 'candidate', text: 'Look at one interval at a time.' }, '', 'help-candidate')
-    const goal = body.messages.findLast((message: { role: string }) => message.role === 'user')?.content
-    if (['First', 'Selected source', '{"learning_goal":null}'].includes(goal) && (body.messages.at(-1)?.role === 'user' ||
-      ['list-learning-library', 'read-learning-library'].includes(body.messages.at(-1)?.tool_call_id))) {
-      const last = body.messages.at(-1)
+    const goal = body.messages.findLast((message: { role: string; content?: string }) => message.role === 'user' && !message.content?.startsWith('{"resumed_input"'))?.content
+    if (['First', 'Selected source', '{"learning_goal":null}'].includes(goal) && (lastTurnMessage?.role === 'user' ||
+      ['list-learning-library', 'read-learning-library'].includes(lastTurnMessage?.tool_call_id))) {
+      const last = lastTurnMessage
       if (last.role === 'user') return toolStream(response, 'list_request_materials', {}, '', 'list-learning-library')
       const receipt = JSON.parse(input)
       expect(receipt.status).toBe('ok')
@@ -70,26 +74,27 @@ test('keeps published learning material in the center across desktop and two Web
     if (input === 'Which example did you mean?') return toolStream(response, 'deliver_learning_reply', { delivery: 'clarification', text: `## Which example?\n\nDo you mean the first or the second example? ${'I can revise either example and preserve the other. '.repeat(5)}The originals are still available.` })
     if (input === 'Only inspect the material list') return toolStream(response, 'content_list', {}, '', 'inspection-only')
     if (input === 'Publish before the closing summary') return toolStream(response, 'publish_learning_material', { title: 'Already readable', text: 'A confirmed body before the summary.' }, '', 'before-summary')
-    if (body.messages.at(-1)?.tool_call_id === 'before-summary') { response.writeHead(401).end(); return }
-    if (body.messages.at(-1)?.tool_call_id === 'inspection-only') {
+    if (lastTurnMessage?.tool_call_id === 'before-summary') { response.writeHead(401).end(); return }
+    if (lastTurnMessage?.tool_call_id === 'inspection-only') {
       expect(JSON.parse(input).status).toBe('ok')
       return textStream(response, '')
     }
     if (input === 'I do not understand this' && revision) {
       submittedMaterial = JSON.parse(body.messages.find((message: { content?: string }) => message.content?.startsWith('{"delivery_context"'))?.content ?? '{}').delivery_context?.current_material?.document_id
       expect(body.messages.some((message: { content?: string }) => message.content?.includes(JSON.stringify(revision)))).toBe(true)
-      return toolStream(response, 'deliver_learning_reply', { delivery: 'clarification', text: 'Should I explain here or replace the selected paragraph?', wait_for_answer: true }, '', 'clarification')
+      return toolStream(response, 'deliver_learning_reply', { delivery: 'clarification', text: 'Should I explain here or replace the selected paragraph?', after: 'wait_for_answer' }, '', 'clarification')
     }
-    if (revision && body.messages.at(-1)?.tool_call_id === 'clarification') {
+    if (revision && lastTurnMessage?.tool_call_id === 'clarification') {
+      expect(resumedInput?.content).toContain('Replace that paragraph in the material')
       expect(body.tools?.map((tool: { function: { name: string } }) => tool.function.name)).toContain('content_submit')
       expect(body.tools?.map((tool: { function: { name: string } }) => tool.function.name)).not.toContain('plan_learning_delivery')
       return toolStream(response, 'read_learning_clarification', { clarification_id: JSON.parse(input).data.clarification_id }, '', 'exact-answer')
     }
-    if (revision && body.messages.at(-1)?.tool_call_id === 'exact-answer') {
+    if (revision && lastTurnMessage?.tool_call_id === 'exact-answer') {
       expect(JSON.parse(input).data.answer.text).toBe('Replace that paragraph in the material')
       return toolStream(response, 'content_read', { documentId: revision.document_id, version: revision.version, blockId: revision.block_id }, '', 'read-revision')
     }
-    if (revision && ['read-revision', 'commit-revision'].includes(body.messages.at(-1)?.tool_call_id)) {
+    if (revision && ['read-revision', 'commit-revision'].includes(lastTurnMessage?.tool_call_id)) {
       const { data } = JSON.parse(input)
       if (data.state === 'committed') return textStream(response, '')
       expect(data.source.blockId).toBe(revision.block_id); relatedRead = true
@@ -107,18 +112,18 @@ test('keeps published learning material in the center across desktop and two Web
       return toolStream(response, 'publish_learning_material', { title: 'Cancelled', text: 'Never published.' })
     }
     if (insertTarget && input === 'Add a worked note to the first section') return toolStream(response, 'content_read', insertTarget, '', 'read-insertion')
-    if (insertTarget && body.messages.at(-1)?.tool_call_id === 'read-insertion') {
+    if (insertTarget && lastTurnMessage?.tool_call_id === 'read-insertion') {
       const { data } = JSON.parse(input), section = JSON.parse(data.body).sections[0]
       expect(section.title).toBe('Continue reading')
       return toolStream(response, 'content_submit', { documentId: insertTarget.documentId, version: insertTarget.version,
         readRefs: [data.readRef], edits: [{ type: 'insert', blockId: insertTarget.blockId, boundaryId: section.id, position: 'end', body: 'Worked note: $3/8$.' }] }, '', 'commit-insertion')
     }
-    if (body.messages.at(-1)?.tool_call_id === 'commit-insertion') {
+    if (lastTurnMessage?.tool_call_id === 'commit-insertion') {
       insertReceipt = JSON.parse(input)
       return textStream(response, '')
     }
     if (insertTarget && input === 'Restart before this edit') return toolStream(response, 'content_read', insertTarget, '', 'read-before-restart')
-    if (insertTarget && body.messages.at(-1)?.tool_call_id === 'read-before-restart') {
+    if (insertTarget && lastTurnMessage?.tool_call_id === 'read-before-restart') {
       if (precommitRestarted) return textStream(response, '')
       const target = insertTarget
       precommitStarted = true
@@ -127,11 +132,11 @@ test('keeps published learning material in the center across desktop and two Web
         edits: [{ type: 'replace', blockId: target.blockId, body: 'Unconfirmed text must never arrive late.' }] }, '', 'late-before-restart')
     }
     if (input === 'Publish sourced directory example') return toolStream(response, 'list_request_materials', {}, '', 'list-withdrawal')
-    if (body.messages.at(-1)?.tool_call_id === 'list-withdrawal') {
+    if (lastTurnMessage?.tool_call_id === 'list-withdrawal') {
       const items = JSON.parse(input).data.items as { display_name: string; material_key: string }[]
       return toolStream(response, 'read_request_material', { material_key: items.find(item => item.display_name === 'Withdrawable source')!.material_key }, '', 'read-withdrawal')
     }
-    if (body.messages.at(-1)?.tool_call_id === 'read-withdrawal') {
+    if (lastTurnMessage?.tool_call_id === 'read-withdrawal') {
       const { source_key } = JSON.parse(input).data
       return toolStream(response, 'publish_learning_material', { title: 'Withdrawable lesson', blocks: [
         { kind: 'markdown', text: '## Restricted chapter\n\nThis should disappear on withdrawal.', source_keys: [source_key] },
@@ -145,17 +150,20 @@ test('keeps published learning material in the center across desktop and two Web
       return
     }
     if (input === 'Second') return toolStream(response, 'plan_learning_material', { title: 'Second', units: ['Start', 'Continue'] }, '', 'second-plan')
-    if (body.messages.at(-1)?.tool_call_id === 'second-plan') return toolStream(response, 'publish_learning_unit', { unit: 2, text: '## Published Second\n\nThe word failed is part of this lesson.' }, '', 'second-unit')
-    if (body.messages.at(-1)?.tool_call_id === 'second-unit') return toolStream(response, 'publish_learning_unit', { unit: 1, text: 'Read the origin first.' }, '', 'first-unit')
-    if (body.messages.at(-1)?.tool_call_id === 'first-unit') return toolStream(response, 'publish_learning_material', { publication_key: 'companion', title: 'Companion', text: 'A separate reference for these scales.' }, '', 'companion')
-    if (body.messages.at(-1)?.role === 'tool' && body.messages.at(-1)?.tool_call_id !== 'read-learning-library') return textStream(response, '')
+    if (lastTurnMessage?.tool_call_id === 'second-plan') return toolStream(response, 'publish_learning_unit', { unit: 2, text: '## Published Second\n\nThe word failed is part of this lesson.' }, '', 'second-unit')
+    if (lastTurnMessage?.tool_call_id === 'second-unit') return toolStream(response, 'publish_learning_unit', { unit: 1, text: 'Read the origin first.' }, '', 'first-unit')
+    if (lastTurnMessage?.tool_call_id === 'first-unit') return toolStream(response, 'publish_learning_material', { publication_key: 'companion', title: 'Companion', text: 'A separate reference for these scales.' }, '', 'companion')
+    if (lastTurnMessage?.role === 'tool' && lastTurnMessage?.tool_call_id !== 'read-learning-library') return textStream(response, '')
     if (input === 'First') await initial
     if (input === 'Failure') { response.writeHead(401).end(); return }
-    if (input === 'Sidebar') return textStream(response, 'AUTHORIZED_SIDEBAR')
+    if (input === sidebarInput) {
+      expect(body.tools?.map((tool: { function: { name: string } }) => tool.function.name)).toContain('content_submit')
+      return textStream(response, sidebarAnswer)
+    }
     toolStream(response, 'publish_learning_material', {
       ...(input === 'First' ? { blocks: [
         { kind: 'markdown', text: '## Published First\n\nThe word failed is part of this lesson.' },
-        { kind: 'markdown', text: '## Continue reading\n\nThis chapter stays in place.\n\n```md\n## Not a section\n```\n\n## Again\n\nFirst duplicate heading.\n\n## Again\n\nSecond duplicate heading.' },
+        { kind: 'markdown', text: '## Continue reading\n\nThis chapter stays in place.\n\n### Compare two scales\n\nA worked example.\n\n```md\n## Not a section\n```\n\n## Again\n\nFirst duplicate heading.\n\n## Again\n\nSecond duplicate heading.' },
         { kind: 'exercise', label: 'Scale check', question: 'Which interval is wider?', choices: ['The first', 'The second'], reveal: 'after_submit', solution: 'RULED_LINE_PRIVATE_SOLUTION' },
         { kind: 'exercise', label: 'Reasoning check', question: 'Explain how to compare two scales.', solution: 'REASONING_PRIVATE_SOLUTION' },
       ] } : {}),
@@ -164,16 +172,8 @@ test('keeps published learning material in the center across desktop and two Web
   })
   const model = 'material-workspace-fixture'
   let app: ElectronApplication | undefined
-  const env = { ...process.env }
-  for (const name of ['PLIUNA', 'TRELLIS']) {
-    delete env[`${name}_ENABLE_LEARNING_HARNESS`]
-    delete env[`${name}_ENABLE_LEARNING_MATERIAL_WORKSPACE`]
-    delete env[`${name}_TEST_RUNNER`]
-    delete env[`${name}_TEST_LEARNING_BASELINE`]
-    delete env[`${name}_LEARNING_ENTRY`]
-  }
   const launch = () => electron.launch({ executablePath: createRequire(import.meta.url)('electron'), args: ['.'], env: {
-    ...env,
+    ...process.env,
     PLIUNA_TEST_DATA: root, PLIUNA_WEB: 'desktop', PLIUNA_WEB_PORT: String(port), ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '',
   } })
   const unpack = <T>(response: HostResponse) => { if (!response.ok) throw Error(response.error.code); return response.data as T }
@@ -270,23 +270,61 @@ test('keeps published learning material in the center across desktop and two Web
     release()
     await materialLink('First').click()
     await expect(main.getByRole('heading', { name: 'Published First' })).toBeVisible()
+    expect(await materialLink('First').evaluate(link => {
+      const receipt = link.closest('article')!
+      const secondRequest = [...receipt.parentElement!.querySelectorAll('article[data-author="user"]')].find(row => row.querySelector('.task-reply-text')?.textContent === 'Second')
+      return Boolean(secondRequest && secondRequest.compareDocumentPosition(receipt) & Node.DOCUMENT_POSITION_FOLLOWING)
+    })).toBe(true)
     expect(observedScopes.get('First')).toEqual(['Scale notes', 'Second source'])
     expect(materialReads).toEqual(['A reference interval contains eight divisions.'])
     await expect(desktop.getByText('DRAFT_NEVER_VISIBLE')).toHaveCount(0)
     await expect(right.locator('.agent-activity-strip, .agent-state-footer, .agent-tabs')).toHaveCount(0)
-    const options = desktop.getByRole('dialog', { name: '回复选项' })
-    await field.fill('Sidebar'); await right.getByRole('button', { name: '发送消息' }).click()
-    await expect(right.getByRole('article', { name: 'Agent 回复' }).getByText('AUTHORIZED_SIDEBAR')).toBeVisible()
+    const startGuidance = right.getByRole('button', { name: '开始辅导', exact: true })
+    await expect(right.getByRole('button', { name: '回复选项' })).toHaveCount(0)
+    await startGuidance.press('Enter')
+    await expect(right.getByRole('combobox', { name: '新学习问题' })).toBeVisible()
+    await expect(field).toBeFocused()
+    await right.getByRole('button', { name: '取消绑定', exact: true }).click()
+    const materialsBeforeReply = await transport<LearningMaterialPage>(materialQuery)
+    await field.fill(sidebarInput); await right.getByRole('button', { name: '发送消息' }).click()
+    const request = right.getByRole('article', { name: '学习请求' }).filter({ hasText: 'End of my request.' })
+    const reply = right.getByRole('article', { name: 'Agent 消息' }).filter({ hasText: 'AUTHORIZED_SIDEBAR' })
+    await expect(request).toBeVisible()
+    await expect(reply.getByText('End of the Agent response.')).toBeVisible()
+    const requestBox = (await request.boundingBox())!, replyBox = (await reply.boundingBox())!
+    expect(requestBox.x).toBeGreaterThan(replyBox.x)
+    expect(requestBox.x + requestBox.width).toBeGreaterThan(replyBox.x + replyBox.width)
+    expect(replyBox.y).toBeGreaterThan(requestBox.y)
+    await expect(right.locator('.agent-message > header, .agent-message details')).toHaveCount(0)
     await expect(main.getByText('AUTHORIZED_SIDEBAR')).toHaveCount(0)
-    await right.getByRole('button', { name: '回复选项' }).click()
-    await expect(options.getByRole('checkbox', { name: '仅本次在右栏回复' })).not.toBeChecked()
-    await options.getByRole('button', { name: '完成', exact: true }).click()
+    expect(await transport<LearningMaterialPage>(materialQuery)).toEqual(materialsBeforeReply)
     const firstDocument = (await transport<LearningMaterialPage>(materialQuery)).materials.find(item => item.title === 'First')!
     revision = { document_id: firstDocument.document_id, version: firstDocument.version, block_id: 'block-1' }
     const article = main.locator(`[data-material-id="${revision.document_id}"]`), block = article.locator('[data-learning-block="block-1"]')
     await expect(article.getByRole('heading', { name: 'Continue reading' })).toBeVisible()
     const directory = main.getByRole('navigation', { name: '学习材料目录' })
     const continueReading = directory.getByRole('button', { name: 'Continue reading', exact: true })
+    const nestedChapter = directory.getByRole('button', { name: 'Compare two scales', exact: true })
+    const expandChapter = directory.getByRole('button', { name: '展开：Continue reading', exact: true })
+    const collapseChapter = directory.getByRole('button', { name: '折叠：Continue reading', exact: true })
+    await expect(nestedChapter).toBeHidden()
+    await expandChapter.focus(); await expandChapter.press('Enter')
+    await expect(collapseChapter).toHaveAttribute('aria-expanded', 'true')
+    await nestedChapter.click()
+    await expect(article.getByRole('heading', { name: 'Compare two scales' })).toBeFocused()
+    await expect(article.getByRole('heading', { name: 'Compare two scales' })).toBeInViewport()
+    await expect(nestedChapter).toHaveAttribute('aria-current', 'location')
+    const readerWidth = () => main.locator('.material-layout > .learning-scroll').evaluate(reader => reader.clientWidth)
+    const splitWidth = await readerWidth()
+    await main.getByRole('button', { name: '收起目录', exact: true }).press('Enter')
+    await expect(directory).toBeHidden()
+    const showDirectory = main.getByRole('button', { name: '展开目录', exact: true })
+    await expect(showDirectory).toBeFocused()
+    expect(await readerWidth()).toBeGreaterThan(splitWidth)
+    await showDirectory.press('Enter')
+    await expect(directory).toBeVisible()
+    await expect(nestedChapter).toHaveAttribute('aria-current', 'location')
+    await collapseChapter.click(); await expect(nestedChapter).toBeHidden()
     await continueReading.focus(); await continueReading.press('Enter')
     await expect(article.getByRole('heading', { name: 'Continue reading' })).toBeFocused()
     const duplicates = directory.getByRole('button', { name: 'Again', exact: true })
@@ -302,8 +340,6 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(clarification).toContainText('Do you mean the first or the second example?')
     await expect(clarification).not.toContainText('## Which example?')
     const fullClarification = clarification.getByText('The originals are still available.', { exact: false })
-    await expect(fullClarification).toBeHidden()
-    await clarification.getByText('查看完整澄清', { exact: true }).click()
     await expect(fullClarification).toBeVisible()
     await expect(clarification.getByRole('heading', { name: 'Which example?' })).toBeVisible()
     expect((await transport<LearningMaterialPage>(materialQuery)).materials).toHaveLength(3)
@@ -336,6 +372,7 @@ test('keeps published learning material in the center across desktop and two Web
     await desktop.setViewportSize({ width: 680, height: 760 })
     await desktop.locator('.workspace-mobile-nav').getByRole('button', { name: /Agent/ }).click()
     await expect(field).toBeVisible()
+    expect(await right.locator('.agent-state-scroll[data-agent-view="chat"]').evaluate(thread => thread.scrollWidth <= thread.clientWidth)).toBe(true)
     const send = right.getByRole('button', { name: '从资料开始' })
     await expect(send).toBeInViewport({ ratio: 1 })
     expect(await send.evaluate(button => {
@@ -350,6 +387,9 @@ test('keeps published learning material in the center across desktop and two Web
     const toggle = main.getByRole('button', { name: '目录', exact: true })
     await expect(toggle).toBeVisible(); await expect(directory).toBeHidden()
     await toggle.click(); await expect(directory).toBeVisible()
+    await main.getByRole('button', { name: '收起目录', exact: true }).click()
+    await expect(directory).toBeHidden()
+    await toggle.click()
     await duplicates.nth(0).click()
     await expect(directory).toBeHidden()
     await expect(article.getByRole('heading', { name: 'Again', exact: true }).nth(0)).toBeFocused()
@@ -493,9 +533,20 @@ test('keeps published learning material in the center across desktop and two Web
     await expect.poll(async () => (await callWeb<{ run_state: string }>({ type: 'request.status', task_id, request_id: precommit.request_id })).run_state).toMatch(/^(completed|interrupted|cancelled|failed)$/)
     const precommitFlow = await callWeb<FlowDetail>({ type: 'host.execution.flow', mode: 'locate', task_id, target: { kind: 'request', id: precommit.request_id } })
     expect(precommitFlow.delivery.items.filter(item => item.confirmed)).toHaveLength(0)
-    await restored.getByRole('button', { name: 'Formal material acceptance' }).first().click()
+    // A background Web view can restore its reading anchor before it gets its full height.
+    await restored.setViewportSize({ width: 1360, height: 130 })
+    await restored.getByRole('button', { name: 'Formal material acceptance' }).first().dispatchEvent('click')
     const reopened = restored.getByRole('main').getByRole('region', { name: 'Reasoning check' })
+    await expect(reopened).toBeAttached()
+    await restored.setViewportSize({ width: 1360, height: 880 })
     await expect(reopened).toBeVisible()
+    await expect.poll(() => restored.locator('.workspace-body').evaluate(workspace => {
+      const frame = workspace.getBoundingClientRect()
+      return ['#pane-left', 'main', '#pane-right'].map(selector => {
+        const pane = workspace.querySelector(selector)!.getBoundingClientRect()
+        return [Math.round(pane.top - frame.top), Math.round(frame.bottom - pane.bottom)]
+      })
+    })).toEqual([[0, 0], [0, 0], [0, 0]])
     expect(unpack(await web({ type: 'host.learning.reading', task_id, action: 'view' }))).toMatchObject({ document_id: free.document_id, block_id: free.block_id })
     expect(unpack(await web({ type: 'host.learning.continuity', task_id, action: 'status', operation_key: scheduleKey }))).toMatchObject({ state: 'confirmed' })
     // Simulate loss of the reply by consuming no response for the original operation.
@@ -564,6 +615,8 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(sourcedFlow.getByRole('button', { name: '查看材料版本' })).toHaveCount(1)
     await callWeb({ type: 'material.delete', task_id, resource_id: (await withdrawalSource())!.resource.id, confirm: true })
     await expect(sourcedFlow.getByRole('button', { name: '查看材料版本' })).toHaveCount(0)
+    await expect(sourcedFlow.getByText('已交付 · 暂不可读')).toBeVisible()
+    await expect(sourcedFlow.getByText('已结束 · 无正式交付')).toHaveCount(0)
     await expect(lastMain.getByRole('heading', { name: 'Restricted chapter' })).toHaveCount(0)
     await expect(lastDirectory.getByRole('button', { name: 'Withdrawable lesson', exact: true })).toHaveCount(0)
     await expect(lastMain.getByRole('status').filter({ hasText: '这份材料已不可用' })).toBeVisible()
@@ -577,7 +630,7 @@ test('keeps published learning material in the center across desktop and two Web
     const readOnlyFlow = await flowRow(lastWeb, readOnly.request_id, true)
     await expect(readOnlyFlow).toContainText('已结束')
     await expect(readOnlyFlow).toContainText('未发送回复')
-    await expect(readOnlyFlow.getByText('无正式成果')).toHaveCount(0)
+    await expect(readOnlyFlow.getByText('已结束 · 无正式交付')).toHaveCount(0)
     await expect(readOnlyFlow.getByRole('button', { name: /查看材料版本|查看正式回复/ })).toHaveCount(0)
     await expect(lastMain.getByText('未发送回复')).toHaveCount(0)
     const confirmedThenFailed = await callWeb<{ request_id: string }>(make('Publish before the closing summary'))

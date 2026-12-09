@@ -1,11 +1,10 @@
 import { MaterialExercisePane, questionKey, type SelectedExercise } from './MaterialExercise'
 import type { GuidanceSelection } from '../../shared/learning-guidance'
 import type { LearningFragmentRef, LearningMaterialFocus } from '../../shared/learning-presentation'
-import type { LearningResume } from '../../shared/learning-continuity'
 import { applicationPreference } from '../../shared/branding'
-import React, { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { createPortal, flushSync } from 'react-dom'
+import { flushSync } from 'react-dom'
 import type { HostRequest, Snapshot, Task, TaskListItem, TaskMessage, View } from '../../shared/types'
 import { availableModels, hostRequest, type ModelState } from './ModelSettings'
 import { applySync } from './sync'
@@ -24,7 +23,7 @@ import { StorageStatus, type ReplicaRetirementStatus } from './StorageStatus'
 import { PluginSettings } from './PluginSettings'
 import { bindManagedBehaviors } from './managed-behaviors'
 import { ExportPanel } from './ExportPanel'
-import { WorkspaceLayout, PaneToggle, SettingsShortcut, useWorkspaceContentVisible, type WorkspaceHandle } from './WorkspaceLayout'
+import { WorkspaceLayout, PaneToggle, SettingsShortcut, type WorkspaceHandle } from './WorkspaceLayout'
 import { ApplicationSettings, type SettingsPage } from './ApplicationSettings'
 import { ArchiveSettings } from './ArchiveSettings'
 import { readTaskPage, type TaskFilter } from './task-directory'
@@ -32,11 +31,8 @@ import { WorkspaceIcon } from './WorkspaceIcon'
 import { readTextSize, applyTextSize, managedTextStyles, scaleManagedInlineText } from './text-size'
 import { managedThemeStyles, themeManagedInlineStyles } from './managed-theme'
 import { desktopPlatform, shortcutLabel } from './desktop-platform'
-import { ChapterEditor, type ChapterSourceRequest } from './ChapterEditor'
-import { ChapterPresentation, captureChapterPosition, chapterElement, restoreChapterPosition, type ChapterPosition } from './chapter-presentation'
-import { LearningContinuityPanel } from './LearningContinuity'
+import { captureChapterPosition, chapterElement, restoreChapterPosition, type ChapterPosition } from './chapter-presentation'
 import { RequestComposer } from './RequestComposer'
-import { TaskReply } from './TaskReply'
 import { LearningMaterialWorkspace, type MaterialLocation } from './LearningMaterialWorkspace'
 import './style.css'
 
@@ -44,28 +40,6 @@ const request = hostRequest
 type FlowPractice = Extract<FlowTodo, { kind: 'practice' }>
 type AnswerSubmission = Extract<HostRequest, { type: 'answer.submit' }> & { intent_key: string }
 type WorkspaceTab = 'learning' | 'surface' | 'data' | 'answers' | 'execution' | 'resources' | 'flow' | 'flow-content'
-type QuestionSource = NonNullable<Extract<GuidanceSelection, { kind: 'new' }>['question']>
-
-function LearningWorkspace({ snapshot, active, enabled, modelId, target, follow, guidance, onResume, openQuestion, openPublished }: {
-  snapshot: Snapshot; active: boolean; enabled: boolean; modelId: string; target?: { messageId: string }; follow: number
-  guidance?: GuidanceSelection
-  onResume(point: LearningResume): void; openQuestion(question: QuestionSource): void; openPublished(): void
-}) {
-  const scroll = useRef<HTMLDivElement>(null)
-  const [resumed, setResumed] = useState<LearningResume & { messageId: string }>()
-  useEffect(() => { if (guidance?.kind === 'new') setResumed(undefined) }, [guidance])
-  const visible = useWorkspaceContentVisible() && active
-  return <div className="workspace-scroll learning-scroll" role="tabpanel" id="learning-panel" aria-labelledby="tab-learning" ref={scroll} hidden={!active}>
-    <div className="learning-reading">
-      {enabled && <LearningContinuityPanel taskId={snapshot.task.id} enabled={snapshot.task.state === 'active'} revision={snapshot.harness?.cursor} locate={point => {
-        if (point.origin_message_id) setResumed({ ...point, messageId: point.origin_message_id })
-        onResume(point)
-      }} />}
-      <TaskReply snapshot={snapshot} scroll={scroll} visible={visible} locate={target} follow={follow} modelId={enabled ? modelId : undefined} resumed={resumed} openResumeQuestion={openQuestion} openPublished={openPublished} />
-    </div>
-  </div>
-}
-
 const answerIntentStorage = (taskId: string, viewId: string) => `pliuna.answer-intent.${taskId}.${viewId}`
 function readAnswerIntent(taskId: string, viewId: string): AnswerSubmission | null {
   try {
@@ -122,7 +96,7 @@ function HandoutDirectory({ handouts }: { handouts: View[] }) {
   </nav>
 }
 
-function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDirty, onSubmission, register, onChapterResolve, sourceRequest, onSourceResolved, scopeEditor, practice, onPracticeAccepted, onGuide }: { onGuide?(form: string): void; practice?: FlowPractice; onPracticeAccepted(intent: string): void; view: View; taskId: string; viewOffset: number; modelId: string; enabled: boolean; refresh: () => Promise<void>; onDirty: (id: string, dirty: boolean) => void; onSubmission: (id: string, pending: boolean) => void; register: (id: string, editor: ViewEditor | null) => void; onChapterResolve: () => void; sourceRequest?: ChapterSourceRequest; onSourceResolved(): void; scopeEditor: HTMLElement | null }) {
+function ManagedView({ view, taskId, viewOffset, enabled, refresh, onDirty, onSubmission, register, practice, onPracticeAccepted, onGuide }: { onGuide?(form: string): void; practice?: FlowPractice; onPracticeAccepted(intent: string): void; view: View; taskId: string; viewOffset: number; enabled: boolean; refresh: () => Promise<void>; onDirty: (id: string, dirty: boolean) => void; onSubmission: (id: string, pending: boolean) => void; register: (id: string, editor: ViewEditor | null) => void }) {
   const root = useRef<HTMLDivElement>(null)
   const practiceRef = useRef(practice); practiceRef.current = practice
   const content = useRef<HTMLDivElement | null>(null)
@@ -143,7 +117,6 @@ function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDi
   const conflict = useRef(false)
   const held = useRef(false)
   const bindings = useRef<ReturnType<typeof bindManagedBehaviors> | null>(null)
-  const chapters = useRef<ChapterPresentation | null>(null)
   const position = useRef<ChapterPosition | null>(null)
   const heldFocus = useRef<ChapterPosition['focus']>(undefined)
   const currentManifest = useRef(view.chapter_manifest)
@@ -156,7 +129,6 @@ function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDi
     setAnswerIntent(null); setAnswerAbsent(false)
     onSubmission(view.id, false)
     content.current?.querySelectorAll('button').forEach(button => { button.disabled = false })
-    chapters.current?.applySubmissionGuards()
   }
   const acceptPractice = (intent: string) => {
     if (practiceRef.current?.intent_key !== intent) return
@@ -238,7 +210,6 @@ function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDi
       const el = host.querySelector<HTMLElement>('#v-' + view.id + '-' + b.element_id)!
       if (b.type === 'submit') el.onclick = async () => {
         if (submitting.current || held.current || answerUnknown.current) return
-        if (chapters.current?.blocksForm(b.form_id)) { setStatus('此表单包含正在更新的内容，请等待更新完成'); return }
         submitting.current = true; onSubmission(view.id, true)
         host.querySelectorAll('button').forEach(button => { button.disabled = true })
         try {
@@ -253,21 +224,14 @@ function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDi
           }
           acceptPractice(intent.intent_key); clearAnswerIntent(); setStatus('提交成功 · 已保存不可变答案'); await refresh()
         } catch (e) { setStatus(String(e)) }
-        finally { submitting.current = false; if (!answerUnknown.current) onSubmission(view.id, false); host.querySelectorAll('button').forEach(button => { button.disabled = answerUnknown.current }); chapters.current?.applySubmissionGuards() }
+        finally { submitting.current = false; if (!answerUnknown.current) onSubmission(view.id, false); host.querySelectorAll('button').forEach(button => { button.disabled = answerUnknown.current }) }
       }
     }
-    chapters.current = new ChapterPresentation({
-      host, bundle: view.bundle, save, canPrepare: () => !submitting.current && !held.current && !answerUnknown.current,
-      cancel: async update => { await request({ type: 'chapter.cancel', task_id: taskId, update_id: update.update_id }); await refresh() },
-      query: async update => { await request({ type: 'chapter.status', task_id: taskId, update_id: update.update_id }); await refresh() },
-      resolve: onChapterResolve
-    })
     const trackFocus = (event: FocusEvent) => {
       if (held.current && !event.composedPath().includes(host) && event.target !== document.body) heldFocus.current = undefined
     }
     document.addEventListener('focusin', trackFocus, true)
     if (position.current) { restoreChapterPosition(position.current, host, view.chapter_manifest); position.current = null }
-    chapters.current.sync(view.chapter_manifest, view.chapter_updates)
     if (answerUnknown.current) host.querySelectorAll('button').forEach(button => { button.disabled = true })
     register(view.id, { taskId, save, hold: () => {
       if (submitting.current || held.current || answerUnknown.current) throw new Error('答案提交或替换未确认，请先核对原结果；不会创建恢复点')
@@ -286,7 +250,6 @@ function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDi
       position.current = captureChapterPosition(host, view.chapter_manifest)
       if (!position.current.focus && heldFocus.current) position.current.focus = heldFocus.current
       document.removeEventListener('focusin', trackFocus, true)
-      chapters.current?.dispose(); chapters.current = null
       clearTimeout(timer.current); register(view.id, null)
       bindings.current?.dispose(); bindings.current = null
       host.removeEventListener('submit', preventSubmit)
@@ -296,7 +259,6 @@ function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDi
       host.querySelectorAll<HTMLButtonElement>('button').forEach(el => { el.onclick = null })
     }
   }, [view.id, view.revision, checked.error?.code, resetCounter])
-  useLayoutEffect(() => { chapters.current?.sync(view.chapter_manifest, view.chapter_updates) }, [view.chapter_manifest, view.chapter_updates])
   useEffect(() => {
     if (view.state_revision < revision.current) return
     if (view.state_revision !== revision.current && !saving.current) {
@@ -305,7 +267,6 @@ function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDi
       bindings.current?.sync(view.draft)
     }
   }, [view.state_revision])
-  const editor = !checked.error && <ChapterEditor taskId={taskId} view={view} modelId={modelId} enabled={enabled} save={save} stateRevision={() => revision.current} refresh={refresh} onDirty={onDirty} sourceRequest={sourceRequest} onSourceResolved={onSourceResolved} />
   return <article className={handout ? 'managed managed-handout' : 'managed'} id={`content-${view.id}`}>
     {!handout && <header className="view-meta"><span>内容 · v{view.revision}</span><span role="status">{checked.error ? '已阻止呈现' : status}</span></header>}{checked.error && <p className="error" role="alert">{checked.error.message}（{checked.error.code}）</p>}{answerIntent && <div className="error" role="alert">答案提交结果未知；请先核对原提交。<button onClick={() => void confirmAnswerIntent(answerIntent)}>查询已保存作答状态</button>{answerAbsent && <>
     {answerIntent.view_revision === view.revision && answerIntent.expected_state_revision === view.state_revision && <button onClick={() => void confirmAnswerIntent(answerIntent, true)}>重发原提交</button>}
@@ -319,7 +280,6 @@ function ManagedView({ view, taskId, viewOffset, modelId, enabled, refresh, onDi
     resetDraft.current = remote; onDirty(view.id, false); setResetCounter(n => n + 1); setStatus('已载入远端保存版本')
   }}>放弃本地输入并重新加载</button><p>本地未保存值：{JSON.stringify([...pending.current])}</p></div>}
     <div className="view-boundary">{onGuide && view.bundle.forms.map(form => <button key={form.id} disabled={!enabled} type="button" onClick={() => onGuide(form.id)}>对这道题提问</button>)}<div ref={root} data-managed-root="" /></div>
-    {handout ? sourceRequest && scopeEditor && createPortal(editor, scopeEditor) : editor}
   </article>
 }
 const taskFilters = [['all', '全部'], ['review', '待确认'], ['running', '执行中'], ['archived', '已归档']] as const
@@ -353,23 +313,12 @@ function App() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null)
   const installedSnapshot = useRef<Snapshot | null>(null)
   const [taskQueue, setTaskQueue] = useState<RequestQueueState | null>(null)
-  const [chapterScope, setChapterScope] = useState<{ task_id: string; view_id?: string; request: ChapterSourceRequest } | null>(null)
   const [error, setError] = useState('')
   const [text, setComposerText] = useState('')
   const [guidance, setGuidance] = useState<{ task: string; selection: GuidanceSelection }>()
   function selectGuidance(task: string, selection?: GuidanceSelection) {
     setGuidance(selection && { task, selection })
     if (selection) focusComposer()
-  }
-  async function openResumeQuestion(question: QuestionSource) {
-    if (!snapshot || !canLeave()) return
-    const task_id = snapshot.task.id, epoch = snapshot.runtime_epoch, navigation = generation.current
-    try {
-      const next = await request<Snapshot>({ type: 'host.views.locate', task_id, view_id: question.view_id, revision: question.revision })
-      if (generation.current !== navigation || selected.current !== task_id || installedSnapshot.current?.runtime_epoch !== epoch || next.runtime_epoch !== epoch) return
-      installSnapshot(next); setTab('surface'); workspace.current?.showContent()
-      requestAnimationFrame(() => document.getElementById(`content-${question.view_id}`)?.scrollIntoView({ block: 'start' }))
-    } catch { if (generation.current === navigation) setError('原练习已变更，仍可查看原对话。') }
   }
   const latestComposerText = useRef('')
   function setText(value: string) {
@@ -400,16 +349,13 @@ function App() {
   const [models, setModels] = useState<ModelState>({ models: [], approval: { mode: 'manual', model_id: '' } })
   const [filter, setFilter] = useState('')
   const [tabChoice, setTab] = useState<WorkspaceTab | 'auto'>('auto')
-  const tab = tabChoice === 'auto' ? snapshot?.views.length && !models.features?.learning_material_workspace ? 'surface' : 'learning' : tabChoice
+  const tab = tabChoice === 'auto' ? 'learning' : tabChoice
   const liveTab = useRef(tab); liveTab.current = tab
-  const [scopeEditor, setScopeEditor] = useState<HTMLDivElement | null>(null)
   const flowKey = snapshot ? `${snapshot.task.id}:${snapshot.runtime_epoch}` : ''
   const [flowFocus, setFlowFocus] = useState<{ task: string; target: FlowTarget } | null>(null)
   const [agentTarget, setAgentTarget] = useState<{ key: string; target: FlowApproval | { messageId: string } } | null>(null)
-  const [messageTarget, setMessageTarget] = useState<{ key: string; target: { messageId: string } } | null>(null)
   const [queueTarget, setQueueTarget] = useState<{ key: string; id: string } | null>(null)
   const [queueKey, setQueueKey] = useState<string | null>(null)
-  const [followLearning, setFollowLearning] = useState(0)
   const [flowContent, setFlowContent] = useState<PublishedFlowContent | null>(null)
   const [flowPractice, setFlowPractice] = useState<{ key: string; target: FlowPractice } | null>(null)
   const [flowRecord, setFlowRecord] = useState<{ key: string; action: FlowNavigation; source: FlowSummary; approval?: FlowApprovalSummary; operation?: FlowContentOperation } | null>(null)
@@ -428,7 +374,7 @@ function App() {
   const composer = useRef<HTMLTextAreaElement>(null)
   const [composerFocus, setComposerFocus] = useState(false)
   function focusComposer() {
-    if (models.features?.learning_material_workspace) workspace.current?.showAgent(); else workspace.current?.showContent()
+    workspace.current?.showAgent()
     setComposerFocus(true)
   }
   useLayoutEffect(() => {
@@ -441,7 +387,7 @@ function App() {
   async function reloadModels() {
     const next = await request<ModelState>({ type: 'model.list' }); setModels(next)
     const available = availableModels(next.models)
-    setModelId(previous => previous === 'fixture' || available.some(m => m.id === previous) ? previous : available[0]?.id ?? '')
+    setModelId(previous => available.some(m => m.id === previous) ? previous : available[0]?.id ?? '')
   }
   const dirty = useRef(new Set<string>())
   const submissions = useRef(new Set<string>())
@@ -755,7 +701,7 @@ function App() {
   function changeSelection(taskId: string | null, archived = false) {
     if (selected.current) composerDrafts.current.set(selected.current, latestComposerText.current)
     generation.current++; selected.current = taskId; openedFromArchive.current = archived; resetViewPage(0)
-    installSnapshot(null); setTaskQueue(null); setFlowFocus(null); setAgentTarget(null); setMessageTarget(null); setQueueTarget(null); setQueueKey(null); setGuidance(undefined); setMaterialFocus(undefined); setClarification(undefined); setFlowRecord(null); setFlowContent(null); setFlowPractice(null); setText(taskId ? composerDrafts.current.get(taskId) ?? '' : ''); setTab('auto'); setError('')
+    installSnapshot(null); setTaskQueue(null); setFlowFocus(null); setAgentTarget(null); setQueueTarget(null); setQueueKey(null); setGuidance(undefined); setMaterialFocus(undefined); setClarification(undefined); setFlowRecord(null); setFlowContent(null); setFlowPractice(null); setText(taskId ? composerDrafts.current.get(taskId) ?? '' : ''); setTab('auto'); setError('')
     if (taskId) workspace.current?.showContent()
   }
   async function select(taskId: string) {
@@ -858,14 +804,7 @@ function App() {
     if (next) { seen.add(next.action_id); void completeSurface(next) }
   }, [snapshot, busy, settingsOpen])
   const filteredTasks = tasks.filter(t => t.title.toLocaleLowerCase().includes(filter.trim().toLocaleLowerCase()))
-  const currentScope = chapterScope?.task_id === snapshot?.task.id ? chapterScope : null
   const handouts = snapshot?.views.filter(isReadingHandout) ?? []
-  const scopedHandout = handouts.some(view => view.id === currentScope?.view_id)
-  function openChapterScope(source: ChapterSourceRequest): boolean {
-    if (!snapshot || busy || !canLeave()) return false
-    setChapterScope({ task_id: snapshot.task.id, ...(snapshot.views.length === 1 ? { view_id: snapshot.views[0]!.id } : {}), request: source })
-    setTab('surface'); workspace.current?.showContent(); return true
-  }
   function rememberFlow(target: FlowTarget | null) {
     if (selected.current) setFlowFocus(target ? { task: selected.current, target } : null)
   }
@@ -874,9 +813,8 @@ function App() {
     rememberFlow(target ?? null); setTab('flow'); workspace.current?.showContent()
     requestAnimationFrame(() => document.getElementById('tab-flow')?.focus())
   }
-  function openLearning(messageId?: string) {
+  function openLearning() {
     if (!canLeave(true)) return
-    if (messageId) setMessageTarget({ key: flowKey, target: { messageId } })
     setTab('learning'); workspace.current?.showContent()
   }
   function openPublished() {
@@ -909,13 +847,9 @@ function App() {
       } else {
         setFlowRecordStatus(''); setFlowRecord({ key, action, source: check.request, approval: check.approval_summary })
       }
-    } else if (action.kind === 'clarification' || action.kind === 'message' && models.features?.learning_material_workspace) {
+    } else if (action.kind === 'clarification' || action.kind === 'message') {
       if (action.kind === 'clarification' && check.located_todo?.kind !== 'clarification') throw Error('Clarification changed')
       setAgentTarget({ key, target: { messageId: action.id } }); workspace.current?.showAgent()
-    } else if (action.kind === 'message') {
-      if (action.id === source.message_id) {
-        setAgentTarget({ key, target: { messageId: action.id } }); workspace.current?.showAgent()
-      } else openLearning(action.id)
     } else if (action.kind === 'queue') {
       if (check.request.first_todo?.kind !== 'queue' && !check.todo.items.some(item => item.kind === 'queue' && item.id === action.id)) throw Error('Queue changed')
       setQueueTarget({ key, id: action.id }); setQueueKey(key); workspace.current?.showAgent()
@@ -979,17 +913,14 @@ function App() {
     const button = link ? shadow?.getElementById(`v-${practice.view_id}-${link.element_id}`) : null
     ;(button ?? wrapper)?.scrollIntoView({ block: 'nearest' }); button?.focus({ preventScroll: true })
   }, [tab, flowPractice, flowKey])
-  const materialWorkspace = models.features?.learning_material_workspace === true
   const materialRevision = snapshot?.records.filter(record => record.kind === 'material.imported' || record.kind === 'material.removed').at(-1)?.id
-  const selectedForTask = materialWorkspace && selectedExercise?.task === snapshot?.task.id ? selectedExercise?.item : undefined
-  const requestComposer = snapshot && <div className={materialWorkspace ? "learning-input agent-learning-input" : "learning-input"}>
+  const selectedForTask = selectedExercise?.task === snapshot?.task.id ? selectedExercise?.item : undefined
+  const requestComposer = snapshot && <div className="learning-input agent-learning-input">
       {!modelId && <p className="learning-input-note">选择主模型后即可提问。 <button type="button" onClick={() => void settings('models')}>配置主模型</button></p>}
       {selectedForTask ? <MaterialExercisePane key={`${flowKey}:${questionKey(selectedForTask.question)}`} task={snapshot.task.id} selected={selectedForTask} modelId={modelId}
-        active={snapshot.task.state === 'active'} cursor={snapshot.harness?.cursor} close={() => { selectExercise(undefined); focusComposer() }} /> : <RequestComposer key={flowKey} currentMaterial={readingMaterial?.key === flowKey ? readingMaterial.material : undefined} materialRevision={materialRevision} clarificationId={clarification?.task === snapshot.task.id ? clarification.id : undefined} clearClarification={() => setClarification(undefined)} materialWorkspace={materialWorkspace && modelId !== 'fixture'} materialFocus={materialFocus?.task === snapshot.task.id ? materialFocus : undefined} clearMaterialFocus={() => setMaterialFocus(undefined)} taskId={snapshot.task.id} active={snapshot.task.state === 'active'} text={text} setText={setText} modelId={modelId} busy={busy} run={Boolean(run)} composer={composer} onDirty={onDirty} refresh={async () => { await refresh(); await reloadModels() }} queueOpen={queueKey === flowKey} queueTarget={queueTarget?.key === flowKey ? queueTarget : undefined} setQueueOpen={open => setQueueKey(open ? flowKey : null)} onQueueChange={onQueueChange} onChapterScope={openChapterScope} guidance={guidance?.task === snapshot.task.id ? guidance.selection : undefined} setGuidance={models.features?.learning_harness ? selection => selectGuidance(snapshot.task.id, selection) : undefined} onAccepted={() => {
+        active={snapshot.task.state === 'active'} cursor={snapshot.harness?.cursor} close={() => { selectExercise(undefined); focusComposer() }} /> : <RequestComposer key={flowKey} currentMaterial={readingMaterial?.key === flowKey ? readingMaterial.material : undefined} materialRevision={materialRevision} clarificationId={clarification?.task === snapshot.task.id ? clarification.id : undefined} clearClarification={() => setClarification(undefined)} materialFocus={materialFocus?.task === snapshot.task.id ? materialFocus : undefined} clearMaterialFocus={() => setMaterialFocus(undefined)} taskId={snapshot.task.id} active={snapshot.task.state === 'active'} text={text} setText={setText} modelId={modelId} busy={busy} run={Boolean(run)} composer={composer} onDirty={onDirty} refresh={async () => { await refresh(); await reloadModels() }} queueOpen={queueKey === flowKey} queueTarget={queueTarget?.key === flowKey ? queueTarget : undefined} setQueueOpen={open => setQueueKey(open ? flowKey : null)} onQueueChange={onQueueChange} guidance={guidance?.task === snapshot.task.id ? guidance.selection : undefined} setGuidance={models.features?.learning_harness ? selection => selectGuidance(snapshot.task.id, selection) : undefined} onAccepted={() => {
         if (installedSnapshot.current?.task.id !== snapshot.task.id || installedSnapshot.current.runtime_epoch !== snapshot.runtime_epoch || liveTab.current !== tab || !canLeave(true)) return
-        if (materialWorkspace) { setTab('learning'); return }
-        if (tab !== 'learning') setTab(snapshot.views.length ? 'learning' : 'auto')
-        setFollowLearning(value => value + 1)
+        setTab('learning')
       }} />}
     </div>
   function openMaterial(requestId: string, documentId?: string) {
@@ -1036,20 +967,11 @@ function App() {
     {snapshot ? <><div className="workspace-tabs" role="tablist" aria-label="任务工作区">{([
       ['learning', '学习', 'chat'], ['surface', '内容', 'doc'], ['resources', '材料', 'folder'], ['execution', '记录', 'clock'], ['flow', '执行流程', 'flow']
     ] as const).map(([id, label, glyph]) => <button key={id} role="tab" id={`tab-${id}`} aria-selected={id === 'execution' ? ['execution', 'data', 'answers'].includes(tab) : id === 'surface' ? ['surface','flow-content'].includes(tab) : tab === id} aria-controls={id === 'learning' ? 'learning-panel' : 'workspace-panel'} onClick={() => { if (canLeave(true)) { setError(''); setFlowContent(null); setFlowPractice(null); setTab(id) } }}><WorkspaceIcon name={glyph} />{label}</button>)}</div>
-    {materialWorkspace ? <LearningMaterialWorkspace key={flowKey} onMaterial={onReadingMaterial} taskId={snapshot.task.id} cursor={snapshot.harness?.cursor} active={tab === 'learning'} writable={snapshot.task.state === 'active'} modelId={modelId} onAnswer={item => { selectExercise({ task: snapshot.task.id, item }); workspace.current?.showAgent() }} onAsk={(focus, label) => { selectExercise(undefined); setClarification(undefined); setMaterialFocus({ task: snapshot.task.id, focus, label }); focusComposer() }} target={materialTarget?.task === snapshot.task.id ? materialTarget.location : undefined} /> : <LearningWorkspace key={flowKey} snapshot={snapshot} active={tab === 'learning'} enabled={Boolean(models.features?.learning_harness)} modelId={modelId} guidance={guidance?.task === snapshot.task.id ? guidance.selection : undefined} target={messageTarget?.key === flowKey ? messageTarget.target : undefined} follow={followLearning} openPublished={openPublished} openQuestion={question => void openResumeQuestion(question)} onResume={point => {
-      if (point.origin_message_id) setMessageTarget({ key: flowKey, target: { messageId: point.origin_message_id } })
-      setGuidance({ task: snapshot.task.id, selection: { kind: 'continue', object_id: point.object_id } })
-    }} />}
+    <LearningMaterialWorkspace key={flowKey} onMaterial={onReadingMaterial} taskId={snapshot.task.id} cursor={snapshot.harness?.cursor} active={tab === 'learning'} writable={snapshot.task.state === 'active'} modelId={modelId} onAnswer={item => { selectExercise({ task: snapshot.task.id, item }); workspace.current?.showAgent() }} onAsk={(focus, label) => { selectExercise(undefined); setClarification(undefined); setMaterialFocus({ task: snapshot.task.id, focus, label }); focusComposer() }} target={materialTarget?.task === snapshot.task.id ? materialTarget.location : undefined} />
     <div className="workspace-scroll" role="tabpanel" id="workspace-panel" hidden={tab === 'learning'} aria-labelledby={`tab-${tab === 'answers' || tab === 'data' ? 'execution' : tab === 'flow-content' ? 'surface' : tab}`}>
       {['execution', 'data', 'answers'].includes(tab) && <nav className="workspace-record-nav" aria-label="记录分类">{([
         ['execution', '执行记录'], ['data', '任务数据'], ['answers', '作答记录']
       ] as const).map(([id, label]) => <button key={id} aria-pressed={tab === id} onClick={() => { if (canLeave()) setTab(id) }}>{label}</button>)}</nav>}
-      {tab === 'surface' && currentScope && <section className="chapter-scope" aria-label="确认修改范围">
-        <b>确认修改范围</b>
-        {!scopedHandout && <p>{currentScope.view_id ? '在正文下选择要修改的章节，再继续原请求。' : '先选择原请求对应的内容。'}</p>}
-        <div className="inline-actions"><label htmlFor="chapter-scope-view">内容<select id="chapter-scope-view" value={snapshot.views.some(view => view.id === currentScope.view_id) ? currentScope.view_id : ''} disabled={busy} onChange={event => { if (canLeave()) setChapterScope({ ...currentScope, view_id: event.target.value }) }}><option value="" disabled>选择本页内容…</option>{snapshot.views.map((view, index) => <option key={view.id} value={view.id}>{viewTitle(view, index)}</option>)}</select></label>{!scopedHandout && <button disabled={busy} onClick={() => { if (canLeave()) setChapterScope(null) }}>稍后处理</button>}</div>
-        {scopedHandout && <div ref={setScopeEditor} />}
-      </section>}
       {tab === 'surface' && <div className="document">
         {snapshot.views.length > 1 && handouts.length !== snapshot.views.length && <nav className="content-directory" aria-label="内容目录">
           <label htmlFor="content-location">本页内容</label>
@@ -1064,7 +986,7 @@ function App() {
           {group.views.map(viewId => {
             const view = snapshot.views.find(item => item.id === viewId)
             if (!view) return null
-            return <ManagedView key={view.id} practice={flowPractice?.key === flowKey && flowPractice.target.view_id === view.id ? flowPractice.target : undefined} onPracticeAccepted={intent => setFlowPractice(old => old?.key === flowKey && old.target.intent_key === intent ? null : old)} view={view} taskId={snapshot.task.id} onGuide={models.features?.learning_harness ? form_id => selectGuidance(snapshot.task.id, {kind:'new',mode:'hint',question:{view_id:view.id,revision:view.revision,form_id}}) : undefined} viewOffset={snapshot.view_page?.offset ?? 0} modelId={modelId} enabled={!busy && snapshot.task.state === 'active'} refresh={refresh} onDirty={onDirty} onSubmission={onSubmission} register={registerEditor} onChapterResolve={focusComposer} sourceRequest={currentScope?.view_id === view.id ? currentScope.request : undefined} onSourceResolved={() => setChapterScope(null)} scopeEditor={scopeEditor} />
+            return <ManagedView key={view.id} practice={flowPractice?.key === flowKey && flowPractice.target.view_id === view.id ? flowPractice.target : undefined} onPracticeAccepted={intent => setFlowPractice(old => old?.key === flowKey && old.target.intent_key === intent ? null : old)} view={view} taskId={snapshot.task.id} onGuide={models.features?.learning_harness ? form_id => selectGuidance(snapshot.task.id, {kind:'new',mode:'hint',question:{view_id:view.id,revision:view.revision,form_id}}) : undefined} viewOffset={snapshot.view_page?.offset ?? 0} enabled={!busy && snapshot.task.state === 'active'} refresh={refresh} onDirty={onDirty} onSubmission={onSubmission} register={registerEditor} />
           })}
         </div>)}
         {!snapshot.views.length && <section className="empty-state"><h2>尚无已发布内容</h2><p>讲义和正式练习发布后会显示在这里。</p><button type="button" onClick={() => openLearning()}>返回学习</button></section>}
@@ -1072,7 +994,7 @@ function App() {
       {tab === 'resources' && <Materials key={snapshot.task.id} taskId={snapshot.task.id} active={snapshot.task.state==='active'} onDirty={onDirty} onGuide={models.features?.learning_harness ? source => selectGuidance(snapshot.task.id, {kind:'new',mode:'explain',source}) : undefined} />}
       {tab === 'data' && <TaskData key={snapshot.task.id} snapshot={snapshot} />}
       {tab === 'answers' && <AnswerHistory key={snapshot.task.id} snapshot={snapshot} continueDisabled={busy || Boolean(run) || !modelId || snapshot.task.state !== 'active'} onReturnToContent={() => { if (canLeave()) setTab('surface') }} onContinue={answerId => {
-        const feedback = models.features?.learning_harness && modelId !== 'fixture'
+        const feedback = models.features?.learning_harness
         if (!confirm(`将选中的正式作答发送给当前主模型？\n作答 ID：${answerId}`)) return
         if (feedback) openLearning()
         void act({ type: 'request.submit', task_id: snapshot.task.id,
@@ -1089,8 +1011,8 @@ function App() {
         {flowRecordStatus && <p role="status">{flowRecordStatus}</p>}
       </AgentDialog>}
       {tab === 'execution' && <ExecutionHistory key={snapshot.task.id} snapshot={snapshot} />}
-    </div>{!materialWorkspace && requestComposer}</> : <div className="workspace-scroll"><section className="workspace-start"><header><span className="eyebrow">本地工作空间</span><h1>{tasks.length ? '选择任务' : '尚无任务'}</h1><p>{tasks.length ? '从左侧选择已有任务，或新建任务。打开任务不会自动运行 Agent。' : '先配置主模型，再创建任务并发送消息。内容、任务数据、作答和执行记录分别保存。'}</p></header><div className="start-actions"><button className="primary" onClick={newTask}>{tasks.length ? '新建任务' : '创建第一个任务'}</button><button onClick={() => void settings('models')}>配置模型与审批</button></div><dl className="workspace-readiness"><div><dt>主模型</dt><dd>{readyModels.length ? `${readyModels.length} 个已配置` : '未配置 · 不自动联网'}</dd></div><div><dt>审批</dt><dd>{models.approval.mode === 'manual' ? '手动批准具体动作' : '独立辅助审批'}</dd></div><div><dt>可用入口</dt><dd>任务内容 / 数据 / 材料 / 作答 / 请求与执行记录</dd></div><div><dt>计算能力</dt><dd>Monty · 通过工具发现可用性</dd></div></dl></section></div>}</>}
-    agent={<><AgentPanel onOpenMaterial={materialWorkspace ? openMaterial : undefined} onOpenPage={materialWorkspace ? page => void openLearningPage(page) : undefined} onReplyToQuestion={materialWorkspace && snapshot ? id => { selectExercise(undefined); setMaterialFocus(undefined); setClarification({ task: snapshot.task.id, id }); focusComposer() } : undefined} key={flowKey || 'no-task'} snapshot={snapshot} run={run} locate={agentTarget?.key === flowKey ? agentTarget.target : undefined} queue={taskQueue} openQueue={openQueue} modelId={modelId} busy={busy} onOpenContent={id => id ? openLearning(id) : openPublished()} onFlow={openFlow} refresh={async () => { await refresh(); await reloadModels() }} act={act} onConfirmSurface={update => void completeSurface(update, true)} onShowFlow={() => openFlow()} onRecords={() => { if (canLeave(true)) { setTab('execution'); workspace.current?.showContent() } }} />{materialWorkspace && requestComposer}</>}
+    </div></> : <div className="workspace-scroll"><section className="workspace-start"><header><span className="eyebrow">本地工作空间</span><h1>{tasks.length ? '选择任务' : '尚无任务'}</h1><p>{tasks.length ? '从左侧选择已有任务，或新建任务。打开任务不会自动运行 Agent。' : '先配置主模型，再创建任务并发送消息。内容、任务数据、作答和执行记录分别保存。'}</p></header><div className="start-actions"><button className="primary" onClick={newTask}>{tasks.length ? '新建任务' : '创建第一个任务'}</button><button onClick={() => void settings('models')}>配置模型与审批</button></div><dl className="workspace-readiness"><div><dt>主模型</dt><dd>{readyModels.length ? `${readyModels.length} 个已配置` : '未配置 · 不自动联网'}</dd></div><div><dt>审批</dt><dd>{models.approval.mode === 'manual' ? '手动批准具体动作' : '独立辅助审批'}</dd></div><div><dt>可用入口</dt><dd>任务内容 / 数据 / 材料 / 作答 / 请求与执行记录</dd></div><div><dt>计算能力</dt><dd>Monty · 通过工具发现可用性</dd></div></dl></section></div>}</>}
+    agent={<><AgentPanel onOpenMaterial={openMaterial} onOpenPage={page => void openLearningPage(page)} onReplyToQuestion={snapshot ? id => { selectExercise(undefined); setMaterialFocus(undefined); setClarification({ task: snapshot.task.id, id }); focusComposer() } : undefined} key={flowKey || 'no-task'} snapshot={snapshot} run={run} locate={agentTarget?.key === flowKey ? agentTarget.target : undefined} queue={taskQueue} openQueue={openQueue} busy={busy} onOpenContent={openPublished} onFlow={openFlow} act={act} onConfirmSurface={update => void completeSurface(update, true)} onShowFlow={() => openFlow()} />{requestComposer}</>}
     footer={<><span className={connected ? 'online' : ''}>{connected ? '● 运行时已连接' : '○ 未连接运行时'}</span><span>本地运行</span><span>{snapshot ? `${snapshot.views.length} 个内容单元 · ${snapshot.task_data.total} 个数据对象 · ${snapshot.answer_total} 份作答` : `${tasks.length} 个本地任务`}</span></>}
   >
     {exportOpen && snapshot && <DialogFocus><ExportPanel snapshot={snapshot} close={() => setExportOpen(false)} /></DialogFocus>}

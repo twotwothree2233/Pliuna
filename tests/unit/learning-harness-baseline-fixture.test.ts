@@ -13,7 +13,8 @@ import { ModelService } from '../../src/runtime/model/service'
 import { ChatAdapter } from '../../src/runtime/model/adapter'
 import { randomUUID } from 'node:crypto'
 
-it.each(['baseline', 'frozen_old_application'] as const)('reopens a synthetic learning profile from %s', async fixture => {
+it('reopens a synthetic learning profile from the frozen old application', async () => {
+  const fixture = 'frozen_old_application'
   const retainedAt = process.env.PLIUNA_RETAIN_LEARNING_BASELINE_FIXTURE
   const root = mkdtempSync(join(retainedAt ? resolve(retainedAt) : tmpdir(), 'pliuna-learning-baseline-'))
   const directory = join(root, 'profile'), target = join(root, 'lesson.html')
@@ -22,10 +23,10 @@ it.each(['baseline', 'frozen_old_application'] as const)('reopens a synthetic le
   const open = (pilot = false) => {
     const models = new ModelService(adapter)
     models.configure({ type: 'model.configure', configuration: { id: model, base_url: 'https://example.invalid/v1', wire_model_id: 'synthetic', context_tokens: 20000, max_output_tokens: 2000, compatibility_profile: 'chat-max-tokens' }, api_key: 'isolated', confirm_memory_only: true })
-    return new RuntimeStore(directory, models, runtimeFeatures({ PLIUNA_TEST_DATA: directory, PLIUNA_TEST_LEARNING_BASELINE: '1', ...(fixture === 'baseline' ? { PLIUNA_TEST_RUNNER: 'legacy' } : { PLIUNA_ALLOW_LEGACY_DATA_UPGRADE: '1' }),
-      ...(pilot ? { PLIUNA_LEARNING_ENTRY: 'agent-authority' } : { PLIUNA_ENABLE_LEARNING_HARNESS: '0', PLIUNA_ENABLE_LEARNING_MATERIAL_WORKSPACE: '0' }) }))
+    return new RuntimeStore(directory, models, runtimeFeatures({ PLIUNA_TEST_DATA: directory, PLIUNA_TEST_LEARNING_BASELINE: '1', PLIUNA_ALLOW_LEGACY_DATA_UPGRADE: '1' }))
   }
-  let store = fixture === 'baseline' ? open() : new FrozenLegacyStore(directory), completed = false
+  const legacy = new FrozenLegacyStore(directory)
+  let store: RuntimeStore = legacy, completed = false
   try {
     const task_id = store.create('Synthetic learning baseline').task.id
     const snapshot = () => store.snapshot(task_id)
@@ -37,13 +38,13 @@ it.each(['baseline', 'frozen_old_application'] as const)('reopens a synthetic le
     call('material.internal.chunk', { operation_id, offset: 0, data: body.toString('base64') })
     const { resource: { id: resource_id } } = call<{ resource: { id: string } }>('material.internal.finish', { operation_id })
 
-    const conversation = store.start(task_id, '保留历史对话样本', 'fixture', [])
+    const conversation = legacy.start(task_id, '保留历史对话样本', 'fixture', [])
     await vi.waitFor(() => expect(snapshot().runs.find(run => run.id === conversation)).toMatchObject({ state: 'completed' }))
 
-    const run = store.start(task_id, practice.prompt, 'fixture', [])
+    const run = legacy.start(task_id, practice.prompt, 'fixture', [])
     const publish = (operation: ModelRequestViewOp) => {
       const surface = snapshot().surface
-      return store.modelTool(task_id, run, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [operation] } })
+      return legacy.modelTool(task_id, run, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [operation] } })
     }
     const handout: Bundle = {
       profile: 'managed-v1', html: '<section id="lesson"><h2>BASELINE_HANDOUT</h2></section>', css: '',
@@ -81,7 +82,6 @@ it.each(['baseline', 'frozen_old_application'] as const)('reopens a synthetic le
       created: async identity => exportRequest('created', { identity }),
       valid: async () => exportRequest('valid'), finish: async (phase, reason) => exportRequest('finish', { phase, reason })
     })).toMatchObject({ phase: 'saved' })
-    if (fixture === 'baseline') call('material.delete', { resource_id, confirm: true })
     const { reservation: { token } } = store.handle({ type: 'maintenance.begin' }) as { reservation: { token: string } }
     const { active: point } = await store.handle({ type: 'maintenance.create', token, inputs_saved: true, replace_id: null }) as { active: { id: string; database_sha256: string; schema_version: number } }
 
@@ -110,7 +110,7 @@ it.each(['baseline', 'frozen_old_application'] as const)('reopens a synthetic le
     expect(snapshot().runs.some(item => item.id === conversation)).toBe(false)
     expect(active().draft).toEqual({ response: practice.draft })
     expect(snapshot().answers).toMatchObject([{ id: answer.id, value: { response: practice.submitted } }])
-    expect(call('material.list')).toMatchObject({ items: [{ ...(fixture === 'baseline' ? { removed: true } : {}), resource: { id: resource_id } }] })
+    expect(call('material.list')).toMatchObject({ items: [{ resource: { id: resource_id } }] })
     expect(await call('material.read', { resource_id })).toMatchObject({ text: source.text })
     const history = (kind: string) => call<{ items: { id: string }[] }>('task.query', { query: { type: 'list', input: { kind } } }).items
     expect(history('view_history').length).toBeGreaterThanOrEqual(2)

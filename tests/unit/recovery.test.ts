@@ -1,9 +1,11 @@
+import { closeStorageFixture, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { RuntimeStore } from '../../src/runtime/store'
+import { ChatAdapter } from '../../src/runtime/model/adapter'
 import type { Snapshot } from '../../src/shared/types'
 let root: string, store: RuntimeStore, db: Database.Database, task: Snapshot
 const state = (): any => store.handle({ type: 'maintenance.status' })
@@ -11,13 +13,14 @@ const begin = (): string => (store.handle({ type: 'maintenance.begin' }) as any)
 const create = (token = begin(), replace_id = state().active?.id ?? null): Promise<any> => store.handle({ type: 'maintenance.create', token, inputs_saved: true, replace_id }) as Promise<any>
 const control = (): any => { const d = new Database(join(root, 'recovery-control.sqlite')); try { return JSON.parse((d.prepare('SELECT manifest FROM control').get() as any).manifest) } finally { d.close() } }
 const restart = () => { store.close(); store = new RuntimeStore(root) }
+const submit = (task_id: string) => store.handle({ type: 'request.submit', task_id, text: 'Inspect this task', model_config_id: 'recovery-fixture', resource_ids: [], import_ids: [] }) as { run_id: string }
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'pliuna-recovery-')); store = new RuntimeStore(root); task = store.create('恢复点验收'); db = new Database(join(root, 'pliuna.sqlite')) })
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); store.close(); db.close(); rmSync(root, { recursive: true, force: true }) })
 function material(): string {
   vi.useFakeTimers()
-  const run = store.start(task.task.id, 'held', 'fixture', [])
-  const result = store.modelTool(task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: '材料', content: { type: 'text', text: 'original' } } }) as any
-  store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: run }); vi.useRealTimers()
+  const run = openStorageFixture(store, task.task.id)
+  const result = fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: '材料', content: { type: 'text', text: 'original' } } }) as any
+  closeStorageFixture(store, task.task.id, run); vi.useRealTimers()
   return result.data.id
 }
 function runnerBatch(resourceId: string): void {
@@ -83,14 +86,19 @@ it.each(['task.create', 'storage.retry', 'task.stop', 'task.resume', 'task.delet
   begin(); expect(() => store.handle(type === 'task.create' ? { type, title: 'x' } : type === 'task.stop' || type === 'task.resume' || type === 'task.delete' ? { type, task_id: task.task.id } : { type })).toThrow()
 })
 it('guards direct execution entry and model changes while safe reads remain available', () => {
-  begin(); expect(() => store.start(task.task.id, 'late', 'fixture', [])).toThrow(/Maintenance/)
+  begin(); expect(() => submit(task.task.id)).toThrow(/Maintenance/)
   expect(() => store.handle({ type: 'model.cancel', operation_id: 'x' })).toThrow(/Maintenance/)
   expect(store.handle({ type: 'host.tasks' })).toHaveLength(1); expect(store.handle({ type: 'task.snapshot', task_id: task.task.id })).toBeTruthy(); expect(store.handle({ type: 'model.list' })).toBeTruthy()
 })
 it('blocks any active Run including a different task and does not cancel it', () => {
-  vi.useFakeTimers(); const other = store.create('other'), run = store.start(other.task.id, 'held', 'fixture', [])
+  store.models.configure({ type: 'model.configure', configuration: { id: 'recovery-fixture', wire_model_id: 'local-fixture', base_url: 'https://example.invalid/v1', context_tokens: 32000, compatibility_profile: 'chat-max-tokens' }, api_key: 'synthetic', confirm_memory_only: true })
+  vi.spyOn(ChatAdapter.prototype, 'complete').mockImplementation(async (_config, _key, _messages, _tools, signal) => {
+    signal?.throwIfAborted()
+    return new Promise((_resolve, reject) => signal?.addEventListener('abort', () => reject(signal.reason), { once: true }))
+  })
+  const other = store.create('other'), { run_id } = submit(other.task.id)
   expect(() => begin()).toThrow(/Wait for all executions/)
-  expect(store.snapshot(other.task.id).runs[0]).toMatchObject({ id: run, state: 'running' }); expect(state().phase).toBe('idle')
+  expect(store.snapshot(other.task.id).runs[0]).toMatchObject({ id: run_id, state: 'running' }); expect(state().phase).toBe('idle')
 })
 it('blocks model config work and necessary cleanup', () => {
   const busy = vi.spyOn(store.models, 'busy').mockReturnValue(true); expect(() => begin()).toThrow(/Wait for all executions/); busy.mockRestore()
@@ -149,10 +157,10 @@ it('rejects missing control with existing recovery facts rather than reconstruct
 it('enforces same-directory writer ownership and releases it on normal close', () => { expect(() => new RuntimeStore(root)).toThrow(/Another runtime/); restart(); expect(store.tasks()).toHaveLength(1) })
 it('never exposes restore, migration or GC host commands', () => { for (const type of ['maintenance.restore', 'storage.gc', 'storage.migrate']) expect(() => store.handle({ type })).toThrow() })
 it('permits one version-checked save only for a registered editor; ordinary and repeated saves are denied', async () => {
-  vi.useFakeTimers(); const run = store.start(task.task.id, 'held', 'fixture', [])
+  vi.useFakeTimers(); const run = openStorageFixture(store, task.task.id)
   const bundle = { profile: 'managed-v1', html: '<label for="a">答案</label><textarea id="a"></textarea>', css: '', state: { schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false }, initial: { text: '' }, compatibility_version: 'v1' }, forms: [], behaviors: [{ type: 'input', element_id: 'a', field: '/text', control: 'textarea' }], references: [], export: [] }
-  store.modelTool(task.task.id, run, { type: 'write', input: { type: 'surface.update', surface_id: task.surface.id, expected_revision: 1, operations: [{ type: 'view.create', client_ref: 'editor', slot_id: 'main', bundle: { type: 'inline', bundle } }] } })
-  store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: run }); vi.useRealTimers()
+  fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'surface.update', surface_id: task.surface.id, expected_revision: 1, operations: [{ type: 'view.create', client_ref: 'editor', slot_id: 'main', bundle: { type: 'inline', bundle } }] } })
+  closeStorageFixture(store, task.task.id, run); vi.useRealTimers()
   const view = store.snapshot(task.task.id).views[0]!, token = (store.handle({ type: 'maintenance.begin', inputs: [{ task_id: task.task.id, view_id: view.id }] }) as any).reservation.token
   const save = { type: 'draft.save', task_id: task.task.id, view_id: view.id, view_revision: 1, expected_state_revision: 1, fields: [{ path: '/text', value: 'saved by barrier' }] }
   expect(() => store.handle(save)).toThrow(/Maintenance/)
@@ -164,7 +172,7 @@ it('permits one version-checked save only for a registered editor; ordinary and 
   expect(backup.prepare('SELECT draft_json FROM views').get()).toEqual({ draft_json: '{"text":"saved by barrier"}' }); backup.close()
 })
 it('denies token-bearing draft save after reservation expiry', () => { vi.useFakeTimers(); const token = begin(); vi.advanceTimersByTime(60001); expect(() => store.handle({ type: 'draft.save', task_id: task.task.id, view_id: 'old', view_revision: 1, expected_state_revision: 1, fields: [{ path: '/text', value: 'late' }], maintenance_token: token })).toThrow(/expired/) })
-it('blocks late tool commits at the runtime qualification boundary', () => { vi.useFakeTimers(); const run = store.start(task.task.id, 'held', 'fixture', []); store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: run }); begin(); expect(() => store.modelTool(task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: 'late', content: { type: 'text', text: 'late' } } })).toThrow(/Maintenance/); expect(db.prepare('SELECT count(*) n FROM resources').get()).toEqual({ n: 0 }) })
+it('blocks late tool commits at the runtime qualification boundary', () => { vi.useFakeTimers(); const run = openStorageFixture(store, task.task.id); closeStorageFixture(store, task.task.id, run); begin(); expect(() => fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: 'late', content: { type: 'text', text: 'late' } } })).toThrow(/Maintenance/); expect(db.prepare('SELECT count(*) n FROM resources').get()).toEqual({ n: 0 }) })
 it('blocks active Calls and unknown necessary cleanup even without a Run', () => { db.prepare("INSERT INTO calls (id,task_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES ('external',?,'closed','finalizing','unknown','pending','{}','{}',0,'now')").run(task.task.id); expect(() => begin()).toThrow(/Wait for all executions/) })
 it('refuses deletion confirmed against a replaced old point', async () => { const old = (await create()).active.id, next = (await create()).active.id; expect(() => store.handle({ type: 'task.delete', task_id: task.task.id, invalidate_recovery_id: old })).toThrow(/entire current/); expect(control().active.id).toBe(next); expect(store.tasks()).toHaveLength(1) })
 it('includes only non-sensitive model settings, never credentials or role qualification', async () => {

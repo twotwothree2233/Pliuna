@@ -1,3 +1,4 @@
+import { closeStorageFixture, fixtureStorageOperation, openStorageFixture, publishStorageFixtureView } from '../helpers/business-fixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -17,7 +18,7 @@ const read = (kind: string, id: string, extra = {}): any => query({ type: 'read'
 function data(id: string, value: unknown) { db.prepare('INSERT INTO task_data (id,task_id,revision,schema_json,value_json,references_json) VALUES (?,?,1,?,?,?)').run(id, task.task.id, '{"type":"string"}', JSON.stringify(value), '[]') }
 
 it('organizes running tasks without changing execution, revision or approval', () => {
-  const task_id = task.task.id, run = store.start(task_id, 'held', 'fixture', [])
+  const task_id = task.task.id, run = openStorageFixture(store, task_id)
   db.prepare("INSERT INTO actions(id,task_id,run_id,kind,state,source_json,request_json,commit_valid,created_at) VALUES ('hold',?,?,'mutation','waiting','{}','{}',1,'now')").run(task_id, run)
   db.prepare("INSERT INTO approvals VALUES ('manual','hold','pending','valid','manual','awaiting_human','2099-01-01',NULL,'{}')").run()
   const state = () => [db.prepare('SELECT * FROM tasks WHERE id=?').get(task_id), db.prepare('SELECT * FROM runs WHERE id=?').get(run), db.prepare('SELECT * FROM approvals WHERE id=?').get('manual')]
@@ -26,7 +27,7 @@ it('organizes running tasks without changing execution, revision or approval', (
   expect(store.handle({ type: 'host.task.organize', task_id, field: 'archived', value: true })).toEqual({ task_id, pinned: true, archived: true })
   expect(store.handle({ type: 'host.task.organize', task_id, field: 'archived', value: false })).toEqual({ task_id, pinned: true, archived: false })
   expect(() => store.handle({ type: 'host.task.organize', task_id, field: 'pinned', value: 1 })).toThrow()
-  expect(() => store.modelTool(task_id, run, { type: 'write', input: { type: 'host.task.organize', task_id, field: 'pinned', value: false } })).toThrow()
+  expect(() => fixtureStorageOperation(store, task_id, run, { type: 'write', input: { type: 'host.task.organize', task_id, field: 'pinned', value: false } })).toThrow()
   expect(state()).toEqual(before)
 })
 
@@ -86,12 +87,12 @@ it('orders archived tasks by recorded archive time across pages without replacin
   expect(() => page(top.next_cursor!)).toThrow(/Cursor/)
 })
 it('binds model cursors to their Run and separates host cursors', () => {
-  data('one', 'a'); data('two', 'b'); const first = store.start(task.task.id, 'first', 'fixture', [])
-  const page = store.modelTool(task.task.id, first, { type: 'list', input: { kind: 'task_data', limit: 1 } }) as any
+  data('one', 'a'); data('two', 'b'); const first = openStorageFixture(store, task.task.id)
+  const page = fixtureStorageOperation(store, task.task.id, first, { type: 'list', input: { kind: 'task_data', limit: 1 } }) as any
   expect(() => list('task_data', { cursor: page.next_cursor })).toThrow('Cursor')
-  store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: first })
-  const second = store.start(task.task.id, 'second', 'fixture', [])
-  expect(() => store.modelTool(task.task.id, second, { type: 'list', input: { kind: 'task_data', cursor: page.next_cursor } })).toThrow('Cursor')
+  closeStorageFixture(store, task.task.id, first)
+  const second = openStorageFixture(store, task.task.id)
+  expect(() => fixtureStorageOperation(store, task.task.id, second, { type: 'list', input: { kind: 'task_data', cursor: page.next_cursor } })).toThrow('Cursor')
 })
 it('reads historical records outside the former 200 window and applies message filtering', () => {
   const insert = db.prepare('INSERT INTO records VALUES (?,?,?,?,?,?)')
@@ -138,7 +139,8 @@ it('filters only documented metadata and enforces limits', () => {
   expect(list('resource').items).toEqual([])
 })
 it('queries original successful, rejected and interrupted operations without replay or private bindings', async () => {
-  const run = store.start(task.task.id, 'publish', 'fixture', []); await vi.advanceTimersByTimeAsync(160)
+  const run = openStorageFixture(store, task.task.id)
+  fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: 'fixture', content: { type: 'text', text: 'fixture' } } })
   const actions = list('action').items; expect(actions).toHaveLength(1)
   const action = read('action', actions[0].id).data
   expect(action.result).toBe('success'); expect(action.source.id).toBe(run)
@@ -197,7 +199,13 @@ it('discovers exact per-operation contracts without returning unrelated write br
   expect(JSON.stringify(contract)).not.toMatch(/surface.update|view_op|forms/)
 })
 it('pages all answers while the snapshot keeps a recent window and true total', async () => {
-  store.start(task.task.id, 'form', 'fixture', []); await vi.advanceTimersByTimeAsync(160)
+  const run = openStorageFixture(store, task.task.id)
+  publishStorageFixtureView(store, task.task.id, run, { profile: 'managed-v1', css: '',
+    html: '<label for="response">Answer</label><textarea id="response"></textarea><button id="submit" type="button">Submit</button>',
+    state: { schema: { type: 'object', properties: { response: { type: 'string' } }, required: ['response'], additionalProperties: false }, initial: { response: '' }, compatibility_version: 'form-v1' },
+    forms: [{ id: 'reflection', fields: ['/response'] }], behaviors: [{ type: 'input', element_id: 'response', field: '/response', control: 'textarea' }, { type: 'submit', element_id: 'submit', form_id: 'reflection' }],
+    references: [], export: [],
+  })
   const view = store.snapshot(task.task.id).views[0]!
   store.handle({ type: 'draft.save', task_id: task.task.id, view_id: view.id, view_revision: 1, expected_state_revision: 1, fields: [{ path: '/response', value: '正式答案' }] })
   for (let i = 0; i < 201; i++) store.handle({ type: 'answer.submit', task_id: task.task.id, view_id: view.id, view_revision: 1, expected_state_revision: 2, form_id: 'reflection' })
@@ -282,80 +290,15 @@ it('pages old and new conversation messages independently and reads long origina
   expect(page({ after: next.update_cursor }).items).toEqual([])
 })
 
-function activityRecord(run: string, kind: string, payload: Record<string, unknown>) {
-  const sequence = (db.prepare('SELECT next_sequence n FROM tasks WHERE id=?').get(task.task.id) as { n: number }).n
-  db.prepare('INSERT INTO records VALUES (?,?,?,?,?,?)').run('activity-' + sequence, task.task.id, sequence, kind, JSON.stringify({ ...payload, run_id: run }), '2026-11-06T00:00:00.000Z')
-  db.prepare('UPDATE tasks SET next_sequence=next_sequence+1 WHERE id=?').run(task.task.id)
-}
-const activity = (run: string, taskId = task.task.id): any => store.handle({ type: 'host.run.activity', task_id: taskId, run_id: run })
-function toolRecord(run: string, name: string, args: unknown, result?: unknown) {
-  activityRecord(run, 'model.response', { message: { tool_calls: [{ id: 'reused-wire-id', function: { name, arguments: typeof args === 'string' ? args : JSON.stringify(args) } }] } })
-  if (result) activityRecord(run, 'model.tool_result', { message: { tool_call_id: 'reused-wire-id', content: JSON.stringify(result) } })
-}
-it('derives bounded run-specific activity beyond the mixed-event window without returning bodies or arguments', () => {
-  const run = store.start(task.task.id, '创建学习进度', 'fixture', [])
-  store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: run })
-  toolRecord(run, 'write', { operation: 'task_data.create', input_json: JSON.stringify({ value: 'PRIVATE_ARGUMENT' }) }, { execution: 'success', delivery: 'delivered', data: { id: 'learning-progress', value: 'PRIVATE_RESULT' } })
-  toolRecord(run, 'read', { kind: 'task_data', id: 'learning-progress' }, { execution: 'not_executed', delivery: 'delivered', error: { code: 'NOT_FOUND', message: 'PRIVATE_ERROR' } })
-  activityRecord(run, 'message.assistant', { text: 'PRIVATE_REPLY'.repeat(20000) })
-  activityRecord(run, 'message.assistant.partial', { text: 'PRIVATE_ROUTING', routing_operation_id: run })
-  for (let i = 0; i < 210; i++) activityRecord(run, 'test.event', {})
-  const next = store.start(task.task.id, '下一个任务请求', 'fixture', [])
-  store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: next })
-  const value = activity(run)
-  expect(value.request).toBe('创建学习进度')
-  expect(value.items).toHaveLength(3)
-  expect(value.items[0]).toMatchObject({ name: 'write', operation: 'task_data.create', target_id: 'learning-progress', execution: 'success' })
-  expect(value.items[1]).toMatchObject({ name: 'read', target_kind: 'task_data', execution: 'not_executed', error: 'NOT_FOUND' })
-  expect(value.items[2]).toMatchObject({ type: 'reply', execution: 'success' })
-  expect(JSON.stringify(value)).not.toContain('PRIVATE_')
-  expect(activity(next)).toMatchObject({ request: '下一个任务请求', items: [] })
-  expect(() => activity(run, other.task.id)).toThrow()
-  expect(() => activity('missing')).toThrow()
-  expect(() => store.handle({ type: 'host.run.activity', task_id: task.task.id, run_id: run, extra: true })).toThrow()
-})
-it('keeps unreturned tools, partial replies and failed delivery distinct and retains only recent activity', () => {
-  const run = store.start(task.task.id, '😀'.repeat(130), 'fixture', [])
-  store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: run })
-  for (let i = 0; i < 5; i++) toolRecord(run, 'list', { kind: 'resource' }, { execution: 'success', delivery: 'delivered' })
-  toolRecord(run, 'call', { capability: 'builtin:monty:v1' }, { execution: 'success', delivery: 'failed' })
-  toolRecord(run, 'write', '{invalid')
-  activityRecord(run, 'message.assistant.partial', { text: 'PARTIAL_BODY' })
-  const before = db.prepare('SELECT count(*) n FROM records').get()
-  const value = activity(run)
-  expect(Array.from(value.request)).toHaveLength(121)
-  expect(value.request.endsWith('…')).toBe(true)
-  expect(value.items).toHaveLength(3)
-  expect(value.items[0]).toMatchObject({ name: 'call', target_id: 'builtin:monty:v1', execution: 'success', delivery: 'failed' })
-  expect(value.items[1]).toMatchObject({ name: 'write', operation: null, execution: null })
-  expect(value.items[2]).toMatchObject({ type: 'reply', execution: 'partial' })
-  activity(run)
-  expect(db.prepare('SELECT count(*) n FROM records').get()).toEqual(before)
-})
-it.each(['request link', 'legacy attempt'])('pairs parallel tools with reused call IDs by %s', association => {
-  const run = store.start(task.task.id, '并发工具', 'fixture', [])
-  store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: run })
-  const binding = (name: string) => ({ owner: { attempt_id: name }, ...(association === 'request link' ? { request_link: { request_id: `request-${name}`, evidence_event_id: `evidence-${name}` } } : {}) })
-  const response = (name: string) => activityRecord(run, 'model.response', { ...binding(name), message: { tool_calls: [{ id: 'reused-wire-id', function: { name: 'read', arguments: JSON.stringify({ id: name }) } }] } })
-  const result = (name: string, value: unknown) => activityRecord(run, 'model.tool_result', { ...binding(name), message: { tool_call_id: 'reused-wire-id', content: JSON.stringify(value) } })
-  response('slow')
-  response('fast')
-  result('fast', { execution: 'not_executed', error: { code: 'NOT_FOUND' } })
-  expect(activity(run).items).toEqual([
-    expect.objectContaining({ target_id: 'slow', execution: null, error: null }),
-    expect.objectContaining({ target_id: 'fast', execution: 'not_executed', error: 'NOT_FOUND' })
-  ])
-  result('slow', { execution: 'success' })
-  expect(activity(run).items).toEqual([
-    expect.objectContaining({ target_id: 'slow', execution: 'success', error: null }),
-    expect.objectContaining({ target_id: 'fast', execution: 'not_executed', error: 'NOT_FOUND' })
-  ])
-})
-it('shows actual fixture actions without requiring model-wire records', async () => {
-  const run = store.start(task.task.id, '练习单', 'fixture', [])
-  await vi.advanceTimersByTimeAsync(160)
-  expect(activity(run).items).toEqual([
-    expect.objectContaining({ type: 'tool', name: 'write', operation: 'surface.update', execution: 'success' }),
-    expect.objectContaining({ type: 'reply', execution: 'success' })
-  ])
+
+it('keeps retired executions off the live activity panel while preserving original facts', () => {
+  const run = openStorageFixture(store, task.task.id)
+  const action = fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: {
+    type: 'resource.create', display_name: 'fixture', content: { type: 'text', text: 'fixture' },
+  } }) as { operation_id: string }
+  closeStorageFixture(store, task.task.id, run)
+  expect(() => store.handle({ type: 'host.run.activity', task_id: task.task.id, run_id: run }))
+    .toThrow(expect.objectContaining({ code: 'HARNESS_RUN_NOT_FOUND' }))
+  expect(read('action', action.operation_id).data).toMatchObject({ result: 'success' })
+  expect(() => query({ type: 'read', input: { target: { kind: 'action', id: action.operation_id } } }, other.task.id)).toThrow()
 })

@@ -187,7 +187,7 @@ export class LearningGuidance {
     if (row.state === 'material') return this.view(task, object)?.help.solution?.text
     // Do not turn a prepared answer into a visible review answer. Only confirmed text is eligible.
     return this.db.prepare(`SELECT json_extract(payload_json,'$.text') FROM records WHERE task_id=? AND kind='harness.answer' AND
-      json_extract(payload_json,'$.request_id')=? AND json_extract(payload_json,'$.delivery')='learning-text' ORDER BY sequence DESC LIMIT 1`)
+      json_extract(payload_json,'$.request_id')=? AND json_extract(payload_json,'$.delivery') IN ('learning-text','learning-sidebar') ORDER BY sequence DESC LIMIT 1`)
       .pluck().get(task, row.origin_request_id) as string | undefined
   }
 
@@ -334,7 +334,7 @@ export class LearningGuidance {
     }
     const source = valid && row.source ? JSON.parse(row.source) as SourceRef : undefined
     const reply = source && this.db.prepare(`SELECT id,payload_json FROM records WHERE task_id=? AND kind='harness.answer'
-      AND json_extract(payload_json,'$.request_id')=? AND json_extract(payload_json,'$.delivery')='learning-text' ORDER BY sequence DESC LIMIT 1`)
+      AND json_extract(payload_json,'$.request_id')=? AND json_extract(payload_json,'$.delivery') IN ('learning-text','learning-sidebar') ORDER BY sequence DESC LIMIT 1`)
       .get(task, row.origin_request_id) as { id: string; payload_json: string } | undefined
     const data = reply && JSON.parse(reply.payload_json) as { text: string; fragment_id?: string; sources?: SourceRef[] } | undefined
     return { id: row.id, mode: row.mode, origin_request_id: row.origin_request_id, generation: row.generation, help,

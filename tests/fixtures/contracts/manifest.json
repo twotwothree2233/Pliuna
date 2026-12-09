@@ -147,7 +147,7 @@
   {
     "file": "20-chapter-ipc.json",
     "definition": "ipc_request",
-    "valid": true
+    "valid": false
   },
   {
     "file": "invalid-11.json",
@@ -182,7 +182,7 @@
   {
     "file": "24-content-update-ipc.json",
     "definition": "ipc_request",
-    "valid": true
+    "valid": false
   },
   {
     "file": "invalid-14.json",

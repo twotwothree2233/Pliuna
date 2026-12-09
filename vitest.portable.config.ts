@@ -12,7 +12,7 @@ export default defineConfig({ test: { include: [
   'tests/unit/desktop-platform.test.ts',
   'tests/unit/input-diagnostic.test.ts',
   'tests/unit/json-normalization.test.ts',
-  'tests/unit/runner-orchestration-tool.test.ts',
+  'tests/unit/insertion-position-score.test.ts',
   'tests/unit/tool-input.test.ts',
   'tests/unit/monty-diagnostics.test.ts'
 ] } })

@@ -13,7 +13,7 @@ import { RpcError } from './rpc'
 import type { PluginDerivations } from './derivations'
 
 type Row = Record<string, any>
-export type CallSource = { run_id: string | null; action_id?: string; parent_call_id?: string; instance_id?: string; chain: string[]; signal: AbortSignal; owner?: ExecutionScope; harness?: Readonly<{ run_id: string; request_id: string; operation_key: string; work_id?: string }>; valid(): void; authorize?(request: ModelRequest): void; accountTool?(operationId: string, phase: ToolAccountingPhase): void; approve(action: string, input: unknown, signal: AbortSignal): Promise<void>; checkApproval(action: string, input: unknown): void }
+export type CallSource = { run_id: string | null; action_id?: string; parent_call_id?: string; instance_id?: string; chain: string[]; signal: AbortSignal; owner?: ExecutionScope; harness?: Readonly<{ run_id: string; request_id: string; operation_key: string; work_id?: string }>; valid(): void; authorize?(request: ModelRequest): void; accountTool?(operationId: string, phase: ToolAccountingPhase): void; approve(action: string, input: unknown, signal: AbortSignal): Promise<void | (() => void)>; checkApproval(action: string, input: unknown): void }
 type PreparedCall = { approval: (action: string, input: unknown) => void } | { callId: string; actionId: string; operationKey: string }
 export type PluginCallResourceScope = { call_id: string; task_id: string; run_id: string | null; parent_call_id: string | null; instance_key: string; instance_id: string | null; owner?: ExecutionScope }
 type Active = { task: string; digest: string; source: CallSource; controller: AbortController; settled: Promise<void>; instance?: string; ended_reason?: string }
@@ -97,7 +97,10 @@ export class PluginCalls {
           prepared.approval(action, input)
           return { state: 'awaiting_approval', operation_id: id, action_id: action }
         }
-        if (!resume) await source.approve(action, input, controller.signal)
+        if (!resume) {
+          const resumed = await source.approve(action, input, controller.signal)
+          if (resumed) { source.valid = resumed; entry.source.valid = resumed }
+        }
         valid()
         source.checkApproval(action, input)
       }

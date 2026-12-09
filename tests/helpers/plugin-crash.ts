@@ -1,3 +1,4 @@
+import { invokeInstalledPlugin } from './plugin-call-fixture'
 import { mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { RuntimeStore } from '../../src/runtime/store'
@@ -20,9 +21,7 @@ async function main() {
     const uploads = (store as any).pluginUploads, receive = uploads.receiveResult.bind(uploads)
     uploads.receiveResult = async (...args: any[]) => { await receive(...args); pause() }
   }
-  const run = store.start(task!, 'isolated crash', 'fixture', [])
-  clearTimeout((store as any).timers.get(run)); (store as any).timers.delete(run)
-  await store.agentTool(task!, run, { type: 'call', input: { capability: pluginCapabilityId(installed.digest, 'echo'), arguments: {}, references: [] } }, new AbortController().signal)
+  await invokeInstalledPlugin(store, task!, pluginCapabilityId(installed.digest, 'echo'), {})
   if (boundary === 'committed') pause()
   throw Error('Boundary not reached')
 }

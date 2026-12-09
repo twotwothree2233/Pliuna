@@ -96,6 +96,54 @@ function change(service: ContentService, authority: ContentAuthority, blockId: s
 }
 const replace = (blockId: string, body: string) => ({ type: 'replace' as const, blockId, body })
 
+it('shows both physical neighbors through filters, pagination and permission changes', () => {
+  const db = new Database(':memory:')
+  try {
+    const record = storedRecord(db), service = new ContentService(db, [record.adapter]), old = recordSnapshot('1', ['first', 'secret', 'last'])
+    record.seed(old, { first: 'x'.repeat(2200) + ' end of first', secret: 'start of second', last: 'last' }); service.index.install(old, null)
+    const find = (authority: ContentAuthority, query?: string) => service.find(authority, { documentId: 'notes', query, limit: 1 })
+    const owner = writer('owner'), result = find(owner, 'first'), afterFirst = result.items[0]!.positions!.find(position => position.side === 'after')!
+    const nextPage = service.find(owner, { cursor: find(owner).nextCursor! })
+    expect(nextPage.items[0]!.positions!.find(position => position.side === 'before')!.context).toEqual(afterFirst.context)
+    expect(afterFirst).toMatchObject({ document: { documentId: 'notes', version: '1' }, context: { kind: 'between-blocks', container: { blockId: 'root' },
+      previous: { kind: 'content', node: { blockId: 'first' } }, next: { kind: 'content', node: { blockId: 'secret' } } } })
+    const preview = service.readPosition(owner, afterFirst.positionRef)
+    expect(preview).not.toHaveProperty('readRef')
+    expect(preview.context).toMatchObject({ previous: { excerpt: { text: expect.stringMatching(/ end of first$/u), truncated: true } }, next: { excerpt: { text: 'start of second', truncated: false } } })
+    expect(() => service.readPosition(writer('stranger'), afterFirst.positionRef)).toThrow('not accessible')
+    const restricted: ContentAuthority = { ...owner, allows: (action, _, block) => action !== 'read' || block?.id !== 'secret' }
+    expect(service.readPosition(restricted, afterFirst.positionRef).context.next).toEqual({ kind: 'unavailable' })
+    const previous = find(restricted, 'first').items[0]!.positions!.find(position => position.side === 'before')!
+    expect(previous.context.previous).toEqual({ kind: 'start' })
+    expect(find(restricted, 'last').items[0]!.positions!.find(position => position.side === 'after')!.context.next).toEqual({ kind: 'end' })
+    const replay = service.readTools(restricted).find(tool => tool.definition.function.name === 'content_find')!
+    expect(() => replay.validateReplay?.({ documentId: 'notes', query: 'first' }, result)).toThrow('not accessible')
+    const newer = recordSnapshot('2', ['first', 'last'])
+    record.seed(newer, { first: 'changed', last: 'last' }); service.index.install(newer, '1')
+    expect(service.readPosition(owner, afterFirst.positionRef)).toEqual(preview)
+    db.prepare('DELETE FROM harness_content_versions WHERE document_id=? AND version=?').run('notes', '1')
+    expect(() => service.readPosition(owner, afterFirst.positionRef)).toThrow(expect.objectContaining({ code: 'CONTENT_VERSION_UNAVAILABLE' }))
+  } finally { db.close() }
+})
+
+it('reports the full read still required after a position preview, then accepts a direct insert elsewhere', async () => {
+  const db = new Database(':memory:')
+  try {
+    const record = storedRecord(db), service = new ContentService(db, [record.adapter]), snapshot = recordSnapshot(), owner = writer('owner')
+    record.seed(snapshot, { first: 'A', second: 'B' }); service.index.install(snapshot, null)
+    const choices = service.find(owner, { documentId: 'notes' }).items[1]!.positions!
+    const positionRef = choices.find(choice => choice.side === 'before')!.positionRef
+    service.readPosition(owner, positionRef)
+    const input = { documentId: 'notes', version: '1', readRefs: [], edits: [{ type: 'insert' as const, positionRef, body: 'C' }] }
+    await expect(service.submit(owner, input, execution('preview-only'))).rejects.toMatchObject({ code: 'CONTENT_READ_REQUIRED',
+      diagnostic: { issues: [{ path: '/readRefs', fix: expect.stringContaining('content_read({"documentId":"notes","version":"1","blockId":"second"})') }] } })
+    const baseline = service.read(owner, { documentId: 'notes', blockId: 'second' }).readRef!
+    const direct = await service.submit(owner, { ...input, readRefs: [baseline], edits: [{ ...input.edits[0]!, positionRef: choices.find(choice => choice.side === 'after')!.positionRef }] }, execution('direct'))
+    expect(direct).toMatchObject({ state: 'committed', insertions: [{ state: 'available', context: { previous: { node: { blockId: 'second' } }, next: { kind: 'end' } } }] })
+    expect(service.read(owner, { documentId: 'notes', blockId: 'root' }).body).toBe('A\nB\nC')
+  } finally { db.close() }
+})
+
 it('binds plain record positions to their owner and makes aliases compete at the same gap', async () => {
   const db = new Database(':memory:')
   try {
@@ -118,6 +166,22 @@ it('binds plain record positions to their owner and makes aliases compete at the
     expect(service.read(a, { documentId: 'notes', blockId: 'root' }).body).toBe('A\nA/B\nB\nC\nC/end')
     expect(await service.submit(a, first, execution('one'))).toEqual(applied)
     expect(service.index.get(snapshot)?.version).toBe('3')
+  } finally { db.close() }
+})
+
+it('does not relocate an insert after another writer removes its anchor', async () => {
+  const db = new Database(':memory:')
+  try {
+    const record = storedRecord(db), service = new ContentService(db, [record.adapter]), snapshot = recordSnapshot()
+    service.index.install(snapshot, null); record.seed(snapshot, { first: 'A', second: 'B' })
+    const writerA = writer('writer-A'), writerB = writer('writer-B')
+    const read = service.read(writerA, { documentId: 'notes', blockId: 'first' })
+    const positionRef = read.positions!.find(position => position.side === 'after')!.positionRef
+    const remove = change(service, writerB, 'first', { type: 'remove', blockId: 'first' })
+    expect(await service.submit(writerB, remove, execution('remove'))).toMatchObject({ state: 'committed', document: { version: '2' } })
+    const insert = await service.submit(writerA, { documentId: 'notes', version: '1', readRefs: [read.readRef!], edits: [{ type: 'insert', positionRef, body: 'C' }] }, execution('insert'))
+    expect(insert).toMatchObject({ state: 'not_applied', code: 'CONTENT_EDIT_CONFLICT', suggestion: expect.stringContaining('content_find'), locations: ['first'] })
+    expect(service.read(writerA, { documentId: 'notes', blockId: 'root' }).body).toBe('B')
   } finally { db.close() }
 })
 

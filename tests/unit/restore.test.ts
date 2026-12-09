@@ -1,3 +1,4 @@
+import { closeStorageFixture, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import { beforeEach, afterEach, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -16,9 +17,9 @@ const restart = () => { store.close(); store = new RuntimeStore(root) }
 beforeEach(() => { root = mkdtempSync(join(tmpdir(), 'pliuna-restore-')); store = new RuntimeStore(root, undefined, { viewReplacement: true }); task = store.create('原任务') })
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); try { store.close() } catch {} rmSync(root, { recursive: true, force: true }) })
 function resource(text = 'original'): string {
-  vi.useFakeTimers(); const run = store.start(task.task.id, 'held', 'fixture', [])
-  const value = store.modelTool(task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: '材料', content: { type: 'text', text } } }) as any
-  store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: run }); vi.useRealTimers(); return value.data.id
+  vi.useFakeTimers(); const run = openStorageFixture(store, task.task.id)
+  const value = fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: '材料', content: { type: 'text', text } } }) as any
+  closeStorageFixture(store, task.task.id, run); vi.useRealTimers(); return value.data.id
 }
 it('restores only the selected effective point, retains newer files and persists the selection after restart', async () => {
   const oldResource = resource(), old = (await point()).active
@@ -97,10 +98,14 @@ it('invalidated point and deleted task cannot be resurrected after restoration o
   await point(); await restore(); expect(store.tasks()).toEqual([]); restart(); expect(store.tasks()).toEqual([])
 })
 it('blocks restored old approval and call qualification, never starts a model request', async () => {
-  vi.useFakeTimers(); const run = store.start(task.task.id, 'held', 'fixture', []); store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: run }); vi.useRealTimers()
-  const db = current(); db.prepare("UPDATE runs SET commit_valid=1").run(); db.close()
-  const before = store.snapshot(task.task.id).runs[0]!; await point(); await restore(); expect(store.snapshot(task.task.id).runs[0]!.state).toBe(before.state); const restored = current(); expect(restored.prepare('SELECT commit_valid FROM runs').all()).toEqual([{ commit_valid: 0 }]); restored.close()
-  expect(() => store.modelTool(task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: 'late', content: { type: 'text', text: 'late' } } })).toThrow(/commit permission/)
+  vi.useFakeTimers(); const run = openStorageFixture(store, task.task.id); closeStorageFixture(store, task.task.id, run); vi.useRealTimers()
+  const db = current(); db.prepare('UPDATE runs SET commit_valid=1 WHERE id=?').run(run); db.close()
+  await point(); await restore()
+  expect(store.snapshot(task.task.id).runs).toEqual([])
+  const restored = current()
+  try { expect(restored.prepare('SELECT state,commit_valid FROM runs WHERE id=?').get(run)).toEqual({ state: 'cancelled', commit_valid: 0 }) }
+  finally { restored.close() }
+  expect(() => fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: 'late', content: { type: 'text', text: 'late' } } })).toThrow(/commit permission/)
 })
 it('does not overwrite current model config or credentials with snapshot metadata', async () => {
   const configure = (wire: string) => store.models.configureConnection({ type: 'model.configure', configuration: { id: 'current', base_url: 'http://127.0.0.1:1/v1', wire_model_id: wire, context_tokens: 100000, max_output_tokens: 4096, compatibility_profile: 'chat-max-tokens' }, api_key: 'current-private-sentinel', confirm_memory_only: true })

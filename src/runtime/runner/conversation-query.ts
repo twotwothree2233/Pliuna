@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3'
 import type { MessageRequestState, Run, SourceRef, TaskMessage, TaskMessagePage, TaskMessageText } from '../../shared/types'
 import { ContractError } from '../../shared/validation'
-import { conversationRecordKinds, type ConversationResult } from './conversation'
+import { conversationBoundary, conversationRecordKinds, type ConversationBinding, type ConversationResult } from './conversation'
 import { runnerFailureReason } from './failure-reason'
 import { harnessRunProjection } from '../harness/projection'
 import { materialRemoved } from '../material-removals'
@@ -53,28 +53,13 @@ export function runMessage(runAlias: string): string {
       FROM requests q WHERE q.task_id=${runAlias}.task_id AND q.id=${runAlias}.request_id))`
 }
 
-export function approvalMessages(db: Database.Database, task: string, run: string): string[] {
-  // A shared publication is attributable to its exact required contributions.
-  const rows = db.prepare(`SELECT DISTINCT i.record_id AS id FROM runner_runs rr
-    JOIN runner_batches b ON b.task_id=rr.task_id AND b.batch_id=rr.batch_id
-    JOIN json_each(b.payload_json,'$.indexes') t
-    JOIN runner_artifacts a ON a.task_id=b.task_id AND a.artifact_id=json_extract(t.value,'$.artifact_id')
-      AND a.artifact_revision=json_extract(t.value,'$.artifact_revision')
-    JOIN runner_content_plans g ON g.task_id=a.task_id AND g.request_id=json_extract(a.payload_json,'$.request_id')
-      AND g.intent_revision=json_extract(a.payload_json,'$.intent_revision')
-    JOIN runner_inputs i ON i.task_id=g.task_id AND i.input_event_id=g.input_event_id
-    WHERE rr.task_id=? AND rr.run_id=? AND rr.purpose='composition' ORDER BY i.rowid LIMIT 64`).all(task, run) as { id: string }[]
-  if (rows.length) return rows.map(row => row.id)
-  const direct = db.prepare(`SELECT ${runMessage('c')} AS id FROM runs c WHERE c.task_id=? AND c.id=?`).get(task, run) as { id: string | null } | undefined
-  return direct?.id ? [direct.id] : []
-}
 const replyTo = `CASE WHEN NOT (${user}) THEN (SELECT origin.id FROM records origin
   WHERE origin.task_id=r.task_id AND origin.sequence<r.sequence AND origin.kind IN ('message.user','runner.input.received')
   AND origin.id=CASE WHEN r.kind='runner.answer' THEN COALESCE(${chapterInput},${originalInput})
   ELSE COALESCE(${field('reply_to')},${queuedInput},(SELECT CASE WHEN count(*)=1 THEN min(u.id) END FROM records u
     WHERE u.task_id=r.task_id AND u.sequence<r.sequence AND u.kind='message.user' AND json_extract(u.payload_json,'$.run_id')=${run})) END) END`
 const referencedMessage = `(SELECT origin.id FROM records origin WHERE (r.kind='conversation.reply' OR r.kind='message.user')
-  AND origin.task_id=r.task_id AND origin.sequence<r.sequence AND origin.id=CASE WHEN r.kind='message.user' THEN ${field('clarification_id')} ELSE ${field('reference_message_id')} END
+  AND origin.task_id=r.task_id AND origin.sequence<r.sequence AND origin.id=CASE WHEN r.kind='message.user' THEN COALESCE(${field('clarification_id')},${field('reference_message_id')}) ELSE ${field('reference_message_id')} END
   AND EXISTS (SELECT 1 FROM records r WHERE r.id=origin.id AND ${visible}))`
 const fail = (code: string, message: string): never => { throw new ContractError(code, message) }
 const sequence = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -118,6 +103,43 @@ const liveHistory = `EXISTS (SELECT 1 FROM tasks k WHERE k.id=r.task_id AND k.st
     SELECT 1 FROM task_resources t JOIN resources m ON m.id=t.resource_id WHERE t.task_id=r.task_id
     AND m.id=json_extract(s.value,'$.pdf.derived_resource_id') AND m.sha256=json_extract(s.value,'$.pdf.derived_version')
     AND NOT ${materialRemoved('t.task_id', 'm.id')})))`
+
+const historyMetadata = `r.id AS message_id,r.sequence,r.kind,CASE WHEN ${user} THEN 'user' ELSE 'assistant' END AS role,
+  ${request} AS request_id,${replyTo} AS reply_to`
+type HistoryIdentity = { message_id: string; sequence: number; kind: string; role: 'user' | 'assistant'; request_id: string | null; reply_to: string | null }
+
+export function authorizedHistoryIdentity(db: Database.Database, task: string, through: number, message: string) {
+  return db.prepare(`SELECT ${historyMetadata} FROM records r
+    WHERE r.task_id=@task AND r.id=@message AND r.sequence<=@through AND ${visible} AND ${liveHistory}`)
+    .get({ task, through, message }) as HistoryIdentity | undefined
+}
+
+export function captureHarnessConversation(db: Database.Database, task: string, reference?: string): ConversationBinding {
+  const through_sequence = conversationBoundary(db, task)
+  const selected = reference === undefined ? undefined : authorizedHistoryIdentity(db, task, through_sequence, reference)
+  if (reference !== undefined && !selected) return fail('CONVERSATION_REFERENCE_INVALID', 'Select an available message in this task.')
+  return { version: 1, through_sequence, reply_to_request_id: selected?.request_id ?? null,
+    ...(selected ? { reference: { message_id: selected.message_id, request_id: selected.request_id } } : {}) }
+}
+
+export function conversationHistoryIndex(db: Database.Database, task: string, through: number) {
+  // Deliberately project identities only. The visibility predicates still inspect source metadata.
+  const items = db.prepare(`SELECT ${historyMetadata} FROM records r WHERE r.task_id=@task AND r.sequence<=@through
+    AND ${visible} AND ${liveHistory} ORDER BY r.sequence DESC LIMIT 5`).all({ task, through }) as HistoryIdentity[]
+  return { through_sequence: through, items }
+}
+
+export function recentConversationTurns(db: Database.Database, task: string, through: number, before = Number.MAX_SAFE_INTEGER) {
+  const inputs = db.prepare(`SELECT r.id AS message_id,r.sequence FROM records r
+    WHERE r.task_id=@task AND r.sequence<=@through AND r.sequence<@before AND (${user}) AND ${visible} AND ${liveHistory}
+    ORDER BY r.sequence DESC LIMIT 2`).all({ task, through, before }) as { message_id: string; sequence: number }[]
+  if (!inputs.length) return { items: [], next_before: null }
+  const [first] = inputs
+  const reply = db.prepare(`SELECT r.id FROM records r WHERE r.task_id=@task AND r.sequence<=@through AND NOT (${user})
+    AND ${visible} AND ${liveHistory} AND ${replyTo}=@message AND COALESCE(${field('delivery')},'') NOT IN ('learning-clarification','learning-coordination')
+    ORDER BY r.sequence DESC LIMIT 1`).pluck().get({ task, through, message: first!.message_id }) as string | undefined
+  return { items: [first!.message_id, ...(reply ? [reply] : [])], next_before: inputs.length > 1 ? first!.sequence : null }
+}
 
 export type HistorySelection = { message_id?: string; query?: string; offset?: number }
 export function readLearningHistory(db: Database.Database, task: string, through: number, input: HistorySelection, current?: { before?: number }) {

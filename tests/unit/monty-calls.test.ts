@@ -1,3 +1,4 @@
+import { closeStorageFixture, openStorageFixture } from '../helpers/business-fixture'
 import Database from 'better-sqlite3'
 import { beforeEach,afterEach,expect,it,vi } from 'vitest'
 import { mkdtempSync,readFileSync } from 'node:fs'
@@ -9,7 +10,7 @@ import { MONTY_ID } from '../../src/runtime/monty/contract'
 import { ContractError } from '../../src/shared/validation'
 import type { MontyRunner,MontyOutput } from '../../src/runtime/monty/runner'
 let store:RuntimeStore,db:Database.Database,root:string,task:string,run:string,manager:MontyCalls
-beforeEach(()=>{vi.useFakeTimers();manager=undefined as any;root=mkdtempSync(join(tmpdir(),'pliuna-monty-calls-'));store=new RuntimeStore(root);db=(store as any).db;task=store.create('calculation').task.id;run=store.start(task,'synthetic','fixture',[])})
+beforeEach(()=>{vi.useFakeTimers();manager=undefined as any;root=mkdtempSync(join(tmpdir(),'pliuna-monty-calls-'));store=new RuntimeStore(root);db=(store as any).db;task=store.create('calculation').task.id;run=openStorageFixture(store, task)})
 afterEach(async()=>{await manager?.shutdown();store.close();vi.useRealTimers()})
 function setup(output:MontyOutput,custom?:MontyRunner){
  const runner:MontyRunner=custom??((_a,_i,_s,_r,started)=>{started(123);return{result:Promise.resolve(output),stop:async()=>{}}})
@@ -106,7 +107,7 @@ it('holds the task slot until cancellation has settled and does not hang shutdow
  const pending=invoke();await expect(invoke()).rejects.toMatchObject({code:'MONTY_BUSY'})
  const original=(store as any).monty;(store as any).monty=manager
  try {
-  store.handle({type:'run.cancel',task_id:task,run_id:run})
+  closeStorageFixture(store, task, run)
   expect(()=>store.handle({type:'maintenance.begin'})).toThrow('Wait for all executions')
   expect(()=>store.handle({type:'task.delete',task_id:task})).toThrow('confirmed cleanup')
   expect(()=>store.close()).toThrow('calculation shutdown')

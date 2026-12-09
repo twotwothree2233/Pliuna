@@ -1,3 +1,4 @@
+import { closeStorageFixture, openStorageFixture } from '../helpers/business-fixture'
 import Database from 'better-sqlite3'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtempSync } from 'node:fs'
@@ -10,12 +11,13 @@ import { requestAccounting } from '../../src/runtime/model/accounting'
 import { performance as realPerformance } from 'node:perf_hooks'
 let root:string,store:RuntimeStore,db:Database.Database,task:string,run:string
 const config={id:'isolated',base_url:'https://example.invalid',wire_model_id:'synthetic',context_tokens:1000000,max_output_tokens:1024,compatibility_profile:'chat-max-tokens' as const}
-beforeEach(()=>{vi.useFakeTimers();root=mkdtempSync(join(tmpdir(),'pliuna-accounting-runtime-'));store=new RuntimeStore(root);db=new Database(join(root,'pliuna.sqlite'));task=store.create('synthetic').task.id;run=store.start(task,'synthetic','fixture',[])})
+beforeEach(()=>{vi.useFakeTimers();root=mkdtempSync(join(tmpdir(),'pliuna-accounting-runtime-'));store=new RuntimeStore(root);db=new Database(join(root,'pliuna.sqlite'));task=store.create('synthetic').task.id;run=openStorageFixture(store, task)})
 afterEach(()=>{vi.restoreAllMocks();store.close();db.close();vi.useRealTimers()})
 const read=(runId=run):any=>store.handle({type:'task.query',task_id:task,query:{type:'read',input:{target:{kind:'run',id:runId}}}})
 const page=(cursor?:string):any=>store.handle({type:'host.run.accounting',task_id:task,run_id:run,...(cursor?{cursor}:{})})
 const summary=(task_id=task,run_id=run)=>store.handle({type:'host.run.usage',task_id,run_id})
-function lease(){const value:ModelLease={id:config.id,revision:1,config,release(){}};(store as any).accountLease(task,run,value);return value}
+function account(taskId: string, runId: string, lease: ModelLease) { lease.accounting = event => (store as any).record(taskId, 'model.request.accounting', { ...event, run_id: runId }); return lease }
+function lease(){const value:ModelLease={id:config.id,revision:1,config,release(){}};return account(task,run,value)}
 it('persists strict versioned facts, shows incomplete dispatch unknown and restores without replay',()=>{
  const l=lease(),record=requestAccounting(l,[],undefined,1024,'main');record('reserved');record('dispatched')
  expect(read().data.accounting.requests[0]).toMatchObject({phase:'unknown',dispatched:true,usage:null})
@@ -38,13 +40,13 @@ it('record persistence failure prevents dispatch and leaves original business da
 })
 it('late usage recording never reactivates a cancelled Run',()=>{
  const record=requestAccounting(lease(),[],undefined,1024,'approval');record('reserved');record('dispatched')
- store.handle({type:'run.cancel',task_id:task,run_id:run});record('completed',{prompt_tokens:10,completion_tokens:2})
+ closeStorageFixture(store, task, run);record('completed',{prompt_tokens:10,completion_tokens:2})
  expect(read().data.state).toBe('cancelled');expect(read().data.accounting.requests[0]).toMatchObject({phase:'completed',purpose:'approval',usage:{prompt_tokens:10,completion_tokens:2}})
 })
 it('reads unchanged v1 alongside v2 service-default records and preserves them across restart', () => {
  const record=requestAccounting(lease(),[],undefined,1024,'main');record('reserved');record('dispatched');record('completed',{prompt_tokens:10,completion_tokens:2})
  const rows=db.prepare("SELECT id,payload_json FROM records WHERE kind='model.request.accounting'").all() as any[]
- for(const row of rows){const value=JSON.parse(row.payload_json);delete value.output_policy;value.version=1;db.prepare('UPDATE records SET payload_json=? WHERE id=?').run(JSON.stringify(value),row.id)}
+ for(const row of rows){const value=JSON.parse(row.payload_json);delete value.output_policy;delete value.capacity_source;value.version=1;db.prepare('UPDATE records SET payload_json=? WHERE id=?').run(JSON.stringify(value),row.id)}
  const l=lease();l.config={...l.config};delete l.config.max_output_tokens
  const unknown=requestAccounting(l,[],undefined,undefined,'summary');unknown('reserved');unknown('dispatched');unknown('completed')
  expect(read().data.accounting.requests).toMatchObject([{version:1,output_reserve:1024},{version:2,output_policy:'service-default',output_reserve:null,usage:null}])
@@ -115,8 +117,8 @@ it('keeps a 1000-request ledger page and the Run summary bounded',()=>{
 })
 it('isolates Run summaries, deduplicates settled facts, and distinguishes incomplete and zero cache usage',()=>{
  const l=lease(),first=requestAccounting(l,[],undefined,1024,'main'),late=requestAccounting(l,[],undefined,1024,'approval');
- const other=store.create('Other concurrent task').task.id,otherRun=store.start(other,'other','fixture',[])
- const otherLease:ModelLease={id:config.id,revision:1,config,release(){}};(store as any).accountLease(other,otherRun,otherLease)
+ const other=store.create('Other concurrent task').task.id,otherRun=openStorageFixture(store, other)
+ const otherLease:ModelLease={id:config.id,revision:1,config,release(){}};account(other,otherRun,otherLease)
  const background=requestAccounting(otherLease,[],undefined,1024,'main');background('reserved');background('dispatched');background('completed',{prompt_tokens:100,completion_tokens:20,cached_prompt_tokens:90})
  const routing:ModelLease={...l,accounting(event){db.prepare("INSERT INTO records VALUES ('routing',?,?, 'model.request.accounting',?,?)").run(task,2000,JSON.stringify({...event,routing_operation_id:'op'}),event.at)}}
  requestAccounting(routing,[],undefined,1024,'main')('completed',{prompt_tokens:500,completion_tokens:10,cached_prompt_tokens:300})
@@ -142,9 +144,9 @@ it('totals a task across historical Runs and pre-Run routing without mixing othe
   emit(phase,{prompt_tokens:input,completion_tokens:output,cached_prompt_tokens:cached},phase==='unknown'?'MODEL_TIMEOUT':null)
  }
  report(lease(),100,10,80)
- store.handle({type:'run.cancel',task_id:task,run_id:run})
- const latest=store.start(task,'second','fixture',[]),latestLease:ModelLease={id:config.id,revision:1,config,release(){}}
- ;(store as any).accountLease(task,latest,latestLease)
+ closeStorageFixture(store, task, run)
+ const latest=openStorageFixture(store, task),latestLease:ModelLease={id:config.id,revision:1,config,release(){}}
+ ;account(task,latest,latestLease)
  report(latestLease,300,30,60,'unknown')
  const reported = { phase: 'unknown', dispatched: true, usage: { prompt_tokens: 300, completion_tokens: 30, cached_prompt_tokens: 60 } }
  expect(summary(task,latest)).toMatchObject({dispatched_requests:1,reported_requests:1,input_tokens:300,output_tokens:30,cache_hit_ratio:0.2})

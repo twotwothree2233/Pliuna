@@ -7,11 +7,11 @@ import { setTimeout as delay } from 'node:timers/promises'
 import coreSql from '../../src/shared/contracts/001-core.sql?raw'
 import { HarnessKernel, type DelegatedWork, type HarnessVariant } from '../../src/runtime/harness/kernel'
 import { SegmentLedger } from '../../src/runtime/harness/segments'
-import { runModelWork, type HarnessTool, type ModelCheckpoint } from '../../src/runtime/harness/model-turn'
+import { immediateToolScope, runModelWork, type HarnessTool, type ModelCheckpoint } from '../../src/runtime/harness/model-turn'
 import type { ChatMessage, Completion } from '../../src/runtime/model/adapter'
 import { purgeRunnerTask, readBusinessSchema, upgradeCandidate } from '../../src/runtime/schema-upgrade'
 import { ContentService } from '../../src/runtime/harness/content-service'
-import { workTools } from '../../src/runtime/harness/work-tools'
+import { delegatedInput, workQuestionTools, workTools } from '../../src/runtime/harness/work-tools'
 import { operationStatusTool } from '../../src/runtime/harness/operation-tools'
 import { executionFlow } from '../../src/runtime/harness/execution-flow'
 import type { FlowDetail, FlowResult } from '../../src/shared/execution-flow'
@@ -173,14 +173,42 @@ function database(path = ':memory:') {
   return db
 }
 
-it('keeps tool transport, effect, official reference, and work state independent', async () => {
+it('pages an oversized successful read by its original operation without rerunning it', async () => {
+  const db = database(); upgradeCandidate(db)
+  const kernel = new HarnessKernel(db, [dialogue]), run = kernel.accept(admission('a', dialogue)), work = kernel.activate(run)
+  const original = { body: '原内容🔍'.repeat(32_000) }, read = vi.fn(() => original)
+  const tool: HarnessTool = { definition: { type: 'function', function: { name: 'read_large', description: 'Read', parameters: { type: 'object' } } },
+    interruptibleRead: true, contract: { version: 1, effect: 'read' }, run: read }
+  const query = operationStatusTool(kernel, run, work, () => [tool]), signal = new AbortController().signal
+  const scope = immediateToolScope({ operationKey: 'query' }, () => {})
+  await runModelWork([], [tool, query], { resultPaging: true, guard() {}, prepare: (_, key, name, args, version, effect) => kernel.prepareOperation(run, work, key, name, args, version, effect),
+    settle: (receipt, round, ordinal) => kernel.settleCall(run, work, receipt, round, ordinal), async complete(messages) {
+      if (!messages.length) return { text: '', finish: 'tool_calls', calls: [{ id: 'read', type: 'function', function: { name: 'read_large', arguments: '{}' } }] }
+      const reply = messages.find(item => item.tool_call_id === 'read')!.content!
+      expect(Buffer.byteLength(reply)).toBeLessThan(1024)
+      expect(JSON.parse(reply)).toMatchObject({ status: 'ok', data: { result_ref: '1:0', details_available: true } })
+      return { text: '', finish: 'stop', calls: [] }
+    } }, signal, {})
+  let offset: number | null = 0, body = ''
+  do {
+    const page = await query.run({ operation_key: '1:0', details: true, offset }, signal, scope) as { visible_result_json: string; next_offset: number | null; call_status: string }
+    expect(page.call_status).toBe('ok')
+    body += page.visible_result_json; offset = page.next_offset
+  } while (offset !== null)
+  expect(JSON.parse(body)).toEqual({ data: original })
+  expect(read).toHaveBeenCalledTimes(1)
+})
+
+it.each(['finish', 'wait_for_answer'])('keeps original tool status and never applies %s after returning unknown', async after => {
   const db = database(); upgradeCandidate(db)
   const kernel = new HarnessKernel(db, [dialogue]), run = kernel.accept(admission('a', dialogue)), work = kernel.activate(run)
   let permitted = true
   let reconciled = false
   const write = vi.fn((input: Readonly<Record<string, unknown>>) => ({ outcome: input.n, detail: 'x'.repeat(300_000) }))
   const entry: HarnessTool = { definition: { type: 'function', function: { name: 'publisher', description: 'Publish the record', parameters: { type: 'object' } } },
-    contract: { version: 1, effect: 'content-write', available: () => permitted, evidence: (data, input) => input.n === 0 ? { state: 'not_applied' }
+    contract: { version: 1, effect: 'content-write', available: () => permitted,
+      delivery: { location: 'Record section.', answerEvent: () => ({ kind: 'record.answer', subject: 'document' }) },
+      evidence: (data, input) => input.n === 0 ? { state: 'not_applied' }
       : input.n === 1 && (data as { outcome: number }).outcome === 1 ? { state: 'unknown', operationId: 'remote-1' }
         : { state: 'confirmed', results: [{ kind: 'record', id: 'document', version: 2, locator: 'section' }] } }, run: write,
     inspectOperation: (key, workId) => {
@@ -191,27 +219,34 @@ it('keeps tool transport, effect, official reference, and work state independent
     contract: { version: 1, effect: 'read' }, interruptibleRead: true, run: () => ({ body: 'body' }) }
   const tools = [entry, read], query = operationStatusTool(kernel, run, work, () => tools)
   const signal = new AbortController().signal
-  const scope = { valid() {}, waitingValid() {}, operationKey: 'query', wait: <T>(_key: unknown, apply: () => Promise<T>) => apply(), review: () => { throw Error('not a review') } }
+  const scope = immediateToolScope({ operationKey: 'query' }, () => {})
   const detail = (key: string) => query.run({ operation_key: key, details: true }, signal, scope)
-  await runModelWork([], tools, {
+  const wait = vi.fn(), complete = vi.fn(async (messages: ChatMessage[]): Promise<Completion> => {
+    if (!messages.length) return { finish: 'tool_calls', text: '', calls: [0, 1, 2, 3].map(n => ({ type: 'function', id: String(n),
+      function: { name: n === 3 ? 'lookup' : 'publisher', arguments: JSON.stringify(n === 1 ? { n, after } : { n }) } })) }
+    expect(JSON.parse(messages.find(item => item.tool_call_id === '2')!.content!)).toMatchObject({ status: 'ok', data: { result_ref: '1:2', details_available: true } })
+    if (!reconciled) {
+      expect(detail('1:1')).toMatchObject({ effect: 'unknown' })
+      reconciled = true
+      return { text: '', finish: 'tool_calls', calls: [{ id: 'audit', type: 'function', function: { name: 'operation_status', arguments: '{"operation_key":"1:1"}' } }] }
+    }
+    expect(JSON.parse(messages.find(item => item.tool_call_id === 'audit')!.content!).data).toMatchObject({ effect: 'confirmed', operation_key: '1:1' })
+    return { text: '', finish: 'stop', calls: [] }
+  })
+  await runModelWork([], [...tools, query], {
     guard() {}, prepare: (_, key, name, raw, version, effect) => kernel.prepareOperation(run, work, key, name, raw, version, effect),
     settle: (receipt, round, ordinal) => kernel.settleCall(run, work, receipt, round, ordinal),
-    async complete(messages) {
-      if (!messages.length) return { finish: 'tool_calls', text: '', calls: [0, 1, 2, 3].map(n => ({ type: 'function', id: String(n),
-        function: { name: n === 3 ? 'lookup' : 'publisher', arguments: JSON.stringify({ n }) } })) }
-      expect(JSON.parse(messages.find(item => item.tool_call_id === '2')!.content!)).toMatchObject({ status: 'ok', data: { result_ref: '1:2', details_available: true } })
-      return { text: '', finish: 'stop', calls: [] }
-    },
+    afterDeliveryWait: wait, complete,
   }, signal, {})
+  expect(complete).toHaveBeenCalledTimes(3)
+  expect(wait).not.toHaveBeenCalled()
+  expect(kernel.operation(run, work, '1:1')?.evidence?.state).toBe('unknown')
   expect(detail('1:0')).toMatchObject({ call_status: 'ok', effect: 'not_applied' })
-  expect(detail('1:1')).toMatchObject({ call_status: 'ok', effect: 'unknown', operation_id: 'remote-1' })
   expect(detail('1:2')).toMatchObject({ call_status: 'ok', effect: 'confirmed', results: [{ kind: 'record', id: 'document', version: 2 }], next_offset: 2048 })
   expect(detail('1:3')).toMatchObject({ call_status: 'ok', effect: 'none' })
   expect(detail('1:3')).not.toHaveProperty('results')
   expect(kernel.work(run.taskId, run.id)[0]?.state).toBe('running')
   kernel.finish(run, work, { state: 'completed' })
-  expect(detail('1:1')).toMatchObject({ effect: 'unknown' })
-  reconciled = true
   expect(detail('1:1')).toMatchObject({ call_status: 'ok', effect: 'confirmed', results: [{ kind: 'record', version: 2 }], next_offset: null })
   permitted = false
   expect(() => detail('1:2')).toThrow(expect.objectContaining({ code: 'HARNESS_TOOL_ACCESS_DENIED' }))
@@ -270,6 +305,58 @@ function terminalFixture(db: Database.Database) {
   const attempt = model()
   return { kernel, run, work, model, advance() { now += 2000 }, stage: () => kernel.stageTerminalDelivery(run, work, attempt.id, { text: 'Final' }, () => ledger.authorizeResult(run, work, attempt)) }
 }
+
+it('retains an accepted terminal signal and admission protocol across recovery', async () => {
+  const db = database(), kernel = new HarnessKernel(db, [dialogue]), segments = new SegmentLedger(db, kernel)
+  upgradeCandidate(db)
+  const input = admission('a', dialogue)
+  const run = kernel.accept({ ...input, turnProtocol: 'declared-v1' }), work = kernel.activate(run)
+  expect(kernel.declaredTurnOutcome(kernel.accept(input))).toBe(true)
+  const claim = () => {
+    const attempt = segments.claim(run, work, { resource: 'model', leaseMs: 60_000, estimatedInput: 1 })!
+    segments.dispatched(run, work, attempt); segments.settle(attempt)
+    return attempt
+  }
+  const old = claim(), current = claim()
+  const state = { nextRound: 1, history: [], results: [], unsuccessful: [], terminal: { state: 'blocked' as const, reason: 'HARNESS_OUTCOME_UNDECLARED' } }
+  const register = (attempt: typeof current, data = state) => kernel.acceptModelTurn(run, work, attempt.id, data, 'stop', () => segments.authorizeResult(run, work, attempt))
+  expect(() => register(old)).toThrow(expect.objectContaining({ code: 'HARNESS_LEASE_EXPIRED' }))
+  expect(kernel.readCheckpoint(run, work)).toBeUndefined()
+  register(current); register(current)
+  expect(() => register(current, { ...state, terminal: { ...state.terminal, reason: 'ALTERED' } })).toThrow(expect.objectContaining({ code: 'HARNESS_OPERATION_CONFLICT' }))
+  const restored = new HarnessKernel(db, [dialogue]); restored.restore('new-epoch')
+  const resumed = restored.activate(run), complete = vi.fn()
+  await expect(runModelWork([], [], { outcome: 'declared', complete, guard: () => restored.guard(run, resumed), settle() {} }, new AbortController().signal, {}, restored.readCheckpoint(run, resumed)))
+    .resolves.toEqual(state.terminal)
+  expect(complete).not.toHaveBeenCalled()
+  restored.cancel(run.taskId, run.id, 'STOPPED')
+  expect(() => register(current)).toThrow(expect.objectContaining({ code: 'HARNESS_RUN_INACTIVE' }))
+  expect(db.prepare('SELECT count(*) FROM harness_call_receipts').pluck().get()).toBe(0)
+})
+
+it.each([true, false])('matches a durable wait exactly once with an early event (%s) and leaves siblings running', early => {
+  const db = database(); upgradeCandidate(db)
+  const kernel = new HarnessKernel(db, [batch]), run = kernel.accept({ ...admission('a', batch), turnProtocol: 'declared-v1' })
+  const first = kernel.activate(run), sibling = kernel.activate(run)
+  const events = new Set(['not-the-event'])
+  const key = { kind: 'test.answer', subject: first.id }
+  if (early) events.add(key.subject)
+  const ready = (item: { subject: string }) => events.has(item.subject)
+  const state = { nextRound: 2, history: [], results: [], unsuccessful: [] }
+  kernel.acceptOutcomeWait(run, first, '1:0', key, state)
+  expect(() => kernel.acceptOutcomeWait(run, first, '1:0', { ...key, subject: sibling.id }, state)).toThrow(expect.objectContaining({ code: 'HARNESS_EVENT_CONFLICT' }))
+  expect(kernel.parkOnInputs(run, first, 1, ready)).toBe(!early)
+  expect(kernel.work(run.taskId, run.id).find(item => item.id === sibling.id)?.state).toBe('running')
+  const restored = new HarnessKernel(db, [batch]); restored.restore('new-epoch')
+  restored.wakeInputWaits((_owner, item) => ready(item))
+  if (!early) expect(restored.work(run.taskId, run.id).find(item => item.id === first.id)?.state).toBe('waiting')
+  events.add(key.subject)
+  for (let duplicate = 0; duplicate < 2; duplicate++) restored.wakeInputWaits((_owner, item) => ready(item))
+  expect(restored.events(run.taskId, run.id).filter(event => event.kind === 'wait.resolved')).toHaveLength(early ? 0 : 1)
+  const resumed = restored.activate(run, undefined, first.key)
+  expect(restored.readCheckpoint(run, resumed)).toEqual(state)
+  expect(restored.parkOnInputs(run, resumed, 2, ready)).toBe(false)
+})
 
 it('recovers an original reply after rollback and replays a lost acknowledgement after reopening', () => {
   const dir = mkdtempSync(join(tmpdir(), 'terminal-delivery-')), path = join(dir, 'delivery.sqlite')
@@ -349,16 +436,72 @@ it('confirms a non-learning report with the same terminal interface and reauthor
   expect(commit).toHaveBeenCalledTimes(1)
 })
 
+it('recovers a non-learning delivery and finish from the original compound action', async () => {
+  const db = database(); upgradeCandidate(db)
+  db.exec('CREATE TABLE observations (id TEXT PRIMARY KEY, body TEXT NOT NULL)')
+  let kernel = new HarnessKernel(db, [dialogue])
+  const run = kernel.accept(admission('a', dialogue)), signal = new AbortController().signal
+  const ref = { kind: 'observation', id: 'O-1', locator: 'observation-register' }
+  const complete = vi.fn(async (): Promise<Completion> => ({ text: '', finish: 'tool_calls', calls: [{ id: 'save', type: 'function', function: {
+    name: 'file_observation', arguments: JSON.stringify({ text: 'Observation', after: 'finish' }),
+  } }] }))
+  let granted = true, loseAcknowledgement = true
+  const phase = async () => {
+    const work = kernel.activate(run)
+    const tool: HarnessTool = { definition: { type: 'function', function: { name: 'file_observation', description: 'Save an observation',
+      parameters: { type: 'object', additionalProperties: false, required: ['text'], properties: { text: { type: 'string' } } } } },
+      contract: { version: 1, effect: 'external', available: () => granted, delivery: { location: 'Observation register.' },
+        evidence: result => ({ state: 'confirmed', results: [result as ToolResultRef] }) },
+      run: (input, _, scope) => kernel.bind(run, `observation:${scope.operationKey}`, () => {
+        scope.valid(); db.prepare('INSERT INTO observations VALUES (?,?)').run(ref.id, input.text)
+        return ref
+      }) }
+    const outcome = await runModelWork([], [tool], { complete, guard: () => kernel.guard(run, work),
+      checkpoint: state => kernel.checkpoint(run, work, state),
+      prepare: (state, key, name, input, version, effect) => db.transaction(() => {
+        kernel.prepareOperation(run, work, key, name, input, version, effect); kernel.checkpoint(run, work, state)
+      }).immediate(),
+      reconcile: key => {
+        const result = kernel.binding(run, `observation:${key}`)
+        return result ? { confirmed: true, result } : { confirmed: false }
+      },
+      settle: (proof, round, ordinal, state) => {
+        if (loseAcknowledgement) throw new Error('lost acknowledgement')
+        kernel.settleCall(run, work, proof, round, ordinal, state)
+      },
+    }, signal, {}, kernel.readCheckpoint(run, work))
+    expect(outcome).toEqual({ state: 'completed' })
+    const query = operationStatusTool(kernel, run, work, () => [tool])
+    const scope = immediateToolScope({ operationKey: 'read' }, () => {})
+    expect(await query.run({ operation_key: '1:0' }, signal, scope)).toMatchObject({ effect: 'confirmed', results: [ref] })
+    expect(() => kernel.prepareOperation(run, work, '1:0', 'file_observation', '{"text":"changed"}', 1, 'external')).toThrow(expect.objectContaining({ code: 'HARNESS_OPERATION_CONFLICT' }))
+    granted = false
+    await expect(Promise.resolve().then(() => query.run({ operation_key: '1:0' }, signal, scope))).rejects.toThrow()
+    kernel.finish(run, work, { state: 'completed' })
+  }
+  await expect(phase()).rejects.toThrow('lost acknowledgement')
+  loseAcknowledgement = false
+  kernel = new HarnessKernel(db, [dialogue]); kernel.restore('observation-restart')
+  await phase()
+  expect(complete).toHaveBeenCalledTimes(1)
+  expect(db.prepare('SELECT COUNT(*) FROM observations').pluck().get()).toBe(1)
+  expect(kernel.run('a', run.id).state).toBe('completed')
+})
+
 it.each([2, 6])('persists a 34-work concurrency matrix with %i tool slots', async total => {
   const dir = mkdtempSync(join(tmpdir(), 'harness-slot-matrix-')), path = join(dir, 'matrix.sqlite')
   let db = database(path)
   try {
     upgradeCandidate(db)
     const matrix: HarnessVariant = { identity: { id: 'matrix', version: 1 }, initialWork: () => Array.from({ length: 32 }, (_, index) => ({ key: `edit-${index}`, kind: 'edit', lane: 'foreground' })) }
-    const kernel = new HarnessKernel(db, [matrix, batch]), ledger = new SegmentLedger(db, kernel, Date.now, {
+    const kernel = new HarnessKernel(db, [matrix, dialogue]), ledger = new SegmentLedger(db, kernel, Date.now, {
       capacity: { tool: { total, foregroundReserve: 0 }, model: { total: 4, foregroundReserve: 1 } },
     })
-    const run = kernel.accept(admission('a', matrix)), unrelated = kernel.accept(admission('b', batch))
+    db.prepare("INSERT INTO requests VALUES ('request-b-2','b','queued','{}','{}','today')").run()
+    db.prepare("INSERT INTO records VALUES ('record-b-2','b',2,'input','{}','today')").run()
+    const turnProtocol = 'declared-v1' as const
+    const run = kernel.accept({ ...admission('a', matrix), turnProtocol }), unrelated = kernel.accept({ ...admission('b', dialogue), turnProtocol })
+    const nextForeground = kernel.accept({ ...admission('b', dialogue), turnProtocol, requestId: 'request-b-2', inputRecordId: 'record-b-2', requestKey: 'foreground-2', targetId: 'foreground-2' })
     const record = storedRecord(db), service = new ContentService(db, [record.adapter])
     const entries = Array.from({ length: 31 }, (_, index) => `entry-${index}`)
     const first = { ...recordSnapshot('1', entries), taskId: 'a', documentId: 'primary' }
@@ -367,60 +510,115 @@ it.each([2, 6])('persists a 34-work concurrency matrix with %i tool slots', asyn
     record.seed(second, { first: 'left', second: 'right' }); service.index.install(second, null)
     db.exec('CREATE TABLE matrix_replies (id TEXT PRIMARY KEY, body TEXT NOT NULL)')
     const parked = kernel.activate(run, undefined, 'edit-31'), wait = { kind: 'fixture.clarification', subject: 'exact' }
-    kernel.park(run, parked, wait)
+    const waitingLease = ledger.claim(run, parked, { resource: 'tool', leaseMs: 5_000, estimatedInput: 0 })!
+    kernel.park(run, parked, wait, () => { ledger.settle(waitingLease) })
+    expect(db.prepare("SELECT count(*) FROM harness_attempts WHERE state='active'").pluck().get()).toBe(0)
     const defs = [...kernel.readyWork(run).map((item, i) => ({ owner: run, item, doc: first, block: entries[Math.max(0, i - 1)]! })),
-      ...kernel.readyWork(unrelated).map((item, i) => ({ owner: unrelated, item, doc: second, block: i ? 'second' : 'first' }))]
+      { owner: unrelated, item: kernel.readyWork(unrelated)[0]!, doc: second, block: 'first' },
+      { owner: nextForeground, item: kernel.readyWork(nextForeground)[0]!, doc: second, block: 'second' }]
     const controller = new AbortController()
     let active = 0, peak = 0, waiting = 0, maxWaiting = 0
+    const foregroundReceipts: string[] = []
+    let releaseNextEffect!: () => void
+    const nextEffect = new Promise<void>(resolve => { releaseNextEffect = resolve })
     const observed = await Promise.all(defs.map(async ({ owner, item, doc, block }) => {
       const work = kernel.activate(owner, undefined, item.key)
       const authority = { taskId: owner.taskId, principal: work.id, valid: () => kernel.guard(owner, work), allows: () => true }
       const before = service.read(authority, { documentId: doc.documentId, version: doc.version, blockId: block })
-      const kind = owner === unrelated && item.key === 'left' ? 'reply' : item.key === 'edit-29' ? 'published' : item.key === 'edit-30' ? 'insert' : 'replace'
-      maxWaiting = Math.max(maxWaiting, ++waiting)
-      const attempt = await ledger.acquire(owner, work, { resource: 'tool', leaseMs: 5_000, estimatedInput: 0 }, controller.signal)
-      --waiting; peak = Math.max(peak, ++active)
-      const content = `${owner.taskId}/${work.key}`, tool = kind === 'published' ? 'publish_document' : kind === 'reply' ? 'send_reply' : 'content_submit'
+      const kind = owner === unrelated ? 'reply' : item.key === 'edit-29' ? 'published' : item.key === 'edit-30' ? 'insert' : 'replace'
+      const content = `${owner.requestId}/${work.key}`, name = kind === 'published' ? 'publish_document' : kind === 'reply' ? 'send_reply' : 'content_submit'
       const edits = kind === 'insert' ? [{ type: 'insert' as const, parentId: doc.rootId, position: 'after' as const, anchorId: block, body: content }]
         : [{ type: 'replace' as const, blockId: block, body: content }]
-      const input = { documentId: doc.documentId, version: doc.version, readRefs: [before.readRef!], edits }
-      kernel.prepareOperation(owner, work, '1:0', tool, JSON.stringify(input), 1, kind === 'reply' ? 'communication' : 'content-write')
-      ledger.dispatched(owner, work, attempt); kernel.dispatchOperation(owner, work, '1:0')
-      await delay(8)
-      try {
-        const valid = () => ledger.qualify(owner, work, attempt)
-        let result: { state: string; code?: string; operationId?: string }
-        if (kind === 'reply' || kind === 'published') {
-          const slot = kind === 'reply' ? 'reply' : 'separate-document'
-          if (kind === 'reply') kernel.bindTerminalDelivery(owner, work, slot)
-          kernel.declareDelivery(owner, work, [{ key: slot, required: false }])
-          const candidate = kernel.candidate(owner, work, slot, attempt.id, { text: content }, valid)
-          const confirmed = kernel.confirm(owner, work, candidate, valid, () => {
-            if (kind === 'reply') { db.prepare('INSERT INTO matrix_replies VALUES (?,?)').run('message-one', content); return { ref: 'message-one', version: 1 } }
-            const independent = { ...recordSnapshot(), taskId: owner.taskId, documentId: 'separate' }
-            record.seed(independent, { first: content, second: 'kept' }); service.index.install(independent, null)
-            return { ref: independent.documentId, version: 1 }
-          })
-          if (kind === 'reply') expect(kernel.confirmTerminalDelivery(owner, work, valid, () => { throw Error('Duplicate reply') })).toEqual(confirmed)
-          result = { state: 'committed', operationId: confirmed.businessRef }
-        } else result = await service.submit(authority, input, { operationKey: '1:0', signal: controller.signal, valid })
-        kernel.settleCall(owner, work, { callId: work.id, tool, status: 'ok', evidence: {
-          state: result.state === 'committed' ? 'confirmed' : 'not_applied', ...(result.operationId ? { operationId: result.operationId } : {}),
-        } }, 1, 0)
-        kernel.finish(owner, work, { state: 'completed' })
-        return result
-      } finally { --active; ledger.settle(attempt) }
+      const submission = { documentId: doc.documentId, version: doc.version, readRefs: [before.readRef!], edits }
+      const input = { ...submission, after: 'finish' }
+      type Result = { state: string; code?: string; operationId?: string; businessRef?: string; document?: { documentId: string; version: string } }
+      let result!: Result
+      const tool: HarnessTool = { definition: { type: 'function', function: { name, description: 'Write the selected fixture result.',
+        parameters: { type: 'object' } } },
+        contract: { version: 1, effect: kind === 'reply' ? 'communication' : 'content-write', delivery: { location: 'Fixture results.' },
+          evidence: value => {
+            const result = value as Result
+            return result.state === 'committed' ? { state: 'confirmed', operationId: result.operationId,
+              results: [{ kind, id: result.document?.documentId ?? result.operationId!, version: result.document?.version ?? 1, locator: result.businessRef }] }
+              : { state: 'not_applied' }
+          },
+        },
+        async run(_args, _signal, scope) {
+          const valid = scope.valid
+          if (kind === 'reply' || kind === 'published') {
+            const slot = kind === 'reply' ? 'reply' : 'separate-document'
+            if (kind === 'reply') kernel.bindTerminalDelivery(owner, work, slot)
+            kernel.declareDelivery(owner, work, [{ key: slot, required: false }])
+            const candidate = kernel.candidate(owner, work, slot, scope.attemptId!, { text: content }, valid)
+            const confirmed = kernel.confirm(owner, work, candidate, valid, () => {
+              if (kind === 'reply') { db.prepare('INSERT INTO matrix_replies VALUES (?,?)').run('message-one', content); return { ref: 'message-one', version: 1 } }
+              const independent = { ...recordSnapshot(), taskId: owner.taskId, documentId: 'separate' }
+              record.seed(independent, { first: content, second: 'kept' }); service.index.install(independent, null)
+              return { ref: independent.documentId, version: 1 }
+            })
+            if (kind === 'reply') expect(kernel.confirmTerminalDelivery(owner, work, valid, () => { throw Error('Duplicate reply') })).toEqual(confirmed)
+            return result = { state: 'committed', operationId: confirmed.businessRef }
+          }
+          return result = await service.submit(authority, submission, { operationKey: scope.operationKey, signal: controller.signal, valid })
+        } }
+      let inferences = 0, modelAttempt: ReturnType<SegmentLedger['claim']>
+      const response = (...calls: [string, string, object][]): Completion => ({ text: '', finish: 'tool_calls', calls: calls.map(([id, name, args]) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } })) })
+      const outcome = await runModelWork([], [tool], { guard: authority.valid, outcome: 'declared',
+        async complete(messages) {
+          modelAttempt = await ledger.acquire(owner, work, { resource: 'model', leaseMs: 5_000, estimatedInput: 1 }, controller.signal)
+          ledger.dispatched(owner, work, modelAttempt); ledger.settle(modelAttempt)
+          if (++inferences === 1) return response([work.id, name, input])
+          if (inferences === 2) {
+            expect(JSON.parse(messages.at(-1)!.content!).data.code).toBe('CONTENT_EDIT_CONFLICT')
+            return response(['competing-1', 'finish_work', {}], ['competing-2', 'finish_work', {}])
+          }
+          expect(messages.slice(-2).map(message => JSON.parse(message.content!).code)).toEqual(['HARNESS_DELIVERY_AFTER_CONFLICT', 'HARNESS_DELIVERY_AFTER_CONFLICT'])
+          return response(['one-finish', 'finish_work', {}])
+        },
+        acceptModelTurn: (state, source) => kernel.acceptModelTurn(owner, work, modelAttempt!.id, state, source, () => ledger.authorizeResult(owner, work, modelAttempt!)),
+        prepare: (state, key, name, input, version, effect) => db.transaction(() => {
+          kernel.prepareOperation(owner, work, key, name, input, version, effect); kernel.checkpoint(owner, work, state)
+        }).immediate(),
+        async execute(tool, args, signal, operationKey) {
+          maxWaiting = Math.max(maxWaiting, ++waiting)
+          const attempt = await ledger.acquire(owner, work, { resource: 'tool', leaseMs: 5_000, estimatedInput: 0 }, signal)
+          --waiting; peak = Math.max(peak, ++active)
+          const valid = () => ledger.qualify(owner, work, attempt)
+          ledger.dispatched(owner, work, attempt); kernel.dispatchOperation(owner, work, operationKey)
+          try {
+            await delay(8)
+            if (owner === unrelated) await nextEffect
+            return await tool.run(args, signal, immediateToolScope({ operationKey, attemptId: attempt.id }, valid))
+          } finally { --active; ledger.settle(attempt) }
+        },
+        settle: (proof, round, ordinal, state) => {
+          kernel.settleCall(owner, work, proof, round, ordinal, state)
+          if (owner !== run && proof.evidence?.state === 'confirmed') {
+            foregroundReceipts.push(owner.requestId)
+            if (owner === nextForeground) releaseNextEffect()
+          }
+        },
+        settledResult: key => kernel.operation(owner, work, key)?.result,
+      }, controller.signal, {})
+      expect(outcome).toEqual({ state: 'completed' })
+      expect(inferences).toBe(result.state === 'committed' ? 1 : 3)
+      const saved = kernel.operation(owner, work, '1:0')!
+      expect(JSON.parse(saved.input)).toEqual(input)
+      expect(saved.result!.data).toEqual(JSON.parse(JSON.stringify(result)))
+      kernel.finish(owner, work, { state: 'completed' })
+      return { ...result, request: owner.requestId, work: work.id, operation: '1:0', evidence: saved.evidence }
     }))
     expect(peak).toBe(total)
-    expect(maxWaiting).toBe(33)
+    expect(maxWaiting).toBeGreaterThanOrEqual(total)
+    expect(foregroundReceipts).toEqual(['request-b-2', 'request-b'])
     expect(observed.filter(item => item.state === 'committed')).toHaveLength(32)
     expect(observed.filter(item => item.state !== 'committed')).toEqual([expect.objectContaining({ state: 'not_applied', code: 'CONTENT_EDIT_CONFLICT' })])
-    expect(kernel.run('b', unrelated.id).state).toBe('completed')
+    expect([unrelated, nextForeground].map(item => kernel.run('b', item.id).state)).toEqual(['completed', 'completed'])
     expect(kernel.run('a', run.id).state).toBe('waiting')
     expect(kernel.receive(run, parked, { ...wait, subject: 'wrong' }, 'ignore')).toBe(true)
     expect(kernel.waiting(parked, wait)).toBe(true)
     db.close(); db = new Database(path)
-    const restored = new HarnessKernel(db, [matrix, batch]); restored.restore('matrix-restart')
+    const restored = new HarnessKernel(db, [matrix, dialogue]); restored.restore('matrix-restart')
     expect(restored.receive(run, parked, wait, 'continue')).toBe(true)
     expect(restored.receive(run, parked, wait, 'continue')).toBe(false)
     restored.finish(run, parked, { state: 'completed' })
@@ -429,14 +627,18 @@ it.each([2, 6])('persists a 34-work concurrency matrix with %i tool slots', asyn
     expect(reopened.index.get(second)?.version).toBe('2')
     expect(reopened.index.get({ taskId: run.taskId, documentId: 'separate' })?.version).toBe('1')
     const firstSnapshot = reopened.index.get(first)!, anchor = firstSnapshot.blocks.findIndex(block => block.id === 'entry-29')
-    expect(restoredRecord.readBody(firstSnapshot)[firstSnapshot.blocks[anchor + 1]!.id]).toBe('a/edit-30')
+    expect(restoredRecord.readBody(firstSnapshot)[firstSnapshot.blocks[anchor + 1]!.id]).toBe('request-a/edit-30')
     expect(db.prepare('SELECT count(*) FROM matrix_replies').pluck().get()).toBe(1)
     expect(restored.delivery(run, 'separate-document')?.businessRef).toBe('separate')
     expect(restored.delivery(unrelated, 'reply')?.businessRef).toBe('message-one')
     expect(db.prepare("SELECT COUNT(*) FROM harness_attempts WHERE state='active'").pluck().get()).toBe(0)
     expect(restored.work('a', run.id).filter(item => item.state === 'completed')).toHaveLength(32)
-    console.info('durable slot matrix', JSON.stringify({ total, peak, queuedBeyondSlots: maxWaiting - total,
-      started: observed.length, confirmed: 32, conflicts: 1, versions: [30, 2, 1], messages: 1, documents: 3, formalReceipts: 2, waitingRecoveredOnce: true }))
+    expect(new Set(observed.map(row => row.work)).size).toBe(33)
+    expect(observed.filter(row => row.request !== run.requestId).map(row => row.request)).toEqual(['request-b', 'request-b-2'])
+    console.info('durable slot receipts', JSON.stringify({ total, observed }))
+    console.info('durable slot matrix', JSON.stringify({ total, peak, peakPendingToolAcquires: maxWaiting,
+      started: observed.length, confirmed: 32, conflicts: 1, competingOutcomesRejected: 2, foregroundReceipts,
+      versions: [30, 2, 1], messages: 1, documents: 3, formalReceipts: 2, waitingRecoveredOnce: true }))
   } finally { if (db.open) db.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
@@ -460,7 +662,10 @@ it('atomically registers work with explicit dependencies and preserves children 
   const running = kernel.activate(run, undefined, 'first')
   const firstLease = ledger.claim(run, running, { resource: 'tool', leaseMs: 10_000, estimatedInput: 0 })!
   expect(() => kernel.registerWork(run, running, [spec('escalation', [], ['draft:write'])], sameRights, () => ledger.qualify(run, running, firstLease)))
-    .toThrow(expect.objectContaining({ code: 'HARNESS_WORK_ACCESS_DENIED' }))
+    .toThrow(expect.objectContaining({ code: 'HARNESS_WORK_ROLE_DENIED' }))
+  expect(workTools(kernel, run, running, () => sameRights, () => {})).toEqual([])
+  expect(() => kernel.declareWorkWait(run, running, second!, 'sibling-wait'))
+    .toThrow(expect.objectContaining({ code: 'HARNESS_WORK_ROLE_DENIED' }))
   expect(kernel.workRegistration(run, running, new Set())?.grants).toEqual([])
   ledger.settle(attempt)
   kernel.finish(run, parent, { state: 'completed' })
@@ -473,6 +678,475 @@ it('atomically registers work with explicit dependencies and preserves children 
   const reopened = new HarnessKernel(db, [dialogue]); reopened.restore('work-epoch')
   expect(reopened.readyWork(run).map(item => item.key)).toEqual(['second', 'independent'])
   expect(reopened.workRegistration(run, second!, sameRights)).toEqual({ parentId: parent.id, instruction: 'Handle second', grants: ['notes:read'], needs: ['first'] })
+})
+
+it('isolates private questions, preserves independent waits, and matches out-of-order answers on a plain adapter', () => {
+  const db = database(); upgradeCandidate(db)
+  let kernel = new HarnessKernel(db, [dialogue])
+  const run = kernel.accept(admission('a', dialogue)), parent = kernel.activate(run)
+  const live = new Set(['source:read']), valid = () => undefined
+  const spec = (key: string, needs: string[] = []): DelegatedWork => ({ key, kind: 'task', lane: 'background', instruction: key, grants: [...live], needs })
+  const [dependent, _a, _b, independent] = kernel.registerWork(run, parent, [spec('dependent', ['a']), spec('a'), spec('b'), spec('independent')], live, valid)
+  kernel.declareWorkWait(run, parent, dependent!, '1:0')
+  expect(kernel.parkOnWork(run, parent, 1)).toBe(true)
+  const a = kernel.activate(run, undefined, 'a'), b = kernel.activate(run, undefined, 'b')
+  const qa = kernel.askParent(run, a, '1:0', 'Which source?', live, valid).question_id
+  const qb = kernel.askParent(run, b, '1:0', 'Which source?', live, valid).question_id
+  expect(qb).not.toBe(qa)
+  expect(kernel.askParent(run, b, '1:0', 'Which source?', live, valid)).toEqual({ question_id: qb })
+  expect(() => kernel.askParent(run, b, '1:0', 'Changed', live, valid)).toThrow(expect.objectContaining({ code: 'HARNESS_OPERATION_CONFLICT' }))
+  const denied = (id: string) => { try { kernel.readWorkQuestion(run, b, id, live) } catch (error) { return error } }
+  expect(denied(qa)).toEqual(denied('not-a-question'))
+  for (const [child, subject] of [[a, qa], [b, qb]] as const) {
+    kernel.declareInputWait(run, child, '2:0', { kind: 'harness.parent-question', subject })
+    expect(kernel.parkOnInputs(run, child, 2, () => false)).toBe(true)
+  }
+
+  kernel = new HarnessKernel(db, [dialogue]); kernel.restore('question-wait')
+  kernel.activate(run, undefined, parent.key)
+  expect(kernel.listChildQuestions(run, parent, undefined, live).items.map(item => item.question_id)).toEqual([qa, qb])
+  kernel.noteParentQuestions(run, parent, [qa, qb])
+  expect(kernel.blockingChildQuestions(run, parent, dependent!)).toEqual([qa])
+  kernel.declareWorkWait(run, parent, independent!, '3:0')
+  expect(kernel.parkOnWork(run, parent, 3)).toBe(true)
+  const ready = (key: string) => kernel.work(run.taskId, run.id).find(work => work.key === key)!.state
+  expect(ready(parent.key)).toBe('waiting')
+  kernel.finish(run, kernel.activate(run, undefined, 'independent'), { state: 'completed' })
+  kernel.activate(run, undefined, parent.key)
+  expect(kernel.answerChild(run, parent, '4:0', qb, 'Source B', live, valid)).toEqual({ question_id: qb })
+  expect(kernel.answerChild(run, parent, '4:0', qb, 'Source B', live, valid)).toEqual({ question_id: qb })
+  expect(() => kernel.answerChild(run, parent, '4:0', qa, 'Source other', live, valid)).toThrow(expect.objectContaining({ code: 'HARNESS_OPERATION_CONFLICT' }))
+  expect(ready('a')).toBe('waiting'); expect(ready('b')).toBe('ready')
+  kernel.activate(run, undefined, 'b')
+  expect(kernel.readWorkQuestion(run, b, qb, live)).toMatchObject({ answer: 'Source B' })
+  expect(kernel.inputReplies(run, b, live, () => undefined)).toEqual([expect.objectContaining({ question_id: qb, source: 'parent', answer: 'Source B', acceptedRound: null })])
+  kernel.finish(run, b, { state: 'completed' })
+  kernel.finish(run, parent, { state: 'completed' })
+  kernel.activate(run, undefined, 'a')
+  expect(kernel.readWorkQuestion(run, a, qa, live)).toMatchObject({ state: 'closed', reason: 'HARNESS_PARENT_WORK_ENDED' })
+  expect(kernel.inputReplies(run, a, live, () => undefined)).toEqual([expect.objectContaining({ question_id: qa, state: 'closed', reason: 'HARNESS_PARENT_WORK_ENDED' })])
+  expect(() => kernel.askParent(run, a, '3:0', 'New question', live, valid)).toThrow(expect.objectContaining({ code: 'HARNESS_PARENT_WORK_ENDED' }))
+  expect(db.prepare("SELECT count(*) FROM harness_waits WHERE kind='harness.input' AND state='resolved'").pluck().get()).toBe(2)
+})
+
+it('registers already-arrived and delayed input references once, preserving other readiness conditions', () => {
+  const db = database(); upgradeCandidate(db)
+  let kernel = new HarnessKernel(db, [dialogue])
+  const run = kernel.accept(admission('a', dialogue)), work = kernel.activate(run)
+  const key = (subject: string) => ({ kind: 'adapter.answer', subject })
+  const ready = new Map([['early', 'reply-1']])
+  let imported = false
+  const resolve = ({ subject }: { subject: string }) => ready.has(subject) ? { inputId: ready.get(subject)! } : subject === 'import' && imported
+  kernel.declareInputWait(run, work, '1:0', key('early'))
+  expect(kernel.parkOnInputs(run, work, 1, resolve)).toBe(false)
+  expect(kernel.parkOnInputs(run, work, 1, resolve)).toBe(false)
+  expect(kernel.inputHandoffs(run, work)).toMatchObject([{ subject: 'early', inputId: 'reply-1', acceptedRound: null }])
+  kernel.declareInputWait(run, work, '2:0', key('late'))
+  kernel.declareInputWait(run, work, '2:1', key('import'))
+  expect(kernel.parkOnInputs(run, work, 2, resolve)).toBe(true)
+  ready.set('late', 'reply-2')
+  kernel = new HarnessKernel(db, [dialogue]); kernel.restore('input-handoff-restart')
+  kernel.wakeInputWaits((_, key) => resolve(key))
+  expect(kernel.readyWork(run)).toEqual([])
+  imported = true
+  for (let i = 0; i < 2; i++) kernel.wakeInputWaits((_, key) => resolve(key))
+  kernel.activate(run)
+  expect(kernel.inputHandoffs(run, work)).toMatchObject([
+    { subject: 'early', inputId: 'reply-1' }, { subject: 'late', inputId: 'reply-2' },
+  ])
+})
+
+it('keeps question and control separate on a non-learning variant and hands off an early parent answer', () => {
+  const db = database(); upgradeCandidate(db)
+  const kernel = new HarnessKernel(db, [dialogue]), run = kernel.accept(admission('a', dialogue)), parent = kernel.activate(run)
+  kernel.bind(run, 'delegation-protocol', () => 'legacy')
+  const live = new Set<string>(), valid = () => undefined
+  kernel.registerWork(run, parent, [{ key: 'child', kind: 'audit', lane: 'background', instruction: 'Review a record', grants: [] }], live, valid)
+  const child = kernel.activate(run, undefined, 'child')
+  const ask = workQuestionTools(kernel, run, child, () => live, valid)[0]!
+  const scope = (operationKey: string) => immediateToolScope({ operationKey }, valid)
+  const invoke = (operation: string, after?: string) => ask.run({ question: 'Which record?', ...(after ? { after } : {}) }, new AbortController().signal, scope(operation)) as { question_id: string }
+  const open = invoke('1:0')
+  expect(open).toMatchObject({ continuation: 'continue' })
+  expect(kernel.inputWait(run, child, '1:0')).toBeUndefined()
+  const waiting = invoke('2:0', 'wait_for_answer')
+  expect(waiting).toMatchObject({ continuation: 'waiting_for_answer' })
+  expect(invoke('2:0', 'wait_for_answer')).toEqual(waiting)
+  expect(() => invoke('2:0')).toThrow(expect.objectContaining({ code: 'HARNESS_OPERATION_CONFLICT' }))
+  kernel.answerChild(run, parent, '1:0', waiting.question_id, 'The versioned report', live, valid)
+  expect(kernel.parkOnInputs(run, child, 2, () => false)).toBe(false)
+  expect(kernel.inputReplies(run, child, live, () => undefined)).toMatchObject([{ question_id: waiting.question_id, source: 'parent', answer: 'The versioned report' }])
+  expect(kernel.inputHandoffs(run, parent)).toEqual([])
+  expect(ask.reconcile?.('2:0')).toMatchObject({ confirmed: true, result: { question_id: waiting.question_id, continuation: 'answer_event_ready' } })
+})
+
+it('offers only direct delegation actions on a non-learning variant and applies the matched decision once', async () => {
+  const db = database(); upgradeCandidate(db)
+  const kernel = new HarnessKernel(db, [dialogue]), run = kernel.accept(admission('a', dialogue)), parent = kernel.activate(run)
+  const live = new Set(['read:record']), valid = () => undefined, signal = new AbortController().signal
+  kernel.registerWork(run, parent, ['review', 'peer'].map(key => ({ key, kind: 'audit', lane: 'background', instruction: key, grants: [...live] })), live, valid)
+  const review = kernel.activate(run, undefined, 'review'), peer = kernel.activate(run, undefined, 'peer')
+  const childTools = workQuestionTools(kernel, run, review, () => live, valid)
+  expect(childTools.map(tool => tool.definition.function.name)).toEqual(['ask_parent'])
+  const modelCall = (name: string, args: object = {}) => ({ id: name, type: 'function' as const, function: { name, arguments: JSON.stringify(args) } })
+  const receipts: { tool: string; code?: string }[] = []
+  let rounds = 0
+  await runModelWork([], childTools, { outcome: 'delegated', guard: valid, settle: value => { receipts.push(value) },
+    complete: async (_messages, tools) => {
+      expect(tools?.map(tool => tool.function.name)).toEqual(['ask_parent'])
+      return ++rounds > 1 ? { finish: 'stop', text: '', calls: [] } : { finish: 'tool_calls', text: '', calls: [
+        modelCall('ask_parent', { question: 'Which version?', after: 'wait_for_answer' }), modelCall('await_parent_answer'),
+        modelCall('read_parent_answer'), modelCall('finish_work'), modelCall('list_child_questions'),
+      ] }
+    },
+  }, signal, {})
+  expect(receipts).toMatchObject([
+    { tool: 'ask_parent', code: 'HARNESS_TOOL_ARGUMENTS' }, ...['await_parent_answer', 'read_parent_answer', 'finish_work', 'list_child_questions'].map(tool => ({ tool, code: 'HARNESS_TOOL_UNAVAILABLE' })),
+  ])
+  expect(kernel.parentNotices(run, parent)).toEqual([])
+  const scope = (operationKey: string) => immediateToolScope({ operationKey }, valid)
+  const ask = childTools[0]!
+  const question = ask.run({ question: 'Which version?' }, signal, scope('1:0')) as { question_id: string }
+  const other = workQuestionTools(kernel, run, peer, () => live, valid)[0]!.run({ question: 'Which version?' }, signal, scope('1:0')) as typeof question
+  expect(question).toMatchObject({ continuation: 'waiting_for_answer' })
+  expect(ask.run({ question: 'Which version?' }, signal, scope('1:0'))).toEqual(question)
+  expect(() => ask.run({ question: 'Different' }, signal, scope('1:0'))).toThrow(expect.objectContaining({ code: 'HARNESS_OPERATION_CONFLICT' }))
+  expect(kernel.parkOnInputs(run, review, 1, () => false)).toBe(true)
+  expect(kernel.parkOnInputs(run, peer, 1, () => false)).toBe(true)
+  expect(kernel.parentQuestionContext(run, parent, kernel.parentNotices(run, parent), live)).toMatchObject([
+    { child_key: 'review', question_id: question.question_id, question: 'Which version?', state: 'pending' },
+    { child_key: 'peer', question_id: other.question_id, question: 'Which version?', state: 'pending' },
+  ])
+  const response = workQuestionTools(kernel, run, parent, () => live, valid)[0]!
+  expect(response.definition.function.name).toBe('respond_to_child_question')
+  expect(response.modelAvailable?.()).toBe(true)
+  rounds = 0; receipts.length = 0
+  await runModelWork([], [response], { guard: valid, settle: value => { receipts.push(value) },
+    complete: async () => ++rounds > 1 ? { finish: 'stop', text: 'No action taken.', calls: [] } : { finish: 'tool_calls', text: '', calls: [
+      modelCall('respond_to_child_question', { question_id: question.question_id, action: 'progress', progress: 'Invalid' }),
+      modelCall('answer_child', { question_id: question.question_id, answer: 'Invalid' }),
+    ] },
+  }, signal, {})
+  expect(receipts).toMatchObject([{ tool: 'respond_to_child_question', code: 'HARNESS_TOOL_ARGUMENTS' }, { tool: 'answer_child', code: 'HARNESS_TOOL_UNAVAILABLE' }])
+  expect(db.prepare('SELECT COUNT(*) FROM harness_question_responses').pluck().get()).toBe(0)
+  expect(kernel.readyWork(run)).toEqual([])
+  const revokedResponse = workQuestionTools(kernel, run, parent, () => new Set(), valid)[0]!
+  expect(revokedResponse.modelAvailable?.()).toBe(false)
+  expect(() => revokedResponse.run({ ...question, action: 'answer', answer: 'Wrong access' }, signal, scope('2:0'))).toThrow(expect.objectContaining({ code: 'HARNESS_WORK_ACCESS_REVOKED' }))
+  expect(() => response.run({ question_id: 'wrong-parent', action: 'close' }, signal, scope('2:0'))).toThrow(expect.objectContaining({ code: 'HARNESS_WORK_QUESTION_UNAVAILABLE' }))
+  const close = response.run({ question_id: other.question_id, action: 'close' }, signal, scope('2:0'))
+  expect(kernel.readyWork(run).map(item => item.id)).toEqual([peer.id])
+  expect(close).toMatchObject({ question_id: other.question_id, committed_state: 'closed' })
+  const answer = (body: string) => response.run({ question_id: question.question_id, action: 'answer', answer: body }, signal, scope('2:1'))
+  expect(answer('Use draft B')).toMatchObject({ committed_state: 'answered' })
+  expect(answer('Use draft B')).toEqual(response.reconcile?.('2:1') && kernel.childQuestionResponseReceipt(run, parent, '2:1', live))
+  expect(() => answer('Use draft A')).toThrow(expect.objectContaining({ code: 'HARNESS_OPERATION_CONFLICT' }))
+  expect(response.modelAvailable?.()).toBe(false)
+  kernel.activate(run, undefined, 'review'); kernel.activate(run, undefined, 'peer')
+  expect(kernel.inputReplies(run, review, live, () => undefined)).toMatchObject([{ question_id: question.question_id, source: 'parent', answer: 'Use draft B' }])
+  expect(kernel.inputReplies(run, peer, live, () => undefined)).toMatchObject([{ question_id: other.question_id, source: 'parent', state: 'closed' }])
+  expect(kernel.inputReplies(run, parent, live, () => undefined)).toEqual([])
+})
+
+it('returns already settled delegated outcomes and will not wake for a known unrelated question', async () => {
+  const db = database(); upgradeCandidate(db)
+  const kernel = new HarnessKernel(db, [dialogue]), run = kernel.accept(admission('a', dialogue)), parent = kernel.activate(run)
+  const live = new Set<string>(), valid = () => undefined, signal = new AbortController().signal
+  kernel.registerWork(run, parent, ['content', 'empty', 'failed', 'cancelled', 'independent', 'questioner'].map(key => ({ key, kind: 'audit', lane: 'background', instruction: key, grants: [] })), live, valid)
+  const content = kernel.activate(run, undefined, 'content')
+  const candidate = kernel.saveWorkCandidate(run, content, '1:0', { draft: 'Draft' }, live, valid)
+  kernel.bind(run, `work-result:${content.id}`, () => ({ text: 'Private verdict', grants: [] }))
+  kernel.finish(run, content, { state: 'completed' })
+  kernel.finish(run, kernel.activate(run, undefined, 'empty'), { state: 'completed' })
+  kernel.finish(run, kernel.activate(run, undefined, 'failed'), { state: 'failed', reason: 'AUDIT_FAILURE', message: 'Private cause' })
+  db.prepare("UPDATE harness_work SET state='cancelled' WHERE run_id=? AND work_key='cancelled'").run(run.id)
+  const awaitWork = workTools(kernel, run, parent, () => live, valid).find(tool => tool.definition.function.name === 'await_work')!
+  const awaitKey = (key: string, operationKey: string) => awaitWork.run({ key }, signal, immediateToolScope({ operationKey }, valid))
+  expect(awaitKey('content', '1:0')).toMatchObject({ state: 'completed', text: 'Private verdict', candidate_ids: [candidate.candidate_id] })
+  expect(awaitKey('empty', '2:0')).toMatchObject({ state: 'completed', outcome: 'no_result' })
+  expect(awaitKey('failed', '3:0')).toMatchObject({ state: 'failed', error: { code: 'AUDIT_FAILURE', message: 'Private cause' } })
+  expect(awaitKey('cancelled', '4:0')).toMatchObject({ state: 'cancelled' })
+  expect(kernel.pendingWorkResults(run, parent)).toEqual([])
+  const child = kernel.activate(run, undefined, 'questioner')
+  const q = kernel.askParent(run, child, '1:0', 'Already seen?', live, valid, true)
+  expect(kernel.parkOnInputs(run, child, 1, () => false)).toBe(true)
+  kernel.noteParentQuestions(run, parent, [q.question_id])
+  expect(awaitKey('questioner', '5:0')).toMatchObject({ state: 'waiting', questions: [{ ...q, question: 'Already seen?' }] })
+  expect(kernel.parkOnWork(run, parent, 5)).toBe(false)
+  expect(awaitKey('independent', '6:0')).toMatchObject({ wait: '6:0' })
+  expect(kernel.parkOnWork(run, parent, 6)).toBe(true)
+  expect(kernel.readyWork(run).map(item => item.key)).toEqual(['independent'])
+  kernel.finish(run, kernel.activate(run, undefined, 'independent'), { state: 'completed' })
+  expect(kernel.readyWork(run).map(item => item.id)).toEqual([parent.id])
+  expect(kernel.pendingWorkResults(run, parent)).toEqual([{ key: 'independent', operation: '6:0' }])
+})
+
+it('gives large delegated text an authorized reference and rechecks it before replay', () => {
+  const db = database(); upgradeCandidate(db)
+  const kernel = new HarnessKernel(db, [dialogue]), run = kernel.accept(admission('a', dialogue)), parent = kernel.activate(run)
+  const live = new Set(['read:private-record']), valid = () => undefined
+  const [child] = kernel.registerWork(run, parent, [{ key: 'large', kind: 'audit', lane: 'background', instruction: 'Review a record', grants: [...live] }], live, valid)
+  kernel.declareWorkWait(run, parent, child!, '1:0')
+  kernel.activate(run, undefined, 'large')
+  const text = 'Private result. '.repeat(40_000)
+  kernel.bind(run, `work-result:${child!.id}`, () => ({ text, grants: [...live] }))
+  kernel.finish(run, child!, { state: 'completed' })
+  const inbox = () => delegatedInput(kernel, run, parent, live, 1, false)
+  expect(inbox()).toMatchObject({ acceptedResults: ['1:0'], context: { results: [
+    { key: 'large', state: 'completed', outcome: 'result', result_ref: { tool: 'work_status', key: 'large' } },
+  ] } })
+  const status = workTools(kernel, run, parent, () => live, valid).find(item => item.definition.function.name === 'work_status')!
+  expect(status.run({ key: 'large' }, new AbortController().signal, immediateToolScope({ operationKey: '2:0' }, valid))).toMatchObject({ text })
+  live.clear()
+  expect(inbox().context).toEqual({ questions: [], results: [{ key: 'large', state: 'completed', outcome: 'unavailable' }] })
+  expect(() => status.validateReplay?.({ key: 'large' }, { text })).toThrow(expect.objectContaining({ code: 'HARNESS_WORK_UNAVAILABLE' }))
+})
+
+it('replays unsent and unaccepted input, then recovers the accepted turn without asking the model again', async () => {
+  const db = database(); upgradeCandidate(db)
+  let kernel = new HarnessKernel(db, [dialogue])
+  const run = kernel.accept({ ...admission('a', dialogue), turnProtocol: 'declared-v1' })
+  let work = kernel.activate(run)
+  const key = { kind: 'accepted.answer', subject: 'original-question' }
+  const state: ModelCheckpoint = { nextRound: 2, history: [], unsuccessful: [], results: [], terminal: { state: 'completed' } }
+  kernel.declareInputWait(run, work, '1:0', key)
+  expect(kernel.parkOnInputs(run, work, 1, () => ({ inputId: 'formal-answer' }))).toBe(false)
+  const handoff = kernel.inputHandoffs(run, work)[0]!
+  const reboot = () => { kernel = new HarnessKernel(db, [dialogue]); kernel.restore('input-turn-restart'); work = kernel.activate(run) }
+  const send = () => {
+    const ledger = new SegmentLedger(db, kernel)
+    const attempt = ledger.claim(run, work, { resource: 'model', leaseMs: 60_000, estimatedInput: 1 })!
+    ledger.dispatched(run, work, attempt)
+    return { ledger, attempt }
+  }
+  reboot() // Before sending.
+  expect(kernel.inputHandoffs(run, work)).toEqual([handoff])
+  const expired = send()
+  reboot() // Sent, but its result did not land.
+  expect(kernel.inputHandoffs(run, work)).toEqual([handoff])
+  expect(() => kernel.acceptModelTurn(run, work, expired.attempt.id, state, 'stop',
+    () => expired.ledger.authorizeResult(run, work, expired.attempt), [], [handoff.id])).toThrow()
+  const { ledger, attempt } = send(); ledger.settle(attempt)
+  const accept = (ids: string[]) => kernel.acceptModelTurn(run, work, attempt.id, state, 'stop', () => ledger.authorizeResult(run, work, attempt), [], ids)
+  expect(() => accept([handoff.id, 'not-sent'])).toThrow(expect.objectContaining({ code: 'HARNESS_INPUT_HANDOFF_CONFLICT' }))
+  expect(kernel.inputHandoffs(run, work)).toEqual([handoff])
+  expect(kernel.readCheckpoint(run, work)).toBeUndefined()
+  accept([handoff.id])
+  reboot() // The effect can continue from the accepted decision.
+  expect(kernel.inputHandoffs(run, work)).toEqual([{ ...handoff, acceptedRound: 2 }])
+  const complete = vi.fn()
+  await expect(runModelWork([], [], { outcome: 'declared', complete, guard: () => kernel.guard(run, work), settle() {} }, new AbortController().signal, {}, kernel.readCheckpoint(run, work)))
+    .resolves.toEqual(state.terminal)
+  expect(complete).not.toHaveBeenCalled()
+})
+
+it.each(['open', 'resolved', 'continued', 'ambiguous', 'terminal'] as const)('only reconstructs an attributable old wait before its continuation (%s)', mode => {
+  const db = database(); upgradeCandidate(db)
+  let kernel = new HarnessKernel(db, [dialogue]), run = kernel.accept(admission('a', dialogue)), work = kernel.activate(run)
+  const waitKey = { kind: 'adapter.answer', subject: 'old-question' }, answer = { inputId: 'old-answer' }
+  const round = mode === 'continued' ? 3 : 2
+  kernel.declareInputWait(run, work, mode === 'ambiguous' ? 'unbound-round' : '2:0', waitKey)
+  kernel.checkpoint(run, work, { nextRound: round + 1, history: [], results: [], unsuccessful: [] })
+  if (mode === 'open' || mode === 'resolved') expect(kernel.parkOnInputs(run, work, 2, () => false)).toBe(true)
+  if (mode === 'resolved') kernel.wakeInputWaits(() => true) // Old resolver recorded readiness only.
+  if (mode === 'terminal') kernel.finish(run, work, { state: 'completed' })
+
+  kernel = new HarnessKernel(db, [dialogue]); kernel.restore('old-input-checkpoint')
+  kernel.wakeInputWaits(() => answer)
+  if (mode === 'terminal') {
+    expect(kernel.readyWork(run)).toEqual([])
+    expect(db.prepare('SELECT count(*) FROM harness_input_handoffs').pluck().get()).toBe(0)
+  } else {
+    work = kernel.activate(run)
+    expect(kernel.parkOnInputs(run, work, round, () => answer)).toBe(false)
+    expect(kernel.inputHandoffs(run, work).map(item => item.inputId)).toEqual(mode === 'open' || mode === 'resolved' ? [answer.inputId] : [])
+  }
+})
+
+it.each(['revoke', 'cancel', 'replace'] as const)('does not expose a matched private input after %s before sending', action => {
+  const db = database(); upgradeCandidate(db)
+  let kernel = new HarnessKernel(db, [dialogue])
+  const input = admission('a', dialogue), run = kernel.accept(input), parent = kernel.activate(run)
+  const live = new Set(['source:read']), valid = () => undefined
+  kernel.registerWork(run, parent, [{ key: 'child', kind: 'agent', instruction: 'Check evidence', grants: [...live], lane: 'background' }], live, valid)
+  const child = kernel.activate(run, undefined, 'child')
+  const subject = kernel.askParent(run, child, '1:0', 'PRIVATE ORIGINAL', live, valid).question_id
+  kernel.declareInputWait(run, child, '2:0', { kind: 'harness.parent-question', subject })
+  expect(kernel.parkOnInputs(run, child, 2, () => false)).toBe(true)
+  kernel.answerChild(run, parent, '1:0', subject, 'PRIVATE REPLY', live, valid)
+  if (action === 'cancel') kernel.cancel(run.taskId, run.id, 'USER_CANCELLED')
+  if (action === 'replace') {
+    db.prepare("INSERT INTO requests VALUES ('handoff-next','a','queued','{}','{}','today')").run()
+    db.prepare("INSERT INTO records VALUES ('handoff-record','a',2,'input','{}','today')").run()
+    kernel.accept({ ...input, requestId: 'handoff-next', inputRecordId: 'handoff-record', requestKey: 'next', generation: 2 })
+  }
+  if (action === 'revoke') live.clear()
+  kernel = new HarnessKernel(db, [dialogue]); kernel.restore('fenced-handoff')
+  if (action === 'revoke') {
+    kernel.activate(run, undefined, child.key)
+    const replies = kernel.inputReplies(run, child, live, () => undefined)
+    expect(replies).toEqual([expect.objectContaining({ source: 'parent', state: 'closed', reason: 'HARNESS_WORK_ACCESS_REVOKED' })])
+    expect(JSON.stringify(replies)).not.toContain('PRIVATE')
+    expect(() => kernel.workQuestionReceipt(run, child, '1:0', live)).toThrow(expect.objectContaining({ code: 'HARNESS_WORK_ACCESS_REVOKED' }))
+  } else {
+    expect(kernel.readyWork(run)).toEqual([])
+    expect(() => kernel.inputReplies(run, child, live, () => undefined)).toThrow(expect.objectContaining({ code: 'HARNESS_RUN_INACTIVE' }))
+  }
+  expect(JSON.stringify(kernel.events(run.taskId, run.id, 0))).not.toContain('PRIVATE')
+})
+
+it('notifies a parent before it parks, pages the inbox, and closes questions when the child ends', () => {
+  const db = database(); upgradeCandidate(db)
+  const kernel = new HarnessKernel(db, [dialogue]), run = kernel.accept(admission('a', dialogue)), parent = kernel.activate(run)
+  const live = new Set<string>(), valid = () => undefined
+  const [target] = kernel.registerWork(run, parent, ['target', 'questioner'].map(key => ({ key, kind: 'agent', lane: 'background', instruction: key, grants: [] })), live, valid)
+  const child = kernel.activate(run, undefined, 'questioner')
+  const questions = Array.from({ length: 24 }, (_, index) => kernel.askParent(run, child, `1:${index}`, 'Identical question', live, valid).question_id)
+  kernel.declareWorkWait(run, parent, target!, '2:0')
+  expect(kernel.parkOnWork(run, parent, 2)).toBe(false)
+  expect(kernel.parentWorkWaitContext(run, parent, 2)).toEqual([{ key: 'target', state: 'ready', questions: [] }])
+  const first = kernel.listChildQuestions(run, parent, undefined, live)
+  expect(first.items.map(item => item.question_id)).toEqual(questions.slice(0, 20))
+  expect(kernel.listChildQuestions(run, parent, first.next_cursor!, live)).toMatchObject({ items: questions.slice(20).map(question_id => ({ question_id })), next_cursor: null })
+  kernel.noteParentQuestions(run, parent, questions)
+  const closed = questions[0]!
+  kernel.declareInputWait(run, child, '2:0', { kind: 'harness.parent-question', subject: closed })
+  kernel.answerChild(run, parent, '2:0', closed, null, live, valid)
+  expect(kernel.parkOnInputs(run, child, 2, () => false)).toBe(false)
+  expect(kernel.readWorkQuestion(run, child, closed, live)).toMatchObject({ state: 'closed', reason: 'HARNESS_PARENT_CLOSED_QUESTION' })
+  kernel.finish(run, child, { state: 'completed' })
+  expect(kernel.listChildQuestions(run, parent, undefined, live).items).toEqual([])
+  expect(kernel.readWorkQuestion(run, parent, questions[1]!, live)).toMatchObject({ state: 'closed', reason: 'HARNESS_CHILD_WORK_ENDED' })
+})
+
+it('keeps non-learning mail progress separate from the original reply and wait', () => {
+  const db = database(); upgradeCandidate(db)
+  const kernel = new HarnessKernel(db, [dialogue]), run = kernel.accept(admission('a', dialogue)), parent = kernel.activate(run)
+  const live = new Set(['read:source']), valid = () => undefined
+  kernel.registerWork(run, parent, ['mail', 'sibling'].map(key => ({ key, kind: 'agent', lane: 'background', instruction: key, grants: [...live] })), live, valid)
+  const child = kernel.activate(run, undefined, 'mail'), sibling = kernel.activate(run, undefined, 'sibling')
+  const id = kernel.askParent(run, child, '1:0', 'Same private question', live, valid, true).question_id
+  const other = kernel.askParent(run, sibling, '1:0', 'Same private question', live, valid).question_id
+  expect(() => kernel.readWorkQuestion(run, sibling, id, live)).toThrow(expect.objectContaining({ code: 'HARNESS_WORK_QUESTION_UNAVAILABLE' }))
+  expect(kernel.parkOnInputs(run, child, 1, () => false)).toBe(true)
+  const wait = db.prepare("SELECT id,state FROM harness_waits WHERE work_id=? AND state='open'").get(child.id)
+  const write = (op: string, response: Parameters<HarnessKernel['respondToChildQuestion']>[4], question = id) =>
+    kernel.respondToChildQuestion(run, parent, op, question, response, live, valid)
+  const update = write('2:0', { action: 'progress', body: 'PRIVATE PROGRESS 1' })
+  expect(update).toMatchObject({ question_id: id, action: 'progress', committed_state: 'pending', wait_effect: 'unchanged' })
+  expect(write('2:0', { action: 'progress', body: 'PRIVATE PROGRESS 1' })).toEqual(update)
+  expect(() => write('2:0', { action: 'progress', body: 'conflicting' })).toThrow(expect.objectContaining({ code: 'HARNESS_OPERATION_CONFLICT' }))
+  expect(() => write('2:0', { action: 'answer', body: 'conflicting' }, other)).toThrow(expect.objectContaining({ code: 'HARNESS_OPERATION_CONFLICT' }))
+  write('2:1', { action: 'progress', body: 'PRIVATE PROGRESS 2' })
+  expect(db.prepare('SELECT id,state FROM harness_waits WHERE work_id=?').get(child.id)).toEqual(wait)
+  expect(db.prepare('SELECT count(*) FROM harness_input_handoffs').pluck().get()).toBe(0)
+  expect(kernel.readWorkQuestion(run, parent, id, live)).toMatchObject({ state: 'pending', latest_progress: { text: 'PRIVATE PROGRESS 2' } })
+  expect(kernel.readWorkQuestion(run, parent, id, new Set())).toEqual({ question_id: id, state: 'closed', reason: 'HARNESS_WORK_ACCESS_REVOKED' })
+  expect(() => kernel.childQuestionResponseReceipt(run, parent, '2:0', new Set())).toThrow(expect.objectContaining({ code: 'HARNESS_WORK_ACCESS_REVOKED' }))
+  expect(write('2:2', { action: 'answer', body: 'PRIVATE ANSWER' })).toMatchObject({ committed_state: 'answered', wait_effect: 'eligible_for_match' })
+  expect(() => write('2:3', { action: 'progress', body: 'Too late' })).toThrow(expect.objectContaining({ code: 'HARNESS_WORK_QUESTION_SETTLED' }))
+  expect(write('2:0', { action: 'progress', body: 'PRIVATE PROGRESS 1' })).toEqual(update)
+  kernel.wakeInputWaits(() => false, run.taskId)
+  expect(db.prepare('SELECT count(*) FROM harness_input_handoffs').pluck().get()).toBe(1)
+  expect(write('2:4', { action: 'close', body: 'PRIVATE NOTE' }, other)).toMatchObject({ committed_state: 'closed' })
+  expect(kernel.readWorkQuestion(run, sibling, other, live)).toMatchObject({ state: 'closed', closure_note: 'PRIVATE NOTE' })
+  kernel.declareInputWait(run, sibling, '2:0', { kind: 'harness.parent-question', subject: other })
+  expect(kernel.parkOnInputs(run, sibling, 2, () => false)).toBe(false)
+  expect(kernel.inputReplies(run, sibling, live, () => undefined)).toEqual([expect.objectContaining({ state: 'closed', closure_note: 'PRIVATE NOTE' })])
+  expect(JSON.stringify(kernel.events(run.taskId, run.id, 0))).not.toMatch(/PRIVATE/)
+})
+
+it.each(['lease expiry', 'cancel', 'new generation'] as const)('fences late parent and child writes after %s', action => {
+  const db = database(); upgradeCandidate(db)
+  let now = 100
+  const kernel = new HarnessKernel(db, [dialogue], () => now), ledger = new SegmentLedger(db, kernel, () => now)
+  const input = admission('a', dialogue), run = kernel.accept(input), parent = kernel.activate(run)
+  const live = new Set<string>()
+  kernel.registerWork(run, parent, [{ key: 'child', kind: 'agent', lane: 'background', instruction: 'Ask parent', grants: [] }], live, () => undefined)
+  const child = kernel.activate(run, undefined, 'child')
+  const p = ledger.claim(run, parent, { resource: 'tool', leaseMs: 50, estimatedInput: 0 })!
+  const c = ledger.claim(run, child, { resource: 'tool', leaseMs: 50, estimatedInput: 0 })!
+  const pValid = () => ledger.qualify(run, parent, p), cValid = () => ledger.qualify(run, child, c)
+  const question = kernel.askParent(run, child, '1:0', 'Original question', live, cValid).question_id
+  if (action === 'lease expiry') now += 51
+  else if (action === 'cancel') kernel.cancel('a', run.id, 'HARNESS_CANCELLED')
+  else {
+    db.prepare("INSERT INTO requests VALUES ('mailbox-next','a','queued','{}','{}','today')").run()
+    db.prepare("INSERT INTO records VALUES ('mailbox-record','a',2,'input','{}','today')").run()
+    kernel.accept({ ...input, requestId: 'mailbox-next', inputRecordId: 'mailbox-record', requestKey: 'mailbox-next', generation: 2 })
+  }
+  if (action !== 'lease expiry') kernel.restore('post-cancellation')
+  const code = action === 'lease expiry' ? 'HARNESS_LEASE_EXPIRED' : 'HARNESS_RUN_INACTIVE'
+  expect(() => kernel.answerChild(run, parent, '2:0', question, 'Late answer', live, pValid)).toThrow(expect.objectContaining({ code }))
+  expect(() => kernel.askParent(run, child, '2:0', 'Late question', live, cValid)).toThrow(expect.objectContaining({ code }))
+  expect(db.prepare('SELECT id,state,answer,reason FROM harness_work_questions').all()).toEqual([{ id: question, answer: null,
+    state: action === 'lease expiry' ? 'pending' : 'closed', reason: action === 'cancel' ? 'HARNESS_CANCELLED' : action === 'new generation' ? 'HARNESS_GENERATION_SUPERSEDED' : null }])
+})
+
+it('migrates legacy delegated checkpoints and observes public effects without dispatching them', () => {
+  const db = database(); upgradeCandidate(db)
+  let kernel = new HarnessKernel(db, [dialogue])
+  const run = kernel.accept(admission('a', dialogue)), parent = kernel.activate(run)
+  const live = new Set(['source:read', 'learning:publish'])
+  kernel.registerWork(run, parent, [{ key: 'child', kind: 'agent', lane: 'background', instruction: 'Research this source', grants: [...live] }], live, () => undefined)
+  const child = kernel.activate(run, undefined, 'child')
+  db.prepare('DELETE FROM harness_bindings WHERE run_id=? AND binding_key=?').run(run.id, `delegated-role:${child.id}`)
+  db.prepare("INSERT INTO harness_work VALUES ('legacy-depth',?,'old-deeper','agent','background','ready')").run(run.id)
+  db.prepare("INSERT INTO harness_work_inputs VALUES ('legacy-depth',?,'Private deep work','[]')").run(child.id)
+  kernel.bind(run, 'work-result:legacy-depth', () => ({ text: 'Internal deep results', grants: [] }))
+
+  const stage = (key: string, name: string, state: string, effect: string) => {
+    db.prepare('INSERT INTO harness_operations VALUES (?,?,?)').run(child.id, key, name)
+    db.prepare('INSERT INTO harness_operation_state(work_id,operation_key,input,state,contract_version,effect) VALUES (?,?,?, ?,1,?)')
+      .run(child.id, key, '{}', state, effect)
+  }
+  stage('1:0', 'read_request_material', 'confirmed', 'read')
+  stage('2:0', 'publish_learning_material', 'confirmed', 'content-write')
+  stage('3:0', 'publish_learning_material', 'prepared', 'content-write')
+  stage('4:0', 'publish_learning_material', 'dispatched', 'content-write')
+  stage('5:0', 'content_submit', 'unknown', 'content-write')
+  db.prepare("INSERT INTO harness_call_receipts VALUES (?,1,0,'read','read_request_material','ok',NULL)").run(child.id)
+  const frame = (id: string, name: string, content: string): ChatMessage[] => [
+    { role: 'assistant', content: 'legacy assistant preamble', tool_calls: [{ id, type: 'function', function: { name, arguments: '{}' } }] },
+    { role: 'tool', tool_call_id: id, content },
+  ]
+  kernel.checkpoint(run, child, { nextRound: 5, unsuccessful: [], results: [], history: [
+    { role: 'system', content: 'Old parent delivery rules' }, { role: 'user', content: 'Old user conversation' },
+    ...frame('read', 'read_request_material', 'Authorized old read'),
+    ...frame('published', 'publish_learning_material', 'Old publication information'),
+  ] } satisfies ModelCheckpoint)
+  kernel.bind(run, `model-turn:${child.id}:9`, () => ({ attemptId: 'legacy-attempt', source: 'stop' }))
+  kernel.declareInputWait(run, child, '5:0', { kind: 'learning.clarification', subject: 'legacy-user-prompt' })
+  kernel.parkOnInputs(run, child, 5, () => false)
+
+  const ledger = new SegmentLedger(db, kernel), attempt = ledger.claim(run, parent, { resource: 'tool', leaseMs: 1000, estimatedInput: 0 })!
+  const valid = () => ledger.qualify(run, parent, attempt)
+  kernel.declareDelivery(run, parent, [{ key: 'previously-published', required: true }])
+  const published = kernel.candidate(run, parent, 'previously-published', attempt.id, 'Old material', valid)
+  kernel.confirm(run, parent, published, valid, () => ({ ref: 'original-material', version: 1 }))
+  // Recreate the original child ownership of the pre-upgrade receipt.
+  db.prepare('UPDATE harness_candidates SET work_id=? WHERE id=?').run(child.id, published.id)
+  const observe = vi.fn((_run: typeof run, _workId: string, key: string, _tool: string) => key === '4:0' ? 'confirmed' as const : undefined)
+  kernel = new HarnessKernel(db, [dialogue]); kernel.restore('isolation-upgrade', [], undefined, observe)
+  expect(observe.mock.calls.map(([owner, work, key, name]) => [owner.id, work, key, name])).toEqual([
+    [run.id, child.id, '4:0', 'publish_learning_material'], [run.id, child.id, '5:0', 'content_submit'],
+  ])
+  expect(['2:0', '3:0', '4:0', '5:0'].map(key => kernel.operation(run, child, key)?.state)).toEqual(['confirmed', 'failed', 'confirmed', 'unknown'])
+  expect(kernel.delivery(run, 'previously-published')).toMatchObject({ businessRef: 'original-material', businessVersion: 1 })
+  expect(db.prepare('SELECT count(*) FROM harness_delivery_receipts WHERE run_id=?').pluck().get(run.id)).toBe(1)
+  expect(db.prepare('SELECT state FROM harness_waits WHERE work_id=?').pluck().all(child.id)).toEqual(['closed'])
+  const work = kernel.activate(run, undefined, child.key)
+  expect(kernel.readCheckpoint(run, work)).toMatchObject({ nextRound: 10, history: [
+    { role: 'assistant', content: null, tool_calls: [expect.objectContaining({ id: 'read' })] },
+    { role: 'tool', content: 'Authorized old read' },
+  ] })
+  expect(() => kernel.dispatchOperation(run, work, '5:0')).toThrow(expect.objectContaining({ code: 'HARNESS_WORK_ROLE_DENIED' }))
+  expect(kernel.work(run.taskId, run.id).find(item => item.id === 'legacy-depth')).toMatchObject({ state: 'blocked' })
+  expect(kernel.binding(run, 'work-error:legacy-depth')).toMatchObject({ code: 'HARNESS_DELEGATION_RETIRED' })
+  expect(kernel.workParent(run, { ...work, id: 'legacy-depth' })).toBe(child.id)
+  expect(workTools(kernel, run, work, () => live, () => {})).toEqual([])
+  kernel.restore('repeat-upgrade', [], undefined, observe)
+  expect(observe).toHaveBeenCalledTimes(2)
 })
 
 it('uses the same registration, reads, writes and wait recovery for a plain record adapter', async () => {

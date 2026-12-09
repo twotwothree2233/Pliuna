@@ -24,8 +24,8 @@ let store: RuntimeStore | undefined, startupError: ContractError | undefined
 let shuttingDown = false
 try { store = new RuntimeStore(directory, models, runtimeFeatures(process.env), backgroundExport, process.argv[3]) }
 catch (error) { startupError = error instanceof ContractError ? error : new ContractError('MAINTENANCE_BLOCKED', 'Storage startup failed; business access is closed and files are retained') }
-const runnerReady = ready.then(() => store?.recoverRunnerWork()).catch(error => {
-  startupError ??= error instanceof ContractError ? error : new ContractError('RUNNER_RECOVERY_FAILED', 'Execution recovery requires inspection')
+const settingsReady = ready.catch(error => {
+  startupError ??= error instanceof ContractError ? error : new ContractError('SETTINGS_RESTORE_FAILED', 'Model settings could not be restored')
 })
 process.parentPort.on('message', async ({ data }: { data: { id: string; request: unknown; vault_response?: string; ok?: boolean; data?: unknown; error?: string; shutdown?: boolean } }) => {
   if (data.vault_response) {
@@ -39,7 +39,7 @@ process.parentPort.on('message', async ({ data }: { data: { id: string; request:
     catch { process.parentPort!.postMessage({ id: data.id, response: { ok: false, error: { code: 'SHUTDOWN_UNCONFIRMED', message: 'Cleanup is unresolved; files remain protected' } } }) }
     return
   }
-  await runnerReady
+  await settingsReady
   try {
     if (shuttingDown) throw new ContractError('SHUTTING_DOWN', 'Host is shutting down; no new work is accepted')
     if (startupError) {

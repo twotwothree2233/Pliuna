@@ -1,3 +1,4 @@
+import { closeStorageFixture, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import { expect, it, vi } from 'vitest'
 import { mkdtempSync } from 'node:fs'
 import { join } from 'node:path'
@@ -11,7 +12,7 @@ it('measures synchronous selection preflight and a queued independent read withi
   const root = mkdtempSync(join(tmpdir(), 'pliuna-export-response-audit-'))
   vi.useFakeTimers()
   const store = new RuntimeStore(root), task = store.create('Synthetic export response baseline').task.id
-  const run = store.start(task, 'held synthetic fixture', 'fixture', [])
+  const run = openStorageFixture(store, task)
   const db = new Database(join(root, 'pliuna.sqlite'))
   try {
     const viewIds: string[] = []
@@ -25,10 +26,10 @@ it('measures synchronous selection preflight and a queued independent read withi
     }
     for (let i = 0; i < 50; i++) {
       const surface = db.prepare('SELECT id,revision FROM surfaces WHERE task_id=?').get(task) as any
-      store.modelTool(task, run, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'v' + i, slot_id: 'main', bundle: { type: 'inline', bundle } }] } })
+      fixtureStorageOperation(store, task, run, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'v' + i, slot_id: 'main', bundle: { type: 'inline', bundle } }] } })
       viewIds.push((db.prepare('SELECT id FROM views ORDER BY rowid DESC LIMIT 1').get() as any).id)
     }
-    store.handle({ type: 'run.cancel', task_id: task, run_id: run })
+    closeStorageFixture(store, task, run)
     vi.useRealTimers()
     const results: unknown[] = []
     for (const count of [1, 10, 50]) {

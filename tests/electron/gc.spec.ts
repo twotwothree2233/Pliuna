@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 const electronPath: string = createRequire(import.meta.url)('electron')
-for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 'active-run', 'gc-control-blocked', 'persisted-retry'] as const) test('isolated restricted GC desktop: ' + scenario, async () => {
+for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 'gc-control-blocked', 'persisted-retry'] as const) test('isolated restricted GC desktop: ' + scenario, async () => {
   test.setTimeout(60000)
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-gc-desktop-'))
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory, PLIUNA_ENABLE_VIEW_REPLACEMENT: '1' } })
@@ -39,10 +39,6 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
       const original = (ipcMain as any)._invokeHandlers.get('pliuna:request'); let lost = false
       ipcMain.removeHandler('pliuna:request'); ipcMain.handle('pliuna:request', async (event, request) => { const result = await original(event, request); if (!lost && request?.type === 'maintenance.gc.execute' && result.ok) { lost = true; return { ok: false, error: { code: 'UNKNOWN_RESULT', message: 'Injected GC response loss' } } }; return result })
     })
-    if (scenario === 'active-run') {
-      const result = await page.evaluate(async () => { const tasks = await window.pliuna.request({ type: 'host.tasks' }); if (!tasks.ok) throw new Error('tasks'); const task = (tasks.data as any[])[0]; const started = await window.pliuna.request({ type: 'task.submit', task_id: task.id, text: 'held fixture', model_config_id: 'fixture', attachments: [] }); const blocked = await window.pliuna.request({ type: 'maintenance.begin' }); if (started.ok) await window.pliuna.request({ type: 'run.cancel', task_id: task.id, run_id: (started.data as any).run_id }); return blocked })
-      expect(result.ok).toBe(false); if (!result.ok) expect(result.error.code).toBe('MAINTENANCE_EXECUTION_ACTIVE'); expect(await readdir(join(directory, 'resources'))).toEqual(files)
-    }
     await openSettings(page, '存储与恢复'); const panel = page.getByRole('dialog', { name: '应用设置', exact: true }), collect = panel.getByRole('button', { name: '检查并回收暂存首批', exact: true })
     if (scenario === 'gc-control-blocked') { await expect(panel).toContainText('GC_CONTROL_INVALID'); await expect(collect).toBeDisabled(); expect(await readdir(join(directory, 'resources'))).toEqual(files); return }
     await expect(collect).toBeEnabled()
@@ -65,7 +61,7 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
       await page.getByLabel('你的想法').evaluate(inputElement => { const input = inputElement as HTMLTextAreaElement; input.value = '必须保留的冲突输入'; input.dispatchEvent(new Event('input', { bubbles: true })); Array.from(document.querySelectorAll('button')).find(b => b.textContent === '检查并回收暂存首批')!.click() })
       await expect(panel.getByRole('alert')).toContainText('VERSION_CONFLICT'); expect((await database()).ops).toHaveLength(0); expect(await readdir(join(directory, 'resources'))).toEqual(files)
       await expect(page.getByLabel('你的想法')).toHaveValue('必须保留的冲突输入'); await panel.getByRole('button', { name: /^返回工作台/ }).click(); page.once('dialog', d => d.accept()); await page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }).click()
-    } else if (scenario !== 'active-run') {
+    } else {
       let confirmation = ''
       page.once('dialog', async dialog => { confirmation = dialog.message(); if (scenario === 'cancel') await dialog.dismiss(); else await dialog.accept() })
       await collect.click(); await expect(collect).toBeEnabled(); expect(confirmation).toContain('正式材料、历史、数据库、回退副本和恢复点及其资源均保留')

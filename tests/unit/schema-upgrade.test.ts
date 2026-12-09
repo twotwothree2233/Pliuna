@@ -52,8 +52,8 @@ function runtimeRoot(): string {
   const root = mkdtempSync(join(tmpdir(), 'pliuna-runtime-schema-')); roots.push(root)
   return root
 }
-function runtime(root: string): RuntimeStore {
-  const store = new RuntimeStore(root); runtimes.push(store)
+function runtime(root: string, legacyDataUpgrade = false): RuntimeStore {
+  const store = new RuntimeStore(root, undefined, { viewReplacement: true, legacyDataUpgrade }); runtimes.push(store)
   return store
 }
 function currentDatabase(root: string): Database.Database {
@@ -363,7 +363,7 @@ it('migrates v1 history through RuntimeStore once without inventing runner attri
     records: prior.db.prepare('SELECT * FROM records').all()
   }
   prior.db.close()
-  const bytes = readFileSync(join(root, 'pliuna.sqlite')), store = runtime(root), db = currentDatabase(root)
+  const bytes = readFileSync(join(root, 'pliuna.sqlite')), store = runtime(root, true), db = currentDatabase(root)
   expect(readBusinessSchema(db)).toBe(2)
   expect(store.tasks()).toEqual([expect.objectContaining({ id: prior.task, title: 'Legacy task' })])
   for (const [table, rows] of Object.entries(original)) expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual(rows)

@@ -20,7 +20,7 @@ function setup() {
     const date = new Date(stamp).toISOString(), request = `request-${id}`, message = `message-${id}`
     db.prepare('INSERT INTO requests VALUES(?,?,?,?,?,?)').run(request, owner, state === 'queued' ? 'queued' : 'started', '{}', JSON.stringify({ text: `Ask ${id}`, epoch: store.epoch }), date)
     db.prepare('INSERT INTO records VALUES(?,?,?,?,?,?)').run(message, owner, (db.prepare('SELECT COALESCE(max(sequence),0)+1 FROM records WHERE task_id=?').pluck().get(owner) as number), 'message.user', JSON.stringify({ request_id: request }), date)
-    db.prepare('INSERT INTO harness_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, owner, request, message, id, engine, id, 1, 'learning', 1, state, null, stamp)
+    db.prepare('INSERT INTO harness_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, owner, request, message, id, engine, id, 1, 'learning', 2, state, null, stamp)
     return { id, request, message }
   }
   const overview = (cursors?: Extract<ExecutionFlowQuery, { mode: 'overview' }>['cursors']) => store.handle({ type: 'host.execution.flow', task_id: task, mode: 'overview', ...(cursors ? { cursors } : {}) }) as FlowOverview
@@ -146,7 +146,7 @@ it('excludes non-Harness and wrong-owner rows from every flow query', () => {
   s.db.prepare("UPDATE actions SET state='ended',result='unknown' WHERE id=?").run(oldAction)
   const work = s.db.prepare('INSERT INTO harness_work VALUES(?,?,?,?,?,?)')
   work.run('old-work', old.id, 'key', 'hidden-kind', 'background', 'waiting')
-  s.db.prepare('INSERT INTO harness_waits VALUES(?,?,?,?,?)').run('old-wait', 'old-work', 'approval', oldAction, 'open')
+  s.db.prepare('INSERT INTO harness_waits(id,work_id,kind,subject,state) VALUES(?,?,?,?,?)').run('old-wait', 'old-work', 'approval', oldAction, 'open')
   replyFixture(s, old, 'old-reply')
   replyFixture(s, mine, 'wrong-task-reply', mine, s.store.create('Other task').task.id)
   const mislinked = s.run('mislinked', 'completed')
@@ -200,6 +200,37 @@ it('queries the unresolved original write across restart without changing operat
   const db = (recovered as unknown as { db: Database.Database }).db
   expect(db.prepare("SELECT id,result FROM actions WHERE json_extract(source_json,'$.harness.run_id')=?").all(own.id)).toEqual([{ id: action, result: 'unknown' }])
   expect(() => recovered.handle({ type: 'host.execution.flow', task_id: s.task, mode: 'locate', target: { kind: 'approval', id: 'unknown-approval' } })).toThrow()
+})
+
+it('preserves each work outcome beside a formal receipt and an unresolved effect across queries', () => {
+  const s = setup(), owner = s.run('separate-outcomes', 'running')
+  const action = approvalFixture(s, owner, 'undecided-effect')
+  s.db.prepare("UPDATE actions SET state='ended',result='unknown',commit_valid=0 WHERE id=?").run(action)
+  replyFixture(s, owner, 'formal-answer')
+  const save = s.db.prepare('INSERT INTO harness_work VALUES(?,?,?,?,?,?)')
+  const bind = s.db.prepare('INSERT INTO harness_bindings VALUES (?,?,?)')
+  for (const [id, state, code] of [ ['stopped', 'blocked', 'HARNESS_OUTCOME_UNDECLARED'], ['interrupted', 'failed', 'MODEL_STREAM_INTERRUPTED'], ['still-working', 'running', null] ] as const) {
+    save.run(id, owner.id, id, 'parallel', 'background', state)
+    if (code) bind.run(owner.id, `work-error:${id}`, JSON.stringify({ code, message: 'PRIVATE_MODEL_DRAFT' }))
+  }
+  const query = (kind: FlowTarget['kind'], id: string) => ({ type: 'host.execution.flow', mode: 'locate', task_id: s.task, target: { kind, id } } as const)
+  const read = (kind: FlowTarget['kind'], id: string) => executionFlow(s.db, query(kind, id), s.store.epoch) as FlowDetail
+  const before = read('run', owner.id)
+  expect(before).toMatchObject({ request: { state: 'running', running: 1, delivered: 1, undeclared: 1, unknown: 1 },
+    delivery: { items: [{ confirmed: true, result: { id: 'formal-answer' } }] }, operations: { items: [{ id: action, state: 'unknown' }] } })
+  expect(before.work.items).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: 'stopped', state: 'blocked', reason: 'HARNESS_OUTCOME_UNDECLARED' }),
+    expect.objectContaining({ id: 'interrupted', state: 'failed', reason: 'MODEL_STREAM_INTERRUPTED' }),
+  ]))
+  expect(JSON.stringify(before)).not.toMatch(/PRIVATE_MODEL_DRAFT|UNEXPOSED_ANSWER|"reply":"missing"/)
+  expect(read('message', 'formal-answer').request.request_id).toBe(owner.request)
+  s.db.prepare("UPDATE harness_work SET state='completed' WHERE id='still-working'").run()
+  s.db.prepare("UPDATE harness_runs SET state='failed',reason='HARNESS_DELIVERY_MISSING' WHERE id=?").run(owner.id)
+  const ended = read('run', owner.id)
+  expect(ended.request).toMatchObject({ state: 'failed', running: 0, undeclared: 1, unknown: 1 })
+  expect(read('run', owner.id)).toEqual(ended)
+  expect(s.overview().groups.active.items).toContainEqual(ended.request)
+  expect(() => executionFlow(s.db, query('message', 'formal-answer'), s.store.epoch, { resolveResult: () => undefined })).toThrow(expect.objectContaining({ code: 'EXECUTION_FLOW_UNAVAILABLE' }))
 })
 
 it('keeps the same structured operation address after the host learns the result', () => {

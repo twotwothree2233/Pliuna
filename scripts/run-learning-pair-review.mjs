@@ -5,8 +5,10 @@ import { parseFragment } from 'parse5'
 
 const [deckA, deckB, crosswalkPath, output, ...args] = process.argv.slice(2)
 const summaryOnly = args.includes('--summary')
+const turnOutcome = args.includes('--turn-outcome')
+const agentDelivery = turnOutcome || args.includes('--agent-delivery')
 const materialLoop = args.find(arg => /^--material-loop-v[1-5]$/u.test(arg))
-const guidance = args.includes('--guidance') || !!materialLoop
+const guidance = args.includes('--guidance') || !!materialLoop || agentDelivery
 const [currentVariant, newVariant] = guidance ? ['baseline', 'candidate'] : ['legacy', 'harness']
 const [currentLabel, newLabel] = guidance ? ['冻结构建', '候选构建'] : ['旧实现', '新底座']
 const key = process.env.PLIUNA_REVIEW_GATEWAY_KEY
@@ -19,7 +21,7 @@ const judges = [
   { name: 'deepseek-v4.1-flash', deck: 'a', aliases: ['deepseek-v4.1-flash'] },
   { name: 'gpt-6-luna', deck: 'b', aliases: ['gpt-6-luna'] }
 ]
-const protocol = materialLoop ? `learning-material-loop-holdout-${materialLoop.split('-').at(-1)}` : guidance ? 'learning-guidance-holdout-v1' : 'learning-pair-v1'
+const protocol = turnOutcome ? 'turn-outcome-holdout-v1' : agentDelivery ? 'agent-delivery-holdout-v1' : materialLoop ? `learning-material-loop-holdout-${materialLoop.split('-').at(-1)}` : guidance ? 'learning-guidance-holdout-v1' : 'learning-pair-v1'
 const ledger = join(output, 'ballots.jsonl')
 const tally = () => ({ new: 0, current: 0, tie: 0 })
 const system = `你是独立盲评员。根据同一题目比较答案 A 和 B，选出更能满足用户要求的一方。
@@ -27,8 +29,8 @@ const system = `你是独立盲评员。根据同一题目比较答案 A 和 B�
 只返回一个 JSON 对象：{"winner":"A、B 或 TIE 三者之一","reason":"用中文简述具体决定依据，最多两句"}。`
 
 async function readDeck(path, expected) {
-  const html = await readFile(path, 'utf8')
-  const source = /\n    const payload = ([^\n]+)\n    if \(payload\)/u.exec(html)?.[1]
+  const body = await readFile(path, 'utf8')
+  const source = agentDelivery ? body : /\n    const payload = ([^\n]+)\n    if \(payload\)/u.exec(body)?.[1]
   const deck = JSON.parse(source ?? 'null')
   if (deck?.round !== expected || !deck.items?.length || deck.items.some(item => item.answers?.length !== 2)) throw Error('Invalid reviewing deck')
   return deck.items
@@ -106,7 +108,9 @@ if (!summaryOnly) {
 }
 for (const judge of judges) {
   const matches = [...new Set(catalog.filter(id => judge.aliases.includes(id.split('/').at(-1))))]
-  judge.model = matches.length === 1 ? matches[0] : matches.length === 0 && !summaryOnly ? judge.directRoute : null
+  const requested = `gettokens/${judge.name}`
+  judge.model = agentDelivery && matches.includes(requested) ? requested : matches.length === 1 ? matches[0]
+    : matches.length === 0 && !summaryOnly ? agentDelivery ? requested : judge.directRoute : null
   judge.availability = judge.model ? (matches.length ? '网关目录可用' : '使用已验证的完整路由') : matches.length ? '同名路由不唯一' : '网关目录未列出'
 }
 
@@ -181,10 +185,11 @@ function summary() {
       entry[k]++
       position[row.winner]++
     }
+    const failed = failures.get(judge.name).size
     return { judge: judge.name, route: judge.model ?? [...selections.values()][0]?.model ?? null,
-      availability: summaryOnly ? priorAvailability.get(judge.name) ?? (selections.size ? '已读取票据' : '本地没有票据') : judge.availability,
+      availability: summaryOnly ? priorAvailability.get(judge.name) ?? (selections.size || failed ? '已读取票据' : '本地没有票据') : judge.availability,
       valid: selections.size, totals, byScenario, position, netPreference: netPreference(selections, vote),
-      failed: failures.get(judge.name).size, ...attemptStats.get(judge.name) }
+      failed, unreviewed: layout.size - selections.size - failed, ...attemptStats.get(judge.name) }
   })
   const quorum = tally(), byScenario = {}
   const disagreements = []
@@ -225,8 +230,8 @@ async function writeReport() {
   const pp = x => `${x >= 0 ? '+' : ''}${(x * 100).toFixed(1)}`
   const effect = r => r.point == null ? '—' : `${pp(r.point)}${r.interval ? ` [${r.interval.map(pp).join(', ')}]` : ''}`
   const md = (`# 辅学双答案模型盲评\n\n${status}\n\n同一批 ${pairs} 组。每票独立生成，只看题目、匿名答案和可见证据。两份评审稿的 A/B 顺序相反。原始票以匿名 ID 保存，汇总时才用原始对照表解盲。\n\n`
-    + '| 评审模型 | 有效票 | 新底座胜 | 旧实现胜 | 差不多 | 净偏好（百分点） | 请求 | 输入 token | 输出 token | 未回报用量 |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
-    + rows.map(r => `| ${r.judge} | ${r.valid}/${pairs} | ${r.totals.new} | ${r.totals.current} | ${r.totals.tie} | ${effect(r.netPreference)} | ${r.attempts} | ${r.input} | ${r.output} | ${r.usageMissing} |`).join('\n') + '\n'
+    + '| 评审模型 | 有效票 | 评审失败 | 未评 | 新底座胜 | 旧实现胜 | 差不多 | 净偏好（百分点） | 请求 | 输入 token | 输出 token | 未回报用量 |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n'
+    + rows.map(r => `| ${r.judge} | ${r.valid}/${pairs} | ${r.failed} | ${r.unreviewed} | ${r.totals.new} | ${r.totals.current} | ${r.totals.tie} | ${effect(r.netPreference)} | ${r.attempts} | ${r.input} | ${r.output} | ${r.usageMissing} |`).join('\n') + '\n'
     + rows.filter(r => !r.route).map(r => `\n- ${r.judge}：${r.availability}。`).join('')
     + '\n\n净偏好是（新底座胜 − 旧实现胜）除以有效票。平局计入分母。括号内为按配对批次重采样的 95% 区间。区间只反映题目抽样的不确定性。表中 token 来自正式请求，含重试，不含连通性探测。'
     + `\n\n同一结论至少两票才计入合计。新底座 ${votes.new} 组，旧实现 ${votes.current} 组，差不多 ${votes.tie} 组。分歧 ${votes.unresolved} 组，票数不足 ${votes.insufficient} 组。三模型齐票 ${votes.threeJudged} 组。\n\n`

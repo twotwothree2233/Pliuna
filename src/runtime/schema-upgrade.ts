@@ -11,7 +11,7 @@ import type { PluginCopy } from './plugins/package'
 import type { RestoreJournal } from './restore-journal'
 import { installChapterSchema } from './runner/chapter-state'
 import { installContentTreeSchema } from './runner/content-tree-state'
-import { installProductionIdentitySchema } from './runner/production-identity'
+import { installProductionIdentitySchema } from './runner/production-schema'
 import { installHarnessSchema } from './harness/schema'
 import { installAnswerIntents } from './learning/answer-intents'
 

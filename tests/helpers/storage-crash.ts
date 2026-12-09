@@ -1,3 +1,4 @@
+import { fixtureStorageOperation, openStorageFixture } from './business-fixture'
 import fs from 'node:fs'
 import { dirname, join } from 'node:path'
 import Database from 'better-sqlite3'
@@ -34,7 +35,7 @@ Database.prototype.prepare = function (this: Database.Database, sql: string) {
   return statement
 } as typeof Database.prototype.prepare
 const store = new RuntimeStore(directory)
-const task = store.create('中断验收'), run = store.start(task.task.id, 'held', 'fixture', [])
-store.modelTool(task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: '中断材料', content: { type: 'text', text: 'original' } } })
+const task = store.create('中断验收'), run = openStorageFixture(store, task.task.id)
+fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: '中断材料', content: { type: 'text', text: 'original' } } })
 if (point === 'after_commit') hold()
 throw new Error('Crash point not reached')

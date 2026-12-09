@@ -109,9 +109,7 @@ it('keeps application agent code and role prompts while excluding root-only loca
     ['out/.github/workflows/build.yml', 'unrelated GitHub configuration'],
     ['out/.github/ISSUE_TEMPLATE/bug.md', 'unrelated GitHub template']
   ])
-  for (const name of ['agent', 'approval', 'summary']) {
-    assets.set(`out/main/prompts/${name}-v0.1.txt`, readFileSync(`src/runtime/model/prompts/${name}-v0.1.txt`, 'utf8'))
-  }
+  assets.set('out/main/prompts/approval-v0.1.txt', readFileSync('src/runtime/model/prompts/approval-v0.1.txt', 'utf8'))
   for (const [path, body] of assets) put(root, path, body)
   const { app, plugin } = stageDesktop(root, stage, target)
   for (const [path, body] of assets) expect(readFileSync(join(app, path), 'utf8')).toBe(body)

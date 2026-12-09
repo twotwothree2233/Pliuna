@@ -10,6 +10,8 @@ export interface ConversationBinding {
   through_sequence: number
   reply_to_request_id: string | null
   resource_ids?: string[]
+  /** Set only from a trusted, explicit input selection. */
+  reference?: { message_id: string; request_id: string | null }
 }
 export interface ConversationResult {
   id: string
@@ -106,6 +108,11 @@ const legacyRecordKinds = `
 
 function invalid(): never { throw new ContractError('CONVERSATION_INVALID', 'Conversation binding is invalid; original records are retained') }
 function validSequence(value: unknown): value is number { return Number.isSafeInteger(value) && (value as number) >= 0 }
+export function conversationBoundary(db: Database.Database, task: string): number {
+  const next = db.prepare("SELECT next_sequence FROM tasks WHERE id=? AND state='active'").pluck().get(task) as number | undefined
+  if (next === undefined || !validSequence(next) || next < 1) return invalid()
+  return next - 1
+}
 function bindingValue(binding: ConversationBinding): void {
   if (!binding || binding.version !== 1 || !validSequence(binding.through_sequence)
     || binding.reply_to_request_id !== null && (typeof binding.reply_to_request_id !== 'string' || !binding.reply_to_request_id)

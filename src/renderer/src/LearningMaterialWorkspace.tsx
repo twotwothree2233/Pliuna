@@ -1,4 +1,4 @@
-import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { Component, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import type { LearningMaterial, LearningFragment, LearningFragmentRef, LearningMaterialFocus, LearningMaterialPage } from '../../shared/learning-presentation'
 import type { LearningSource } from '../../shared/types'
 import { materialHelpPurposes, type GuidanceState, type MaterialHelpPurpose } from '../../shared/learning-guidance'
@@ -14,6 +14,8 @@ import { MaterialBinaryPreview } from './MaterialBinaryPreview'
 import { WorkspaceIcon } from './WorkspaceIcon'
 
 export type MaterialLocation = { requestId?: string; documentId?: string; version?: string; blockId?: string; sectionKey?: string; questionRevision?: number; passive?: boolean }
+type OutlineHeading = { id: string; blockId: string; key: string; title: string; depth: number }
+type OutlineNode = OutlineHeading & { children: OutlineNode[] }
 
 export function LearningMaterialWorkspace({ taskId, cursor, active, writable, modelId, target, onAsk, onAnswer, onMaterial }: {
   taskId: string; cursor?: number; active: boolean; writable: boolean; modelId: string; target?: MaterialLocation
@@ -26,6 +28,8 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
   const [retry, setRetry] = useState(0), [failed, setFailed] = useState(false), [loadingOlder, setLoadingOlder] = useState(false)
   const [location, setLocation] = useState<MaterialLocation>(target ?? {}), [ready, setReady] = useState(false)
   const [directoryOpen, setDirectoryOpen] = useState(false)
+  const [directoryCollapsed, setDirectoryCollapsed] = useState(false)
+  const [readingLocation, setReadingLocation] = useState<MaterialLocation>()
   const scroll = useRef<HTMLDivElement>(null), lastTarget = useRef<MaterialLocation>(undefined)
   const paneVisible = useWorkspaceContentVisible(), visible = active && paneVisible
   const reading = useRef(new Map<string, MaterialLocation>()), saved = useRef<string | undefined>(undefined)
@@ -104,6 +108,7 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
   function savePosition(next: MaterialLocation) {
     if (!next.documentId) return
     reading.current.set(next.documentId, next)
+    setReadingLocation(previous => previous?.documentId === next.documentId && previous?.blockId === next.blockId && previous?.sectionKey === next.sectionKey ? previous : next)
     if (!writable) return
     const anchor: ReadingAnchor = { document_id: next.documentId, ...(next.blockId ? { block_id: next.blockId } : {}),
       ...(next.blockId && next.sectionKey && next.sectionKey.length <= 1000 ? { section_key: next.sectionKey } : {}) }
@@ -144,29 +149,37 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
     const next = heading || block || article
     if (location.documentId || location.requestId) {
       lastJump.current = performance.now()
-      if (location.passive) next.scrollIntoView({ block: 'start' }); else jump(next)
+      jump(next, !location.passive)
       savePosition({ documentId, blockId: block ? blockId : undefined, sectionKey: heading ? sectionKey : undefined, questionRevision: block ? questionRevision : undefined })
     }
     else if (area) area.scrollTop = 0
   }, [visible, documentId, fragment, taskId, location])
   const toggle = useRef<HTMLButtonElement>(null)
+  const hasDirectory = materials.length > 0 || catalog?.next_before != null || failed
+  const outlineLocation = readingLocation?.documentId === documentId ? readingLocation : location.documentId === documentId ? location : undefined
   return <div className="material-workspace" role="tabpanel" id="learning-panel" aria-labelledby="tab-learning" hidden={!active}>
-    <div className="material-layout" data-directory-open={directoryOpen}>
-      <button ref={toggle} type="button" className="material-directory-toggle" aria-expanded={directoryOpen} aria-controls="learning-material-directory" onClick={() => setDirectoryOpen(value => !value)}><WorkspaceIcon name="doc" />目录</button>
+    <div className="material-layout" data-has-directory={hasDirectory} data-directory-open={directoryOpen} data-directory-collapsed={directoryCollapsed}>
+      {hasDirectory && <>
+      <div className="material-directory-header">
+        {!directoryCollapsed && <h2 className="material-directory-label">学习材料</h2>}
+        <button type="button" className="material-directory-toggle material-directory-wide-toggle" aria-expanded={!directoryCollapsed}
+          aria-controls="learning-material-directory" onClick={() => setDirectoryCollapsed(value => !value)}>
+          <WorkspaceIcon name={directoryCollapsed ? 'doc' : 'chevron'} />{directoryCollapsed ? '展开目录' : '收起目录'}
+        </button>
+      </div>
+      <button ref={toggle} type="button" className="material-directory-toggle material-directory-compact-toggle" aria-expanded={directoryOpen} aria-controls="learning-material-directory" onClick={() => setDirectoryOpen(value => !value)}><WorkspaceIcon name="doc" />{directoryOpen ? '收起目录' : '目录'}</button>
       <nav id="learning-material-directory" className="material-directory" aria-label="学习材料目录" onKeyDown={event => {
-        if (event.key === 'Escape' && directoryOpen) { setDirectoryOpen(false); toggle.current?.focus() }
+        if (event.key === 'Escape' && directoryOpen && toggle.current?.getClientRects().length) { setDirectoryOpen(false); toggle.current.focus() }
       }}>
-        <ul>{materials.map(entry => {
-          const selected = entry.document_id === documentId
-          return <li key={entry.document_id}><button type="button" className="material-directory-item" data-material-entry={entry.document_id} aria-current={selected ? 'page' : undefined}
-            onClick={() => choose({ ...(reading.current.get(entry.document_id) ?? {}), documentId: entry.document_id })}>{entry.title}</button>
-            {selected && parsed.sections.length > 0 && <ul className="material-directory-sections" aria-label="章节">{parsed.sections.map(section =>
-              <li key={section.id} style={{ paddingInlineStart: `${Math.min(3, Math.max(0, section.depth - 2)) * .55}rem` }}><button type="button" className="material-directory-item" onClick={() => choose({ documentId, blockId: section.blockId, sectionKey: section.key })}>{section.title}</button></li>)}</ul>}
-          </li>
-        })}</ul>
-        {catalog?.next_before != null && <button type="button" disabled={loadingOlder} onClick={() => { setLoadingOlder(true); setPages(value => value + 1) }}>更早的学习材料</button>}
-        {failed && <button type="button" onClick={() => setRetry(x => x + 1)}>重新读取学习材料</button>}
-      </nav>
+        <h2 className="material-directory-label material-directory-compact-label">学习材料</h2>
+        {materials.length > 0 && <ul className="material-directory-documents" aria-label="材料列表">{materials.map(entry =>
+          <li key={entry.document_id}><button type="button" className="material-directory-item" data-material-entry={entry.document_id} aria-current={entry.document_id === documentId ? 'page' : undefined}
+            onClick={() => choose({ ...(reading.current.get(entry.document_id) ?? {}), documentId: entry.document_id })}>{entry.title}</button></li>)}</ul>}
+        {catalog?.next_before != null && <button type="button" className="material-directory-action" disabled={loadingOlder} onClick={() => { setLoadingOlder(true); setPages(value => value + 1) }}>{loadingOlder ? '正在读取…' : '更早的学习材料'}</button>}
+        {failed && <button type="button" className="material-directory-action" onClick={() => setRetry(x => x + 1)}>重新读取学习材料</button>}
+        {documentId && parsed.outline.length > 0 && <MaterialOutline key={documentId} nodes={parsed.outline} current={outlineLocation}
+          onJump={section => choose({ documentId, blockId: section.blockId, sectionKey: section.key })} />}
+      </nav></>}
       <div className="workspace-scroll learning-scroll" ref={scroll} onScroll={rememberReading}>
         <div className="learning-reading material-reading" aria-label="学习材料">
           {documentId && material ? <MaterialDocument key={documentId} material={material} fragment={fragment} markup={parsed.markup} taskId={taskId} cursor={cursor} modelId={modelId} writable={writable && !historical} onAsk={historical ? undefined : onAsk} onAnswer={historical ? undefined : onAnswer} blockTarget={location} />
@@ -181,20 +194,73 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
   </div>
 }
 
-function projectMaterial(fragment: LearningFragment | null, sources?: LearningMaterial['sources']) {
-  const sections: { id: string; blockId: string; title: string; depth: number; key?: string }[] = []
-  const markup = new Map<string, ReturnType<typeof parseContentMarkup>>()
-  for (const block of fragment?.blocks ?? []) {
-    if (block.title) sections.push({ id: block.id, blockId: block.id, title: block.title, depth: 2, key: structuredTitleKey })
-    if (block.kind !== 'markdown') continue
-    const parsed = parseContentMarkup(block.fallback, { sources })
-    markup.set(block.id, parsed)
-    for (const heading of parsed.headings) sections.push({ id: `${block.id}:${heading.key}`, blockId: block.id, title: heading.title, depth: heading.depth, key: heading.key })
+function outlineTree(headings: readonly OutlineHeading[]): OutlineNode[] {
+  const roots: OutlineNode[] = [], ancestors: OutlineNode[] = []
+  for (const heading of headings) {
+    while (ancestors.length && ancestors.at(-1)!.depth >= heading.depth) ancestors.pop()
+    const node: OutlineNode = { ...heading, children: [] }
+    const siblings = ancestors.at(-1)?.children ?? roots
+    siblings.push(node)
+    ancestors.push(node)
   }
-  return { sections, markup }
+  return roots
 }
 
-const jump = (node?: HTMLElement | null) => { node?.scrollIntoView({ block: 'start' }); node?.focus({ preventScroll: true }) }
+function projectMaterial(fragment: LearningFragment | null, sources?: LearningMaterial['sources']) {
+  const outline: OutlineNode[] = [], loose: OutlineHeading[] = []
+  const markup = new Map<string, ReturnType<typeof parseContentMarkup>>()
+  for (const block of fragment?.blocks ?? []) {
+    const parsed = block.kind === 'markdown' ? parseContentMarkup(block.fallback, { sources }) : undefined
+    if (parsed) markup.set(block.id, parsed)
+    const headings = parsed?.headings.map(heading => ({ ...heading, id: `${block.id}:${heading.key}`, blockId: block.id })) ?? []
+    if (block.title) {
+      outline.push(...outlineTree(loose.splice(0)), { id: block.id, blockId: block.id, title: block.title, depth: 0, key: structuredTitleKey, children: outlineTree(headings) })
+    } else for (const heading of headings) loose.push(heading)
+  }
+  outline.push(...outlineTree(loose))
+  return { outline, markup }
+}
+
+function outlineTrail(nodes: readonly OutlineNode[], current: MaterialLocation | undefined): string[] {
+  for (const node of nodes) {
+    if (node.blockId === current?.blockId && node.key === (current.sectionKey ?? structuredTitleKey)) return [node.id]
+    const children = outlineTrail(node.children, current)
+    if (children.length) return [node.id, ...children]
+  }
+  return []
+}
+
+function MaterialOutline({ nodes, current, onJump }: { nodes: readonly OutlineNode[]; current?: MaterialLocation; onJump(node: OutlineHeading): void }) {
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({})
+  const outlineId = useId(), trail = outlineTrail(nodes, current), active = trail.at(-1)
+  function rows(items: readonly OutlineNode[], root = false) {
+    return items.map(node => {
+      const hasChildren = node.children.length > 0
+      const open = expanded[node.id] ?? (trail.includes(node.id) || (root && items.length === 1))
+      const branchId = `${outlineId}-${encodeURIComponent(node.id)}`
+      return <li key={node.id}>
+        <div className="material-outline-row">
+          {hasChildren && <button type="button" className="material-outline-toggle" aria-label={`${open ? '折叠' : '展开'}：${node.title}`}
+            aria-expanded={open} aria-controls={branchId} onClick={() => setExpanded(previous => ({ ...previous, [node.id]: !open }))}><WorkspaceIcon name="chevron" /></button>}
+          <button type="button" className="material-directory-item" aria-current={node.id === active ? 'location' : undefined} onClick={() => onJump(node)}>{node.title}</button>
+        </div>
+        {hasChildren && <ul className="material-outline-nested" id={branchId} hidden={!open}>{rows(node.children)}</ul>}
+      </li>
+    })
+  }
+  return <section className="material-outline" aria-labelledby={`${outlineId}-heading`}>
+    <h2 id={`${outlineId}-heading`} className="material-directory-label">章节</h2>
+    <ul className="material-outline-list">{rows(nodes, true)}</ul>
+  </section>
+}
+
+function jump(node?: HTMLElement | null, focus = true) {
+  const viewport = node?.closest<HTMLElement>('.learning-scroll')
+  if (!node || !viewport) return
+  const margin = Number.parseFloat(getComputedStyle(node).scrollMarginTop) || 0
+  viewport.scrollTop += node.getBoundingClientRect().top - viewport.getBoundingClientRect().top - viewport.clientTop - margin
+  if (focus) node.focus({ preventScroll: true })
+}
 
 class ReadingPosition extends Component<{ version: string; children: ReactNode }> {
   private root = { current: null as HTMLDivElement | null }

@@ -111,17 +111,20 @@ export class SegmentLedger {
 
   keepAlive(run: HarnessRun, work: HarnessWork, attempt: Attempt, leaseMs: number, parent: AbortSignal) {
     const lost = new AbortController(), signal = AbortSignal.any([parent, lost.signal])
+    const close = () => { clearInterval(timer); signal.removeEventListener('abort', close) }
     const timer = setInterval(() => {
-      if (signal.aborted) { clearInterval(timer); return }
+      if (signal.aborted) { close(); return }
       try {
         this.db.transaction(() => {
           this.qualify(run, work, attempt)
           this.db.prepare("UPDATE harness_attempts SET expires_at=? WHERE id=? AND state='active'").run(this.clock() + leaseMs, attempt.id)
         }).immediate()
-      } catch (error) { clearInterval(timer); lost.abort(error) }
+      } catch (error) { lost.abort(error) }
     }, Math.max(1, Math.floor(leaseMs / 3)))
     timer.unref()
-    return { signal, close: () => clearInterval(timer) }
+    signal.addEventListener('abort', close, { once: true })
+    if (signal.aborted) close()
+    return { signal, close }
   }
 
   authorizeResult(run: HarnessRun, work: HarnessWork, attempt: Attempt): void {

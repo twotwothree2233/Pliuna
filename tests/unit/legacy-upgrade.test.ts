@@ -11,6 +11,7 @@ import { RuntimeStore } from '../../src/runtime/store'
 import { digest } from '../../src/runtime/resources'
 import { readBusinessSchema } from '../../src/runtime/schema-upgrade'
 import type { Bundle } from '../../src/shared/contracts.generated'
+import { closeStorageFixture, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 
 type Row = Record<string, any>
 const homes: string[] = []
@@ -32,13 +33,13 @@ const restore = async (store: RuntimeStore): Promise<Row> => {
   const active = state(store).active
   return call(store, 'maintenance.restore', { token: begin(store), point_id: active.id, database_sha256: active.database_sha256, inputs_saved: true, confirm_replace_newer_data: true })
 }
-function write(store: RuntimeStore, task: string, input: Row): any {
+function write(store: InstanceType<typeof LegacyRuntimeStore>, task: string, input: Row): any {
   vi.useFakeTimers()
   const run = store.start(task, 'held fixture', 'fixture', [])
   try { return store.modelTool(task, run, { type: 'write', input }) }
   finally { call(store, 'run.cancel', { task_id: task, run_id: run }); vi.useRealTimers() }
 }
-function resource(store: RuntimeStore, task: string, text: string): string {
+function resource(store: InstanceType<typeof LegacyRuntimeStore>, task: string, text: string): string {
   return write(store, task, { type: 'resource.create', display_name: '旧版资料', content: { type: 'text', text } }).data.id
 }
 function retire(store: RuntimeStore, file: string, interrupt = false): Row {
@@ -112,7 +113,7 @@ async function legacyProfile(outcome: 'completed' | 'rolled_back' = 'completed')
 type Profile = Awaited<ReturnType<typeof legacyProfile>>
 function open(profile: Profile): RuntimeStore {
   expect(applicationDirectory(profile.home)).toBe(profile.root)
-  current = new RuntimeStore(profile.root)
+  current = new RuntimeStore(profile.root, undefined, { viewReplacement: true, legacyDataUpgrade: true })
   return current
 }
 function unpin(store: RuntimeStore, profile: Profile): void {
@@ -197,7 +198,14 @@ it('exports an old restored view to an actual HTML file while preserving legacy 
 it('restores an old effective point again after upgrade and retains both old and newly rolled-back data', async () => {
   const profile = await legacyProfile(), store = open(profile); unpin(store, profile)
   const migration = upgradeOperation(profile)
-  const newerTask = store.create('升级后新增任务').task.id, newerResource = resource(store, newerTask, 'NEW_ROLLBACK_RESOURCE')
+  const newerTask = store.create('升级后新增任务').task.id
+  const source = openStorageFixture(store, newerTask)
+  let newerResource: string
+  try {
+    newerResource = (fixtureStorageOperation(store, newerTask, source, { type: 'write', input: {
+      type: 'resource.create', display_name: '升级后资料', content: { type: 'text', text: 'NEW_ROLLBACK_RESOURCE' },
+    } }) as { data: { id: string } }).data.id
+  } finally { closeStorageFixture(store, newerTask, source) }
   const result = await restore(store)
   expect(result).toMatchObject({ phase: 'idle', restore: { last: { phase: 'completed' } } })
   expect(store.tasks()).toEqual(profile.pointTasks)
