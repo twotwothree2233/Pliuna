@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest } from '../helpers/submission-wire'
 import { randomUUID } from 'node:crypto'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -27,11 +28,11 @@ test('managed presentation follows all themes without changing drafts or SVG ser
   const app = await electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: directory } })
   try {
     const page = await app.firstWindow()
-    const call = (request: unknown) => page.evaluate(async request => {
-      const result = await window.pliuna.request(request as any)
+    const call = (async (request: TestHostRequest) => {
+      const result = await page.evaluate(sendTestRequest, request)
       if (!result.ok) throw Error(result.error.code)
       return result.data as any
-    }, request)
+    })
     await call({ type: 'model.configure', configuration: { id: 'theme-test', base_url: server.url, wire_model_id: 'wire', context_tokens: 100000, max_output_tokens: 8192, compatibility_profile: 'chat-max-tokens' }, api_key: 'synthetic-theme-key', confirm_memory_only: true })
     await call({ type: 'model.test', model_id: 'theme-test', role: 'main', confirm_cost: true })
     await page.getByRole('button', { name: '创建第一个任务', exact: true }).click()

@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from './submission-store'
 import { runtimeFeatures } from '../../src/runtime/features'
 import type { LearningHarnessRuntime } from '../../src/runtime/learning/harness-runtime'
 import type { SegmentLedger } from '../../src/runtime/harness/segments'
@@ -17,6 +17,8 @@ const [root, point, task, requestId, crashPoint, peerTask, peerRequest] = proces
 const originalPoint = crashPoint ?? point
 const dual = originalPoint === 'parallel-tool-wait'
 const practiceCrash = originalPoint?.startsWith('practice-') ?? false
+const submissionCrash = originalPoint?.startsWith('submission-') ?? false
+const quietCrash = originalPoint === 'default-stop-accepted'
 const handoffCrash = originalPoint?.startsWith('handoff-') ?? false
 const directHandoff = originalPoint?.startsWith('handoff-direct-') ?? false
 const revokedHandoff = originalPoint === 'handoff-direct-revoked'
@@ -32,9 +34,15 @@ const adapter = new ChatAdapter(), service = new ModelService(adapter)
 const model = 'delivery-crash', text = (text = ''): Completion => ({ text, finish: 'stop', calls: [] })
 const tool = (name: string, args: object, id = name): Completion => ({ text: '', finish: 'tool_calls', calls: [{ id, type: 'function', function: { name, arguments: JSON.stringify(args) } }] })
 let calls = 0, sourceId: string | undefined
+let releaseQuiet: ((completion: Completion) => void) | undefined
 const sentHandoffs: string[] = []
 adapter.complete = async (_config, _key, messages, definitions) => {
   calls++
+  if (submissionCrash && messages.some(item => item.content === 'Set up recovery practice.'))
+    return tool('publish_learning_material', { title: 'Recovery practice', finish: true,
+      blocks: [{ kind: 'exercise', label: 'Intervals', question: 'What is the interval?' }] })
+  if (quietCrash && messages.some(item => item.content === 'End without a delivery.'))
+    return new Promise(resolve => { releaseQuiet = resolve })
   if (historyCrash) {
     if (messages.some(item => item.content === 'Seed history before admission.')) return text('Original authorized note.')
     if (messages.some(item => item.content === 'Seed history after admission.')) return text('Late note.')
@@ -294,6 +302,67 @@ if (originalPoint === 'unknown-after-dispatch') {
   host.extraTools = (...args) => [...extras(...args), external]
 }
 async function run() {
+  if (submissionCrash || quietCrash) {
+    const send = (value: object, hold: boolean) => {
+      if (hold) {
+        process.send!(value)
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 12_000)
+        throw Error('Expected process to be killed at the boundary')
+      }
+      store.close()
+      process.send!(value, () => process.disconnect())
+    }
+    if (quietCrash) {
+      if (point === 'reopen') {
+        const ended = await wait(requestId!, 'completed')
+        const finishes = db.prepare("SELECT count(*) FROM harness_events WHERE run_id=? AND kind='work.ended'").pluck().get(ended.run_id)
+        const replies = invoke<TaskMessagePage>('host.messages.page').items.filter(item => item.request_id === requestId && item.role === 'assistant').length
+        send({ task: task_id, request: requestId, run: ended.run_id, calls, finishes, replies, receipts: receipt(ended.run_id) }, false)
+      } else {
+        const main = submit('End without a delivery.', 'sidebar')
+        for (let i = 0; !releaseQuiet && i < 250; i++) await delay(20)
+        if (!releaseQuiet) throw Error('Quiet turn not dispatched')
+        const peer = store.create('Independent quiet-stop peer').task.id
+        const another = invoke<State>('request.submit', { task_id: peer, request_key: randomUUID(), model_config_id: model,
+          text: 'Independent stop', resource_ids: [], import_ids: [], learning_workspace: { delivery: 'sidebar' } })
+        await wait(another.request_id, 'completed', peer)
+        const accept = kernel.acceptModelTurn.bind(kernel)
+        kernel.acceptModelTurn = (...args) => {
+          accept(...args)
+          if (args[0].id === main.run_id && args[4] === 'stop') send({ task: task_id, request: main.request_id, run: main.run_id, calls, peer: another.request_id }, true)
+        }
+        releaseQuiet(text())
+        await wait(main.request_id, 'completed')
+      }
+      return
+    }
+    const counts = () => db.prepare(`SELECT (SELECT count(*) FROM learning_material_attempts WHERE task_id=@task AND answer_id IS NOT NULL) answers,
+      (SELECT count(*) FROM records WHERE task_id=@task AND kind='learning.practice.input') inputs,
+      (SELECT count(*) FROM requests WHERE task_id=@task)-1 requests,
+      (SELECT count(*) FROM harness_runs WHERE task_id=@task)-1 feedback`).get({ task: task_id })
+    const lookup = (request_key: string) => invoke<{ request_id: string; answer: { answer_id: string } } | null>('host.learning.request', { request_key })
+    if (point === 'reopen') {
+      const result = lookup(requestId!)
+      send({ task: task_id, request: requestId, result, counts: counts() }, false)
+      return
+    }
+    const lesson = submit('Set up recovery practice.', 'material')
+    await wait(lesson.request_id, 'completed')
+    const entry = invoke<LearningMaterialPage>('host.learning.materials').materials[0]!
+    const request_key = randomUUID(), intent_key = randomUUID(), response = { text: 'One interval.' }
+    const question = { document_id: entry.document_id, block_id: 'block-1', question_revision: 1 }
+    const evidence = () => ({ task: task_id, request: request_key, result: lookup(request_key), counts: counts() })
+    if (point === 'submission-before-commit') {
+      const accept = kernel.accept.bind(kernel)
+      kernel.accept = (...args) => { const value = accept(...args); send(evidence(), true); return value }
+    } else {
+      const queue = (store as unknown as { requests: { tickTask(task: string): unknown } }).requests
+      queue.tickTask = () => send(evidence(), true)
+    }
+    invoke('request.submit', { request_key, model_config_id: model, text: 'Assess my formal answer.', resource_ids: [], import_ids: [],
+      learning_feedback: { material_question: question, intent_key, response } })
+    throw Error('Expected forced admission boundary')
+  }
   if (historyCrash && point !== 'reopen') {
     const seed = submit('Seed history before admission.', 'material')
     await wait(seed.request_id, 'completed')

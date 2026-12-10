@@ -8,7 +8,7 @@ interface LocalWebOptions {
   root: string
   port: number
   platform: string
-  request(input: unknown): HostResponse | Promise<HostResponse>
+  request(input: unknown, readSignal?: AbortSignal): HostResponse | Promise<HostResponse>
 }
 export interface LocalWebServer { url: string; close(): Promise<void> }
 
@@ -88,7 +88,15 @@ export async function startLocalWebServer(options: LocalWebOptions): Promise<Loc
           const large = error instanceof Error && error.message === 'WEB_REQUEST_TOO_LARGE'
           json(response, large ? 413 : 400, failure(large ? 'WEB_REQUEST_TOO_LARGE' : 'WEB_REQUEST_INVALID', 'Invalid local web request')); return
         }
-        json(response, 200, await options.request(input))
+        if ((input as { type?: string } | null)?.type === 'plugin.operation.status') {
+          const read = new AbortController(), cancel = () => read.abort()
+          response.once('close', cancel)
+          if (response.destroyed) cancel()
+          try {
+            const result = await options.request(input, read.signal)
+            if (!response.destroyed) json(response, 200, result)
+          } finally { response.off('close', cancel) }
+        } else json(response, 200, await options.request(input))
         return
       }
       if (request.method !== 'GET' && request.method !== 'HEAD') { json(response, 405, failure('WEB_METHOD_INVALID', 'GET required')); return }

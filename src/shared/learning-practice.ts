@@ -14,8 +14,8 @@ export type LearningPracticeRequest = { type: 'host.learning.practice'; task_id:
   | { action: 'view' | 'stop' | 'review' }
   | { action: 'transfer.open'; candidate_id: string }
   | { action: 'draft'; response: PracticeResponse; expected_revision: number }
-  | { action: 'submit'; intent_key: string; response: PracticeResponse }
-  | { action: 'receipt'; intent_key: string }
+  | { action: 'submit'; request_key: string; intent_key: string; expected_epoch: string; response: PracticeResponse }
+  | { action: 'receipt'; intent_key: string; expected_epoch: string }
   | { action: 'help'; purpose: 'hint' | 'solution' | 'transfer'; model_config_id: string; prepare?: true; candidate_id?: string; operation_key?: string }
 )
 export type LearningReadingRequest = { type: 'host.learning.reading'; task_id: string } & (

@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
@@ -112,7 +113,7 @@ for (const ending of ['cancel', 'quit'] as const) test(`ordinary plugin ${ending
   delete env.TRELLIS_TEST_RUNNER_COLLATOR
   const launch=()=>electron.launch({executablePath:repairedPath,args:repairedArgs,env:{...env,NODE_OPTIONS:'',ELECTRON_RUN_AS_NODE:'',ELECTRON_RENDERER_URL:'',PLIUNA_TEST_DATA:fixture.root}})
   let app=await launch(),page=await app.firstWindow()
-  const call=async(request:any):Promise<any>=>{const result=await page.evaluate(r=>window.pliuna.request(r),request);if(!result.ok)throw Error(`${request.type}: ${result.error.code}: ${result.error.message} (fixture ${fixture.root})`);return result.data}
+  const call=async(request:any):Promise<any>=>{const result=await page.evaluate(sendTestRequest,request);if(!result.ok)throw Error(`${request.type}: ${result.error.code}: ${result.error.message} (fixture ${fixture.root})`);return result.data}
   try{
     await call({type:'model.configure',configuration:{id:'review',base_url:server.url,wire_model_id:'synthetic',context_tokens:100000,max_output_tokens:4096,compatibility_profile:'chat-max-tokens'},api_key:'synthetic-only',confirm_memory_only:true})
     await call({type:'model.test',model_id:'review',role:'main',confirm_cost:true})

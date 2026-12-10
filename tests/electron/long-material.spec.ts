@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -38,7 +39,7 @@ test('long plaintext selection, independent tail evidence, request accounting an
   let app = await launch(), page = await app.firstWindow()
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   const call = async (request: any): Promise<any> => {
-    const response = await page.evaluate(r => window.pliuna.request(r), request)
+    const response = await page.evaluate(sendTestRequest, request)
     if (!response.ok) throw Error(response.error.code)
     return response.data
   }

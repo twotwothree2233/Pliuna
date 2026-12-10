@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest, type TestHostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { createServer, type ServerResponse } from 'node:http'
@@ -6,18 +7,18 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { FlowDetail, FlowOverview } from '../../src/shared/execution-flow'
-import type { HostRequest } from '../../src/shared/types'
+import type { TaskMessagePage } from '../../src/shared/types'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { reflectionBundle } from '../helpers/desktop-learning-model'
 import { chooseModel, closeSettings, configureModel, openSettings } from '../helpers/settings-ui'
 import { openTaskRecords } from '../helpers/workspace-ui'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
-const invoke = <T,>(page: Page, input: HostRequest) => page.evaluate(async query => {
-  const result = await window.pliuna.request(query)
+const invoke = <T,>(page: Page, input: HostRequest) => (async (query: TestHostRequest) => {
+  const result = await page.evaluate(sendTestRequest, query)
   if (!result.ok) throw Error(`${result.error.code}: ${result.error.message}`)
   return result.data as T
-}, input)
+})(input)
 const board = (page: Page) => page.getByRole('region', { name: '执行流程', exact: true })
 const openBoard = (page: Page) => page.getByRole('tab', { name: '执行流程', exact: true }).click()
 const section = (page: Page, name: string) => board(page).getByRole('region', { name: new RegExp(`^${name} `) })
@@ -172,11 +173,13 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
   test.setTimeout(90000)
   const root = await mkdtemp(join(tmpdir(), 'pliuna-flow-ui-')), model = 'flow-fixture', port = await freePort()
   const first = '第一条：解释读写冲突', second = '第二条：解释超时', publish = '制作一份讲义', main = '新版流程验收', idle = '另一个空任务'
+  const quiet = '这次可以安静结束'
   const held = new Map<string, ServerResponse>()
   let publishedOnce = 0
   const provider = await modelServer(({ body }, response) => {
     if (synthetic(body, response)) return
-    const prompt = body.messages.findLast((message: { role: string; content?: string }) => message.role === 'user' && [first, second, publish].includes(message.content ?? ''))?.content ?? ''
+    const prompt = body.messages.findLast((message: { role: string; content?: string }) => message.role === 'user' && [first, second, publish, quiet].includes(message.content ?? ''))?.content ?? ''
+    if (prompt === quiet) return textStream(response, '')
     if (prompt === first || prompt === second) { held.set(prompt, response); return }
     if (prompt !== publish || body.messages.some((message: { tool_call_id?: string }) => message.tool_call_id === 'flow-material')) { textStream(response, prompt === publish ? '' : '学习回复'); return }
     publishedOnce++
@@ -365,6 +368,12 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
     await expect(expander(desktop, p.request_id)).toHaveAttribute('aria-expanded', 'true')
     expect((await call<FlowOverview>({ type: 'host.execution.flow', task_id: task, mode: 'overview' })).groups.ended.items.map(item => item.request_id).sort())
       .toEqual([a, b, p].map(item => item.request_id).sort())
+    const originalMaterials = await call({ type: 'host.learning.materials', task_id: task })
+    const endedQuietly = await send(quiet)
+    await expander(desktop, endedQuietly.request_id).click()
+    await expect(row(desktop, endedQuietly.request_id)).toContainText('已结束 · 无正式交付')
+    expect((await call<TaskMessagePage>({ type: 'host.messages.page', task_id: task })).items.filter(item => item.request_id === endedQuietly.request_id).map(item => item.role)).toEqual(['user'])
+    expect(await call({ type: 'host.learning.materials', task_id: task })).toEqual(originalMaterials)
     await openSettings(desktop, '存储与恢复')
     const settings = desktop.getByRole('dialog', { name: '应用设置', exact: true })
     desktop.once('dialog', confirm => confirm.accept())
@@ -378,7 +387,7 @@ test('the same Harness board works in desktop and Web across concurrency, reconn
       missing = fill
     }
     await chooseTask(web, main); await openBoard(web)
-    await expect(section(web, '最近结束').getByRole('heading', { name: '最近结束 16' })).toBeVisible()
+    await expect(section(web, '最近结束').getByRole('heading', { name: '最近结束 17' })).toBeVisible()
     await expect(row(web, b.request_id)).toHaveCount(0)
     await section(web, '最近结束').getByRole('button', { name: '下一页最近结束请求' }).click()
     await expander(web, b.request_id).click()

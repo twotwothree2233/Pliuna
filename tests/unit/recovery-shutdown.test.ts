@@ -3,7 +3,7 @@ import Database from 'better-sqlite3'
 import { mkdtempSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 
 const stores: RuntimeStore[] = []
 afterEach(async () => { vi.restoreAllMocks(); for (const store of stores.splice(0)) await store.shutdown() })

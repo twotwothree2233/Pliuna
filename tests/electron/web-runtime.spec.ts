@@ -1,4 +1,6 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
+import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer, type ServerResponse } from 'node:http'
@@ -6,7 +8,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Bundle } from '../../src/shared/contracts.generated'
-import type { ArtifactCandidate, ArtifactIndex, CompositionBatch, ExecutionScope, HostRequest, Outline, OutlineSection, Snapshot, WorkDependency } from '../../src/shared/types'
+import type { ArtifactCandidate, ArtifactIndex, CompositionBatch, ExecutionScope, Outline, OutlineSection, Snapshot, WorkDependency } from '../../src/shared/types'
 import { chooseModel, configureModel } from '../helpers/settings-ui'
 import { frame, hostToolStream, modelServer, ROUTE_WORK, synthetic, textStream } from '../helpers/model-server'
 
@@ -47,14 +49,14 @@ test('desktop and Web share task history when launched together', async () => {
     const model = 'shared-history'
     await configureModel(desktop, { id: model, url: server.url, key: 'isolated-shared-key', model: 'shared-wire', context: 100000, output: 2048 })
     await chooseModel(desktop, model)
-    const submit = (text: string): HostRequest => ({ type: 'request.submit', task_id: task, model_config_id: model, text, resource_ids: [], import_ids: [] })
+    const submit = (text: string): HostRequest => ({ type: 'request.submit', task_id: task, expected_epoch: created.data.runtime_epoch, request_key: randomUUID(), model_config_id: model, text, resource_ids: [], import_ids: [] })
     const messages: HostRequest = { type: 'host.messages.page', task_id: task }
-    expect(await desktop.evaluate(request => window.pliuna.request(request), submit('来自桌面'))).toMatchObject({ ok: true })
+    expect(await desktop.evaluate(sendTestRequest, submit('来自桌面'))).toMatchObject({ ok: true })
     const webHistory = async () => (await web(messages)).data?.items.map((item: { text: string }) => item.text)
     await expect.poll(webHistory).toEqual(['来自桌面', '收到：来自桌面'])
     expect(await web(submit('来自网页'))).toMatchObject({ ok: true })
     await expect.poll(webHistory).toEqual(['来自桌面', '收到：来自桌面', '来自网页', '收到：来自网页'])
-    const fromDesktop = await desktop.evaluate(request => window.pliuna.request(request), messages)
+    const fromDesktop = await desktop.evaluate(sendTestRequest, messages)
     expect(fromDesktop).toMatchObject({ ok: true, data: { items: (await web(messages)).data.items } })
 
     const row = (page: Page) => page.locator('.task-row').filter({ hasText: 'Web 与桌面共用任务' })

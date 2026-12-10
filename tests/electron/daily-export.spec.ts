@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -6,7 +7,6 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { LearningFragment, LearningMaterialPage } from '../../src/shared/learning-presentation'
 import type { PracticeReceipt, PracticeState } from '../../src/shared/learning-practice'
-import type { HostRequest } from '../../src/shared/types'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
@@ -38,7 +38,7 @@ test('daily learning keeps the lesson, local edit and exact practice receipt aft
   const launch = () => electron.launch({ executablePath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root } })
   let app = await launch(), page = await app.firstWindow()
   const call = async <T,>(input: HostRequest) => {
-    const result = await page.evaluate(request => window.pliuna.request(request), input)
+    const result = await page.evaluate(sendTestRequest, input)
     if (!result.ok) throw Error(`${input.type}: ${result.error.code} ${result.error.message}`)
     return result.data as T
   }

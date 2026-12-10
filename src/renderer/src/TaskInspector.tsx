@@ -1,3 +1,5 @@
+import { useLearningSubmission } from './use-learning-submission'
+import { SubmissionRecovery } from './SubmissionRecovery'
 import type { MaterialPosition } from '../../shared/learning-guidance'
 import { type ReactNode, Fragment, useEffect, useRef, useState } from 'react'
 import type { LearningFormFeedbackPage, Snapshot, View } from '../../shared/types'
@@ -272,14 +274,23 @@ function FormFeedback({ taskId, answerId }: { taskId: string; answerId: string }
   </section>
 }
 
-export function AnswerHistory({ snapshot, onReturnToContent, onContinue, continueDisabled, initialId, onCloseTarget }: { snapshot: Snapshot; onReturnToContent(): void; onContinue(id: string): void; continueDisabled: boolean; initialId?: string; onCloseTarget(): void }) {
+export function AnswerHistory({ snapshot, modelId, onReturnToContent, onAccepted, continueDisabled, initialId, onCloseTarget }: { snapshot: Snapshot; modelId: string; onReturnToContent(): void; onAccepted(): void; continueDisabled: boolean; initialId?: string; onCloseTarget(): void }) {
+  const submission = useLearningSubmission(snapshot.task.id, 'historical-feedback', { onAccepted })
+  const onContinue = (answerId: string) => {
+    if (!confirm(`将选中的正式作答发送给当前主模型？\n作答 ID：${answerId}`)) return
+    void submission.submit({ type: 'request.submit', task_id: snapshot.task.id, expected_epoch: snapshot.runtime_epoch, request_key: crypto.randomUUID(),
+      text: '请根据原题和正式作答提供反馈。说明理由，并给出下一步练习建议。',
+      model_config_id: modelId, resource_ids: [], import_ids: [], learning_feedback: { answer_id: answerId } })
+  }
   const targetHeading = useRef<HTMLHeadingElement>(null)
   useEffect(() => { if (initialId) targetHeading.current?.focus() }, [initialId])
   return <section className="inspector history task-reading" aria-label="作答记录查看器">
     <header className="task-page-heading"><h2 ref={targetHeading} tabIndex={-1}>作答记录</h2><p>{snapshot.answer_total} 份正式提交 · 保留当时题目与答案</p></header>
     {!snapshot.answer_total && <div className="empty-state"><h3>尚无正式作答</h3><p>完成内容中的练习并明确提交后，可以在这里回看。</p><button onClick={onReturnToContent}>前往内容</button></div>}
     {initialId && <button type="button" onClick={onCloseTarget}>查看全部作答</button>}
-    <RecordBrowser key={initialId ?? ''} taskId={snapshot.task.id} kind="answer" label={initialId ? '原作答' : '全部作答'} initialId={initialId} onReturnToContent={onReturnToContent} onContinue={onContinue} continueDisabled={continueDisabled} answers={snapshot.answers} />
+    <SubmissionRecovery submission={submission} />
+    {submission.notice && <p role="status">{submission.notice}</p>}
+    <RecordBrowser key={initialId ?? ''} taskId={snapshot.task.id} kind="answer" label={initialId ? '原作答' : '全部作答'} initialId={initialId} onReturnToContent={onReturnToContent} onContinue={onContinue} continueDisabled={continueDisabled || submission.busy || !!submission.pending} answers={snapshot.answers} />
   </section>
 }
 

@@ -10,6 +10,7 @@ import { PluginReceiptLookup, PluginReceiptProviders } from '../../src/runtime/p
 import { pluginCapabilityId } from '../../src/runtime/plugins/directory'
 import { RuntimeStore } from '../../src/runtime/store'
 import type Database from 'better-sqlite3'
+import type { ManagedProcessTree } from '../../src/platform/process-tree'
 
 it('only sends original identity to registered receipt providers and rejects their host callbacks', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pliuna-plugin-receipt-provider-')), authority = new PluginControl(root)
@@ -35,15 +36,63 @@ it('only sends original identity to registered receipt providers and rejects the
   } finally { await processes.shutdown(); authority.close(); await rm(root, { recursive: true, force: true }) }
 }, 20_000)
 
+it('shares receipt checks, cancels callers independently and holds a process slot until exit', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pliuna-receipt-capacity-')), authority = new PluginControl(root)
+  const processes = new PluginProcesses(root, async copy => { await authority.executable(copy.digest) }, () => { throw Error('host callback') },
+    undefined, process.execPath, undefined, { capacity: 1, cleanupMs: 70 })
+  const active = processes as unknown as { children: Set<{ receiptOnly: boolean; tree: ManagedProcessTree; exited: Promise<void> }> }
+  let restoreTermination: (() => void) | undefined
+  try {
+    const fixture = await pluginReceiptFixture(root), copy = await authority.install(fixture.source)
+    await authority.grant(copy.digest, { local_code: true, cross_task: false })
+    const binding = { package_digest: copy.digest, capability: 'write' }, task_id = 'fixture-task'
+    const lookup = new PluginReceiptLookup(new PluginReceiptProviders(JSON.stringify([binding])), processes)
+    const identity = (operation_id: string) => ({ ...binding, task_id, operation_id })
+    const original = identity('original'), second = identity('queued'), withdrawn = identity('withdrawn'), final = identity('last-caller')
+    const id = pluginCapabilityId(copy.digest, 'write')
+    await fixture.publish(original.operation_id, { ...original, execution: 'success', data: { value: 'original result' } })
+    await writeFile(fixture.gate(original.operation_id), '')
+    const agent = new AbortController(), desktop = new AbortController(), leaving = new AbortController()
+    const cancelled = expect(lookup.lookup(copy, original, id, agent.signal)).rejects.toThrow('agent cancelled')
+    const remaining = lookup.lookup(copy, original, id, desktop.signal)
+    await vi.waitFor(async () => expect((await fixture.trace()).map(item => item.operation)).toContain(original.operation_id))
+    const running = [...active.children].find(item => item.receiptOnly)!
+    const terminate = vi.spyOn(running.tree, 'terminate').mockReturnValue(false)
+    restoreTermination = () => terminate.mockRestore()
+    const next = lookup.lookup(copy, second, id)
+    const dropped = expect(lookup.lookup(copy, withdrawn, id, leaving.signal)).rejects.toThrow('queued caller left')
+    leaving.abort(Error('queued caller left')); await dropped
+    agent.abort(Error('agent cancelled')); await cancelled
+    await rm(fixture.gate(original.operation_id))
+    await expect(remaining).resolves.toMatchObject({ kind: 'confirmed' })
+    expect([...active.children].filter(item => item.receiptOnly)).toHaveLength(1)
+    await expect(processes.execute(copy, task_id, { call_id: 'independent-read', capability: 'read', arguments: {}, references: [],
+      signal: new AbortController().signal, valid() {}, dispatch() {} })).resolves.toEqual({ value: 'independent read' })
+    expect((await fixture.trace()).filter(item => item.type === 'lookup').map(item => item.operation)).toEqual(['original'])
+    await expect(processes.stopForRebind()).rejects.toMatchObject({ code: 'PLUGIN_RECEIPT_CLEANUP_UNCONFIRMED' })
+    await expect(next).resolves.toEqual({ kind: 'provider_unavailable' })
+    expect([...active.children].filter(item => item.receiptOnly)).toHaveLength(1)
+    restoreTermination(); restoreTermination = undefined
+    processes.retryCleanup(); await running.exited
+    await expect(processes.stopForRebind()).resolves.toBeUndefined()
+    await writeFile(fixture.gate(final.operation_id), '')
+    const last = new AbortController(), lastResult = expect(lookup.lookup(copy, final, id, last.signal)).rejects.toThrow('last caller left')
+    await vi.waitFor(async () => expect((await fixture.trace()).map(item => item.operation)).toContain(final.operation_id))
+    const lastTree = [...active.children].find(item => item.receiptOnly)!
+    last.abort(Error('last caller left')); await lastResult; await lastTree.exited
+    expect((await fixture.trace()).filter(item => item.type === 'lookup').map(item => item.operation)).toEqual(['original', 'last-caller'])
+  } finally { restoreTermination?.(); await processes.shutdown(); authority.close(); await rm(root, { recursive: true, force: true }) }
+}, 20_000)
+
 it('settles a verified original only once and rejects stale authority, wrong identities and v1 calls', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pliuna-reconcile-original-')), fixture = await pluginReceiptFixture(root)
   const authority = new PluginControl(root), copy = await authority.install(fixture.source)
   await authority.grant(copy.digest, { local_code: true, cross_task: false }); authority.close()
   const binding = { package_digest: copy.digest, capability: 'write' }
   const store = new RuntimeStore(root, undefined, { viewReplacement: true, monty: false, pluginReceiptProviders: JSON.stringify([binding]) }, undefined, process.execPath)
-  const state = store as unknown as { db: Database.Database; epoch: string }
+  const state = store as unknown as { db: Database.Database; epoch: string; pluginProcesses: PluginProcesses }
   const task_id = store.create('Write owner').task.id, other = store.create('Independent task').task.id
-  const host = async (type: string, fields: object = {}) => store.handle({ type, task_id, ...fields }) as any
+  const host = async (type: string, fields: object = {}) => store.handle({ type, ...(type.startsWith('maintenance.') ? {} : { task_id }), ...fields }) as any
   const cap = pluginCapabilityId(copy.digest, binding.capability)
   const seed = (variant = 2) => {
     const operation_id = randomUUID(), request = randomUUID(), run = randomUUID(), input = randomUUID(), db = state.db
@@ -86,6 +135,37 @@ it('settles a verified original only once and rejects stale authority, wrong ide
     await fixture.publish(notRun.operation_id, { ...notRun, execution: 'not_executed' })
     await expect(lookup(notRun.operation_id)).resolves.toMatchObject({ operation_id: notRun.operation_id, execution: 'not_executed' })
     expect(count(notRun.operation_id)).toBe(1)
+
+    const processes = state.pluginProcesses as unknown as { receiptLimits: { cleanupMs: number }; children: Set<{ receiptOnly: boolean; invalid: boolean; tree: ManagedProcessTree; exited: Promise<void> }> }
+    processes.receiptLimits.cleanupMs = 100
+    const slow = seed(), slowReceipt = { ...slow, execution: 'success', data: { value: 'saved before database switch' } }
+    await fixture.publish(slow.operation_id, slowReceipt)
+    await writeFile(fixture.gate(slow.operation_id), '')
+    const inFlight = lookup(slow.operation_id)
+    await entered(slow.operation_id)
+    const process = [...processes.children].find(child => child.receiptOnly && !child.invalid)!
+    const termination = vi.spyOn(process.tree, 'terminate').mockReturnValue(false)
+    const begin = async () => (await host('maintenance.begin')).reservation.token as string
+    try {
+      await rm(fixture.gate(slow.operation_id))
+      const result = await inFlight
+      expect(result).toMatchObject({ execution: 'success', data: slowReceipt.data })
+      expect(count(slow.operation_id)).toBe(1)
+      const { active: point } = await host('maintenance.create', { token: await begin(), inputs_saved: true, replace_id: null })
+      const restore = async () => host('maintenance.restore', { token: await begin(), point_id: point.id, database_sha256: point.database_sha256,
+        inputs_saved: true, confirm_replace_newer_data: true })
+      const oldEpoch = state.epoch
+      await expect(restore()).rejects.toMatchObject({ code: 'PLUGIN_RECEIPT_CLEANUP_UNCONFIRMED' })
+      expect((await host('maintenance.status')).phase).toBe('idle')
+      expect(state.epoch).toBe(oldEpoch)
+      expect(processes.children.has(process)).toBe(true)
+      termination.mockRestore()
+      await expect(restore()).resolves.toMatchObject({ restore: { last: { point_id: point.id } } })
+      expect(state.epoch).not.toBe(oldEpoch)
+      expect(await lookup(slow.operation_id)).toEqual(result)
+      expect(count(slow.operation_id)).toBe(1)
+      expect((await fixture.trace()).filter(row => row.operation === slow.operation_id && (row.type === 'execute' || row.type === 'lookup'))).toMatchObject([{ type: 'lookup' }])
+    } finally { termination.mockRestore(); state.pluginProcesses.retryCleanup() }
 
     for (const invalidate of ['epoch', 'revoke'] as const) {
       const pending = seed()

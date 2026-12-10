@@ -36,7 +36,7 @@ import { LearningGuidance,type BoundGuidance,type GuidanceEvidence,type Preparat
 import { isCurrentLearningRun } from './harness-identity'
 import { authorityLearningVariant,explicitPreparationWork,learningContext,learningWorkspacePublicationWork,learningWorkspaceWork,tutoringReplySlot } from './harness-variant'
 import type { ExportLearningBody, ExportLearningMaterial, ExportMaterialBinding, ExportPracticeQuestion, ReadableExportBlock } from './material-export'
-import { MaterialPractice,materialPracticeContext } from './material-practice'
+import { MaterialPractice,materialPracticeContext, type QuestionSnapshot } from './material-practice'
 import type { LearningMaterials } from './materials'
 import { confirmLearningFeedback,formalLearningAnswer,formalPracticeContext,learningFormFeedback,type LearningFeedback } from './practice'
 import { LearningPresentation,learningBlockInput,learningPresentationSchema,materialPresentationSchema,presentationText,publicExercise,type StoredLearningBlock } from './presentation'
@@ -225,7 +225,7 @@ export class LearningHarnessRuntime {
   private readQuestion(task: string, question: MaterialQuestion, historical = false) {
     if (question.block_id === 'transfer' && question.question_revision === 1) {
       const value = this.guidance.transferSnapshot(task, question.document_id)
-      if (value) return { body: { kind: 'exercise' as const, label: '变式练习', question: value.text }, sources: [], current: true, version: '1', origin: value.origin }
+      if (value) return { body: { kind: 'exercise', label: '变式练习', question: value.text } as QuestionSnapshot['body'], sources: [], current: true, version: '1', origin: value.origin }
     }
     const owner = this.fragmentOwner(task, { material_id: question.document_id }, historical)
     const release = this.presentation.releaseOwner(task, question.document_id)!
@@ -1381,7 +1381,6 @@ export class LearningHarnessRuntime {
           : this.kernel.binding<boolean>(run, `explicit-finish:${work.id}:${round}`) === true),
         retainToolPreamble: !delegated && !declaredOutcome,
         unofferedToolCorrection: delegated ? () => 'Use your internal tools, or return the result to your parent.' : undefined,
-        acceptEmptyFinish: hasToolCalls => !terminalReply || !!feedbackBinding || hasToolCalls,
         stageTerminalText: terminalReply ? (text, round) => {
           if (unresolvedMainReply()) return
           const attempt = resultAttempt
@@ -1450,7 +1449,7 @@ export class LearningHarnessRuntime {
         checkpoint: state => this.db.transaction(() => { this.kernel.checkpoint(run, work, state); if (!directDelegation) saveSeenQuestions() }).immediate(),
         acceptModelTurn: (state, source) => {
           if (state.group) state.group.historyQueryVersion = 2
-          if (!declaredOutcome && !delegated && !receivedHandoffs.length && !(directDelegation && (seenQuestions.length || seenWorkResults.length))) {
+          if (source !== 'stop' && !declaredOutcome && !delegated && !receivedHandoffs.length && !(directDelegation && (seenQuestions.length || seenWorkResults.length))) {
             this.db.transaction(() => { this.kernel.checkpoint(run, work, state); saveSeenQuestions() }).immediate()
             return
           }

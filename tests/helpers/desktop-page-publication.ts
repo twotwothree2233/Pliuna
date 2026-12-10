@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from './submission-wire'
 import { _electron as electron, expect, type Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -5,7 +6,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Bundle } from '../../src/shared/contracts.generated'
-import type { HostRequest, Snapshot } from '../../src/shared/types'
+import type { Snapshot } from '../../src/shared/types'
 import { modelServer, synthetic, textStream, toolStream } from './model-server'
 
 export type PageFixture = { slot: string; bundle: Bundle }
@@ -23,7 +24,7 @@ export async function desktopPagePublication(title: string, attempts: Record<str
   } })
   let app = await launch(), page: Page = await app.firstWindow()
   const call = async <T,>(input: HostRequest) => {
-    const reply = await page.evaluate(request => window.pliuna.request(request), input)
+    const reply = await page.evaluate(sendTestRequest, input)
     if (!reply.ok) throw Error(`${input.type}: ${reply.error.code} ${reply.error.message}`)
     return reply.data as T
   }

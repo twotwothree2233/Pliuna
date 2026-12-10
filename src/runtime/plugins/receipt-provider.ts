@@ -29,15 +29,17 @@ export class PluginReceiptProviders {
 }
 
 export class PluginReceiptLookup {
-  private readonly pending = new Map<string, Promise<Lookup>>()
+  private readonly pending = new Map<string, { controller: AbortController; query: Promise<Lookup>; callers: number }>()
   constructor(private providers: PluginReceiptProviders, private processes: Pick<PluginProcesses, 'lookupReceipt'>) {}
 
-  lookup(copy: PluginCopy, identity: ReceiptIdentity, capabilityId: string): Promise<Lookup> {
+  lookup(copy: PluginCopy, identity: ReceiptIdentity, capabilityId: string, signal?: AbortSignal): Promise<Lookup> {
+    if (signal?.aborted) return Promise.reject(signal.reason)
     if (copy.digest !== identity.package_digest || !this.providers.allows(copy.digest, identity.capability)) return Promise.resolve({ kind: 'not_registered' })
     const key = JSON.stringify([identity.task_id, identity.operation_id, copy.digest, identity.capability])
-    const existing = this.pending.get(key)
-    if (existing) return existing
-    const query = this.processes.lookupReceipt(copy, identity).then((value): Lookup => {
+    let entry = this.pending.get(key)
+    if (!entry) {
+      const controller = new AbortController()
+      const query = this.processes.lookupReceipt(copy, identity, controller.signal).then((value): Lookup => {
       if (value === null) return { kind: 'no_receipt' }
       if (!value || typeof value !== 'object' || Array.isArray(value)) return { kind: 'invalid_receipt' }
       const row = value as Record<string, unknown>, { execution, data } = row
@@ -47,9 +49,28 @@ export class PluginReceiptLookup {
         return { kind: 'invalid_receipt' }
       const binding = { operationId: identity.operation_id, task: identity.task_id, packageDigest: copy.digest, capability: capabilityId }
       return { kind: 'confirmed', receipt: execution === 'success' ? { ...binding, execution, data } : { ...binding, execution } }
-    }, (error): Lookup => ({ kind: error instanceof ContractError && error.code === 'PLUGIN_RECEIPT_INVALID' ? 'invalid_receipt' : 'provider_unavailable' }))
-      .finally(() => { this.pending.delete(key) })
-    this.pending.set(key, query)
-    return query
+      }, (error): Lookup => ({ kind: error instanceof ContractError && error.code === 'PLUGIN_RECEIPT_INVALID' ? 'invalid_receipt' : 'provider_unavailable' }))
+      entry = { controller, query, callers: 0 }
+      this.pending.set(key, entry)
+    }
+    const flight = entry
+    flight.callers++
+    return new Promise((resolve, reject) => {
+      let waiting = true
+      const leave = () => {
+        if (!waiting) return false
+        waiting = false
+        signal?.removeEventListener('abort', abort)
+        if (--flight.callers === 0) {
+          if (this.pending.get(key) === flight) this.pending.delete(key)
+          flight.controller.abort()
+        }
+        return true
+      }
+      const abort = () => { if (leave()) reject(signal?.reason) }
+      signal?.addEventListener('abort', abort, { once: true })
+      if (signal?.aborted) { abort(); return }
+      void flight.query.then(value => { if (leave()) resolve(value) }, error => { if (leave()) reject(error) })
+    })
   }
 }

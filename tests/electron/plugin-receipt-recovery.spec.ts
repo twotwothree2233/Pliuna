@@ -1,14 +1,39 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { createServer } from 'node:net'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
-import type { HostRequest, HostResponse, Snapshot } from '../../src/shared/types'
+import { join, resolve } from 'node:path'
+import type { HostResponse, Snapshot } from '../../src/shared/types'
 import type { FlowDetail } from '../../src/shared/execution-flow'
 import { pluginReceiptFixture } from '../helpers/plugin-receipt-fixture'
 import { modelServer, textStream, toolStream } from '../helpers/model-server'
+
+async function receiptExitGateBuild(root: string, ledger: string) {
+  const isolated = join(root, 'instrumented-app')
+  await mkdir(isolated)
+  await cp(resolve('out'), join(isolated, 'out'), { recursive: true })
+  await symlink(resolve('node_modules'), join(isolated, 'node_modules'), 'dir')
+  await writeFile(join(isolated, 'package.json'), await readFile('package.json'))
+  const main = join(isolated, 'out/main'), runtime = join(main, 'runtime.js')
+  // Gate only the runtime's final POSIX group probe in this disposable build.
+  // Actual plugin startup, receipt RPC and process termination remain unchanged.
+  await writeFile(join(main, 'receipt-exit-gate.mjs'), `
+import { existsSync, closeSync, openSync } from 'node:fs';
+import { join } from 'node:path';
+const kill = process.kill.bind(process), ledger = ${JSON.stringify(ledger)};
+process.kill = (pid, signal) => {
+  if (pid < 0 && signal === 0 && existsSync(join(ledger, (-pid) + '.exit-gate'))) {
+    closeSync(openSync(join(ledger, (-pid) + '.exit-probe'), 'a'));
+    return true;
+  }
+  return kill(pid, signal);
+};`)
+  await writeFile(runtime, `import './receipt-exit-gate.mjs';\n${await readFile(runtime, 'utf8')}`)
+  return isolated
+}
 
 test('reconciles the original plugin receipt through desktop and agent after process and reply loss', async ({}, info) => {
   test.setTimeout(120_000)
@@ -23,12 +48,18 @@ test('reconciles the original plugin receipt through desktop and agent after pro
   const origin = `http://127.0.0.1:${port}`
   const crashHost = 'Write before runtime exits', crashPlugin = 'Write before plugin exits', overlap = 'Try one overlapping write',
     nextWrite = 'Write after receipt verification', peerWrite = 'Write for the independent task', peerRead = 'Read with the original plugin', ordinary = 'Explain static friction'
+  const { queues: { plugin_receipt_processes: capacity } } = createRequire(import.meta.url)('../../src/shared/contracts/development-defaults.json') as { queues: { plugin_receipt_processes: number } }
+  const poolGoals = process.platform === 'win32' ? [] : Array.from({ length: capacity + 1 }, (_, i) => `Check interrupted write ${i + 1}`)
+  const poolAgentGoals = poolGoals.slice(0, 2)
+  const goals = [crashHost, crashPlugin, overlap, nextWrite, peerWrite, peerRead, ordinary, ...poolGoals]
+  let build = '.', exitGate: string | undefined
   let digest = '', writeId = '', readId = '', blocked = '', clarification = '', agentBefore: unknown, agentAfter: unknown
   const operations = new Map<string, string>()
+  const poolAgentProofs = new Map<string, unknown>()
   const modelSteps: object[] = []
   const server = await modelServer(({ body }, response) => {
     const last = body.messages.findLast((item: { content?: string }) => !item.content?.startsWith('{"resumed_input"')), user = body.messages.findLast((item: { role: string; content?: string }) => item.role === 'user' &&
-      [crashHost, crashPlugin, overlap, nextWrite, peerWrite, peerRead, ordinary].includes(item.content ?? ''))?.content as string
+      goals.includes(item.content ?? ''))?.content as string
     const data = (id: string) => JSON.parse(body.messages.findLast((item: { tool_call_id?: string }) => item.tool_call_id === id)?.content ?? '{}')
     modelSteps.push({ user, last: last.tool_call_id, ...(last.role === 'tool' ? { receipt: data(last.tool_call_id) } : {}), resumed: body.messages.findLast((item: { content?: string }) => item.content?.startsWith('{"resumed_input"'))?.content })
     if (body.messages.some((item: { content?: string }) => item.content?.startsWith('{"resumed_input"') && item.content.includes('Yes, read the same original receipt.')) && user === crashPlugin) {
@@ -46,8 +77,10 @@ test('reconciles the original plugin receipt through desktop and agent after pro
       case 'approval-wait': return toolStream(response, 'continue_plugin', { operation_id: operations.get(user) }, '', 'original-dispatch')
       case 'original-dispatch': {
         if (user === crashPlugin) return toolStream(response, 'plugin_status', { operation_id: operations.get(user) }, '', 'agent-receipt')
+        if (poolAgentGoals.includes(user)) return toolStream(response, 'plugin_status', { operation_id: operations.get(user) }, '', 'pool-receipt')
         return textStream(response, 'Original write phase complete.')
       }
+      case 'pool-receipt': poolAgentProofs.set(user, data('pool-receipt').data); return textStream(response, 'Original receipt checked.')
       case 'agent-receipt':
         agentBefore = data('agent-receipt').data
         return toolStream(response, 'deliver_learning_reply', { delivery: 'clarification', text: 'Check the same receipt after reopening?', after: 'wait_for_answer' }, '', 'park-for-restart')
@@ -58,8 +91,8 @@ test('reconciles the original plugin receipt through desktop and agent after pro
     }
     if (user === ordinary) return textStream(response, 'Static friction prevents sliding until its maximum is reached.')
     if (user === peerRead) return toolStream(response, 'invoke_plugin', { capability: readId, arguments: {} }, '', 'peer-read')
-    if ([crashHost, crashPlugin, overlap, nextWrite, peerWrite].includes(user)) return toolStream(response, 'invoke_plugin', {
-      capability: writeId, arguments: { value: user, hold: user === crashHost || user === crashPlugin },
+    if ([crashHost, crashPlugin, overlap, nextWrite, peerWrite, ...poolGoals].includes(user)) return toolStream(response, 'invoke_plugin', {
+      capability: writeId, arguments: { value: user, hold: user === crashHost || user === crashPlugin || poolGoals.includes(user) },
     }, '', 'proposal')
     return textStream(response, '')
   })
@@ -73,14 +106,14 @@ test('reconciles the original plugin receipt through desktop and agent after pro
     return web
   }
   const launch = async () => {
-    app = await electron.launch({ executablePath: createRequire(import.meta.url)('electron'), args: ['.'], env: {
+    app = await electron.launch({ executablePath: createRequire(import.meta.url)('electron'), args: [build], env: {
       ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root, PLIUNA_WEB: 'desktop', PLIUNA_WEB_PORT: String(port),
       PLIUNA_PLUGIN_RECEIPT_PROVIDERS: digest ? JSON.stringify([{ package_digest: digest, capability: 'write' }]) : '',
     } })
     page = await app.firstWindow()
     await page.setViewportSize({ width: 1360, height: 880 })
   }
-  const request = (input: HostRequest, from = page) => from.evaluate(value => window.pliuna.request(value), input) as Promise<HostResponse>
+  const request = (input: HostRequest, from = page) => from.evaluate(sendTestRequest, input) as Promise<HostResponse>
   const call = async <T,>(input: HostRequest, from = page): Promise<T> => {
     const result = await request(input, from)
     if (!result.ok) throw Error(`${input.type}: ${result.error.code} ${result.error.message}`)
@@ -102,15 +135,18 @@ test('reconciles the original plugin receipt through desktop and agent after pro
   const peek = (task_id: string, operation_id: string) => ({ type: 'plugin.operation.status', task_id, operation_id }) as const
   const readCall = (task_id: string, id: string) => call<{ data: { result_data: unknown } }>({ type: 'task.query', task_id, query: { type: 'read', input: { target: { kind: 'call', id } } } })
   try {
+    if (poolGoals.length) build = await receiptExitGateBuild(root, fixture.ledger)
     await launch()
     const task_id = (await call<Snapshot>({ type: 'task.create', title: 'Plugin receipt task' })).task.id
     const peer = (await call<Snapshot>({ type: 'task.create', title: 'Independent receipt task' })).task.id
+    const pool = await Promise.all(poolGoals.map(async (goal, i) => ({ goal,
+      task: (await call<Snapshot>({ type: 'task.create', title: `Concurrent receipt ${i + 1}` })).task.id })))
     await call({ type: 'model.configure', configuration: { id: model, base_url: server.url, wire_model_id: model, context_tokens: 48000, compatibility_profile: 'chat-max-tokens' },
       api_key: 'synthetic', confirm_memory_only: true, remember_connection: true, confirm_plaintext_storage: true })
     await app!.evaluate(({ dialog }, source) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [source] }) }, fixture.source)
     digest = (await call<{ digest: string }>({ type: 'plugin.pick' })).digest
     await call({ type: 'plugin.trust', digest, confirm_local_code: true, confirm_cross_task: false })
-    for (const task of [task_id, peer]) {
+    for (const task of [task_id, peer, ...pool.map(item => item.task)]) {
       const plan = await call<{ fingerprint: string }>({ type: 'plugin.plan', task_id: task, digest })
       await call({ type: 'plugin.enable', task_id: task, digest, fingerprint: plan.fingerprint, confirm_cross_task: false })
     }
@@ -239,6 +275,69 @@ test('reconciles the original plugin receipt through desktop and agent after pro
     expect(await ids('lookup', p.operation)).toEqual([p.operation])
     expect(await ids('execute', p.operation)).toEqual([p.operation])
     expect(await ids('execute', h.operation)).toEqual([h.operation])
+    if (pool.length) {
+      const writes: { goal: string; task: string; request_id: string; run_id: string; operation: string }[] = []
+      for (const [i, item] of pool.entries()) {
+        const run = await submit(item.goal, item.task, webA); await approve(run.run_id, item.task)
+        const original = await persisted(item.goal)
+        await writeFile(fixture.gate(original.operation), '')
+        await fixture.publish(original.operation, await fixture.durable(original.operation))
+        process.kill(original.pid!, 'SIGKILL')
+        if (i < poolAgentGoals.length) await providerReady(original.operation)
+        else await wait(run.request_id, item.task)
+        writes.push({ ...item, ...run, operation: original.operation })
+      }
+      const [cancelled, otherAgent, ...remaining] = writes, queued = remaining.at(-1)
+      if (!cancelled || !otherAgent || !queued) throw Error('The fixture needs two Agent checks and one queued check.')
+      const checked = call(peek(cancelled.task, cancelled.operation))
+      const admitted = remaining.slice(0, -1)
+      const otherReads = admitted.map(item => call(peek(item.task, item.operation), webB))
+      // The first two slots belong to Agents; the other clients compete for the rest.
+      await Promise.all(admitted.map(item => providerReady(item.operation)))
+      otherReads.push(call(peek(queued.task, queued.operation), webB))
+      const lookupRows = async () => (await fixture.trace()).filter(row => row.type === 'lookup' && writes.some(item => item.operation === row.operation))
+      const active = (pid: number) => { try { process.kill(-pid, 0); return true } catch (e) { if ((e as NodeJS.ErrnoException).code === 'ESRCH') return false; throw e } }
+      const activeTrees = async () => (await lookupRows()).filter(row => active(row.supervisor!)).length
+      const originalGroups = await lookupRows(), peakTrees = await activeTrees()
+      expect(originalGroups).toHaveLength(capacity)
+      expect(peakTrees).toBe(capacity)
+      expect(originalGroups.some(row => row.operation === queued.operation)).toBe(false)
+      const group = originalGroups.find(row => row.operation === cancelled.operation)!.supervisor!
+      exitGate = join(fixture.ledger, `${group}.exit-gate`)
+      await writeFile(exitGate, '')
+      await call({ type: 'run.cancel', task_id: cancelled.task, run_id: cancelled.run_id })
+      expect(await state(cancelled.request_id, cancelled.task)).toBe('cancelled')
+      await rm(fixture.gate(cancelled.operation))
+      const proof = await checked
+      expect(proof).toMatchObject({ operation_id: cancelled.operation, execution: 'success' })
+      await expect.poll(() => readFile(join(fixture.ledger, `${group}.exit-probe`), 'utf8').then(() => true, () => false)).toBe(true)
+      const study = await submit(ordinary, peer, webA)
+      await wait(study.request_id, peer)
+      expect(await ids('lookup', queued.operation)).toEqual([])
+      expect(await activeTrees()).toBe(capacity - 1)
+      expect(poolAgentProofs.has(cancelled.goal)).toBe(false)
+      await rm(fixture.gate(otherAgent.operation))
+      await wait(otherAgent.request_id, otherAgent.task)
+      expect(poolAgentProofs.get(otherAgent.goal)).toMatchObject({ operation_id: otherAgent.operation, execution: 'success' })
+      await providerReady(queued.operation)
+      expect(await activeTrees()).toBe(capacity - 1)
+      await Promise.all(remaining.map(item => rm(fixture.gate(item.operation))))
+      await Promise.all(otherReads)
+      const counts = []
+      for (const item of writes) {
+        const writeCount = await ids('execute', item.operation), lookupCount = await ids('lookup', item.operation)
+        const settlement = await settledEvents(item.operation)
+        expect(writeCount).toEqual([item.operation]); expect(lookupCount).toEqual([item.operation])
+        expect(settlement).toMatchObject({ events: 1, records: 1 })
+        counts.push({ operation: item.operation, writes: writeCount.length, lookups: lookupCount.length, settlements: settlement.events })
+      }
+      expect(await request(restore(await begin()))).toMatchObject({ ok: false, error: { code: 'PLUGIN_RECEIPT_CLEANUP_UNCONFIRMED' } })
+      expect(await call({ type: 'maintenance.status' })).toMatchObject({ phase: 'idle' })
+      expect(await call(peek(cancelled.task, cancelled.operation))).toEqual(proof)
+      await rm(exitGate); exitGate = undefined
+      await info.attach('plugin-receipt-capacity-and-cleanup', { contentType: 'application/json', body: JSON.stringify({ peakTrees, capacity, counts,
+        cancelledAgent: cancelled.run_id, survivingAgent: otherAgent.run_id, queuedOperation: queued.operation, studyRun: study.run_id }) })
+    }
     const result = await call<{ restore: { last: { point_id: string } } }>(restore(await begin()))
     expect(result.restore.last?.point_id).toBe(point.id)
     await info.attach('plugin-recovery-facts', { contentType: 'application/json', body: JSON.stringify({ point: point.id, task_id, peer, operationHostLoss: h.operation,
@@ -248,5 +347,8 @@ test('reconciles the original plugin receipt through desktop and agent after pro
     const trace = await fixture.trace()
     await info.attach('plugin-recovery-cut', { contentType: 'application/json', body: JSON.stringify({ modelSteps, trace }, null, 2) })
     throw error
-  } finally { await app?.close().catch(() => {}); await server.close(); await rm(root, { recursive: true, force: true }) }
+  } finally {
+    if (exitGate) await rm(exitGate, { force: true })
+    await app?.close().catch(() => {}); await server.close(); await rm(root, { recursive: true, force: true })
+  }
 })

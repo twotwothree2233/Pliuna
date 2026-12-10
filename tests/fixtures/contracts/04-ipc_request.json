@@ -4,5 +4,7 @@
   "view_id": "view_1",
   "view_revision": 1,
   "expected_state_revision": 2,
-  "form_id": "measurement-form"
+  "form_id": "measurement-form",
+  "intent_key": "4ab12169-d7ef-424d-a279-1bc886d78f64",
+  "expected_epoch": "runtime-epoch"
 }

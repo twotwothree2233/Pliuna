@@ -40,7 +40,8 @@
     "model_active_channel": 2,
     "task_pending": 20,
     "model_pending_app": 100,
-    "plugin_top_level_pending": 20
+    "plugin_top_level_pending": 20,
+    "plugin_receipt_processes": 4
   },
   "approval": {
     "ttl_ms": 900000

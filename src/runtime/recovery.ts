@@ -297,7 +297,11 @@ export class RecoveryManager {
       this.journal.finish('completed')
       this.release('restored', point.id)
       return this.status()
-    } catch {
+    } catch (error) {
+      if (!prepared && !switched && error instanceof ContractError && error.code === 'PLUGIN_RECEIPT_CLEANUP_UNCONFIRMED') {
+        this.release('cleanup_pending')
+        throw error
+      }
       try {
         if (switched || this.journal.phase() === 'switched') { const file = this.journal.rollback(); this.db = this.rebind(file); this.project() }
         else { if (prepared && this.journal.phase() === 'preparing') this.journal.finish('rolled_back'); if (!this.db.open) this.db = this.rebind(this.journal.selected()) }

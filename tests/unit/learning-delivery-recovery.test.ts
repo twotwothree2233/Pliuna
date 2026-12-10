@@ -16,6 +16,34 @@ beforeAll(async () => {
 }, 30_000)
 afterAll(() => { if (bundle) rmSync(bundle, { recursive: true, force: true }) })
 
+it.each(['submission-before-commit', 'submission-after-commit', 'default-stop-accepted'])('preserves the lifecycle facts after SIGKILL at %s', async point => {
+  const root = mkdtempSync(join(tmpdir(), 'pliuna-lifecycle-crash-'))
+  type Facts = { task: string; request: string; run?: string; result?: unknown }
+  const run = async (prior?: Facts) => {
+    const child = fork(executable, [root, ...(prior ? ['reopen', prior.task, prior.request, point] : [point])], { execArgv: [] })
+    const exit = once(child, 'exit')
+    try {
+      const [evidence] = await Promise.race([once(child, 'message'), exit.then(value => { throw Error(`Exited before the boundary: ${value}`) })])
+      if (!prior) expect(child.kill('SIGKILL')).toBe(true)
+      expect(await exit).toEqual(prior ? [0, null] : [null, 'SIGKILL'])
+      return evidence as Facts
+    } finally { if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await exit } }
+  }
+  try {
+    const stopped = await run(), reopened = await run(stopped)
+    expect(reopened).toMatchObject({ task: stopped.task, request: stopped.request })
+    if (point === 'default-stop-accepted') {
+      expect(stopped).toMatchObject({ calls: 2, peer: expect.any(String) })
+      expect(reopened).toMatchObject({ run: stopped.run, calls: 0, finishes: 1, replies: 0, receipts: [] })
+    } else {
+      expect(stopped).toMatchObject({ counts: { answers: 1, inputs: 1, requests: 1, feedback: 1 } })
+      const committed = point === 'submission-after-commit', n = committed ? 1 : 0
+      expect(reopened).toMatchObject({ counts: { answers: n, inputs: n, requests: n, feedback: n }, result: committed
+        ? expect.objectContaining({ request_id: (stopped.result as { request_id: string }).request_id, answer: (stopped.result as { answer: object }).answer }) : null })
+    }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}, 22_000)
+
 it.each(['staged', 'replied', 'published', 'waiting', 'reply-tool', 'before-dispatch', 'confirmed-no-reply', 'after-unsettled', 'unknown-after-dispatch', 'parallel-tool-wait', 'combo-waiting',
   'declared-before-registration', 'declared-after-registration', 'declared-confirmed', 'declared-before-finish', 'declared-wait-early', 'declared-wait',
   'handoff-before-wake', 'handoff-sent', 'handoff-accepted', 'handoff-receipt',

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 import type { Snapshot, TaskListItem, TaskMessagePage, TaskMessageText } from '../../src/shared/types'
 let store: RuntimeStore, db: Database.Database, directory: string, task: Snapshot, other: Snapshot
 beforeEach(() => {

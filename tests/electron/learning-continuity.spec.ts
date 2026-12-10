@@ -1,10 +1,11 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { HostRequest, HostResponse, LearningFormFeedbackPage, Snapshot, TaskMessagePage } from '../../src/shared/types'
+import type { HostResponse, LearningFormFeedbackPage, Snapshot, TaskMessagePage } from '../../src/shared/types'
 import type { LearningContinuityReceipt, LearningContinuityView } from '../../src/shared/learning-continuity'
 import type { GuidanceState } from '../../src/shared/learning-guidance'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
@@ -78,7 +79,7 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     await page.setViewportSize({ width: 1400, height: 900 })
     await call({ type: 'model.configure', configuration: { id: model, base_url: upstream.url, wire_model_id: model, compatibility_profile: 'chat-max-tokens', context_tokens: 24000, max_output_tokens: 2400 }, api_key: 'isolated', confirm_memory_only: true })
   }
-  const send = (request: HostRequest) => page.evaluate(input => window.pliuna.request(input), request)
+  const send = (request: HostRequest) => page.evaluate(sendTestRequest, request)
   async function call<T = unknown>(request: HostRequest): Promise<T> {
     const result = await send(request)
     if (!result.ok) throw Error(`${result.error.code}: ${result.error.message}`)
@@ -143,7 +144,7 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     await content().getByLabel('选择的方法（可选）').fill('零点作为参考')
     await content().getByRole('button', { name: '发送并获取反馈' }).click()
     await content().getByRole('button', { name: '核对原尝试' }).click()
-    await expect(content()).toContainText('已找到原尝试。')
+    await expect(content()).toContainText('尝试已发送；反馈会回到这条作答。')
     expect(discardedAttempt.result?.ok).toBe(true)
     await expect.poll(async () => (await history()).facts[0]).toMatchObject({ kind: 'transfer', response: attempt, help: [], feedback_id: expect.any(String), result: 'correct' })
 

@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest, type TestHostRequest } from '../helpers/submission-wire'
 import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
 import { openTaskRecords } from '../helpers/workspace-ui'
 import { _electron as electron, expect } from '@playwright/test'
@@ -153,7 +154,7 @@ test('windowed answer actions use the selected answer independently of segmented
     const page = await app.firstWindow(), errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
     await page.setViewportSize({ width: 1440, height: 960 })
-    const call = async (request: any): Promise<any> => page.evaluate(async request => { const result = await window.pliuna.request(request); if (!result.ok) throw Error(result.error.code); return result.data }, request)
+    const call = async (request: any): Promise<any> => (async (request: TestHostRequest) => { const result = await page.evaluate(sendTestRequest, request); if (!result.ok) throw Error(result.error.code); return result.data })(request)
     await configureModel(page, { id: 'answer-main', url: server.url, key: 'isolated-answer-test-key', model: 'wire-model', context: 1000000, output: 4096 })
     await call({ type: 'model.test', model_id: 'answer-main', role: 'main', confirm_cost: true })
     await page.getByRole('button', { name: '创建第一个任务' }).click()

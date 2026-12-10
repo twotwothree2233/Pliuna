@@ -434,7 +434,7 @@ export class LearningPresentation {
     const recorded = { id: question.block_id, parentId: root, kind: body.kind, positionRevision: block?.positionRevision ?? 1, revision: question.question_revision }
     if (owner.readable && !owner.readable(recorded)) return denied()
     if (body.kind !== 'exercise') return denied()
-    return { body, sources: sources ?? this.sourceRefs(owner.taskId, owner.documentId), current: block?.revision === question.question_revision, version: current.version }
+    return { body, sources: sources ?? this.sourceRefs(owner.taskId, owner.documentId), current: block?.revision === question.question_revision, retired: block?.kind !== 'exercise', version: current.version }
   }
 
   questionVersions(owner: Owner, blockId: string, except = 0) {

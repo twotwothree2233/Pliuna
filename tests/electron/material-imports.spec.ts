@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron,expect,test } from '@playwright/test'
 import { expectLatestLearningRun } from '../helpers/desktop-learning-model'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
@@ -10,7 +11,7 @@ const electronPath:string=createRequire(import.meta.url)('electron')
 for(const scenario of ['text-restart','files-partial-retry','safe-source','markdown-preview','large-text','cancel','unsaved-input','internal-denied','lost-register'] as const)test('isolated material import desktop: '+scenario,async()=>{
  test.setTimeout(60000)
  const root=await mkdtemp(join(tmpdir(),'pliuna-import-desktop-')),data=join(root,'data');let app=await electron.launch({executablePath:electronPath,args:['.'],env:{...process.env,ELECTRON_RUN_AS_NODE:'',PLIUNA_TEST_DATA:data,PLIUNA_ENABLE_VIEW_REPLACEMENT:'1'}}),page=await app.firstWindow();const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message))
- const call=async(r:any):Promise<any>=>{const response=await page.evaluate(r=>window.pliuna.request(r),r);if(!response.ok)throw Error(response.error.code);return response.data}
+ const call=async(r:any):Promise<any>=>{const response=await page.evaluate(sendTestRequest,r);if(!response.ok)throw Error(response.error.code);return response.data}
  const choose=async(paths:string[])=>app.evaluate(({dialog},paths)=>{(dialog as any).showOpenDialog=async()=>({canceled:!paths.length,filePaths:paths})},paths)
  try{
   await page.getByRole('button',{name:'创建第一个任务'}).click();await page.getByLabel('任务名称').fill('导入保留任务');await page.getByRole('button',{name:'创建任务',exact:true}).click();const task=(await call({type:'host.tasks'}))[0].id
@@ -87,8 +88,8 @@ test('deleting a material excludes it from new requests and preserves existing r
   })
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: join(root, 'data'), PLIUNA_WEB: '' } })
   let app = await launch(), page = await app.firstWindow()
-  const request = (input: import('../../src/shared/types').HostRequest) => page.evaluate(input => window.pliuna.request(input), input)
-  async function call<T>(input: import('../../src/shared/types').HostRequest) {
+  const request = (input: HostRequest) => page.evaluate(sendTestRequest, input)
+  async function call<T>(input: HostRequest) {
     const result = await request(input)
     if (!result.ok) throw Error(result.error.code)
     return result.data as T

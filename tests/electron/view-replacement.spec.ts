@@ -1,3 +1,4 @@
+import { sendTestRequest } from '../helpers/submission-wire'
 import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
 import { openTaskRecords } from '../helpers/workspace-ui'
 import { closeSettings, configureModel, openSettings, testRole } from '../helpers/settings-ui'
@@ -86,8 +87,8 @@ for (const scenario of ['preserve', 'reset-cancel', 'reset-confirm', 'pending-in
         return original(event, input)
       })
     }, scenario)
-    const submitted = await page.evaluate(task_id => window.pliuna.request({ type: 'request.submit', task_id, text: 'replace the first View only',
-      model_config_id: 'replace-main', request_key: crypto.randomUUID(), resource_ids: [], import_ids: [] }), source.task.id)
+    const submitted = await page.evaluate(sendTestRequest, { type: 'request.submit' as const, task_id: source.task.id, text: 'replace the first View only',
+      model_config_id: 'replace-main', resource_ids: [], import_ids: [] })
     expect(submitted.ok).toBe(true)
     await page.locator('#pane-right .approval-card').getByRole('button', { name: '批准', exact: true }).click()
     await expect(page.getByText('REPLACEMENT_RUN_ENDED', { exact: true })).toBeVisible()

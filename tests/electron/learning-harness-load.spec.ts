@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test, type ElectronApplication } from '@playwright/test'
 import { createRequire } from 'node:module'
 import { Agent } from 'node:http'
@@ -7,7 +8,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { HostRequest, HostResponse, TaskMessagePage } from '../../src/shared/types'
+import type { HostResponse, TaskMessagePage } from '../../src/shared/types'
 import type { FlowDetail, FlowOverview } from '../../src/shared/execution-flow'
 import type { LearningContinuityView } from '../../src/shared/learning-continuity'
 import type { LearningFragment, LearningMaterialPage, MaterialQuestion } from '../../src/shared/learning-presentation'
@@ -109,7 +110,7 @@ test('mixed learning drains across one desktop and two local web clients', async
       req.on('error', error => reject(new Error(`Web ${client + 1}: ${request.type}; reusedSocket=${req.reusedSocket}; ${error.message}`, { cause: error })))
       req.end(json)
     })
-    const send = (request: HostRequest, i = 0) => i % 3 === 0 ? desktop.evaluate(r => window.pliuna.request(r), request) : web(request, i % 3 - 1)
+    const send = (request: HostRequest, i = 0) => i % 3 === 0 ? desktop.evaluate(sendTestRequest, request) : web(request, i % 3 - 1)
     const call = async <T>(request: HostRequest, i = 0) => {
       const response = await send(request, i)
       if (!response.ok) throw Error(response.error.code)
@@ -119,7 +120,11 @@ test('mixed learning drains across one desktop and two local web clients', async
     await call({ type: 'model.configure', configuration: { id: model, base_url: upstream.url, wire_model_id: 'load-fixture',
       context_tokens: 100000, max_output_tokens: 2048, compatibility_profile: 'chat-max-tokens' }, api_key: 'isolated', confirm_memory_only: true })
     await app.evaluate(({ dialog }, path) => { dialog.showOpenDialog = (async () => ({ canceled: false, filePaths: [path] })) as typeof dialog.showOpenDialog }, file)
-    const task = async (i: number) => (await call<{ task: { id: string } }>({ type: 'task.create', title: `Load ${i}` }, i)).task.id
+    const epochs = new Map<string, string>()
+    const task = async (i: number) => {
+      const { task, runtime_epoch } = await call<{ task: { id: string }; runtime_epoch: string }>({ type: 'task.create', title: `Load ${i}` }, i)
+      epochs.set(task.id, runtime_epoch); return task.id
+    }
     const taskIds: string[] = []
     for (let i = 0; i < 64; ++i) {
       const task_id = await task(i); taskIds.push(task_id)
@@ -129,7 +134,7 @@ test('mixed learning drains across one desktop and two local web clients', async
       await expect.poll(async () => (await status()).state).toBe('success')
       materials.set(i, (await status()).resource.id)
     }
-    const proposal = (task_id: string, i: number, wave: string): Extract<HostRequest, { type: 'request.submit' }> => ({ type: 'request.submit', task_id,
+    const proposal = (task_id: string, i: number, wave: string): Extract<HostRequest, { type: 'request.submit' }> => ({ type: 'request.submit', task_id, expected_epoch: epochs.get(task_id)!,
       request_key: randomUUID(), model_config_id: model, import_ids: [], resource_ids: modeOf(i) === 1 ? [materials.get(i)!] : [],
       learning_workspace: { delivery: 'material' },
       text: `${['Explain atomicity.', 'Read the end of the material.', 'Create a handout.', 'Create an interactive exercise.'][modeOf(i)]} LoadCase ${i} wave ${wave}` })

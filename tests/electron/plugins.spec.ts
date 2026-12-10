@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { pendingApprovals } from '../helpers/agent-ui'
 import { openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect, test } from '@playwright/test'
@@ -28,7 +29,7 @@ for (const scenario of ['echo-restart', 'independent-data', 'surface-preserve-re
  })
  const launch=()=>electron.launch({executablePath:electronPath,args:['.'],env:{...process.env,ELECTRON_RUN_AS_NODE:'',ELECTRON_RENDERER_URL:'',PLIUNA_TEST_DATA:root}})
  let app=await launch(),page=await app.firstWindow();const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message))
- const call=async(r:any):Promise<any>=>{const response=await page.evaluate(r=>window.pliuna.request(r),r);if(!response.ok)throw Error(response.error.code);return response.data}
+ const call=async(r:any):Promise<any>=>{const response=await page.evaluate(sendTestRequest,r);if(!response.ok)throw Error(response.error.code);return response.data}
  try{
   await call({type:'model.configure',configuration:{id:'fixture-main',base_url:server.url,wire_model_id:'fixture-model',context_tokens:1000000,max_output_tokens:4096,compatibility_profile:'chat-max-tokens'},api_key:'synthetic-only',confirm_memory_only:true})
   await call({type:'model.test',model_id:'fixture-main',role:'main',confirm_cost:true})

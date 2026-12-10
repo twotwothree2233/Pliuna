@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest, type TestHostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -6,7 +7,7 @@ import { createRequire } from 'node:module'
 import type { ServerResponse } from 'node:http'
 import { configureModel, chooseModel } from '../helpers/settings-ui'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
-import type { HostRequest, RunActivity, Snapshot, TaskMessagePage } from '../../src/shared/types'
+import type { RunActivity, Snapshot, TaskMessagePage } from '../../src/shared/types'
 
 import { demoProposal, enableDesktopDemoPlugin } from '../helpers/desktop-plugin'
 
@@ -28,11 +29,11 @@ test('loading earlier messages and receiving a late reply preserve the reading p
   try {
     const page = await app.firstWindow()
     await page.setViewportSize({ width: 1440, height: 800 })
-    const call = async <T,>(request: HostRequest): Promise<T> => page.evaluate(async request => {
-      const response = await window.pliuna.request(request)
+    const call = async <T,>(request: HostRequest): Promise<T> => (async (request: TestHostRequest) => {
+      const response = await page.evaluate(sendTestRequest, request)
       if (!response.ok) throw Error(response.error.code)
       return response.data as T
-    }, request)
+    })(request)
     await configureModel(page, { id: 'history-main', url: server.url, key: 'isolated-history-key', model: 'history-wire', context: 100000, output: 4096 })
     await chooseModel(page, 'history-main')
     const title = '历史阅读定位'
@@ -95,7 +96,7 @@ test('the Agent pane owns plain replies and input across widths and keeps unsent
     await page.setViewportSize({ width: 1440, height: 960 })
     const agent = page.locator('#pane-right'), center = page.getByRole('main')
     const reply = agent.getByRole('region', { name: '任务对话', exact: true })
-    const call = async (request: any): Promise<any> => page.evaluate(async request => { const response = await window.pliuna.request(request); if (!response.ok) throw Error(response.error.code); return response.data }, request)
+    const call = async (request: any): Promise<any> => (async (request: TestHostRequest) => { const response = await page.evaluate(sendTestRequest, request); if (!response.ok) throw Error(response.error.code); return response.data })(request)
     await configureModel(page, { id: 'conversation-main', url: server.url, key: 'isolated-agent-key', model: 'wire-model', context: 100000, output: 2048 })
     await call({ type: 'model.test', model_id: 'conversation-main', role: 'main', confirm_cost: true })
     await page.getByRole('button', { name: '创建第一个任务' }).click()
@@ -161,7 +162,8 @@ test('the Agent pane owns plain replies and input across widths and keeps unsent
     for (const width of [1440, 720, 390]) {
       await page.setViewportSize({ width, height: 850 })
       const switchToAgent = page.getByRole('navigation', { name: '工作区视图' }).getByRole('button', { name: 'Agent', exact: true })
-      if (await switchToAgent.isVisible()) await switchToAgent.click()
+      // Narrow navigation is mounted after ResizeObserver reports the new size.
+      if (width !== 1440) await switchToAgent.click()
       await expect(input).toBeVisible()
       await expect(longReply).toBeVisible()
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
@@ -213,11 +215,11 @@ test('execution flow and activity distinguish a successful tool, a rejected tool
   try {
     const page = await app.firstWindow()
     await page.setViewportSize({ width: 1440, height: 900 })
-    const call = <T,>(request: HostRequest) => page.evaluate(async request => {
-      const response = await window.pliuna.request(request)
+    const call = <T,>(request: HostRequest) => (async (request: TestHostRequest) => {
+      const response = await page.evaluate(sendTestRequest, request)
       if (!response.ok) throw Error(response.error.code)
       return response.data as T
-    }, request)
+    })(request)
     await configureModel(page, { id: 'activity-main', url: server.url, key: 'isolated-activity-key', model: 'wire-model', context: 100000, output: 2048 })
     await chooseModel(page, 'activity-main')
     await page.getByRole('button', { name: '创建第一个任务' }).click()
@@ -272,11 +274,11 @@ test('a plugin approval stays on its originating message while another Run is st
   try {
     const page = await app.firstWindow()
     await page.setViewportSize({ width: 1440, height: 960 })
-    const call = async <T,>(request: HostRequest): Promise<T> => page.evaluate(async request => {
-      const response = await window.pliuna.request(request)
+    const call = async <T,>(request: HostRequest): Promise<T> => (async (request: TestHostRequest) => {
+      const response = await page.evaluate(sendTestRequest, request)
       if (!response.ok) throw Error(response.error.code)
       return response.data as T
-    }, request)
+    })(request)
     await configureModel(page, { id: 'approval-main', url: server.url, key: 'isolated-approval-key', model: 'approval-wire', context: 100000, output: 4096 })
     await chooseModel(page, 'approval-main')
     await page.getByRole('button', { name: '创建第一个任务' }).click()

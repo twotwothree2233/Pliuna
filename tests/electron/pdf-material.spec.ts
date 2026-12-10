@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp, writeFile, readFile } from 'node:fs/promises'
@@ -21,7 +22,7 @@ test('PDF bundled runtime with empty PATH, source navigation and isolated restar
   const launch = () => electron.launch({ executablePath: electronPath, args: process.env.PLIUNA_CANDIDATE_EXECUTABLE ? [] : ['.'], env: { ...Object.fromEntries(Object.entries(process.env).filter(([key, value]) => value !== undefined && !['PLIUNA_ENABLE_MONTY', 'PLIUNA_ENABLE_VIEW_REPLACEMENT'].includes(key))) as Record<string, string>, PATH: '', ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root } })
   let app = await launch(), page = await app.firstWindow()
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
-  const call = async (request: any): Promise<any> => { const response = await page.evaluate(r => window.pliuna.request(r), request); if (!response.ok) throw Error(response.error.code); return response.data }
+  const call = async (request: any): Promise<any> => { const response = await page.evaluate(sendTestRequest, request); if (!response.ok) throw Error(response.error.code); return response.data }
   try {
     await call({ type: 'model.configure', configuration: { id: 'pdf-fixture', base_url: server.url, wire_model_id: 'synthetic', context_tokens: 1000000, max_output_tokens: 4096, compatibility_profile: 'chat-max-tokens' }, api_key: 'synthetic-only', confirm_memory_only: true })
     await call({ type: 'model.test', model_id: 'pdf-fixture', role: 'main', confirm_cost: true })

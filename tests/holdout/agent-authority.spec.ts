@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
@@ -6,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { once } from 'node:events'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { HostRequest, LearningSource, RunActivity, RunUsageSummary, Snapshot, TaskMessage, TaskMessagePage, TaskMessageText } from '../../src/shared/types'
+import type { LearningSource, RunActivity, RunUsageSummary, Snapshot, TaskMessage, TaskMessagePage, TaskMessageText } from '../../src/shared/types'
 import type { LearningBlock, LearningFragment, LearningMaterialPage, MaterialQuestion } from '../../src/shared/learning-presentation'
 import type { PracticeState } from '../../src/shared/learning-practice'
 import type { FlowDetail } from '../../src/shared/execution-flow'
@@ -106,7 +107,7 @@ for (const arm of ['baseline', 'candidate'] as const) test(`agent authority froz
   try {
     const desktop = await app.firstWindow()
     const call = async <T,>(request: HostRequest): Promise<T> => {
-      const result = await desktop.evaluate(r => window.pliuna.request(r), request)
+      const result = await desktop.evaluate(sendTestRequest, request)
       if (!result.ok) throw Error(result.error.code)
       return result.data as T
     }

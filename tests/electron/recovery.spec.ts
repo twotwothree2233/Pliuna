@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
 import { openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect } from '@playwright/test'
@@ -48,11 +49,11 @@ for (const scenario of ['save-cancel-replace-delete', 'input-conflict', 'save-fa
     await page.getByLabel('你的想法').fill('已保存答案'); await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
     if (scenario === 'answer-unknown') await app.evaluate(({ ipcMain }) => {
       const original = (ipcMain as any)._invokeHandlers.get('pliuna:request'); let lost = false
-      ipcMain.removeHandler('pliuna:request'); ipcMain.handle('pliuna:request', async (event, request) => { const result = await original(event, request); if (!lost && request?.type === 'answer.submit' && result.ok) { lost = true; return { ok: false, error: { code: 'UNKNOWN_RESULT', message: 'Injected answer response loss' } } }; return result })
+      ipcMain.removeHandler('pliuna:request'); ipcMain.handle('pliuna:request', async (event, request) => { const result = await original(event, request); if (!lost && request?.type === 'answer.submit' && result.ok) { lost = true; return { ok: false, error: { code: 'UNKNOWN_RESULT', message: 'Injected answer response loss', requestDispatch: 'unknown' } } }; return result })
     })
     await page.getByRole('button', { name: '提交答案', exact: true }).click()
     if (scenario === 'answer-unknown') {
-      await expect(page.locator('.managed').getByRole('alert')).toContainText('答案提交结果未知')
+      await expect(page.locator('.managed').getByRole('alert').filter({ hasText: '答案提交结果未知' })).toBeVisible()
       await page.getByRole('tab', { name: '记录', exact: true }).click()
       await expect(page.getByRole('tab', { name: '内容', exact: true })).toHaveAttribute('aria-selected', 'true')
       await expect(page.locator('.managed')).toBeVisible()
@@ -134,7 +135,7 @@ test('cancels and confirms deletion of a task protected by an unavailable recove
   let app = await launch(), page = await app.firstWindow()
   try {
     const call = async (input: Parameters<typeof window.pliuna.request>[0]) => {
-      const response = await page.evaluate(input => window.pliuna.request(input), input)
+      const response = await page.evaluate(sendTestRequest, input)
       if (!response.ok) throw Error(response.error.code)
       return response.data as any
     }

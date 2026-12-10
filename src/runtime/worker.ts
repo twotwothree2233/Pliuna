@@ -27,7 +27,9 @@ catch (error) { startupError = error instanceof ContractError ? error : new Cont
 const settingsReady = ready.catch(error => {
   startupError ??= error instanceof ContractError ? error : new ContractError('SETTINGS_RESTORE_FAILED', 'Model settings could not be restored')
 })
-process.parentPort.on('message', async ({ data }: { data: { id: string; request: unknown; vault_response?: string; ok?: boolean; data?: unknown; error?: string; shutdown?: boolean } }) => {
+const receiptReaders = new Map<string, AbortController>()
+process.parentPort.on('message', async ({ data }: { data: { id: string; request: unknown; cancel_request?: string; vault_response?: string; ok?: boolean; data?: unknown; error?: string; shutdown?: boolean } }) => {
+  if (data.cancel_request) { receiptReaders.get(data.cancel_request)?.abort(new ContractError('PLUGIN_RECEIPT_CANCELLED', 'The original receipt lookup was cancelled.')); return }
   if (data.vault_response) {
     const waiting = vaultPending.get(data.vault_response)
     if (waiting) { clearTimeout(waiting.timer); vaultPending.delete(data.vault_response); data.ok ? waiting.resolve(data.data) : waiting.reject(new Error(data.error && /^SETTINGS_[A-Z_]+$/.test(data.error) ? data.error : 'SETTINGS_WRITE_FAILED')) }
@@ -39,18 +41,22 @@ process.parentPort.on('message', async ({ data }: { data: { id: string; request:
     catch { process.parentPort!.postMessage({ id: data.id, response: { ok: false, error: { code: 'SHUTDOWN_UNCONFIRMED', message: 'Cleanup is unresolved; files remain protected' } } }) }
     return
   }
-  await settingsReady
+  const reader = (data.request as { type?: string } | null)?.type === 'plugin.operation.status' ? new AbortController() : undefined
+  if (reader) receiptReaders.set(data.id, reader)
   try {
+    await settingsReady
+    reader?.signal.throwIfAborted()
     if (shuttingDown) throw new ContractError('SHUTTING_DOWN', 'Host is shutting down; no new work is accepted')
     if (startupError) {
       const type = (data.request as { type?: string })?.type
       if (type === 'maintenance.status') { process.parentPort!.postMessage({ id: data.id, response: { ok: true, data: { phase: 'blocked', error: startupError.code, active: null, reservation: null, restore_enabled: false, restore: { error: startupError.code, last: null }, retained_candidates: 0, gc_enabled: false, migration_enabled: false } } }); return }
       throw startupError
     }
-    process.parentPort!.postMessage({ id: data.id, response: { ok: true, data: await store!.handle(data.request) } })
+    process.parentPort!.postMessage({ id: data.id, response: { ok: true, data: await store!.handle(data.request, reader?.signal) } })
   }
   catch (error) {
     const diagnostic = error instanceof ContractError ? error.diagnostic : error instanceof ModelError ? error.formatDiagnostic : undefined
-    process.parentPort!.postMessage({ id: data.id, response: { ok: false, error: { code: error instanceof ContractError || error instanceof ModelError ? error.code : 'RUNTIME_ERROR', message: error instanceof ContractError ? error.message : 'Runtime operation failed; no automatic retry', ...(diagnostic ? { diagnostic } : {}) } } })
-  }
+    const known = error instanceof ContractError || error instanceof ModelError
+    process.parentPort!.postMessage({ id: data.id, response: { ok: false, error: { code: known ? error.code : 'RUNTIME_ERROR', message: error instanceof ContractError ? error.message : 'Runtime operation failed; no automatic retry', ...(!known ? { requestDispatch: 'unknown' } : {}), ...(diagnostic ? { diagnostic } : {}) } } })
+  } finally { if (reader) receiptReaders.delete(data.id) }
 })

@@ -13,7 +13,7 @@ import { publicExercise } from './presentation'
 import type { LearningFeedback } from './practice'
 
 export type MaterialFeedback = Extract<LearningFeedback, { material_question: MaterialQuestion }>
-export type QuestionSnapshot = { body: MaterialExercise; current: boolean; version: string; origin: string }
+export type QuestionSnapshot = { body: MaterialExercise; current: boolean; retired?: boolean; version: string; origin: string }
 type Attempt = { intent_key: string; kind: 'formal' | 'formative'; answer_id: string | null; request_id: string | null; body: string | null }
 const fail = (code: string, message: string): never => { throw new ContractError(code, message) }
 const denied = () => fail('LEARNING_QUESTION_UNAVAILABLE', '原题已不可用。')
@@ -29,7 +29,7 @@ const response = { oneOf: [object({ choice: integer(0) }), object({ text: { type
 const command = (action: string, fields: Record<string, unknown> = {}, optional?: string[]) => object({ type: { const: 'host.learning.practice' }, action: { const: action }, task_id: ident, question, ...fields }, optional)
 export const validPractice = new Ajv().compile<LearningPracticeRequest>({ oneOf: [
   ...['view', 'stop', 'review'].map(action => command(action)), command('transfer.open', { candidate_id: ident }), command('draft', { response, expected_revision: integer(0) }),
-  command('submit', { intent_key: key, response }), command('receipt', { intent_key: key }),
+  command('submit', { request_key: key, intent_key: key, expected_epoch: ident, response }), command('receipt', { intent_key: key, expected_epoch: ident }),
   command('help', { purpose: { enum: ['hint', 'solution', 'transfer'] }, model_config_id: ident, prepare: { const: true }, candidate_id: ident, operation_key: key }, ['prepare', 'candidate_id', 'operation_key']),
 ] })
 
@@ -123,15 +123,18 @@ export class MaterialPractice {
   }
 
   accept(task: string, binding: MaterialFeedback, request: string, text: string) {
-    const q = binding.material_question, target = this.read(task, q), prior = this.load(task, binding)
+    const q = binding.material_question, target = this.read(task, q)
+    const answer = binding.response ? this.submit(task, q, binding.intent_key, binding.response) : undefined
+    const prior = this.load(task, binding)
     const object = this.object(task, q, target, true)!
     const value = binding.formative ? { text } : null
     if (value) this.validate(value, target.body)
     if (prior?.request_id && prior.kind === 'formative' && JSON.parse(prior.body ?? 'null')?.text !== text) return conflict()
     if (!prior) this.db.prepare('INSERT INTO learning_material_attempts VALUES (?,?,?,?,?,?,NULL,?,?)')
       .run(...identity(task, q), binding.intent_key, binding.formative ? 'formative' : 'formal', request, value ? JSON.stringify(value) : null)
-    else this.db.prepare('UPDATE learning_material_attempts SET request_id=? WHERE task_id=? AND intent_key=? AND request_id IS NULL').run(request, task, binding.intent_key)
+    else if (!prior.request_id || binding.answer_id) this.db.prepare('UPDATE learning_material_attempts SET request_id=? WHERE task_id=? AND intent_key=?').run(request, task, binding.intent_key)
     if (value) this.continuity.materialAttempt(task, q, object, request, false)
+    return answer
   }
 
   verify(task: string, binding: MaterialFeedback, text: string) {
@@ -140,7 +143,29 @@ export class MaterialPractice {
       this.validate({ text }, target.body)
       if (prior && JSON.parse(prior.body ?? 'null')?.text !== text) return conflict()
     }
+    if (binding.response && prior) return conflict()
+    if (binding.answer_id && prior?.answer_id !== binding.answer_id)
+      return fail('LEARNING_ANSWER_UNAVAILABLE', 'The selected formal answer does not belong to this question and task.')
     return { target: `material-practice:${binding.intent_key}`, delivered: this.feedback(task, binding.intent_key)?.request_id }
+  }
+
+  submit(task: string, q: MaterialQuestion, intent: string, response: PracticeResponse): PracticeReceipt {
+    const target = this.read(task, q), prior = this.load(task, { material_question: q, intent_key: intent })
+    this.validate(response, target.body)
+    if (prior?.answer_id) return conflict()
+    const answer = randomUUID(), body = JSON.stringify(response)
+    if (prior) this.db.prepare('UPDATE learning_material_attempts SET answer_id=?,body=? WHERE task_id=? AND intent_key=?').run(answer, body, task, intent)
+    else this.db.prepare("INSERT INTO learning_material_attempts VALUES (?,?,?,?,?,'formal',?,NULL,?)").run(...identity(task, q), intent, answer, body)
+    const object = this.object(task, q, target, true)!
+    this.continuity.materialAttempt(task, q, object, answer, true)
+    return { answer_id: answer, question: q, response }
+  }
+
+  receipt(task: string, question: MaterialQuestion, intent_key: string): PracticeReceipt | null {
+    const saved = this.load(task, { material_question: question, intent_key })
+    return saved?.answer_id && saved.body
+      ? { answer_id: saved.answer_id, question, response: JSON.parse(saved.body) as PracticeResponse }
+      : null
   }
 
   input(task: string, binding: MaterialFeedback) {
@@ -150,7 +175,9 @@ export class MaterialPractice {
   }
 
   submitted(task: string, intent: string) {
-    return !!this.db.prepare('SELECT 1 FROM learning_material_attempts WHERE task_id=? AND intent_key=? AND answer_id IS NOT NULL').get(task, intent)
+    const question = this.db.prepare('SELECT document_id,block_id,question_revision FROM learning_material_attempts WHERE task_id=? AND intent_key=? AND answer_id IS NOT NULL').get(task, intent) as MaterialQuestion | undefined
+    if (!question) return false
+    try { return !this.read(task, question).retired } catch (error) { if (error instanceof ContractError) return false; throw error }
   }
 
   commit(run: HarnessRun, binding: MaterialFeedback, text: string) {
@@ -167,21 +194,8 @@ export class MaterialPractice {
     return id
   }
 
-  private wake(task: string, intent: string, answer: string) {
-    const row = this.db.prepare(`SELECT id FROM harness_runs WHERE task_id=? AND target_id=? ORDER BY generation DESC LIMIT 1`)
-      .get(task, `material-practice:${intent}`) as { id: string } | undefined
-    if (!row) return
-    const run = this.kernel.run(task, row.id), event = { kind: 'learning.answer', subject: `${run.generation}:${intent}` }
-    const waiting = this.kernel.work(task, run.id).find(work => this.kernel.waiting(work, event))
-    if (waiting) this.kernel.receive(run, waiting, event, { answer_id: answer }, 'queued')
-  }
-
-  handle(raw: LearningPracticeRequest, assertWrite: () => void): unknown {
+  handle(raw: Exclude<LearningPracticeRequest, { action: 'submit' | 'receipt' }>, assertWrite: () => void): unknown {
     const task = raw.task_id, q = raw.question, target = this.read(task, q)
-    const formal = (intent_key: string): MaterialFeedback => ({ material_question: q, intent_key })
-    const receipt = (prior?: Attempt): PracticeReceipt | null => prior?.answer_id
-      ? { answer_id: prior.answer_id, question: q, response: JSON.parse(prior.body!) as PracticeResponse } : null
-    if (raw.action === 'receipt') return receipt(this.load(task, formal(raw.intent_key)))
     if (raw.action === 'view') return this.state(task, q, target)
     assertWrite()
     return this.db.transaction(() => {
@@ -195,18 +209,6 @@ export class MaterialPractice {
         this.db.prepare(`INSERT INTO learning_material_drafts VALUES (?,?,?,?,?,?) ON CONFLICT(task_id,document_id,block_id,question_revision) DO UPDATE SET revision=excluded.revision,body=excluded.body`)
           .run(...identity(task, q), revision, JSON.stringify(raw.response))
         return { revision, response: raw.response }
-      }
-      if (raw.action === 'submit') {
-        this.validate(raw.response, target.body)
-        const prior = this.load(task, formal(raw.intent_key)), confirmed = receipt(prior)
-        if (confirmed) return isDeepStrictEqual(confirmed.response, raw.response) ? confirmed : conflict()
-        const answer = randomUUID(), body = JSON.stringify(raw.response)
-        if (prior) this.db.prepare('UPDATE learning_material_attempts SET answer_id=?,body=? WHERE task_id=? AND intent_key=?').run(answer, body, task, raw.intent_key)
-        else this.db.prepare("INSERT INTO learning_material_attempts VALUES (?,?,?,?,?,'formal',?,NULL,?)").run(...identity(task, q), raw.intent_key, answer, body)
-        const object = this.object(task, q, target, true)!
-        this.continuity.materialAttempt(task, q, object, answer, true)
-        this.wake(task, raw.intent_key, answer)
-        return { answer_id: answer, question: q, response: raw.response } satisfies PracticeReceipt
       }
       if (raw.action === 'stop') {
         const object = this.object(task, q, target, false)

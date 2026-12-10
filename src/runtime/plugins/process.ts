@@ -34,6 +34,9 @@ export type PluginExecution = { call_id: string; capability: string; arguments: 
 export type PluginIdentity = { instance_id: string; digest: string; task_id: string | null; call_id: string | null }
 export type PluginInstanceEvent = { kind: 'interrupted' | 'cleanup_confirmed' | 'cleanup_failed'; instance_id: string; instance_key: string; call_ids: string[]; reason: string }
 type Instance = { id: string; key: string; copy: PluginCopy; task: string | null; receiptOnly?: boolean; activeTask?: string; process: ChildProcessWithoutNullStreams; tree: ManagedProcessTree; rpc: PluginRpc; ready: Promise<void>; exited: Promise<void>; exitConfirmed: boolean; terminating?: boolean; cleanup_error?: string; cleanupTimer?: ReturnType<typeof setTimeout>; active: PluginExecution | null; pending: number; calls: Map<string, PluginExecution>; interruption?: { call_ids: string[]; emitted: Set<PluginInstanceEvent['kind']> }; tail: Promise<void>; invalid: boolean; stderr_bytes: number }
+type ReceiptJob = { identity: ReceiptIdentity; controller: AbortController; start(): void; cancel(): void; done: Promise<void> }
+type ReceiptStart = { signal: AbortSignal; spawned(instance: Instance): void }
+const receiptCancelled = () => new ContractError('PLUGIN_RECEIPT_CANCELLED', 'The original receipt check was cancelled.')
 
 export class PluginProcesses {
   private instances = new Map<string, Instance>()
@@ -42,11 +45,15 @@ export class PluginProcesses {
   private closed = false
   private generation = 0
   private pdfTasks = new Set<string>()
+  private receiptQueue: ReceiptJob[] = []
+  private receiptActive = new Set<ReceiptJob>()
+  private receiptPaused = false
   private clocks = new Map<string, { remaining: number; started: number; timer?: ReturnType<typeof setTimeout>; timeout(): void; paused: boolean }>()
-  constructor(private root: string, private qualify: (copy: PluginCopy, task: string) => Promise<void>, private callback: (identity: PluginIdentity, method: string, params: Record<string, unknown>) => unknown | Promise<unknown>, private disconnected: () => void = () => {}, private appRuntime?: string, private onInstanceEvent?: (event: PluginInstanceEvent) => void) {}
+  constructor(private root: string, private qualify: (copy: PluginCopy, task: string) => Promise<void>, private callback: (identity: PluginIdentity, method: string, params: Record<string, unknown>) => unknown | Promise<unknown>, private disconnected: () => void = () => {}, private appRuntime?: string, private onInstanceEvent?: (event: PluginInstanceEvent) => void,
+    private receiptLimits = { capacity: defaults.queues.plugin_receipt_processes, cleanupMs: defaults.cleanup.cancel_grace_ms }) {}
   live(identity: PluginIdentity): boolean { return [...this.children].some(i => !i.receiptOnly && !i.invalid && i.id === identity.instance_id && i.copy.digest === identity.digest && i.task === identity.task_id) }
   status(task: string, digest: string): unknown[] { return [...this.children].filter(i => i.copy.digest === digest && (i.task === null || i.task === task)).map(i => ({ instance_id: i.id, access_level: i.task === null ? 'global' : 'task', state: i.cleanup_error ? 'cleanup_failed' : i.invalid ? 'stopping' : i.active ? 'executing_or_finalizing' : 'idle', call_id: i.active?.call_id ?? null, pending: i.pending, ...(i.cleanup_error ? { cleanup_error: i.cleanup_error } : {}) })) }
-  cleaning(task?: string): boolean { return [...this.children].some(i => i.invalid && !i.exitConfirmed && (task === undefined || i.task === task || i.activeTask === task)) }
+  cleaning(task?: string, includeReceipt = true): boolean { return [...this.children].some(i => (includeReceipt || !i.receiptOnly) && i.invalid && !i.exitConfirmed && (task === undefined || i.task === task || i.activeTask === task)) }
   ownsTask(task: string): boolean { return [...this.children].some(i => !i.exitConfirmed && (i.task === task || i.activeTask === task)) }
   changed(identity: PluginIdentity, action: string, status: string): void {
     const instance = [...this.children].find(i => !i.invalid && i.id === identity.instance_id)
@@ -70,12 +77,18 @@ export class PluginProcesses {
     const opening = this.start(copy, task, generation).finally(() => this.opening.delete(key))
     this.opening.set(key, opening); return opening
   }
-  private async start(copy: PluginCopy, task: string, generation: number, receiptCapability?: string): Promise<Instance> {
+  private async start(copy: PluginCopy, task: string, generation: number, receiptCapability?: string, receiptStart?: ReceiptStart): Promise<Instance> {
+    const check = () => {
+      receiptStart?.signal.throwIfAborted()
+      if (this.closed || !receiptStart && generation !== this.generation) fail('PLUGIN_PROCESS_REVOKED')
+    }
+    check()
     await this.qualify(copy, task)
     const descriptors = (await pluginCapabilities(this.root, copy)).filter(d => !receiptCapability || d.capability.id === receiptCapability)
     if (receiptCapability && !descriptors.length) fail('PLUGIN_CAPABILITY_UNAVAILABLE')
     await this.qualify(copy, task)
-    if (this.closed || generation !== this.generation || !copy.manifest.backend) fail('PLUGIN_PROCESS_REVOKED')
+    check()
+    if (!copy.manifest.backend) fail('PLUGIN_PROCESS_REVOKED')
     const env: NodeJS.ProcessEnv = {}
     // Do not inherit host/model/AO secrets. External runtimes remain user-managed, not sandboxed.
     for (const name of ['PATH', 'SystemRoot', 'WINDIR', 'HOME', 'USERPROFILE', 'TMPDIR', 'TMP', 'TEMP', 'LANG', 'LC_ALL']) if (process.env[name]) env[name] = process.env[name]
@@ -89,7 +102,7 @@ export class PluginProcesses {
     try {
       tree = startProcessTree({ mode: 'spawn', command: bundled ? this.appRuntime! : backend.command, args: bundled ? [backend.entry] : backend.args, cwd: join(this.root, 'plugins', copy.digest), env }, {
         runtime: this.appRuntime ?? process.execPath,
-        beforeStart: () => { if (this.closed || generation !== this.generation) fail('PLUGIN_PROCESS_REVOKED') },
+        beforeStart: check,
         failed: code => {
           if (!instance) return
           if (code === 'PROCESS_TREE_CLEANUP_UNCONFIRMED') { instance.cleanup_error = 'PLUGIN_TERMINATION_UNCONFIRMED'; this.interrupt(instance, instance.cleanup_error); this.instanceEvent(instance, 'cleanup_failed', instance.cleanup_error); this.disconnected() }
@@ -122,30 +135,76 @@ export class PluginProcesses {
     child.once('error', () => this.terminate(instance, 'PLUGIN_START_FAILED'))
     if (!instance.receiptOnly) this.instances.set(instance.key, instance)
     this.children.add(instance)
+    receiptStart?.spawned(instance)
     const handshake = { protocol_version: '0.1', plugin_id: copy.manifest.id, package_digest: copy.digest, access_level: copy.manifest.access_level, instance_id: instance.id, task_id: instance.task, capabilities: descriptors.map(d => d.capability.id) }
     assertContract('plugin_initialize', handshake)
-    instance.ready = tree.ready.then(() => instance.rpc.request('initialize', handshake, { timeout: 10000 })).then(async value => {
+    instance.ready = tree.ready.then(() => {
+      check()
+      return instance.rpc.request('initialize', handshake, { timeout: 10000, signal: receiptStart?.signal })
+    }).then(async value => {
       try { assertContract('plugin_initialized', value) } catch { fail('PLUGIN_HANDSHAKE_INVALID') }
       const response = value as { protocol_version?: unknown; capabilities?: unknown; plugin_id?: unknown }
       if (!response || Object.keys(response).sort().join(',') !== 'capabilities,plugin_id,protocol_version' || response.protocol_version !== '0.1' || response.plugin_id !== copy.manifest.id || JSON.stringify(response.capabilities) !== JSON.stringify(descriptors.map(d => d.capability.id))) fail('PLUGIN_HANDSHAKE_INVALID')
       await this.qualify(copy, task)
-      if (instance.invalid || this.closed || generation !== this.generation) fail('PLUGIN_PROCESS_REVOKED')
+      check()
+      if (instance.invalid) fail('PLUGIN_PROCESS_REVOKED')
     }).catch(error => { this.terminate(instance, 'PLUGIN_HANDSHAKE_FAILED'); throw error })
-    try { await instance.ready } catch (error) { await instance.exited; throw error }
+    try { await instance.ready } catch (error) { if (!receiptStart) await instance.exited; throw error }
     return instance
   }
-  async lookupReceipt(copy: PluginCopy, identity: ReceiptIdentity): Promise<unknown> {
-    if (this.closed || copy.digest !== identity.package_digest) return fail('PLUGIN_PROCESS_REVOKED')
+  lookupReceipt(copy: PluginCopy, identity: ReceiptIdentity, signal?: AbortSignal): Promise<unknown> {
+    if (this.closed || this.receiptPaused || copy.digest !== identity.package_digest) return Promise.reject(receiptCancelled())
+    return new Promise((resolve, reject) => {
+      const controller = new AbortController()
+      let finish!: () => void, instance: Instance | undefined
+      const done = new Promise<void>(resolve => { finish = resolve })
+      const release = () => {
+        this.receiptActive.delete(job)
+        signal?.removeEventListener('abort', job.cancel)
+        finish(); this.pumpReceipts()
+      }
+      const job: ReceiptJob = { identity, controller, done, cancel: () => {
+        controller.abort(receiptCancelled())
+        const queued = this.receiptQueue.indexOf(job)
+        if (queued !== -1) { this.receiptQueue.splice(queued, 1); release() }
+        if (instance && !instance.exitConfirmed) this.terminate(instance, 'PLUGIN_RECEIPT_CANCELLED')
+        reject(controller.signal.reason)
+      }, start: () => {
+        void this.queryReceipt(copy, identity, { signal: controller.signal, spawned: value => {
+          instance = value
+          void value.exited.then(release)
+          if (controller.signal.aborted) this.terminate(value, 'PLUGIN_RECEIPT_CANCELLED')
+        } }).then(resolve, reject).finally(() => {
+          if (!instance) release()
+          else if (!instance.exitConfirmed && !instance.invalid) this.terminate(instance, 'PLUGIN_RECEIPT_QUERY_FINISHED')
+        })
+      } }
+      this.receiptQueue.push(job)
+      signal?.addEventListener('abort', job.cancel, { once: true })
+      if (signal?.aborted) job.cancel(); else this.pumpReceipts()
+    })
+  }
+  private pumpReceipts(): void {
+    while (!this.closed && !this.receiptPaused && this.receiptActive.size < this.receiptLimits.capacity && this.receiptQueue.length) {
+      const job = this.receiptQueue.shift()!
+      this.receiptActive.add(job); job.start()
+    }
+  }
+  private async queryReceipt(copy: PluginCopy, identity: ReceiptIdentity, start: ReceiptStart): Promise<unknown> {
+    const { signal } = start
+    signal.throwIfAborted()
     const generation = this.generation
     const descriptor = (await pluginCapabilities(this.root, copy)).find(d => d.capability.id === identity.capability)
     if (!descriptor || descriptor.capability.effect === 'read') return fail('PLUGIN_CAPABILITY_UNAVAILABLE')
-    const instance = await this.start(copy, identity.task_id, generation, identity.capability)
+    const instance = await this.start(copy, identity.task_id, generation, identity.capability, start)
     try {
       const result = await instance.rpc.request('tools.lookup_receipt', {
         operation_id: identity.operation_id, task_id: identity.task_id, package_digest: copy.digest, capability: identity.capability,
-      }, { timeout: descriptor.capability.timeout_ms, beforeWrite: () => {
+      }, { timeout: descriptor.capability.timeout_ms, signal, beforeWrite: () => {
+        signal.throwIfAborted()
         if (this.closed || instance.invalid) fail('PLUGIN_PROCESS_REVOKED')
       } })
+      signal.throwIfAborted()
       if (instance.invalid || this.closed) return fail('PLUGIN_PROCESS_REVOKED')
       if (result && typeof result === 'object' && (result as Record<string, unknown>).execution === 'success'
         && !descriptor.output((result as Record<string, unknown>).data)) return fail('PLUGIN_RECEIPT_INVALID')
@@ -267,30 +326,51 @@ export class PluginProcesses {
   }
   revoke(digest: string, task?: string | null): void {
     this.generation++
+    this.cancelReceipts(job => job.identity.package_digest === digest && (!task || job.identity.task_id === task))
     for (const instance of this.children) if (instance.copy.digest === digest && (task === undefined || task === null || instance.task === task)) this.terminate(instance, 'PLUGIN_PROCESS_REVOKED')
   }
   reconcile(available: (task: string, digest: string) => boolean): void {
-    for (const instance of this.children) if (!available(instance.task ?? '', instance.copy.digest)) this.terminate(instance, 'PLUGIN_PROCESS_REVOKED')
+    this.cancelReceipts(job => !available(job.identity.task_id, job.identity.package_digest))
+    for (const instance of this.children) if (!instance.receiptOnly && !available(instance.task ?? '', instance.copy.digest)) this.terminate(instance, 'PLUGIN_PROCESS_REVOKED')
   }
   stopTask(task: string): void {
     this.generation++
+    this.cancelReceipts(job => job.identity.task_id === task)
     for (const instance of this.children) if (instance.task === task || instance.activeTask === task) this.terminate(instance, 'PLUGIN_TASK_STOPPED')
   }
   retryCleanup(): void { for (const instance of this.children) if (instance.invalid && !instance.exitConfirmed) this.terminate(instance, 'PLUGIN_HOST_CLOSED') }
+  private cancelReceipts(match: (job: ReceiptJob) => boolean): Promise<void>[] {
+    const cancelled = [...this.receiptQueue, ...this.receiptActive].filter(match)
+    for (const job of cancelled) job.cancel()
+    return cancelled.map(job => job.done)
+  }
+  private async drainReceipts(): Promise<void> {
+    const jobs = this.cancelReceipts(() => true)
+    if (!jobs.length) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([Promise.all(jobs), new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new ContractError('PLUGIN_RECEIPT_CLEANUP_UNCONFIRMED',
+          'The receipt query process tree has not confirmed exit. Its slot is still held; retry cleanup before switching workspaces.')), this.receiptLimits.cleanupMs)
+      })])
+    } finally { clearTimeout(timer) }
+  }
   async stopForRebind(): Promise<void> {
-    this.generation++
-    const instances = [...this.children]
-    for (const instance of instances) this.terminate(instance, 'PLUGIN_DATABASE_SWITCH')
-    await Promise.all(instances.map(instance => instance.exited))
+    this.generation++; this.receiptPaused = true
+    try {
+      const instances = [...this.children].filter(instance => !instance.receiptOnly)
+      for (const instance of instances) this.terminate(instance, 'PLUGIN_DATABASE_SWITCH')
+      await Promise.all([this.drainReceipts(), ...instances.map(instance => instance.exited)])
+    } finally { this.receiptPaused = false; this.pumpReceipts() }
   }
   async shutdown(reason = 'host_shutdown', grace = defaults.cleanup.cancel_grace_ms): Promise<void> {
     this.closed = true; this.generation++
-    await Promise.all([...this.children].map(async instance => {
+    await Promise.all([this.drainReceipts(), ...[...this.children].filter(instance => !instance.receiptOnly).map(async instance => {
       instance.active?.ended?.('PLUGIN_HOST_CLOSED')
       instance.invalid = true
       try { await instance.rpc.request('shutdown', { reason }, { timeout: grace }) } catch {}
       finally { this.terminate(instance, 'PLUGIN_HOST_CLOSED'); await instance.exited }
-    }))
+    })])
   }
-  close(): void { if (this.closed) return; this.closed = true; this.generation++; for (const instance of this.children) this.terminate(instance, 'PLUGIN_HOST_CLOSED') }
+  close(): void { if (this.closed) return; this.closed = true; this.generation++; this.cancelReceipts(() => true); for (const instance of this.children) this.terminate(instance, 'PLUGIN_HOST_CLOSED') }
 }

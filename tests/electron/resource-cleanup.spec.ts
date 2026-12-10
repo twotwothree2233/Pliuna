@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { expectLatestLearningRun, openPublishedContent, test, reflectionModelId } from '../helpers/desktop-learning-model'
 import { openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect } from '@playwright/test'
@@ -12,7 +13,7 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory, PLIUNA_ENABLE_VIEW_REPLACEMENT: '1' } })
   let app = await launch(), page = await app.firstWindow()
   const errors: string[] = []; page.on('pageerror', e => errors.push(e.message))
-  const call = async (request: any): Promise<any> => { const response = await page.evaluate(request => window.pliuna.request(request), request); if (!response.ok) throw new Error(response.error.code); return response.data }
+  const call = async (request: any): Promise<any> => { const response = await page.evaluate(sendTestRequest, request); if (!response.ok) throw new Error(response.error.code); return response.data }
   const begin = async (): Promise<string> => (await call({ type: 'maintenance.begin' })).reservation.token
   async function inspect(): Promise<any> {
     return app.evaluate((_electron, root) => {

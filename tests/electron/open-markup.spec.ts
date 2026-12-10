@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest } from '../helpers/submission-wire'
 import { randomUUID } from 'node:crypto'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp } from 'node:fs/promises'
@@ -24,7 +25,7 @@ test('open HTML/CSS remains isolated, interactive, exportable and restart-safe',
   let app = await launch()
   try {
     let page = await app.firstWindow()
-    const call = async (request: unknown) => page.evaluate(async request => { const result = await window.pliuna.request(request as any); if (!result.ok) throw Error(result.error.code); return result.data as any }, request)
+    const call = async (request: TestHostRequest) => { const result = await page.evaluate(sendTestRequest, request); if (!result.ok) throw Error(result.error.code); return result.data as any }
     await call({ type: 'model.configure', configuration: { id: 'controls', base_url: server.url, wire_model_id: 'wire', context_tokens: 100000, max_output_tokens: 8192, compatibility_profile: 'chat-max-tokens' }, api_key: 'synthetic-controls-key', confirm_memory_only: true })
     await call({ type: 'model.test', model_id: 'controls', role: 'main', confirm_cost: true })
     await page.getByRole('button', { name: '创建第一个任务', exact: true }).click()

@@ -5,7 +5,7 @@ import { ModelService } from '../../src/runtime/model/service'
 import { invokeInstalledPlugin } from './plugin-call-fixture'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from './submission-store'
 import { pluginCapabilityId } from '../../src/runtime/plugins/directory'
 const [root, task, boundary] = process.argv.slice(2)
 const pause = () => { process.send?.({ boundary }); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0) }

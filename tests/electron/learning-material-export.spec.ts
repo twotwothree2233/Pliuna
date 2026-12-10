@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
@@ -7,14 +8,13 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { crc32 } from 'node:zlib'
 import type { LearningFragment, LearningFragmentRef, LearningMaterialPage } from '../../src/shared/learning-presentation'
-import type { HostRequest } from '../../src/shared/types'
 import { modelServer, textStream, toolStream } from '../helpers/model-server'
 
 const pngBytes = () => Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/XK0AAAAASUVORK5CYII=', 'base64')
 const launchExportApp = (root: string) => electron.launch({ executablePath: createRequire(import.meta.url)('electron') as string,
   args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root, PLIUNA_WEB: '' } })
 const exportClient = (page: () => Page) => {
-  const request = (input: HostRequest) => page().evaluate(r => window.pliuna.request(r), input)
+  const request = (input: HostRequest) => page().evaluate(sendTestRequest, input)
   const call = async <T,>(input: HostRequest) => {
     const result = await request(input)
     if (!result.ok) throw Error(`${input.type}: ${result.error.code} ${result.error.message}`)

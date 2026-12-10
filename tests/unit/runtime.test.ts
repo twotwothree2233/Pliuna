@@ -4,7 +4,8 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
-import { RuntimeStore } from '../../src/runtime/store'
+import { randomUUID } from 'node:crypto'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 import type { Snapshot } from '../../src/shared/types'
 const paths: string[] = [], stores: RuntimeStore[] = []
 function open(path = mkdtempSync(join(tmpdir(), 'pliuna-test-'))) { if (!paths.includes(path)) paths.push(path); const store = new RuntimeStore(path); stores.push(store); return { path, store } }
@@ -21,6 +22,25 @@ async function surface(store: RuntimeStore, taskId: string) {
 }
 afterEach(() => { for (const s of stores.splice(0)) { try { s.close() } catch {} }; for (const p of paths.splice(0)) rmSync(p, { recursive: true, force: true }); vi.useRealTimers() })
 describe('runtime persistence and transaction invariants', () => {
+  it('rejects missing and stale submission identities before resolving business IDs', () => {
+    const { store } = open(), task_id = randomUUID(), request_key = randomUUID(), intent_key = randomUUID()
+    const question = { document_id: 'missing-document', block_id: 'missing-block', question_revision: 1 }
+    const calls = [
+      { type: 'request.submit', task_id, request_key, model_config_id: 'missing-model', text: 'study', resource_ids: [], import_ids: [] },
+      { type: 'host.learning.practice', action: 'submit', task_id, question, request_key, intent_key, response: { text: 'answer' } },
+      { type: 'host.learning.practice', action: 'receipt', task_id, question, intent_key },
+      { type: 'host.learning.request', task_id, request_key },
+      { type: 'host.learning.request.abandon', task_id, request_key },
+      { type: 'answer.submit', task_id, intent_key, view_id: randomUUID(), view_revision: 1, expected_state_revision: 1, form_id: 'response' },
+      { type: 'answer.status', task_id, intent_key, view_id: randomUUID(), view_revision: 1, expected_state_revision: 1, form_id: 'response' },
+    ]
+    for (const call of calls) {
+      expect(() => store.handleWire(call)).toThrow(expect.objectContaining({ code: 'INVALID_REQUEST' }))
+      expect(() => store.handleWire({ ...call, expected_epoch: randomUUID() })).toThrow(expect.objectContaining({ code: 'WORKSPACE_CHANGED' }))
+      const { intent_key: intent, request_key: key, ...noKey } = call
+      expect(() => store.handleWire({ ...noKey, expected_epoch: store.epoch })).toThrow(expect.objectContaining({ code: 'INVALID_REQUEST' }))
+    }
+  })
   it('bounds desktop data metadata and reads omitted objects only by task and exact revision', () => {
     const { store, path } = open(), t = task(store), other = task(store)
     const db = new Database(join(path, 'pliuna.sqlite'))

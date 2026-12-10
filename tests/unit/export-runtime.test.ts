@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
 import Database from 'better-sqlite3'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import { imageUrl } from '../../src/runtime/view-resources'
 let root: string, store: RuntimeStore, task: string, run: string, db: Database.Database

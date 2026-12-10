@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { acceptanceCapacity } from '../helpers/acceptance-capacity'
 import { _electron as electron, expect, test, type ElectronApplication } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
@@ -8,7 +9,7 @@ import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { parseFragment, type DefaultTreeAdapterMap } from 'parse5'
 import type { FlowDetail } from '../../src/shared/execution-flow'
-import type { HostRequest, LearningSource, RunActivity, RunUsageSummary, Snapshot, TaskMessagePage, TaskMessageText } from '../../src/shared/types'
+import type { LearningSource, RunActivity, RunUsageSummary, Snapshot, TaskMessagePage, TaskMessageText } from '../../src/shared/types'
 import { holdoutRevisionV3, learningHoldoutV3 } from './learning-cases-v3'
 import { developmentCases } from '../fixtures/learning-harness/prompt-development-cases'
 import type { LearningEvaluationCase } from '../helpers/learning-evaluation-case'
@@ -74,7 +75,7 @@ for (const version of ['baseline', 'candidate'] as const) test(`${development ? 
     } })
     const desktop = await app.firstWindow()
     const call = async <T = unknown>(request: HostRequest): Promise<T> => {
-      const result = await desktop.evaluate(request => window.pliuna.request(request), request)
+      const result = await desktop.evaluate(sendTestRequest, request)
       if (!result.ok) throw Error(result.error.code)
       return result.data as T
     }

@@ -9,7 +9,7 @@ import type { TaskMessagePage } from '../../src/shared/types'
 import { runtimeFeatures } from '../../src/runtime/features'
 import { ChatAdapter, ModelError, type ChatMessage, type Completion } from '../../src/runtime/model/adapter'
 import { ModelService } from '../../src/runtime/model/service'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 
 const legacyEnvelope = new Map<string, { role: 'user' | 'assistant'; text: string }[]>()
 vi.mock('../../src/runtime/learning/harness-variant', async load => {

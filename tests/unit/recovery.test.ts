@@ -6,7 +6,7 @@ import Database from 'better-sqlite3'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 import { ChatAdapter } from '../../src/runtime/model/adapter'
 import type { Snapshot } from '../../src/shared/types'
 let root: string, store: RuntimeStore, db: Database.Database, task: Snapshot

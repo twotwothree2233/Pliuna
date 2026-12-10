@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from 'react'
 import type { LearningContinuityCommand, LearningContinuityReceipt, LearningContinuityView, LearningResume, LearningReview } from '../../shared/learning-continuity'
 import { renderContentMarkup } from '../../shared/formatted-content'
 import { hostRequest } from './ModelSettings'
+import { useSubmissionWorkspace } from './submission-workspace'
+import { useLearningSubmission } from './use-learning-submission'
+import { SubmissionRecovery } from './SubmissionRecovery'
 
 const message = (error: unknown) => (error as { code?: string })?.code === 'LEARNING_REVIEW_CHANGED' ? '这项安排已经更新，请选择当前版本。' : '操作暂不可用，请查看原结果。'
 const commandKey = (task: string) => `pliuna.learning.operation.${task}`
@@ -145,43 +148,32 @@ export function LearningContinuityPanel({ taskId, enabled, locate, revision }: {
 }
 
 export function LearningPracticeActions({ taskId, objectId, modelId, transfer, refresh }: { taskId: string; objectId: string; modelId: string; transfer: boolean; refresh?(): void }) {
+  const { epoch: expected_epoch } = useSubmissionWorkspace()
   const [form, setForm] = useState<'chat' | 'transfer' | 'save' | 'schedule' | 'self'>(), [response, setResponse] = useState(''), [method, setMethod] = useState(''), [time, setTime] = useState(() => localDate(Date.now() + 86_400_000))
-  const [notice, setNotice] = useState(''), [busy, setBusy] = useState(false)
-  const command = useLearningCommand(taskId), attemptKey = `pliuna.learning.attempt.${taskId}:${objectId}`
-  const [pending, setPending] = useState(() => savedKey(attemptKey))
+  const [notice, setNotice] = useState('')
+  const command = useLearningCommand(taskId)
+  const submission = useLearningSubmission(taskId, `continue:${objectId}`, {
+    draft: JSON.stringify([form, response, method, modelId]),
+    onAccepted: (_key, sameDraft) => {
+      if (sameDraft) choose(undefined)
+      setNotice('尝试已发送；反馈会回到这条作答。'); refresh?.()
+    },
+  })
+  const { pending, busy } = submission
   const choose = (kind: typeof form) => { setForm(kind); setResponse(''); setMethod(''); setNotice('') }
   async function submit() {
     if (busy || command.busy || !form) return
     if (form === 'chat' || form === 'transfer') {
-      if (!modelId || savedKey(attemptKey) || !response.trim()) return
-      const request_key = crypto.randomUUID()
-      saveKey(attemptKey, request_key); setPending(request_key); setBusy(true)
-      try {
-        await hostRequest({ type: 'request.submit', task_id: taskId, request_key, model_config_id: modelId, text: response, resource_ids: [], import_ids: [],
-          learning_guidance: { kind: 'continue', object_id: objectId, attempt: form, ...(method.trim() ? { method } : {}) } })
-        saveKey(attemptKey, null); setPending(null); choose(undefined); setNotice('尝试已发送；反馈会回到这条作答。'); refresh?.()
-      } catch (error) {
-        if (!/UNKNOWN_RESULT|CONNECTION_LOST|OFFLINE|NETWORK|Failed to fetch/u.test(String(error))) { saveKey(attemptKey, null); setPending(null) }
-        setNotice(message(error))
-      } finally { setBusy(false) }
+      if (!modelId || pending || !response.trim()) return
+      setNotice('')
+      await submission.submit({ type: 'request.submit', task_id: taskId, request_key: crypto.randomUUID(), expected_epoch, model_config_id: modelId,
+        text: response, resource_ids: [], import_ids: [], learning_guidance: { kind: 'continue', object_id: objectId, attempt: form, ...(method.trim() ? { method } : {}) } })
       return
     }
     const action: LearningContinuityCommand = form === 'save' ? { action: 'resume.save', object_id: objectId, note: response }
       : form === 'self' ? { action: 'self-assess', object_id: objectId, response }
         : { action: 'review.schedule', object_id: objectId, label: response, due_at: Date.parse(time) }
     if (await command.run(action)) { choose(undefined); setNotice('已保存。'); refresh?.() }
-  }
-  async function checkAttempt() {
-    const request_key = savedKey(attemptKey)
-    if (!request_key || busy) return
-    setBusy(true)
-    try {
-      const receipt = await hostRequest({ type: 'host.learning.continuity', task_id: taskId, action: 'attempt-status', request_key })
-      if (receipt) choose(undefined)
-      setNotice(receipt ? '已找到原尝试。' : '宿主未收到原尝试，可以继续编辑。')
-      saveKey(attemptKey, null); setPending(null); refresh?.()
-    } catch { setNotice('仍无法查询原尝试。') }
-    finally { setBusy(false) }
   }
   return <div className="learning-practice-actions">
     <div className="inline-actions">
@@ -198,8 +190,8 @@ export function LearningPracticeActions({ taskId, objectId, modelId, transfer, r
       <div className="inline-actions"><button type="button" disabled={busy || command.busy || !!pending || !!command.pending || (form === 'schedule' ? !Number.isFinite(Date.parse(time)) : form !== 'save' && !response.trim())} onClick={() => void submit()}>{form === 'chat' || form === 'transfer' ? '发送并获取反馈' : '确认保存'}</button>
         <button type="button" onClick={() => choose(undefined)}>取消</button></div>
     </div>}
-    {pending && <button type="button" disabled={busy} onClick={() => void checkAttempt()}>核对原尝试</button>}
+    <SubmissionRecovery submission={submission} label="核对原尝试" />
     {command.pending && <button type="button" disabled={command.busy} onClick={() => void command.check()}>核对原操作</button>}
-    {(notice || command.notice) && <p role="status">{notice || command.notice}</p>}
+    {(submission.notice || notice || command.notice) && <p role="status">{submission.notice || notice || command.notice}</p>}
   </div>
 }

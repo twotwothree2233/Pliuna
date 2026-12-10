@@ -1,10 +1,10 @@
+import { sendTestRequest, type TestHostRequest as HostRequest, type TestHostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { createRequire } from 'node:module'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type { HostRequest } from '../../src/shared/types'
 import { modelServer, toolStream } from '../helpers/model-server'
 
 const lesson = '用分组图解释条件概率，再展示秋千和先预测。'
@@ -40,11 +40,11 @@ for (const web of [false, true]) test(`structured learning keeps its location an
   try {
     const page = await app.firstWindow()
     await page.setViewportSize({ width: 1024, height: 850 })
-    const call = <T>(request: HostRequest) => page.evaluate(async input => {
-      const response = await window.pliuna.request(input)
+    const call = <T>(request: HostRequest) => (async (input: TestHostRequest) => {
+      const response = await page.evaluate(sendTestRequest, input)
       if (!response.ok) throw Error(response.error.code)
       return response.data as T
-    }, request)
+    })(request)
     const model = 'learning-presentation-fixture'
     await call({ type: 'model.configure', configuration: { id: model, base_url: upstream.url, wire_model_id: model, compatibility_profile: 'chat-max-tokens', context_tokens: 24000, max_output_tokens: 2400 }, api_key: 'isolated', confirm_memory_only: true })
     await page.getByRole('button', { name: '创建第一个任务', exact: true }).click()

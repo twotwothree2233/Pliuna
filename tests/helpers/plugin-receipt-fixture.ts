@@ -41,7 +41,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     return;
   }
   if(m.method==='tools.lookup_receipt') {
-    trace({type:'lookup',operation:p.operation_id,fields:Object.keys(p).sort()});
+    trace({type:'lookup',operation:p.operation_id,fields:Object.keys(p).sort(),pid:process.pid,supervisor:process.ppid});
     const id='probe:'+m.id; checks.set(id,m);
     process.stdout.write(JSON.stringify({jsonrpc:'2.0',id,method:'actions.submit',params:{task_id:p.task_id}})+'\\n');
     return;
@@ -49,7 +49,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   if(m.method==='shutdown') send(m.id,{accepted:true});
 });`)
   const trace = async () => (await readFile(join(ledger, 'trace'), 'utf8').catch(error => { if (error.code === 'ENOENT') return ''; throw error })).trim().split('\n').filter(Boolean)
-    .map(line => JSON.parse(line) as { type: string; operation: string; task?: string; capability?: string; accepted?: boolean; diagnostic?: string; fields?: string[]; pid?: number })
+    .map(line => JSON.parse(line) as { type: string; operation: string; task?: string; capability?: string; accepted?: boolean; diagnostic?: string; fields?: string[]; pid?: number; supervisor?: number })
   const publish = (id: string, value: object) => writeFile(join(ledger, `${id}.visible`), JSON.stringify(value))
   const durable = async (id: string) => JSON.parse(await readFile(join(ledger, `${id}.durable`), 'utf8')) as object
   return { source, ledger, trace, publish, durable, gate: (id: string) => join(ledger, `${id}.gate`) }

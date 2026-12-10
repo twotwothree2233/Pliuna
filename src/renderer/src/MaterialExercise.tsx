@@ -1,22 +1,17 @@
 import { useEffect, useRef, useState } from 'react'
 import type { MaterialQuestion } from '../../shared/learning-presentation'
-import type { LearningPracticeRequest, PracticeReceipt, PracticeResponse, PracticeState } from '../../shared/learning-practice'
+import type { LearningPracticeRequest, PracticeResponse, PracticeState } from '../../shared/learning-practice'
 import { renderContentMarkup } from '../../shared/formatted-content'
 import { hostRequest } from './ModelSettings'
 import { useLearningCommand } from './LearningContinuity'
+import { useSubmissionWorkspace } from './submission-workspace'
+import { useLearningSubmission } from './use-learning-submission'
+import { SubmissionRecovery } from './SubmissionRecovery'
 
 export type SelectedExercise = { question: MaterialQuestion; label: string }
 type PracticeAction = LearningPracticeRequest extends infer R ? R extends LearningPracticeRequest ? Omit<R, 'type' | 'task_id' | 'question'> : never : never
 const api = <T,>(task_id: string, question: MaterialQuestion, action: PracticeAction) => hostRequest<T>({ type: 'host.learning.practice', task_id, question, ...action } as LearningPracticeRequest)
-const storage = () => window.pliuna.transport === 'web' ? sessionStorage : localStorage
-const local = (key: string, content?: unknown) => { try {
-  if (content === null) storage().removeItem(key)
-  else if (content !== undefined) storage().setItem(key, JSON.stringify(content))
-  else return JSON.parse(storage().getItem(key) ?? 'null')
-} catch { /* The host still has confirmed state. */ } }
 export const questionKey = (q: MaterialQuestion) => `${q.document_id}:${q.block_id}:${q.question_revision}`
-const pendingKey = (task: string, q: MaterialQuestion) => `learning-practice:${task}:${questionKey(q)}`
-const unknownResult = (e: unknown) => /UNKNOWN_RESULT|CONNECTION_LOST|OFFLINE|NETWORK|Failed to fetch|SHUTTING_DOWN/u.test(String(e))
 const draftChanged = (e: unknown) => (e as { code?: string })?.code === 'LEARNING_DRAFT_CHANGED'
 const markup = (text: string) => <div className="formatted-content" dangerouslySetInnerHTML={{ __html: renderContentMarkup(text) }} />
 
@@ -35,45 +30,27 @@ function usePracticeState(task: string, question: MaterialQuestion, cursor?: num
   return { state, failed, setState, reload: () => setTick(n => n + 1) }
 }
 
-type Pending = { intent_key: string; response: PracticeResponse; mode: 'formal' | 'formative' }
-function useSubmission(task_id: string, question: MaterialQuestion, model_config_id: string, reload: () => void) {
-  const key = pendingKey(task_id, question), [pending, setPending] = useState<Pending | null>(() => local(key)), [notice, setNotice] = useState(''), [busy, setBusy] = useState(false)
-  const running = useRef(false)
-  const mark = (next: Pending | null) => { local(key, next); setPending(next) }
-  async function execute(value?: Pending, lookup = false) {
-    if (!value || running.current) return false
-    const { intent_key, response, mode } = value
-    running.current = true; setBusy(true); setNotice('')
-    try {
-      if (lookup) {
-        const original = mode === 'formal' ? await api<PracticeReceipt | null>(task_id, question, { action: 'receipt', intent_key }) : null
-        const found = await hostRequest<{ request_id: string } | null>({ type: 'host.learning.request', task_id, request_key: intent_key })
-        if (found && (mode === 'formative' || original)) { mark(null); reload(); setNotice(mode === 'formal' ? '已确认原作答。' : '已请求提示性反馈。'); return true }
-        if (!found && !original) { mark(null); setNotice('宿主未收到原操作。可以再次提交。'); return false }
-      }
-      if (mode === 'formal') await api<PracticeReceipt>(task_id, question, { action: 'submit', intent_key, response })
-      await hostRequest({ type: 'request.submit', task_id, request_key: intent_key, model_config_id,
-        text: mode === 'formative' && 'text' in response ? response.text : '请给这道原题的作答反馈。', resource_ids: [], import_ids: [],
-        learning_feedback: { material_question: question, intent_key, ...(mode === 'formative' ? { formative: true } : {}) } })
-      mark(null); reload(); setNotice(mode === 'formal' ? '作答已提交。' : '已请求提示性反馈。'); return true
-    } catch (e) {
-      if (!lookup && !unknownResult(e)) mark(null)
-      setNotice(lookup || unknownResult(e) ? '结果待确认。请核对原操作。' : '未能提交。请确认题目和模型仍可用。')
-      return false
-    } finally { running.current = false; setBusy(false) }
+function useSubmission(task_id: string, question: MaterialQuestion, model_config_id: string, reload: () => void, scope: string) {
+  const { epoch: expected_epoch } = useSubmissionWorkspace()
+  const [accepted, setAccepted] = useState(false)
+  const submission = useLearningSubmission(task_id, `practice:${questionKey(question)}:${scope}`, {
+    onAccepted: () => { reload(); setAccepted(true) },
+  })
+  const submit = (mode: 'formal' | 'formative' | 'previous', response?: PracticeResponse, previous?: { intent_key: string; answer_id?: string }) => {
+    const request_key = crypto.randomUUID(), intent_key = previous?.intent_key ?? crypto.randomUUID()
+    setAccepted(false)
+    return submission.submit({ type: 'request.submit', task_id, request_key, expected_epoch, model_config_id,
+      text: mode === 'formative' && response && 'text' in response ? response.text : '请给这道原题的作答反馈。', resource_ids: [], import_ids: [],
+      learning_feedback: { material_question: question, intent_key, ...(mode === 'formative' ? { formative: true } : mode === 'formal' ? { response: response! } : { answer_id: previous?.answer_id }) } })
   }
-  const submit = (mode: Pending['mode'], response: PracticeResponse) => {
-    if (running.current || pending) return Promise.resolve(false)
-    const next = { intent_key: crypto.randomUUID(), mode, response }; mark(next); return execute(next)
-  }
-  return { submit, busy, pending, notice, check: () => execute(pending ?? undefined, true) }
+  return { ...submission, submitPractice: submit, notice: submission.notice || (accepted ? '已确认提交。' : '') }
 }
 
 export function MaterialExercisePane({ task, selected, modelId, active, cursor, close }: { task: string; selected: SelectedExercise; modelId: string; active: boolean; cursor?: number; close(): void }) {
   const { question, label } = selected, { state, failed, reload } = usePracticeState(task, question, cursor)
   const [edit, setEdit] = useState<{ text: string; base: number }>(), [notice, setNotice] = useState(''), [saving, setSaving] = useState(false)
   const field = useRef<HTMLTextAreaElement>(null), focused = useRef(false), composing = useRef(false)
-  const submission = useSubmission(task, question, modelId, reload)
+  const submission = useSubmission(task, question, modelId, reload, 'free')
   const stored = state?.draft?.response, storedText = stored && 'text' in stored ? stored.text : '', text = edit?.text ?? storedText
   const blocked = !active || !state || failed || saving || submission.busy || Boolean(submission.pending)
   useEffect(() => { if (state && field.current && !focused.current) { field.current.focus(); focused.current = true } }, [state])
@@ -91,17 +68,17 @@ export function MaterialExercisePane({ task, selected, modelId, active, cursor, 
   return <section className="composer material-answer-pane" aria-label="自由作答">
     <div className="composer-materials"><strong>作答：{label}</strong><button type="button" onClick={close}>返回提问</button></div>
     {state && !state.question.choices && <>
-      <label className="visually-hidden" htmlFor="material-answer">自由作答</label><textarea ref={field} id="material-answer" rows={3} maxLength={20000} value={text} disabled={blocked}
+      <label className="visually-hidden" htmlFor="material-answer">自由作答</label><textarea ref={field} id="material-answer" rows={3} maxLength={20000} value={text} disabled={!active || failed || saving}
         onCompositionStart={() => { composing.current = true }} onCompositionEnd={() => { composing.current = false }}
         onChange={event => setEdit({ text: event.target.value, base: edit?.base ?? state.draft?.revision ?? 0 })} placeholder="写下你的解法或目前的思路…" />
       <div className="inline-actions">
         <button type="button" disabled={blocked || !edit || text === storedText} onClick={() => { if (!composing.current) void save() }}>保存草稿</button>
-        <button type="button" disabled={blocked || !modelId || !text.trim()} onClick={() => { if (!composing.current) void submission.submit('formative', { text }) }}>就此求助</button>
-        <button type="button" className="primary" disabled={blocked || !modelId || !text.trim()} onClick={() => { if (!composing.current) void submission.submit('formal', { text }) }}>正式提交</button>
+        <button type="button" disabled={blocked || !modelId || !text.trim()} onClick={() => { if (!composing.current) void submission.submitPractice('formative', { text }) }}>就此求助</button>
+        <button type="button" className="primary" disabled={blocked || !modelId || !text.trim()} onClick={() => { if (!composing.current) void submission.submitPractice('formal', { text }) }}>正式提交</button>
         {edit && edit.base !== (state.draft?.revision ?? 0) && text !== storedText && <button type="button" onClick={() => { setEdit(undefined); setNotice('') }}>读取宿主草稿</button>}
       </div>
     </>}
-    {submission.pending && <button type="button" disabled={submission.busy} onClick={() => void submission.check()}>核对原作答</button>}
+    <SubmissionRecovery submission={submission} label="核对原作答" retryDisabled={!active} />
     {(failed || submission.notice || notice) && <p role="status">{failed ? '暂时无法读取原题。' : submission.notice || notice}</p>}
   </section>
 }
@@ -132,7 +109,7 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer }
   const { state, failed, setState, reload } = current, [selected, setSelected] = useState<number>(), [busy, setBusy] = useState(false), [notice, setNotice] = useState('')
   const [review, setReview] = useState(false), [when, setWhen] = useState(''), [help, setHelp] = useState(false)
   const [openedTransfer, setOpenedTransfer] = useState<MaterialQuestion>()
-  const reviewCommand = useLearningCommand(task), submission = useSubmission(task, question, modelId, reload)
+  const reviewCommand = useLearningCommand(task), submission = useSubmission(task, question, modelId, reload, 'exercise')
   if (!state) return <p role="status">{failed ? '这道题已不可用。' : '正在读取练习…'}</p>
   const body = state.question, draft = state.draft, option = selected ?? (draft && 'choice' in draft.response ? draft.response.choice : undefined)
   async function act(action: PracticeAction) {
@@ -158,18 +135,21 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer }
   const helpLabels = { hint: '看提示', solution: '看解法', transfer: '练一道变式' } as const
   return <section className="material-exercise" aria-label={body.label}>
     <h4>{body.label}{!state.current && ` · 第 ${question.question_revision} 版`}</h4>{markup(body.question)}
-    {body.choices ? <fieldset disabled={locked}><legend className="visually-hidden">选择答案</legend>{body.choices.map((label, index) => <label key={index}><input type="radio" name={`${task}:${questionKey(question)}`} checked={option === index} onChange={() => setSelected(index)} />{label}</label>)}</fieldset>
+    {body.choices ? <fieldset disabled={!active || failed || busy}><legend className="visually-hidden">选择答案</legend>{body.choices.map((label, index) => <label key={index}><input type="radio" name={`${task}:${questionKey(question)}`} checked={option === index} onChange={() => setSelected(index)} />{label}</label>)}</fieldset>
       : <button type="button" disabled={locked} onClick={() => onAnswer?.({ question, label: body.label })}>{state.draft ? '继续自由作答' : '自由作答'}</button>}
     {body.choices && <div className="inline-actions">
       <button type="button" disabled={locked || option === undefined || selected === undefined} onClick={() => void act({ action: 'draft', response: { choice: option! }, expected_revision: draft?.revision ?? 0 })}>保存选择</button>
-      <button type="button" className="primary" disabled={locked || !modelId || option === undefined} onClick={() => void submission.submit('formal', { choice: option! })}>正式提交</button>
+      <button type="button" className="primary" disabled={locked || !modelId || option === undefined} onClick={() => void submission.submitPractice('formal', { choice: option! })}>正式提交</button>
     </div>}
-    {submission.pending && <button type="button" disabled={submission.busy} onClick={() => void submission.check()}>核对原作答</button>}
+    <SubmissionRecovery submission={submission} label="核对原作答" retryDisabled={!active} />
     {state.attempts.map(attempt => <div className="material-exercise-attempt" key={attempt.intent_key}>
       <strong>{attempt.kind === 'formal' ? '已提交的作答' : '求助时的尝试'}</strong>
       <p>{'choice' in attempt.response ? body.choices?.[attempt.response.choice] : attempt.response.text}</p>
       {attempt.feedback ? <div aria-label={attempt.kind === 'formal' ? '作答反馈' : '提示性反馈'}>{markup(attempt.feedback)}</div>
+        : !attempt.request_id && attempt.answer_id ? <p>尚未请求反馈。</p>
         : <p role="status">{['failed', 'blocked', 'cancelled', 'partial'].includes(attempt.state) ? attempt.kind === 'formal' ? '反馈未生成，原作答已保存。' : '反馈未生成。' : '等待反馈…'}</p>}
+      {attempt.answer_id && !attempt.feedback && (!attempt.request_id || ['failed', 'blocked', 'cancelled', 'partial'].includes(attempt.state)) &&
+        <button type="button" disabled={locked || !modelId} onClick={() => void submission.submitPractice('previous', undefined, attempt)}>请求原作答反馈</button>}
     </div>)}
     <details open={help || undefined} onToggle={event => setHelp(event.currentTarget.open)}><summary>题目帮助</summary>
       <div className="inline-actions">{Object.entries({ hint, solution, transfer }).map(([name, value]) => {

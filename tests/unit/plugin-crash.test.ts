@@ -6,7 +6,7 @@ import { createRequire } from 'node:module'
 import { fork } from 'node:child_process'
 import { once } from 'node:events'
 import Database from 'better-sqlite3'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 let working: string, executable: string
 beforeAll(async () => {
   working = fs.mkdtempSync(join(tmpdir(), 'pliuna-plugin-crash-build-')); executable = join(working, 'crash.cjs')

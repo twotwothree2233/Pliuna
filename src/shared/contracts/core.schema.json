@@ -2467,6 +2467,7 @@
             "type": {
               "const": "answer.submit"
             },
+            "expected_epoch": { "type": "string", "minLength": 1, "maxLength": 200 },
             "task_id": {
               "type": "string",
               "minLength": 1,
@@ -2501,7 +2502,9 @@
             "view_id",
             "view_revision",
             "expected_state_revision",
-            "form_id"
+            "form_id",
+            "intent_key",
+            "expected_epoch"
           ],
           "additionalProperties": false
         },
@@ -2509,6 +2512,7 @@
           "type": "object",
           "properties": {
             "type": { "const": "answer.status" },
+            "expected_epoch": { "type": "string", "minLength": 1, "maxLength": 200 },
             "task_id": { "type": "string", "minLength": 1, "maxLength": 200 },
             "view_id": { "type": "string", "minLength": 1, "maxLength": 200 },
             "view_revision": { "type": "integer", "minimum": 1 },
@@ -2516,7 +2520,7 @@
             "form_id": { "type": "string", "minLength": 1, "maxLength": 200 },
             "intent_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" }
           },
-          "required": ["type", "task_id", "view_id", "view_revision", "expected_state_revision", "form_id", "intent_key"],
+          "required": ["type", "task_id", "view_id", "view_revision", "expected_state_revision", "form_id", "intent_key", "expected_epoch"],
           "additionalProperties": false
         },
         {
@@ -3872,8 +3876,16 @@
                       }
                     },
                     "intent_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" },
-                    "formative": { "const": true }
-                  }
+                    "formative": { "const": true },
+                    "answer_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "response": {
+                      "oneOf": [
+                        { "type": "object", "additionalProperties": false, "required": ["choice"], "properties": { "choice": { "type": "integer", "minimum": 0 } } },
+                        { "type": "object", "additionalProperties": false, "required": ["text"], "properties": { "text": { "type": "string", "maxLength": 20000 } } }
+                      ]
+                    }
+                  },
+                  "not": { "anyOf": [{ "required": ["formative", "response"] }, { "required": ["formative", "answer_id"] }, { "required": ["answer_id", "response"] }] }
                 },
                 {
                   "type": "object",
@@ -3932,7 +3944,9 @@
             "text",
             "model_config_id",
             "resource_ids",
-            "import_ids"
+            "import_ids",
+            "request_key",
+            "expected_epoch"
           ],
           "additionalProperties": false
         },

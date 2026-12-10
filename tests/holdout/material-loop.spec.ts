@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { acceptanceCapacity } from '../helpers/acceptance-capacity'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
@@ -6,7 +7,7 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { HostRequest, RunActivity, RunUsageSummary, Snapshot, TaskMessagePage, TaskMessageText } from '../../src/shared/types'
+import type { RunActivity, RunUsageSummary, Snapshot, TaskMessagePage, TaskMessageText } from '../../src/shared/types'
 import type { LearningFragment, LearningMaterialPage, MaterialQuestion } from '../../src/shared/learning-presentation'
 import type { PracticeState } from '../../src/shared/learning-practice'
 import { parseFragment, type DefaultTreeAdapterMap } from 'parse5'
@@ -45,7 +46,7 @@ for (const variant of ['baseline', 'candidate'] as const) test(`${variant} mater
   try {
     const desktop = await app.firstWindow()
     const call = async <T,>(request: HostRequest): Promise<T> => {
-      const result = await desktop.evaluate(r => window.pliuna.request(r), request)
+      const result = await desktop.evaluate(sendTestRequest, request)
       if (!result.ok) throw Error(result.error.code)
       return result.data as T
     }

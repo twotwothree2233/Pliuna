@@ -48,7 +48,7 @@ export type HostMessageRequest =
   | { type: 'host.learning.materials'; task_id: string; before?: number; request_id?: string; material_id?: string }
   | { type: 'host.learning.material.source'; task_id: string; material_id: string; source_key: string }
   | { type: 'host.learning.material.help'; task_id: string; focus: LearningMaterialFocus; purpose?: MaterialHelpPurpose; model_config_id?: string; candidate_id?: string; operation_key?: string }
-  | { type: 'host.learning.request' | 'host.learning.request.abandon'; task_id: string; request_key: string; expected_epoch?: string }
+  | { type: 'host.learning.request' | 'host.learning.request.abandon'; task_id: string; request_key: string; expected_epoch: string }
   | { type: 'host.learning.form-feedback'; task_id: string; answer_id: string; cursor?: string }
   | { type: 'host.messages.page'; task_id: string; before?: string; after?: string }
   | { type: 'host.messages.read'; task_id: string; message_id: string; cursor?: string }

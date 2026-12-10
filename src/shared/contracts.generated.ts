@@ -200,14 +200,16 @@ value: unknown
 maintenance_token?: string
 } | {
 type: "answer.submit"
+expected_epoch: string
 task_id: string
 view_id: string
 view_revision: number
 expected_state_revision: number
 form_id: string
-intent_key?: string
+intent_key: string
 } | {
 type: "answer.status"
+expected_epoch: string
 task_id: string
 view_id: string
 view_revision: number
@@ -462,7 +464,7 @@ operation_id: string
 code: ("IMPORT_SOURCE_UNAVAILABLE" | "IMPORT_SOURCE_CHANGED" | "IMPORT_TOO_LARGE" | "IMPORT_UNSAFE_SOURCE" | "IMPORT_TRANSFER_FAILED")
 } | {
 type: "request.submit"
-expected_epoch?: string
+expected_epoch: string
 conversation_reference_id?: string
 learning_workspace?: {
 delivery: ("material" | "sidebar")
@@ -477,7 +479,7 @@ version: string
 block_id: string
 }
 }
-request_key?: string
+request_key: string
 learning_guidance?: ({
 kind: "new"
 mode: ("direct" | "explain" | "example" | "hint")
@@ -512,6 +514,12 @@ question_revision: number
 }
 intent_key: string
 formative?: true
+answer_id?: string
+response?: ({
+choice: number
+} | {
+text: string
+})
 } | {
 answer_id: string
 } | {

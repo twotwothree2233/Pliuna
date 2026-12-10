@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 import { ModelService } from '../../src/runtime/model/service'
 import { ChatAdapter, ModelError, type ChatMessage, type Completion, type ToolCall } from '../../src/runtime/model/adapter'
 import type { HarnessTaskProjection, TaskMessagePage } from '../../src/shared/types'
@@ -494,7 +494,7 @@ it('keeps formal effects independent of the Agent stop and preserves distinct pu
   expect(s.complete.mock.calls.some(([, , messages]) => messages.some(message => message.tool_call_id === 'after-help') && result(messages, 'after-help').status === 'ok')).toBe(true)
 
   const quiet = send('Stop without a publication')
-  await vi.waitFor(() => expect(s.status(quiet).run_state).toBe('blocked'))
+  await vi.waitFor(() => expect(s.status(quiet).run_state).toBe('completed'))
   expect(s.flow(quiet.run_id).delivery.items).toEqual([])
 
   s.complete.mockResolvedValueOnce(group(tool('optional-plan', JSON.stringify({ title: 'Three units', units: ['First', 'Second', 'Third'] }), 'plan_learning_material')))
@@ -1842,8 +1842,9 @@ it.each([false, true])('routes final text to chat, keeping material writes and c
 
   s.complete.mockResolvedValueOnce(text('  \n'))
   const empty = request('Say something')
-  await vi.waitFor(() => expect(s.status(empty).run_state).toBe('blocked'))
-  expect(s.flow(empty.run_id)).toMatchObject({ request: { reason: 'HARNESS_EMPTY_ANSWER', delivered: 0 } })
+  await vi.waitFor(() => expect(s.status(empty).run_state).toBe(declaredTurnOutcome ? 'blocked' : 'completed'))
+  expect(s.flow(empty.run_id).request.delivered).toBe(0)
+  expect(s.flow(empty.run_id).request.reason).toBe(declaredTurnOutcome ? 'HARNESS_OUTCOME_UNDECLARED' : undefined)
   expect(messages().some(item => item.request_id === empty.request_id)).toBe(false)
 
   s.complete.mockResolvedValueOnce(group(tool('question', JSON.stringify({ delivery: 'clarification', text: 'Which subject?', after: 'wait_for_answer' }), 'deliver_learning_reply')))
@@ -1855,6 +1856,23 @@ it.each([false, true])('routes final text to chat, keeping material writes and c
   s.act('run.cancel', waiting.run_id)
   expect(s.status(waiting).run_state).toBe('cancelled')
   expect(s.complete).toHaveBeenCalledTimes(5)
+})
+
+it('recovers a default silent stop after checkpoint acceptance without asking the model again', async () => {
+  const s = setup(), kernel = s.kernel(), accept = kernel.acceptModelTurn.bind(kernel)
+  s.complete.mockResolvedValueOnce(text(''))
+  vi.spyOn(kernel, 'acceptModelTurn').mockImplementation((...args) => {
+    accept(...args)
+    if (args[4] === 'stop') s.close()
+  })
+  const original = s.submit('Work that can end quietly')
+  await vi.waitFor(() => expect(s.db().open).toBe(false))
+  const recovered = s.reopen()
+  await vi.waitFor(() => expect(s.status(original).run_state).toBe('completed'))
+  expect(recovered).not.toHaveBeenCalled()
+  expect(s.messages().filter(message => message.request_id === original.request_id && message.role === 'assistant')).toEqual([])
+  expect(s.db().prepare(`SELECT count(*) FROM harness_delivery_receipts WHERE run_id=?`).pluck().get(original.run_id)).toBe(0)
+  expect(s.complete).toHaveBeenCalledTimes(1)
 })
 
 it('lets the declared learning protocol choose different effects for the same material context', async () => {
@@ -2051,6 +2069,52 @@ it('recovers the matched reply receipt after admission loses its response at res
   expect(s.db().prepare("SELECT count(*) FROM harness_events WHERE run_id=? AND kind='wait.resolved'").pluck().get(origin.run_id)).toBe(1)
 })
 
+it('keeps atomic practice admission, original-key conflict and abandonment in one transaction', async () => {
+  const s = setup()
+  s.complete.mockResolvedValueOnce(group(tool('practice', JSON.stringify({ title: 'Original exercise', blocks: [
+    { kind: 'exercise', label: 'Pick a scale', question: 'Which mark is nearer?', choices: ['First', 'Second'] },
+    { kind: 'exercise', label: 'Another scale', question: 'Which interval is larger?', choices: ['First', 'Second'] },
+  ] }), 'publish_learning_material'))).mockResolvedValueOnce(text(''))
+  const base = s.submit('Study scales')
+  await vi.waitFor(() => expect(s.status(base).run_state).toBe('completed'))
+  const { document_id } = (s.host('host.learning.materials', {}) as LearningMaterialPage).materials[0]!
+  const question = { document_id, block_id: 'block-1', question_revision: 1 }, request_key = randomUUID(), intent_key = randomUUID()
+  const binding = { material_question: question, intent_key, response: { choice: 1 } }
+  const input = { request_key, model_config_id: config.id, resource_ids: [], import_ids: [], text: 'Feedback on this attempt', learning_feedback: binding }
+  const send = (fields = input) => s.host('request.submit', fields) as Status
+  const lookup = (key = request_key) => s.host('host.learning.request', { request_key: key })
+  const counts = () => s.db().prepare(`SELECT (SELECT count(*) FROM learning_material_attempts WHERE answer_id IS NOT NULL) AS answers,
+      (SELECT count(*) FROM records WHERE kind='learning.practice.input') AS inputs,
+      (SELECT count(*) FROM requests)-1 AS requests, (SELECT count(*) FROM harness_runs)-1 AS runs`).get()
+  const abandoned = randomUUID()
+  expect(lookup()).toBeNull()
+  s.host('host.learning.request.abandon', { request_key: abandoned })
+  expect(() => send({ ...input, request_key: abandoned })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_ABANDONED' }))
+  const inject = vi.spyOn(s.kernel(), 'accept').mockImplementationOnce(() => { throw Error('after writing input and answer') })
+  expect(() => send()).toThrow('after writing input and answer')
+  inject.mockRestore()
+  expect(lookup()).toBeNull()
+  expect(counts()).toEqual({ answers: 0, inputs: 0, requests: 0, runs: 0 })
+  s.complete.mockImplementationOnce(() => new Promise(() => {}))
+  const { request_id } = send()
+  const match = { request_id, answer: { answer_id: expect.any(String), question, response: binding.response } }
+  expect(lookup()).toMatchObject(match)
+  expect(send()).toMatchObject(match)
+  expect(s.host('host.learning.request.abandon', { request_key })).toMatchObject(match)
+  for (const changed of [
+    { ...input, learning_feedback: { ...binding, response: { choice: 0 } } },
+    { ...input, learning_feedback: { ...binding, material_question: { ...question, block_id: 'block-2' } } },
+    { ...input, learning_feedback: { material_question: question, intent_key, formative: true } },
+    { ...input, model_config_id: 'other-selection' },
+  ]) expect(() => send(changed as typeof input)).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_CONFLICT' }))
+  s.reopen()
+  expect(lookup()).toMatchObject(match)
+  expect(counts()).toEqual({ answers: 1, inputs: 1, requests: 1, runs: 1 })
+  const independent = send({ ...input, request_key: randomUUID(), learning_feedback: { ...binding, intent_key: randomUUID() } })
+  expect(independent.request_id).not.toBe(request_id)
+  expect(counts()).toEqual({ answers: 2, inputs: 2, requests: 2, runs: 2 })
+})
+
 it('reports an empty bound reply separately from pending, waiting, unbound and revoked results', async () => {
   const s = setup(), resource = s.material('The scale division is two units.')
   const send = (value: string, delivery: 'sidebar' | 'material', resource_ids: string[] = []) => s.host('request.submit', {
@@ -2060,8 +2124,8 @@ it('reports an empty bound reply separately from pending, waiting, unbound and r
   s.complete.mockResolvedValueOnce(text('')).mockResolvedValueOnce(text(''))
   const quiet = send('Known sidebar destination', 'sidebar')
   const mixed = send('Material tools available', 'material')
-  await vi.waitFor(() => expect([quiet, mixed].map(request => s.status(request).run_state)).toEqual(['blocked', 'blocked']))
-  expect(s.flow(quiet.run_id).request).toMatchObject({ state: 'blocked', reply: 'missing', delivered: 0, unknown: 0 })
+  await vi.waitFor(() => expect([quiet, mixed].map(request => s.status(request).run_state)).toEqual(['completed', 'completed']))
+  expect(s.flow(quiet.run_id).request).toMatchObject({ state: 'completed', reply: 'missing', delivered: 0, unknown: 0 })
   expect(s.flow(mixed.run_id).request).not.toHaveProperty('reply')
   s.complete.mockResolvedValueOnce(group(read('get-source', resource))).mockImplementationOnce(async (_cfg, _key, messages) =>
     text(`It is marked here: ${result(messages, 'get-source').data.citation}.`))
@@ -2110,12 +2174,12 @@ it.each(['answer', 'clarify', 'stop'])('lets an authorized later Agent inspect d
     resource_ids: [], import_ids: [], learning_workspace: { delivery: 'sidebar' } }) as Status
   s.complete.mockResolvedValueOnce(text(''))
   const original = send()
-  await vi.waitFor(() => expect(s.status(original).run_state).toBe('blocked'))
+  await vi.waitFor(() => expect(s.status(original).run_state).toBe('completed'))
   for (let i = 0; i < 3; i++) expect(s.flow(original.run_id).request.reply).toBe('missing')
   expect(s.complete).toHaveBeenCalledOnce()
   s.complete.mockResolvedValueOnce(group(tool('inspect-delivery', JSON.stringify({ request_id: original.request_id }), 'read_delivery_outcome')))
     .mockImplementationOnce(async (_cfg, _key, messages) => {
-      expect(result(messages, 'inspect-delivery')).toMatchObject({ status: 'ok', data: { request_id: original.request_id, state: 'blocked', reply: 'missing', confirmed: [] } })
+      expect(result(messages, 'inspect-delivery')).toMatchObject({ status: 'ok', data: { request_id: original.request_id, state: 'completed', reply: 'missing', confirmed: [] } })
       if (choice === 'answer') return text('Here is a short explanation.')
       if (choice === 'clarify') return group(tool('clarify-then-end', JSON.stringify({ delivery: 'clarification', text: 'Which section?', finish: true }), 'deliver_learning_reply'))
       return text('')
@@ -2373,7 +2437,7 @@ it('discovers new content and imports in the same work and keeps older query sna
   for (let i = 0; i < 6; i++) {
     s.complete.mockResolvedValueOnce(text(''))
     const earlier = input()
-    await vi.waitFor(() => expect(s.status(earlier).run_state).toBe('blocked'))
+    await vi.waitFor(() => expect(s.status(earlier).run_state).toBe('completed'))
   }
   s.complete.mockResolvedValueOnce(group(step('empty', 'content_list'), step('before', 'list_request_materials'), step('history', 'recall_learning_history')))
     .mockImplementationOnce(async (_c, _k, messages) => {
@@ -4175,8 +4239,9 @@ async function practiceReplyFixture(options: Partial<RuntimeFeatures> = {}) {
   const material = (s.host('host.learning.materials', {}) as LearningMaterialPage).materials[0]!
   const question = { document_id: material.document_id, block_id: 'block-1', question_revision: 1 }, other = { ...question, block_id: 'block-2' }
   const practice = (q: typeof question, fields: Record<string, unknown> = {}) => s.host('host.learning.practice', { action: 'view', question: q, ...fields })
+  const feedbackKeys = new Map<string, string>()
   const feedback = (q: typeof question, requestText: string, formative: boolean, intent_key = randomUUID()) => send(requestText, {
-    request_key: intent_key, ...(formative ? { learning_workspace: workspace } : {}), learning_feedback: { intent_key, material_question: q, ...(formative ? { formative } : {}) },
+    request_key: feedbackKeys.get(intent_key) ?? (feedbackKeys.set(intent_key, randomUUID()), feedbackKeys.get(intent_key)!), ...(formative ? { learning_workspace: workspace } : {}), learning_feedback: { intent_key, material_question: q, ...(formative ? { formative } : {}) },
   })
   const replies = (request: Status) => s.messages().filter(message => message.role === 'assistant' && message.request_id === request.request_id && message.delivery === 'learning-sidebar')
   const receipts = (request: Status) => s.db().prepare('SELECT slot_key,business_ref FROM harness_delivery_receipts WHERE run_id=? ORDER BY rowid').all(request.run_id)
@@ -4386,7 +4451,8 @@ it('preserves drafts and exactly one original-question answer and feedback acros
   expect(s.complete).toHaveBeenCalledTimes(4)
   expect(s.db().prepare('SELECT count(*) FROM learning_review_plans').pluck().get()).toBe(0)
   const intent_key = randomUUID(), binding = { material_question: question, intent_key }
-  const feedback = () => send('Please assess my submitted answer.', { request_key: intent_key, learning_feedback: binding })
+  const feedbackKey = randomUUID()
+  const feedback = () => send('Please assess my submitted answer.', { request_key: feedbackKey, learning_feedback: binding })
   s.complete.mockImplementationOnce(async (_cfg, _key, messages, tools) => {
     expect(tools?.map(tool => tool.function.name)).toEqual(expect.arrayContaining(['recall_learning_history', 'content_read', 'read_learning_attempt', 'await_learning_answer']))
     expect(messages.filter(message => message.role === 'system').map(message => message.content).join('\n')).toContain('await_learning_answer')
@@ -4427,7 +4493,7 @@ it('preserves drafts and exactly one original-question answer and feedback acros
   const review = s.host('host.learning.continuity', { action: 'review.schedule', object_id, label: 'Original scale', due_at: 0, operation_key: randomUUID() }) as { plan: { id: string } }
   const restored = s.reopen(true)
   expect(s.status(waiting).run_state).toBe('waiting')
-  expect(s.host('host.learning.request', { request_key: intent_key })).toMatchObject({ request_id: waiting.request_id })
+  expect(s.host('host.learning.request', { request_key: feedbackKey })).toMatchObject({ request_id: waiting.request_id })
   expect(s.host('host.learning.reading', { action: 'view' })).toEqual({ document_id, block_id: question.block_id })
   expect(s.host('host.learning.continuity', { action: 'view' })).toMatchObject({ reviews: [{ id: review.plan.id, status: 'due', available: true }] })
   restored.mockImplementationOnce(async (_cfg, _key, messages) => {
@@ -4443,12 +4509,11 @@ it('preserves drafts and exactly one original-question answer and feedback acros
   expect(() => rpc({ ...input, question: current })).toThrowError(expect.objectContaining({ code: 'LEARNING_ANSWER_INTENT_CONFLICT' }))
   await vi.waitFor(() => expect(s.db().open).toBe(false))
   const replayed = s.reopen(true)
-  replayed.mockResolvedValueOnce(text(''))
   await vi.waitFor(() => expect(s.status(waiting)).toMatchObject({ run_state: 'completed', state: 'started' }))
   expect(rpc(input)).toEqual(receipt)
   expect(rpc({ action: 'receipt', question, intent_key })).toEqual(receipt)
   expect(feedback().request_id).toBe(waiting.request_id)
-  expect(replayed).toHaveBeenCalledTimes(1)
+  expect(replayed).not.toHaveBeenCalled()
   expect(read().attempts).toEqual([expect.objectContaining({ kind: 'formal', feedback: 'The submitted increment belongs to the original scale.' })])
   expect(read(current).attempts).toEqual([])
   expect(help('solution')).toMatchObject({ help: { help: { solution: { text: 'PRIVATE_SCALE_SOLUTION' } } } })
@@ -4469,7 +4534,7 @@ it('preserves drafts and exactly one original-question answer and feedback acros
   expect((s.host('host.learning.materials', {}) as LearningMaterialPage).materials[0]).toEqual(beforeTransfer)
   expect(varied.question.question).toContain('How would you find a position')
   expect(varied.attempts).toHaveLength(0)
-  expect(replayed).toHaveBeenCalledTimes(3)
+  expect(replayed).toHaveBeenCalledTimes(2)
   const sameAttempt = (prompt: string) => send(prompt, { learning_feedback: binding })
   replayed.mockImplementationOnce(async (_cfg, _key, messages, tools) => {
     expect(messages).toContainEqual({ role: 'user', content: 'Explain the same answer with a number line.' })
@@ -4515,6 +4580,33 @@ it('preserves drafts and exactly one original-question answer and feedback acros
   expect(s.host('host.learning.continuity', { action: 'view' })).toMatchObject({ reviews: [{ id: review.plan.id, status: 'due' }] })
 })
 
+it('keeps an authorized retired answer without waking the old exercise, and reads it by intent without creating feedback', async () => {
+  const s = await practiceReplyFixture()
+  const { question, material } = s
+  const intent_key = randomUUID(), request_key = randomUUID()
+  s.complete.mockResolvedValueOnce(practiceReplyStep('wait-retired', 'await_learning_answer'))
+  const parked = s.feedback(question, 'Wait for my original exercise.', false, intent_key)
+  await vi.waitFor(() => expect(s.status(parked).run_state).toBe('waiting'))
+  const address = { documentId: question.document_id, version: material.version, blockId: question.block_id }
+  s.complete.mockResolvedValueOnce(practiceReplyStep('read-retired', 'content_read', address))
+    .mockImplementationOnce(async (_cfg, _key, messages) => practiceReplyStep('remove-exercise', 'content_submit', {
+      documentId: address.documentId, version: address.version, readRefs: [result(messages, 'read-retired').data.readRef],
+      edits: [{ type: 'remove', blockId: address.blockId }],
+    })).mockResolvedValueOnce(text(''))
+  const edit = s.host('request.submit', { request_key: randomUUID(), text: 'Remove the first exercise.', model_config_id: config.id,
+    resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material', current_material: { document_id: question.document_id, version: material.version } } }) as Status
+  await s.ended(edit)
+  expect((s.host('host.learning.fragment', { material_id: question.document_id }) as LearningFragment).blocks).toHaveLength(1)
+  const calls = s.complete.mock.calls.length
+  const response = { text: 'I used the first mark.' }
+  const answer = s.practice(question, { action: 'submit', intent_key, request_key, response })
+  expect(s.practice(question, { action: 'receipt', intent_key })).toEqual(answer)
+  expect(s.host('host.learning.request', { request_key })).toMatchObject({ state: 'answer_accepted', answer })
+  expect(s.status(parked).run_state).toBe('waiting')
+  expect(s.complete).toHaveBeenCalledTimes(calls)
+  expect(s.db().prepare('SELECT count(*) FROM learning_material_feedback').pluck().get()).toBe(0)
+})
+
 it('reconciles a confirmed answer and hides the question, feedback and reading anchor after source withdrawal', async () => {
   const s = setup(), resource = s.material('Read the metre mark from eye level.', 'Scale instructions.txt')
   const model_config_id = 'source-practice-fixture'
@@ -4537,7 +4629,7 @@ it('reconciles a confirmed answer and hides the question, feedback and reading a
   const intent_key = randomUUID(), submission = { intent_key, action: 'submit', response: { text: 'At eye level.' } }
   const receipt = practice(submission)
   s.complete.mockResolvedValueOnce(group(tool('eye-feedback', JSON.stringify({ delivery: 'practice_feedback', text: 'The reported eye position matches the instruction.' }), 'deliver_learning_reply'))).mockResolvedValueOnce(text(''))
-  const grade = s.host('request.submit', { request_key: intent_key, text: 'Give feedback.', model_config_id, resource_ids: [], import_ids: [], learning_feedback: { material_question: question, intent_key } }) as Status
+  const grade = s.host('request.submit', { request_key: randomUUID(), text: 'Give feedback.', model_config_id, resource_ids: [], import_ids: [], learning_feedback: { material_question: question, intent_key } }) as Status
   await vi.waitFor(() => expect(s.status(grade).run_state).toBe('completed'))
   expect(practice({ action: 'receipt', intent_key })).toEqual(receipt)
   expect(practice({ action: 'view' })).toMatchObject({ attempts: [{ feedback: 'The reported eye position matches the instruction.' }] })

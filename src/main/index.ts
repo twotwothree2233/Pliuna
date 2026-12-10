@@ -84,7 +84,7 @@ app.whenReady().then(() => {
   window.webContents.on('will-navigate', event => event.preventDefault())
   const materials = new MaterialSources(runtimeRequest, async () => { const selected=await dialog.showOpenDialog(window,{title:'添加任务材料',properties:['openFile','multiSelections']});return selected.canceled?[]:selected.filePaths })
   let exportSaving = false
-  const hostRequest = (request: unknown): Promise<HostResponse> | HostResponse => {
+  const hostRequest = (request: unknown, readSignal?: AbortSignal): Promise<HostResponse> | HostResponse => {
     if (closing) return { ok: false, error: { code: 'SHUTTING_DOWN', message: 'Host is shutting down' } }
     if (Buffer.byteLength(JSON.stringify(request) ?? '') > defaults.transport.rpc_message_bytes) return { ok: false, error: { code: 'INPUT_TOO_LARGE', message: 'IPC message too large' } }
     if (typeof (request as any)?.type === 'string' && (request as any).type.startsWith('export.')) {
@@ -170,11 +170,17 @@ app.whenReady().then(() => {
     if (pending.size >= defaults.queues.model_pending_app) return { ok: false, error: { code: 'BUSY', message: 'Too many pending requests' } }
     // Model operations own their deadlines.
     const modelOperation = ['model.test', 'model.probe', 'model.discover', 'model.channel.discover'].includes((request as any)?.type)
-    return forwardRuntimeRequest(runtime, pending, request, modelOperation ? undefined : defaults.tool.execution_ms)
+    const receipt = (request as { type?: string } | null)?.type === 'plugin.operation.status'
+    return forwardRuntimeRequest(runtime, pending, request, modelOperation ? undefined : defaults.tool.execution_ms, receipt ? readSignal : undefined)
   }
+  let desktopReadLifetime = new AbortController()
+  const resetDesktopReads = () => { desktopReadLifetime.abort(); desktopReadLifetime = new AbortController() }
+  window.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => { if (isMainFrame && !isInPlace) resetDesktopReads() })
+  window.webContents.on('render-process-gone', resetDesktopReads)
+  window.webContents.once('destroyed', resetDesktopReads)
   ipcMain.handle('pliuna:request', (event, request: unknown) => {
     if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) return { ok: false, error: { code: 'FORBIDDEN', message: 'Untrusted frame' } }
-    return hostRequest(request)
+    return hostRequest(request, desktopReadLifetime.signal)
   })
   if (webEnabled) {
     const port = Number(applicationEnvironment(process.env, 'WEB_PORT') ?? 4173)

@@ -1,10 +1,11 @@
+import { sendTestRequest, type TestHostRequest as HostRequest, type TestHostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import type { HostRequest, RunUsageSummary, Snapshot, TaskMessagePage } from '../../src/shared/types'
+import type { RunUsageSummary, Snapshot, TaskMessagePage } from '../../src/shared/types'
 import { frame, modelServer, synthetic, toolStream } from '../helpers/model-server'
 import { chooseModel } from '../helpers/settings-ui'
 
@@ -79,11 +80,11 @@ test('Agent pane tutoring renders answers, recalls sources, and reveals optional
     page = await app.firstWindow()
     await page.setViewportSize({ width: 1440, height: 960 })
   }
-  const call = <T = unknown>(request: HostRequest) => page.evaluate(async request => {
-    const response = await window.pliuna.request(request)
+  const call = <T = unknown>(request: HostRequest) => (async (request: TestHostRequest) => {
+    const response = await page.evaluate(sendTestRequest, request)
     if (!response.ok) throw Error(`${response.error.code}: ${response.error.message}`)
     return response.data as T
-  }, request)
+  })(request)
   const configure = () => call({ type: 'model.configure', configuration: { id: model, base_url: server.url, wire_model_id: 'test-learning', context_tokens: 20000, max_output_tokens: 1000, compatibility_profile: 'chat-max-tokens' }, api_key: 'isolated', confirm_memory_only: true })
   const messages = () => call<TaskMessagePage>({ type: 'host.messages.page', task_id: task })
   const snapshot = () => call<Snapshot>({ type: 'task.snapshot', task_id: task })

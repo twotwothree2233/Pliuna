@@ -61,7 +61,6 @@ type ModelTurnHost = {
   unofferedToolCorrection?(): string
   acceptText?(text: string): { text: string } | { code: string; correction: string } | { blocked: string }
   stageTerminalText?(text: string, round: number): void
-  acceptEmptyFinish?(hasToolCalls: boolean): boolean
   outcome?: 'declared' | 'bound-reply' | 'internal' | 'delegated'
   resolveOutcomeWait?(eventId: string): WaitKey
   authorizeInternalOutcome?(): void
@@ -281,11 +280,9 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
           return terminal
         }
         if (host.outcome === 'declared' || empty) {
-          const reason = host.outcome === 'declared' ? outcomeUndeclared
-            : host.acceptEmptyFinish?.(history.some(message => !!message.tool_calls?.length)) === false ? 'HARNESS_EMPTY_ANSWER'
-            : host.outcome === 'bound-reply' ? outcomeUndeclared : undefined
-          if (!reason) return { state: 'completed' }
-          const terminal = { state: 'blocked' as const, reason }
+          const terminal = host.outcome === 'declared' || host.outcome === 'bound-reply'
+            ? { state: 'blocked' as const, reason: outcomeUndeclared }
+            : { state: 'completed' as const }
           accept({ ...state(round), terminal }, 'stop')
           return terminal
         }

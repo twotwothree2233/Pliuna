@@ -7,7 +7,7 @@ import { expect, it, vi } from 'vitest'
 import { runtimeFeatures } from '../../src/runtime/features'
 import { ChatAdapter, type ChatMessage, type Completion } from '../../src/runtime/model/adapter'
 import { ModelService } from '../../src/runtime/model/service'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 import type { LearningFragment, LearningMaterialPage } from '../../src/shared/learning-presentation'
 import type { TaskMessagePage } from '../../src/shared/types'
 

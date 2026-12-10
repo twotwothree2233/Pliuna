@@ -1,3 +1,4 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { mkdtemp, rename, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
@@ -6,7 +7,7 @@ import { randomUUID } from 'node:crypto'
 import { homedir, tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
-import type { HostRequest, LearningSource, MessageRequestState, RecordEntry, RunActivity, Snapshot, TaskMessage, TaskMessagePage, TaskMessageText, TaskUsageSummary } from '../../src/shared/types'
+import type { LearningSource, MessageRequestState, RecordEntry, RunActivity, Snapshot, TaskMessage, TaskMessagePage, TaskMessageText, TaskUsageSummary } from '../../src/shared/types'
 import { baselineRevision, practice, publication } from '../fixtures/learning-harness/baseline-cases'
 import { qualificationCases, qualificationPairIds, qualificationPlan, qualificationSupplementPairIds } from '../fixtures/learning-harness/qualification-cases'
 import { learningBaselineModel } from '../helpers/learning-baseline-model'
@@ -125,7 +126,7 @@ for (const { pair, scenario } of samples) for (const engine of configuredEngine 
       expect(await page.evaluate(() => window.pliuna.transport)).toBe('web')
     }
     const call = async <T = unknown,>(request: HostRequest, surface: Page = page): Promise<T> => {
-      const result = await surface.evaluate(request => window.pliuna.request(request), request)
+      const result = await surface.evaluate(sendTestRequest, request)
       if (!result.ok) throw Error(result.error.code)
       return result.data as T
     }

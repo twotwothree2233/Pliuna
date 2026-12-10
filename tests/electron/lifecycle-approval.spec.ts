@@ -238,6 +238,7 @@ test('task switching, occupied configuration, stop/save/submit, restart and expl
     await page.getByLabel('你的想法').fill('停止后仍可保存的答案')
     await expect(page.getByRole('status').filter({ hasText: /^已保存$/ })).toBeVisible()
     await page.getByRole('button', { name: '提交答案', exact: true }).click()
+    await expect(page.locator('.managed').getByRole('status')).toContainText('提交成功')
     await openTaskRecords(page, '作答记录')
     await expect(page.getByText('第 1 次提交', { exact: false })).toBeVisible()
     expect(server.exchanges).toHaveLength(stoppedRequests)

@@ -34,6 +34,13 @@ export function installHarnessSchema(db: Database.Database): void {
       request_key TEXT NOT NULL,
       PRIMARY KEY(task_id,request_key)
     );
+    CREATE TABLE IF NOT EXISTS harness_independent_submissions (
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      request_key TEXT NOT NULL,
+      payload TEXT NOT NULL CHECK(json_valid(payload)),
+      receipt TEXT NOT NULL CHECK(json_valid(receipt)),
+      PRIMARY KEY(task_id,request_key)
+    );
     CREATE TABLE IF NOT EXISTS harness_work (
       id TEXT PRIMARY KEY,
       run_id TEXT NOT NULL REFERENCES harness_runs(id) ON DELETE CASCADE,

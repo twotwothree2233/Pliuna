@@ -94,13 +94,35 @@ export class RequestQueue {
   const input=JSON.parse(row.input_json),owner=this.ingress.kernel.byRequest(row.task_id,row.id)
   const run=owner&&isCurrentLearningRun(owner)?owner:undefined
   const matched = this.matchedReply(row)
-  return {request_id:row.id,task_id:row.task_id,state:row.state,code:input.code??null,text:input.learning_feedback?.material_question?'已请求原题反馈':input.text.slice(0,500),text_truncated:!input.learning_feedback?.material_question&&input.text.length>500,model_selection:JSON.parse(row.config_selection_json),materials:this.inspect(row).items,run_id:run?.id??null,run_state:run?.state??null,created_at:row.created_at,...(input.learning_workspace?{learning_workspace:input.learning_workspace}:{}),...(matched?{matched_reply:matched}:{}),...(run?{engine:'harness',run_reason:run.reason,missing_requirement_ids:this.ingress.kernel.missing(run)}:{})}
+  return {request_id:row.id,task_id:row.task_id,state:row.state,code:input.code??null,text:input.learning_feedback?.material_question?'已请求原题反馈':input.text.slice(0,500),text_truncated:!input.learning_feedback?.material_question&&input.text.length>500,model_selection:JSON.parse(row.config_selection_json),materials:this.inspect(row).items,run_id:run?.id??null,run_state:run?.state??null,created_at:row.created_at,...(input.accepted_answer?{answer:input.accepted_answer}:{}),...(input.learning_workspace?{learning_workspace:input.learning_workspace}:{}),...(matched?{matched_reply:matched}:{}),...(run?{engine:'harness',run_reason:run.reason,missing_requirement_ids:this.ingress.kernel.missing(run)}:{})}
  }
  statusByKey(task: string, key: string): Row | null {
-  const owner = this.ingress.kernel.byKey(task, key)
-  const id = owner?.requestId ?? this.inputEventRequest(task,key) ?? this.alias(task,key)?.request_id
+  const independent = this.independent(task, key)
+  if (independent) return { state: 'answer_accepted', task_id: task, request_key: key, answer: JSON.parse(independent.receipt) }
+  const { id } = this.requestOwner(task,key)
   const row = id && this.find(task,id)
   return row ? this.public(row) : this.abandoned(task, key)
+ }
+ private independent(task: string, key: string) {
+  return this.db.prepare('SELECT payload,receipt FROM harness_independent_submissions WHERE task_id=? AND request_key=?').get(task,key) as { payload: string; receipt: string } | undefined
+ }
+ submitIndependent<T>(task: string, key: string, payload: unknown, commit: () => T, conflict = 'HARNESS_REQUEST_CONFLICT'): { receipt: T; replay: boolean } {
+  return this.db.transaction(() => {
+   const prior = this.independent(task,key)
+   if (prior) {
+    if (!isDeepStrictEqual(JSON.parse(prior.payload), payload)) fail(conflict)
+    return { receipt: JSON.parse(prior.receipt) as T, replay: true }
+   }
+   if (this.requestOwner(task,key).id) fail('HARNESS_REQUEST_CONFLICT')
+   if (this.abandoned(task,key)) fail('HARNESS_REQUEST_ABANDONED')
+   const receipt = commit()
+   this.db.prepare('INSERT INTO harness_independent_submissions VALUES (?,?,?,?)').run(task,key,JSON.stringify(payload),JSON.stringify(receipt))
+   return { receipt, replay: false }
+  }).immediate()
+ }
+ private requestOwner(task: string, key: string) {
+  const owner = this.ingress.kernel.byKey(task,key), alias = this.alias(task,key)
+  return { owner, alias, id: owner?.requestId ?? this.inputEventRequest(task,key) ?? alias?.request_id }
  }
  private abandoned(task: string, key: string) {
   return this.db.prepare('SELECT 1 FROM harness_abandoned_request_keys WHERE task_id=? AND request_key=?').get(task,key)
@@ -110,7 +132,6 @@ export class RequestQueue {
   return this.db.transaction(() => {
    const existing = this.statusByKey(task,key)
    if (existing) return existing
-   this.task(task)
    this.db.prepare('INSERT INTO harness_abandoned_request_keys VALUES (?,?)').run(task,key)
    return { state: 'abandoned', task_id: task, request_key: key }
   }).immediate()
@@ -125,18 +146,17 @@ export class RequestQueue {
  handle(r:Row):Row{
   if(r.type==='request.list'){const rows=this.db.prepare(`SELECT rowid ordinal,* FROM requests q WHERE task_id=? AND ${visible} AND json_extract(input_json,'$.binding_version')=1 AND json_type(input_json,'$.learning_preparation') IS NULL AND rowid<? ORDER BY rowid DESC LIMIT 21`).all(r.task_id,r.before??Number.MAX_SAFE_INTEGER) as Row[];const items:Row[]=[];let bytes=0;for(const row of rows.slice(0,20)){const value=this.public(row),size=Buffer.byteLength(JSON.stringify(value));if(items.length&&bytes+size>defaults.transport.rpc_message_bytes/2)break;items.push(value);bytes+=size}const counts=this.db.prepare(`SELECT count(*) pending,COALESCE(sum(state='confirmation_required'),0) confirmation FROM requests q WHERE task_id=? AND ${visible} AND json_extract(input_json,'$.binding_version')=1 AND json_type(input_json,'$.learning_preparation') IS NULL AND state IN ('queued','confirmation_required')`).get(r.task_id);return {items,next_before:rows.length>items.length?rows[items.length-1]!.ordinal:null,summary:counts}}
   if(r.type==='request.submit'){
-   const ingress=this.ingress, key=r.request_key ?? randomUUID()
+   const ingress=this.ingress, key=r.request_key
    const workspace=r.learning_workspace ?? {delivery:'material'}
    const original={model_config_id:r.model_config_id,resource_ids:r.resource_ids??[],import_ids:r.import_ids??[]}
    const submitted={text:r.text,conversation_reference_id:r.conversation_reference_id,client_selection:original,learning_feedback:r.learning_feedback,guidance_selection:r.learning_guidance,learning_workspace:workspace}
    const {id,replay}=this.db.transaction(()=>{
-    const prior=ingress.kernel.byKey(r.task_id,key)
-    const alias=this.alias(r.task_id,key)
+    if(this.independent(r.task_id,key))fail('HARNESS_REQUEST_CONFLICT')
+    const { owner: prior, alias, id: previous } = this.requestOwner(r.task_id,key)
     if(alias){
      if(!isDeepStrictEqual(JSON.parse(alias.submission_json),JSON.parse(JSON.stringify(submitted))))fail('HARNESS_REQUEST_CONFLICT')
      return {id:alias.request_id,replay:true}
     }
-    const previous=prior?.requestId??this.inputEventRequest(r.task_id,key)
     if(previous){
      if(prior&&!isCurrentLearningRun(prior))fail('HARNESS_PROTOCOL_RETIRED')
      const input=JSON.parse(this.row(r.task_id,previous).input_json)

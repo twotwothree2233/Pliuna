@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { ChatAdapter } from '../../src/runtime/model/adapter'
 import { ModelService } from '../../src/runtime/model/service'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from './submission-store'
 import type { Bundle } from '../../src/shared/contracts.generated'
 
 export function currentPageFixture(root: string, title: string) {

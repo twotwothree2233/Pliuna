@@ -130,7 +130,7 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
     notices: readonly string[] = [], handoffs: readonly string[] = [], results: readonly string[] = []): void {
     this.db.transaction(() => {
       this.guard(run, work); eligible()
-      if ((!this.declaredTurnOutcome(run) && !this.workParent(run, work) && !handoffs.length && !notices.length && !results.length) || !this.db.prepare(`SELECT 1 FROM harness_attempts WHERE id=? AND run_id=? AND work_id=? AND resource='model' AND dispatched=1`)
+      if ((source !== 'stop' && !this.declaredTurnOutcome(run) && !this.workParent(run, work) && !handoffs.length && !notices.length && !results.length) || !this.db.prepare(`SELECT 1 FROM harness_attempts WHERE id=? AND run_id=? AND work_id=? AND resource='model' AND dispatched=1`)
         .get(attemptId, run.id, work.id)) fail('HARNESS_LEASE_EXPIRED', 'The response does not belong to the accepted model attempt')
       const identity = `model-turn:${work.id}:${state.nextRound}`
       const accepted = this.binding<{ attemptId: string; source: string; handoffs?: readonly string[] }>(run, identity)
