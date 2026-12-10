@@ -106,6 +106,51 @@ test('exits an exact form cancelled from the other transport before an ordinary 
         expect(sent[1]).not.toHaveProperty('intent_key')
       }
     }
+    const ordinary = async (entry: 'tab' | 'record' | 'agent' | 'late') => {
+      const intent_key = randomUUID()
+      const exercise = await send({ learning_feedback: { intent_key, view_id: view.id, view_revision: view.revision, form_id: reflectionBundle.forms[0]!.id } })
+      await openBoard(web)
+      const open = row(web, exercise.request_id).getByRole('button', { name: '打开原练习', exact: true })
+      if (!(await open.isVisible())) await expander(web, exercise.request_id).click()
+      let release: (() => void) | undefined
+      const intercept: Parameters<Page['route']>[1] = async route => {
+        if ((route.request().postDataJSON() as HostRequest).type !== 'host.views.locate') return route.fallback()
+        const response = await route.fetch()
+        await new Promise<void>(done => { release = done })
+        await route.fulfill({ response })
+      }
+      const endpoint = `${origin}/_pliuna/request`
+      if (entry === 'late') await web.route(endpoint, intercept)
+      try {
+        await open.click()
+        if (entry === 'late') await expect.poll(() => !!release).toBe(true)
+        else await expect(web.getByRole('region', { name: '精确练习' })).toBeVisible()
+        if (entry === 'agent') {
+          await web.getByRole('button', { name: '查看已发布内容', exact: true }).first().click()
+          await expect(web.getByRole('region', { name: '精确练习' })).toHaveCount(0)
+        }
+        if (entry === 'record') {
+          await openTaskRecords(web, '作答记录'); await web.getByText('第 1 次提交', { exact: true }).click()
+          await web.getByRole('button', { name: '回到当前内容' }).click()
+        } else await web.getByRole('tab', { name: '内容', exact: true }).click()
+        if (entry === 'late') {
+          const response = web.waitForResponse(event => event.url() === endpoint && (event.request().postDataJSON() as HostRequest).type === 'host.views.locate')
+          release?.(); await response
+        }
+        await expect(web.getByRole('region', { name: '精确练习' })).toHaveCount(0)
+        const count = sent.length
+        await web.getByLabel('你的想法').fill(`普通入口 ${entry}`)
+        await web.getByRole('button', { name: '提交答案', exact: true }).click()
+        await expect.poll(() => sent.length).toBe(count + 1)
+        expect(sent.at(-1)).not.toHaveProperty('intent_key')
+        await expect(web.locator('.managed').getByRole('status')).toContainText('提交成功')
+      } finally {
+        release?.()
+        if (entry === 'late') await web.unroute(endpoint, intercept)
+        await invoke(desktop, { type: 'run.cancel', task_id, run_id: exercise.run_id })
+      }
+    }
+    for (const entry of ['tab', 'record', 'agent', 'late'] as const) await ordinary(entry)
   } finally { await app?.close(); await provider.close(); await rm(root, { recursive: true, force: true }) }
 })
 
@@ -185,7 +230,7 @@ test('opens official form feedback beside the exact submitted answer and retains
   } finally { await app?.close(); await provider.close(); await rm(root, { recursive: true, force: true }) }
 })
 
-for (const timing of ['another answer in the same history', 'history unmounted and reopened'] as const) {
+for (const timing of ['before opening the other answer', 'another answer in the same history', 'while history is unmounted'] as const) {
   test(`keeps late historical feedback on its original answer: ${timing}`, async () => {
     test.setTimeout(45_000)
     const root = await mkdtemp(join(tmpdir(), 'pliuna-history-feedback-')), model = 'history-feedback', title = '历史反馈归属'
@@ -219,7 +264,7 @@ for (const timing of ['another answer in the same history', 'history unmounted a
       await page.evaluate(slot => localStorage.setItem(slot, crypto.randomUUID()), oldSlot)
       await app.evaluate(({ ipcMain }, answerId) => {
         const host = ipcMain as any, handlers = host._invokeHandlers, original = handlers.get('pliuna:request')
-        host.historyTest = { sends: [], held: false }
+        host.historyTest = { sends: [], held: false, returning: false }
         handlers.set('pliuna:request', async (event: unknown, wire: HostRequest) => {
           const result = await original(event, wire)
           if (wire.type === 'request.submit' && wire.learning_feedback && 'answer_id' in wire.learning_feedback) {
@@ -228,37 +273,50 @@ for (const timing of ['another answer in the same history', 'history unmounted a
             if (id === answerId) {
               host.historyTest.held = true
               await new Promise<void>(done => { host.releaseHistory = done })
+              host.historyTest.returning = true
             }
           }
           return result
         })
       }, ids[0])
       const release = () => app!.evaluate(({ ipcMain }) => (ipcMain as any).releaseHistory?.())
-      const state = () => app!.evaluate(({ ipcMain }) => (ipcMain as any).historyTest as { sends: [string, string][]; held: boolean })
+      const state = () => app!.evaluate(({ ipcMain }) => (ipcMain as any).historyTest as { sends: [string, string][]; held: boolean; returning: boolean })
       const history = page.getByRole('region', { name: '作答记录查看器' })
       const select = (index: number) => history.getByText(`第 ${index} 次提交`, { exact: true }).click()
       const ask = history.getByRole('button', { name: '基于已保存作答继续' })
       await openTaskRecords(page, '作答记录'); await select(1)
       await expect(history.locator('.record-values').first()).toContainText('历史作答甲')
+      const composer = page.getByLabel('想从哪里开始？')
+      await composer.fill('右栏独立草稿')
       await expect(ask).toBeEnabled(); page.once('dialog', dialog => dialog.accept()); await ask.click()
       await expect.poll(async () => (await state()).held).toBe(true)
-      if (timing === 'history unmounted and reopened') {
-        await page.getByRole('tab', { name: '学习', exact: true }).click(); await expect(history).toHaveCount(0); await openTaskRecords(page, '作答记录')
-      } else await history.getByRole('button', { name: '收起详情' }).click()
+      if (timing === 'while history is unmounted') {
+        await page.getByRole('tab', { name: '学习', exact: true }).click(); await expect(history).toHaveCount(0)
+        await release(); await expect.poll(async () => (await state()).returning).toBe(true)
+        await openTaskRecords(page, '作答记录')
+      } else {
+        if (timing === 'before opening the other answer') {
+          await release(); await expect.poll(async () => (await state()).returning).toBe(true)
+          await expect(history.getByText('只属于甲的反馈。')).toBeVisible()
+        }
+        await history.getByRole('button', { name: '收起详情' }).click()
+      }
       await select(2); await expect(history.locator('.record-values').first()).toContainText('历史作答乙')
       await expect(ask).toBeEnabled(); await expect(history.getByRole('button', { name: '核对原请求' })).toHaveCount(0)
       const [, key] = (await state()).sends[0]!
       const originalReceipt = await invoke<{ request_id: string }>(page, { type: 'host.learning.request', task_id, request_key: key })
-      await release()
+      if (timing === 'another answer in the same history') await release()
       await expect(history.locator('.record-values').first()).toContainText('历史作答乙')
-      await expect(history.getByText('已确认原作答的反馈请求。')).toHaveCount(0)
+      await expect(composer).toHaveValue('右栏独立草稿')
+      await expect(history.getByText('反馈请求已结束', { exact: false })).toHaveCount(0)
       await expect(history.getByText('只属于甲的反馈。')).toHaveCount(0)
       expect((await state()).sends).toHaveLength(1)
       page.once('dialog', dialog => dialog.accept()); await ask.click()
       await expect(history.getByText('只属于乙的反馈。')).toBeVisible()
       await history.getByRole('button', { name: '收起详情' }).click(); await select(1)
       await expect(history.getByText('只属于甲的反馈。')).toBeVisible()
-      await expect(history.getByText('已确认原作答的反馈请求。')).toBeVisible()
+      await expect(history.getByText('反馈请求已结束', { exact: false })).toBeVisible()
+      expect(await invoke(page, { type: 'host.learning.form-feedback.status', task_id, answer_id: ids[0]! })).toMatchObject({ latest_request: { request_id: originalReceipt.request_id, state: 'completed' } })
       expect((await state()).sends.map(([id]) => id)).toEqual(ids)
       expect(await invoke(page, { type: 'host.learning.request', task_id, request_key: key })).toMatchObject({ request_id: originalReceipt.request_id })
     } finally {

@@ -38,6 +38,8 @@ test('keeps published learning material in the center across desktop and two Web
   const practiceReplyGate = new Promise<void>(resolve => { releasePracticeReply = resolve })
   const practiceCalls = { sidebar: 0, failed: 0 }
   const feedbackGates = new Map<string, { entered: boolean; wait: Promise<void>; release(): void }>()
+  let releaseAdmission!: () => void
+  const admissionGate = new Promise<void>(done => { releaseAdmission = done })
   let revisedExercise: { documentId: string; version: string; blockId: string } | undefined
   let submittedMaterial: string | undefined
   let cancelStarted = false
@@ -57,6 +59,7 @@ test('keeps published learning material in the center across desktop and two Web
     const resumedInput = body.messages.find((item: { content?: string }) => item.content?.startsWith('{"resumed_input"'))
     const lastTurnMessage = body.messages.findLast((item: { content?: string }) => !item.content?.startsWith('{"resumed_input"'))
     let input = lastTurnMessage?.content as string
+    if (input?.startsWith('Hold feedback admission ')) { await admissionGate; return textStream(response, '') }
     const exercise = body.messages.find((item: { content?: string }) => item.content?.startsWith('{"original_question"'))?.content
     if (exercise) {
       feedbackCalls++
@@ -72,6 +75,7 @@ test('keeps published learning material in the center across desktop and two Web
         if (matrix === 'sidebar') return textStream(response, 'Sidebar only in the feedback matrix.')
         return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: `Confirmed matrix feedback: ${matrix}.`, finish: true }, '', 'practice-feedback')
       }
+      if (matrix === 'confirm after config') return textStream(response, 'Confirmed queue request replied only in the sidebar.')
       const submitted = answer.submitted_answer?.text ?? answer.submitted_answer
       if (submitted === quietAnswer && ++quietRequests === 1) return textStream(response, '')
       if (submitted === sidebarPracticeAnswer) {
@@ -539,7 +543,7 @@ test('keeps published learning material in the center across desktop and two Web
     }
     const matrixCard = freeRegion.locator('.material-exercise-attempt').filter({ hasText: freeAnswer })
     const older = await feedbackRequest('older', webA), newer = await feedbackRequest('newer', webB)
-    await expect(matrixCard).toContainText('新的反馈请求仍在处理')
+    await expect(matrixCard).toContainText('反馈请求处理中')
     await expect(matrixCard).toContainText(matrixAnswer!.feedback!)
     newer.release(); await expect.poll(async () => (await status(newer.request_id)).run_state).toBe('completed')
     older.release(); await expect.poll(async () => (await status(older.request_id)).run_state).toBe('completed')
@@ -552,8 +556,40 @@ test('keeps published learning material in the center across desktop and two Web
       await expect.poll(() => matrixAttempt(webB)).toEqual([expect.objectContaining({ request_id: next.request_id, in_progress: false,
         state: mode === 'cancel' ? 'cancelled' : 'completed', feedback_request_id: newer.request_id, feedback: 'Confirmed matrix feedback: newer.' })])
     }
+    const held = await Promise.all(Array.from({ length: 8 }, (_, index) => transport<{ request_id: string; run_id: string }>(make(`Hold feedback admission ${index}`, 'sidebar'))))
+    await expect.poll(async () => (await Promise.all(held.map(row => status(row.request_id)))).every(row => row.run_state === 'running')).toBe(true)
+    const needsConfirmation = async (name: string) => {
+      const input = { ...make(`Feedback matrix: ${name}`), learning_feedback: { material_question: free, intent_key: matrixAnswer!.intent_key, answer_id: matrixAnswer!.answer_id! } }
+      const receipt = await transport<{ request_id: string }>(input, webA)
+      await transport({ type: 'approval.configure', mode: 'manual', model_id: '', confirm_external_processing: false })
+      await expect.poll(() => matrixAttempt()).toEqual([expect.objectContaining({ latest_request: { request_id: receipt.request_id,
+        state: 'confirmation_required', reason: 'REQUEST_CONFIGURATION_CHANGED' }, feedback_request_id: newer.request_id })])
+      await expect(matrixCard).toContainText('反馈请求待本人确认')
+      await expect(matrixCard).toContainText('Confirmed matrix feedback: newer.')
+      await matrixCard.getByRole('button', { name: '查看待确认反馈请求' }).click()
+      const queue = desktop.getByRole('dialog', { name: '请求队列' })
+      await expect(queue).toContainText(receipt.request_id)
+      return { queue, receipt, input }
+    }
+    const cancelledRequest = await needsConfirmation('cancel while queued')
+    await cancelledRequest.queue.getByRole('button', { name: '取消未启动请求' }).click()
+    await expect.poll(async () => (await matrixAttempt())[0]?.latest_request).toMatchObject({ request_id: cancelledRequest.receipt.request_id, state: 'cancelled' })
+    await cancelledRequest.queue.getByRole('button', { name: '关闭弹窗' }).click()
+    await expect(matrixCard).toContainText('反馈请求已取消')
+    const confirmedRequest = await needsConfirmation('confirm after config')
+    await confirmedRequest.queue.getByRole('button', { name: '仅用成功材料继续' }).click()
+    await desktop.getByRole('dialog', { name: '确认请求材料范围' }).getByRole('button', { name: '确认继续此请求' }).click()
+    for (const row of held) await transport({ type: 'run.cancel', task_id, run_id: row.run_id })
+    releaseAdmission()
+    await expect.poll(async () => (await matrixAttempt())[0]?.latest_request).toMatchObject({ request_id: confirmedRequest.receipt.request_id, state: 'completed' })
+    await confirmedRequest.queue.getByRole('button', { name: '关闭弹窗' }).click()
+    expect(await transport(confirmedRequest.input, webB)).toMatchObject({ request_id: confirmedRequest.receipt.request_id })
     await expect(right.getByText('Sidebar only in the feedback matrix.', { exact: true })).toBeVisible()
-    await expect(freeRegion.getByText('Sidebar only in the feedback matrix.', { exact: true })).toHaveCount(0)
+    await expect(right.getByText('Confirmed queue request replied only in the sidebar.', { exact: true })).toBeVisible()
+    await expect(freeRegion.getByText('Confirmed queue request replied only in the sidebar.', { exact: true })).toHaveCount(0)
+    expect(await matrixAttempt()).toMatchObject([{
+      latest_request: { request_id: confirmedRequest.receipt.request_id, state: 'completed' }, feedback_request_id: newer.request_id,
+    }])
     expect((await practice(free)).attempts.filter(item => item.kind === 'formal')).toHaveLength(1)
     await info.attach('parallel-feedback-confirmation', { contentType: 'application/json', body: JSON.stringify({ older: older.request_id, newer: newer.request_id, answer: await matrixAttempt(), sends: feedbackGates.size }) })
     const waitingKey = randomUUID()
@@ -689,7 +725,7 @@ test('keeps published learning material in the center across desktop and two Web
     await restoredAnswer.getByRole('textbox', { name: '自由作答' }).fill(quietAnswer)
     await restoredAnswer.getByRole('button', { name: '正式提交', exact: true }).click()
     const quiet = reopenedFree.locator('.material-exercise-attempt').filter({ hasText: quietAnswer })
-    await expect(quiet).toContainText('已结束，未生成就地反馈。')
+    await expect(quiet).toContainText('反馈请求已结束，没有就地反馈。')
     expect(quietRequests).toBe(1)
     const quietState = async () => unpack<PracticeState>(await web({ type: 'host.learning.practice', task_id, question: free, action: 'view' })).attempts
       .filter(item => 'text' in item.response && item.response.text === quietAnswer)
@@ -799,14 +835,14 @@ test('keeps published learning material in the center across desktop and two Web
       return lastExercise.locator('.material-exercise-attempt').filter({ hasText: answer })
     }
     const sidebarOnly = await submitPractice(sidebarPracticeAnswer)
-    await expect(sidebarOnly.getByRole('status')).toHaveText('等待反馈…')
+    await expect(sidebarOnly.getByRole('status')).toContainText('反馈请求处理中')
     await expect(sidebarOnly.getByRole('button', { name: '请求原作答反馈' })).toHaveCount(0)
     releasePracticeReply()
     await expect(lastDesktop.locator('#pane-right').getByText(sidebarPracticeReply, { exact: true })).toBeVisible()
-    await expect(sidebarOnly.getByRole('status')).toHaveText('已结束，未生成就地反馈。')
+    await expect(sidebarOnly.getByRole('status')).toContainText('反馈请求已结束，没有就地反馈')
     await expect(lastMain.getByText(sidebarPracticeReply, { exact: true })).toHaveCount(0)
     const failedPractice = await submitPractice(failedPracticeAnswer)
-    await expect(failedPractice.getByRole('status')).toHaveText('反馈未生成，原作答已保存。')
+    await expect(failedPractice.getByRole('status')).toContainText('反馈请求失败，没有就地反馈')
     await expect(failedPractice.getByRole('button', { name: '请求原作答反馈' })).toBeEnabled()
     const attempts = (await callWeb<PracticeState>(confirmed)).attempts.filter(item => 'text' in item.response && [sidebarPracticeAnswer, failedPracticeAnswer].includes(item.response.text))
     expect(attempts.map(({ state, answer_id, in_progress, feedback }) => ({ state, answer_id, in_progress, feedback }))).toEqual([
@@ -825,5 +861,5 @@ test('keeps published learning material in the center across desktop and two Web
       expect.objectContaining({ answer_id: matrixAnswer!.answer_id, feedback_request_id: newer.request_id }),
       expect.objectContaining({ kind: 'formative', feedback: 'Your interpretation uses the right comparison.' }),
     ]) })
-  } finally { release(); releaseSecondUnit(); applyRevision(); releaseCancelled(); releasePrecommit(); releasePracticeReply(); for (const gate of feedbackGates.values()) gate.release(); await app?.close(); await upstream.close(); await rm(root, { recursive: true, force: true }) }
+  } finally { release(); releaseSecondUnit(); applyRevision(); releaseCancelled(); releasePrecommit(); releasePracticeReply(); releaseAdmission(); for (const gate of feedbackGates.values()) gate.release(); await app?.close(); await upstream.close(); await rm(root, { recursive: true, force: true }) }
 })

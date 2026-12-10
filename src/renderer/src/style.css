@@ -339,6 +339,7 @@ summary { cursor:pointer; line-height:1.8 }
 .message p { white-space:pre-wrap; overflow-wrap:anywhere; color:var(--muted); margin:6px 0 0 }
 .message.user p { padding:9px 11px; background:var(--block); border:1px solid var(--line); border-radius:var(--radius-md); color:var(--fg) }
 .composer { flex-shrink:0; padding:10px 11px; border-top:1px solid var(--line); display:grid; gap:7px }
+.composer[hidden] { display:none }
 .agent .request-queue { flex:0 1 auto; max-height:24%; min-height:42px; overflow:auto; width:100%; padding:10px 11px; margin:0; font-size:calc(10px * var(--text-scale)); overflow-wrap:anywhere }
 .request-queue article { border-top:1px solid var(--line); padding:8px 0 }
 .request-queue button { font-size:calc(10px * var(--text-scale)); margin:3px }

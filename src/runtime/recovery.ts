@@ -13,6 +13,7 @@ import { describeDatabase,flushFile,RestoreJournal,verifyDatabase } from './rest
 import { assertCurrentBusinessFormat,readBusinessSchema,upgradeCandidate,type BusinessSchema } from './schema-upgrade'
 import { validateRunnerResourceReferences } from './runner/resource-references'
 import { assertHarnessRestoreReady, fenceRestoredHarness } from './harness/recovery'
+import { currentFormFeedbackLayout } from './learning/answer-intents'
 
 type Row = Record<string, any>
 type Material = { id: string; storage_key: string; sha256: string; byte_length: number }
@@ -102,7 +103,7 @@ export class RecoveryManager {
     try {
       try { assertCurrentBusinessFormat(copy) }
       catch (error) { if (error instanceof ContractError && error.code === 'SCHEMA_VERSION') return false; throw error }
-      return !!copy.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runs'").get()
+      return currentFormFeedbackLayout(copy) && !!copy.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runs'").get()
     } finally { copy.close() }
   }
   private verify(point: Point): void {

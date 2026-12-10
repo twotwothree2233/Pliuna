@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useSyncExternalStore } from 'react'
-import type { HostRequest } from '../../shared/types'
+import type { HostRequest, ManagedAnswerRetry } from '../../shared/types'
 import { hostRequest } from './ModelSettings'
 import { useSubmissionWorkspace } from './submission-workspace'
 
@@ -12,7 +12,7 @@ type Options = {
   draftVersion?: () => number
   isCurrent?: () => boolean
   canRetry?: () => boolean
-  verifyRetry?: (payload: SubmissionRequest) => Promise<boolean>
+  verifyRetry?: (payload: SubmissionRequest) => Promise<ManagedAnswerRetry>
   onAccepted?: (key: string, sameDraft: boolean, receipt: Receipt) => void
   onAbandoned?: () => void
   explain?: (error: unknown) => string
@@ -29,7 +29,7 @@ const managedFormListeners = new Set<() => void>()
 let managedFormVersion = 0
 let workspace: { generation: string; epoch: string } | undefined
 const storage = () => window.pliuna.transport === 'web' ? sessionStorage : localStorage
-const storagePrefix = 'pliuna.learning.submission.v3:'
+const storagePrefix = 'pliuna.learning.submission.v4:'
 export const submissionStorageKey = (generation: string, task: string, scope: SubmissionScope) => storagePrefix + JSON.stringify([generation, task, scope])
 const readKey = (slot: string) => { try { return storage().getItem(slot) } catch { return null } }
 const writeKey = (slot: string, key: string | null) => {
@@ -150,11 +150,21 @@ export function useLearningSubmission(task: string, scope: SubmissionScope, opti
     notify({ busy: true, notice: '' })
     let notice = ''
     try {
-      if (mode === 'retry' && latest.current.verifyRetry && !await latest.current.verifyRetry(original.payload!)) {
-        notice = '原题面已不可提交，请核对或放弃原提交。'; return false
+      let checked: ManagedAnswerRetry | undefined
+      if (mode === 'retry' && latest.current.verifyRetry) {
+        try { checked = await latest.current.verifyRetry(original.payload!) }
+        catch {
+          notice = '暂时无法核对原交卷资格，未重发。请稍后再试。'; return false
+        }
+        if (!owns()) return false
+        if (checked.state === 'unavailable') {
+          if (!['MAINTENANCE_BUSY', 'MAINTENANCE_BLOCKED'].includes(checked.code)) notify({ pending: { key: original.key } })
+          notice = `未重发原交卷：${checked.message}（${checked.code}）。仍可核对或放弃原提交。`
+          return false
+        }
       }
-      if (!owns() || mode === 'retry' && latest.current.canRetry?.() === false) return false
-      const receipt = await hostRequest<Receipt | null>(sending ? original.payload! : {
+      if (!owns() || mode === 'retry' && checked?.state !== 'answer_accepted' && latest.current.canRetry?.() === false) return false
+      const receipt: Receipt | null = checked?.state === 'answer_accepted' ? checked : await hostRequest<Receipt | null>(sending ? original.payload! : {
         type: mode === 'abandon' ? 'host.learning.request.abandon' : 'host.learning.request', task_id: task,
         expected_epoch: epoch, request_key: original.key,
       })
@@ -183,7 +193,7 @@ export function useLearningSubmission(task: string, scope: SubmissionScope, opti
       } else if (mode === 'submit' && code && requestDispatch !== 'unknown') {
         release(); notice = latest.current.explain?.(error) ?? String(error)
       } else if (mode === 'retry' && requestDispatch !== 'unknown' && latest.current.verifyRetry
-        && ['LEARNING_ANSWER_UNAVAILABLE', 'VERSION_CONFLICT', 'NOT_FOUND', 'REQUEST_TASK_INACTIVE', 'HARNESS_REQUEST_ABANDONED'].includes(code ?? '')) {
+        && ['LEARNING_ANSWER_UNAVAILABLE', 'VERSION_CONFLICT', 'NOT_FOUND', 'REQUEST_TASK_INACTIVE', 'HARNESS_REQUEST_ABANDONED', 'ANSWER_INTENT_CONFLICT'].includes(code ?? '')) {
         // The original key may still have been accepted before this definite retry rejection.
         notify({ pending: { key: original.key } })
         notice = '原交卷无法重试。请核对或放弃原提交。'

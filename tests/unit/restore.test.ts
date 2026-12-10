@@ -54,6 +54,24 @@ it('rejects retired point IDs and mismatched hashes without changing either data
   expect(() => restore({ ...next, database_sha256: '0'.repeat(64) }, token)).toThrow(/personally confirm/)
   expect(journal().operations).toEqual([]); store.handle({ type: 'maintenance.cancel', token })
 })
+it('keeps protection but rejects restoring a point with the retired feedback layout', async () => {
+  const old = current()
+  try {
+    old.exec(`DROP TABLE learning_feedback_receipts;
+      CREATE TABLE learning_feedback_receipts(task_id TEXT NOT NULL REFERENCES tasks(id),
+        answer_id TEXT NOT NULL UNIQUE REFERENCES answers(id) ON DELETE CASCADE,
+        message_id TEXT NOT NULL REFERENCES records(id), request_id TEXT NOT NULL REFERENCES requests(id), PRIMARY KEY(task_id,answer_id))`)
+  } finally { old.close() }
+  const protectedPoint = (await point()).active
+  const newer = store.create('Preserved current task')
+  restart()
+  expect(state()).toMatchObject({ active: null, protected_point: { id: protectedPoint.id }, restore_enabled: false })
+  const token = begin()
+  expect(() => restore(protectedPoint, token)).toThrow(expect.objectContaining({ code: 'SCHEMA_VERSION' }))
+  expect(journal().operations).toEqual([])
+  expect(store.snapshot(newer.task.id).task.id).toBe(newer.task.id)
+  store.handle({ type: 'maintenance.cancel', token })
+})
 it('preserves saved data when preparation is cancelled', async () => { await point(); const newer = store.create('保留'); const token = begin(); store.handle({ type: 'maintenance.cancel', token }); expect(store.snapshot(newer.task.id)).toBeTruthy(); expect(journal().operations).toEqual([]) })
 it.each(['ENOSPC', 'EIO'])('keeps current data after backup failure: %s', async code => {
   await point(); const newer = store.create('保留'); vi.spyOn(Database.prototype, 'backup').mockRejectedValueOnce(Object.assign(new Error('fault'), { code }))

@@ -16,11 +16,12 @@ export type MaterialLocation = { requestId?: string; documentId?: string; versio
 type OutlineHeading = { id: string; blockId: string; key: string; title: string; depth: number }
 type OutlineNode = OutlineHeading & { children: OutlineNode[] }
 
-export function LearningMaterialWorkspace({ taskId, cursor, active, writable, modelId, target, onAsk, onAnswer, onMaterial }: {
+export function LearningMaterialWorkspace({ taskId, cursor, active, writable, modelId, target, onAsk, onAnswer, onMaterial, locateRequest }: {
   taskId: string; cursor?: number; active: boolean; writable: boolean; modelId: string; target?: MaterialLocation
   onAsk?(focus: LearningMaterialFocus, label: string): void
   onAnswer?(selected: SelectedExercise): void
   onMaterial?(material?: LearningFragmentRef): void
+  locateRequest(requestId: string): void
 }) {
   const [catalog, setCatalog] = useState<LearningMaterialPage>(), [pages, setPages] = useState(1)
   const [located, setLocated] = useState<{ key: string; material?: LearningMaterial }>()
@@ -181,7 +182,7 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
       </nav></>}
       <div className="workspace-scroll learning-scroll" ref={scroll} onScroll={rememberReading}>
         <div className="learning-reading material-reading" aria-label="学习材料">
-          {documentId && material ? <MaterialDocument key={documentId} material={material} fragment={fragment} markup={parsed.markup} taskId={taskId} cursor={cursor} modelId={modelId} writable={writable && !historical} onAsk={historical ? undefined : onAsk} onAnswer={historical ? undefined : onAnswer} blockTarget={location} />
+          {documentId && material ? <MaterialDocument key={documentId} material={material} fragment={fragment} markup={parsed.markup} taskId={taskId} cursor={cursor} modelId={modelId} writable={writable && !historical} onAsk={historical ? undefined : onAsk} onAnswer={historical ? undefined : onAnswer} locateRequest={locateRequest} blockTarget={location} />
             : unavailable && <p role="status">这份材料已不可用。请从目录选择其他材料。</p>}
         </div>
       </div>
@@ -282,8 +283,8 @@ class ReadingPosition extends Component<{ version: string; children: ReactNode }
   render() { return <div ref={this.root}>{this.props.children}</div> }
 }
 
-function MaterialDocument({ material, fragment, markup, taskId, cursor, modelId, writable, onAsk, onAnswer, blockTarget }: { material: LearningMaterial; fragment: LearningFragment | null; markup: ReadonlyMap<string, ReturnType<typeof parseContentMarkup>>; taskId: string; cursor?: number; modelId: string; writable: boolean;
-  onAsk?(focus: LearningMaterialFocus, label: string): void; onAnswer?(selected: SelectedExercise): void; blockTarget?: MaterialLocation }) {
+function MaterialDocument({ material, fragment, markup, taskId, cursor, modelId, writable, onAsk, onAnswer, blockTarget, locateRequest }: { material: LearningMaterial; fragment: LearningFragment | null; markup: ReadonlyMap<string, ReturnType<typeof parseContentMarkup>>; taskId: string; cursor?: number; modelId: string; writable: boolean;
+  onAsk?(focus: LearningMaterialFocus, label: string): void; onAnswer?(selected: SelectedExercise): void; blockTarget?: MaterialLocation; locateRequest(requestId: string): void }) {
   const owner = { material_id: material.document_id }
   const [source, setSource] = useState<{ key: string; value?: LearningSource; unavailable?: boolean }>()
   const sourcePanel = useRef<HTMLElement>(null), sourceOrigin = useRef<{ trigger: HTMLElement; block: HTMLElement | null }>(null)
@@ -303,7 +304,7 @@ function MaterialDocument({ material, fragment, markup, taskId, cursor, modelId,
       afterBlock={block => {
         const focus = { document_id: material.document_id, version: fragment.version, block_id: block.id }, label = block.title ?? block.locator ?? '这段'
         if (block.kind === 'exercise') return <MaterialExerciseBlock key={block.revision} task={taskId} question={{ document_id: material.document_id, block_id: block.id, question_revision: block.revision }}
-          active={writable} modelId={modelId} cursor={cursor} onAnswer={onAnswer} selectedRevision={blockTarget?.blockId === block.id ? blockTarget.questionRevision : undefined} />
+          active={writable} modelId={modelId} cursor={cursor} onAnswer={onAnswer} locateRequest={locateRequest} selectedRevision={blockTarget?.blockId === block.id ? blockTarget.questionRevision : undefined} />
         return <>{onAsk && <button type="button" className="material-follow-up" aria-label={`追问：${label}`} onClick={() => onAsk(focus, label)}>追问这段</button>}
           {block.kind !== 'prediction' && <MaterialExtras key={block.revision} taskId={taskId} modelId={modelId} focus={focus} />}</>
       }} /></ReadingPosition>}

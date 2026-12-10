@@ -1,4 +1,4 @@
-import type { LearningPracticeRequest, LearningReadingRequest } from './learning-practice'
+import type { LearningFeedbackProgress, LearningPracticeRequest, LearningReadingRequest } from './learning-practice'
 import type { ExecutionFlowQuery } from './execution-flow'
 import type { LearningHelpRequest } from './learning-guidance'
 import type { LearningDeliveryKind, LearningMaterialFocus, LearningPresentationRequest } from './learning-presentation'
@@ -39,6 +39,12 @@ export interface TaskMessagePage {
 }
 export interface TaskMessageText { text: string; next_cursor: string | null }
 export type LearningFormFeedbackPage = TaskMessageText & { message_id: string }
+export type LearningFormFeedbackStatus = { answer_id: string; feedback: { message_id: string; request_id: string } | null; latest_request: LearningFeedbackProgress | null }
+export type ManagedAnswerSubmission = Extract<IpcRequest, { type: 'answer.submit' }>
+export type ManagedAnswerReceipt = { answer_id: string; event_id: string; intent_key?: string }
+export type ManagedAnswerRetry = { state: 'retryable' }
+  | { state: 'answer_accepted'; task_id: string; request_key: string; answer: ManagedAnswerReceipt }
+  | { state: 'unavailable'; code: string; message: string }
 export type HostMessageRequest =
   | LearningHelpRequest
   | LearningPresentationRequest
@@ -49,7 +55,9 @@ export type HostMessageRequest =
   | { type: 'host.learning.material.source'; task_id: string; material_id: string; source_key: string }
   | { type: 'host.learning.material.help'; task_id: string; focus: LearningMaterialFocus; purpose?: MaterialHelpPurpose; model_config_id?: string; candidate_id?: string; operation_key?: string }
   | { type: 'host.learning.request' | 'host.learning.request.abandon'; task_id: string; request_key: string; expected_epoch: string }
-  | { type: 'host.learning.form-feedback'; task_id: string; answer_id: string; cursor?: string }
+  | { type: 'host.learning.answer.retry-status'; workspace_generation: string; submission: ManagedAnswerSubmission }
+  | { type: 'host.learning.form-feedback'; task_id: string; answer_id: string; message_id?: string; cursor?: string }
+  | { type: 'host.learning.form-feedback.status'; task_id: string; answer_id: string }
   | { type: 'host.messages.page'; task_id: string; before?: string; after?: string }
   | { type: 'host.messages.read'; task_id: string; message_id: string; cursor?: string }
   | { type: 'host.learning.source'; task_id: string; message_id: string; source_key: string }

@@ -7,14 +7,14 @@ import { isMaterialRemoved, materialRemoved } from './material-removals'
 import { explicitPreparationWork, learningWorkspaceWork } from './learning/harness-variant'
 import { currentLearningRunSql, isCurrentLearningRun } from './learning/harness-identity'
 import type { Admission, HarnessKernel, HarnessRun, VariantIdentity } from './harness/kernel'
-import { assertNewFormPractice, formPracticeBinding, registerFormPractice, type LearningFeedback } from './learning/practice'
+import { assertNewFormPractice, formFeedbackProtocol, formPracticeBinding, registerFormPractice, type LearningFeedback } from './learning/practice'
 import type { BoundGuidance, Preparation } from './learning/guidance'
 import type { GuidanceSelection } from '../shared/learning-guidance'
 import { learningQuestion, learningQuestionAnswer, matchedReplyFrom } from './learning/clarifications'
 import { captureHarnessConversation } from './runner/conversation-query'
 import { requestMaterialScope, selectedRequestMaterials, type RequestMaterialScope } from './learning/request-material-scope'
 type Row=Record<string,any>
-type Ingress = { kernel: HarnessKernel; variant: VariantIdentity; turnProtocol?: Admission['turnProtocol']; preflight(): void; feedback?(model: string, task: string, feedback: LearningFeedback, text: string): { target: string; delivered?: string }; guidance?(task: string, request: string, text: string, selection?: GuidanceSelection, independent?: boolean): BoundGuidance | undefined; start(run: HarnessRun, config: string, attachments: Row[]): string | Promise<string> }
+type Ingress = { kernel: HarnessKernel; variant: VariantIdentity; turnProtocol?: Admission['turnProtocol']; preflight(): void; feedback?(model: string, task: string, feedback: LearningFeedback, text: string): { target: string }; guidance?(task: string, request: string, text: string, selection?: GuidanceSelection, independent?: boolean): BoundGuidance | undefined; start(run: HarnessRun, config: string, attachments: Row[]): string | Promise<string> }
 const pending="state IN ('queued','confirmation_required')"
 function accepted(alias: string): string {
  return `json_extract(${alias}.input_json,'$.binding_version')=1 AND (EXISTS (SELECT 1 FROM harness_runs h
@@ -110,24 +110,28 @@ export class RequestQueue {
   const row = this.independent(task, key)
   return row && JSON.parse(row.payload).type === type ? JSON.parse(row.receipt) : null
  }
- submitIndependent<T>(task: string, key: string, payload: unknown, commit: () => T, conflict = 'HARNESS_REQUEST_CONFLICT'): T {
-  return this.db.transaction(() => {
+ inspectIndependent<T>(task: string, key: string, payload: unknown, conflict = 'HARNESS_REQUEST_CONFLICT'): { receipt: T } | undefined {
    const prior = this.independent(task,key)
    if (prior) {
     if (!isDeepStrictEqual(JSON.parse(prior.payload), payload)) fail(conflict)
-    return JSON.parse(prior.receipt) as T
+    return { receipt: JSON.parse(prior.receipt) as T }
    }
    if (this.requestOwner(task,key).id) fail('HARNESS_REQUEST_CONFLICT')
    if (this.abandoned(task,key)) fail('HARNESS_REQUEST_ABANDONED')
    this.task(task)
+ }
+ submitIndependent<T>(task: string, key: string, payload: unknown, commit: () => T, conflict = 'HARNESS_REQUEST_CONFLICT'): T {
+  return this.db.transaction(() => {
+   const prior = this.inspectIndependent<T>(task, key, payload, conflict)
+   if (prior) return prior.receipt
    const receipt = commit()
    this.db.prepare('INSERT INTO harness_independent_submissions VALUES (?,?,?,?)').run(task,key,JSON.stringify(payload),JSON.stringify(receipt))
    return receipt
   }).immediate()
  }
  private requestOwner(task: string, key: string) {
-  const owner = this.ingress.kernel.byKey(task,key), alias = this.alias(task,key)
-  return { owner, alias, id: owner?.requestId ?? this.inputEventRequest(task,key) ?? alias?.request_id }
+  const owner = this.ingress.kernel.byKey(task,key)
+  return { owner, id: owner?.requestId ?? this.inputEventRequest(task,key) }
  }
  private abandoned(task: string, key: string) {
   return this.db.prepare('SELECT 1 FROM harness_abandoned_request_keys WHERE task_id=? AND request_key=?').get(task,key)
@@ -144,10 +148,6 @@ export class RequestQueue {
  private inputEventRequest(task:string,key:string):string|undefined {
   return this.db.prepare(`SELECT id FROM requests q WHERE task_id=? AND json_extract(input_json,'$.clarification_event_key')=? AND ${visible}`).pluck().get(task,key) as string|undefined
  }
- private alias(task:string,key:string): { request_id: string; submission_json: string } | undefined {
-  return this.db.prepare(`SELECT a.request_id,a.submission_json FROM harness_request_aliases a JOIN requests q ON q.id=a.request_id AND q.task_id=a.task_id
-    WHERE a.task_id=? AND a.request_key=? AND ${visible}`).get(task,key) as { request_id: string; submission_json: string } | undefined
- }
  handle(r:Row):Row{
   if(r.type==='request.list'){const rows=this.db.prepare(`SELECT rowid ordinal,* FROM requests q WHERE task_id=? AND ${visible} AND json_extract(input_json,'$.binding_version')=1 AND json_type(input_json,'$.learning_preparation') IS NULL AND rowid<? ORDER BY rowid DESC LIMIT 21`).all(r.task_id,r.before??Number.MAX_SAFE_INTEGER) as Row[];const items:Row[]=[];let bytes=0;for(const row of rows.slice(0,20)){const value=this.public(row),size=Buffer.byteLength(JSON.stringify(value));if(items.length&&bytes+size>defaults.transport.rpc_message_bytes/2)break;items.push(value);bytes+=size}const counts=this.db.prepare(`SELECT count(*) pending,COALESCE(sum(state='confirmation_required'),0) confirmation FROM requests q WHERE task_id=? AND ${visible} AND json_extract(input_json,'$.binding_version')=1 AND json_type(input_json,'$.learning_preparation') IS NULL AND state IN ('queued','confirmation_required')`).get(r.task_id);return {items,next_before:rows.length>items.length?rows[items.length-1]!.ordinal:null,summary:counts}}
   if(r.type==='request.submit'){
@@ -157,14 +157,11 @@ export class RequestQueue {
    const submitted={text:r.text,conversation_reference_id:r.conversation_reference_id,client_selection:original,learning_feedback:r.learning_feedback,guidance_selection:r.learning_guidance,learning_workspace:workspace}
    const {id,replay}=this.db.transaction(()=>{
     if(this.independent(r.task_id,key))fail('HARNESS_REQUEST_CONFLICT')
-    const { owner: prior, alias, id: previous } = this.requestOwner(r.task_id,key)
-    if(alias){
-     if(!isDeepStrictEqual(JSON.parse(alias.submission_json),JSON.parse(JSON.stringify(submitted))))fail('HARNESS_REQUEST_CONFLICT')
-     return {id:alias.request_id,replay:true}
-    }
+    const { owner: prior, id: previous } = this.requestOwner(r.task_id,key)
     if(previous){
      if(prior&&!isCurrentLearningRun(prior))fail('HARNESS_PROTOCOL_RETIRED')
      const input=JSON.parse(this.row(r.task_id,previous).input_json)
+     if(input.learning_feedback&&!input.learning_feedback.material_question&&input.form_feedback_protocol!==formFeedbackProtocol)fail('HARNESS_PROTOCOL_RETIRED')
      if(input.text!==r.text||input.conversation_reference_id!==r.conversation_reference_id||!isDeepStrictEqual(input.client_selection,original)||!isDeepStrictEqual(input.learning_feedback,r.learning_feedback)||!isDeepStrictEqual(input.guidance_selection,r.learning_guidance)||!isDeepStrictEqual(input.learning_workspace,workspace))fail('HARNESS_REQUEST_CONFLICT')
      return {id:previous,replay:true}
     }
@@ -183,11 +180,6 @@ export class RequestQueue {
     const formPractice=formPracticeBinding(r.learning_feedback)
     if(formPractice)assertNewFormPractice(this.db,r.task_id,formPractice)
     const feedback=r.learning_feedback ? ingress.feedback?.(r.model_config_id,r.task_id,r.learning_feedback,r.text) ?? fail('LEARNING_FEEDBACK_UNAVAILABLE') : undefined
-    if(feedback?.delivered&&r.learning_feedback&&!('material_question' in r.learning_feedback)){
-     this.row(r.task_id,feedback.delivered)
-     this.db.prepare('INSERT INTO harness_request_aliases VALUES (?,?,?,?)').run(r.task_id,key,feedback.delivered,JSON.stringify(submitted))
-     return {id:feedback.delivered,replay:true}
-    }
     const config=this.selection(r.model_config_id),id=randomUUID()
     if(r.conversation_reference_id!==undefined&&workspace.clarification_id)fail('CONVERSATION_REFERENCE_INVALID')
     const conversation=captureHarnessConversation(this.db,r.task_id,r.conversation_reference_id??(!event?workspace.clarification_id:undefined))
@@ -201,7 +193,9 @@ export class RequestQueue {
      const valid=effective.mode==='task-library' ? this.taskHasMaterials(r.task_id) : this.inspect({task_id:r.task_id,input_json:JSON.stringify({effective_materials:effective})}).items.some((item:Row)=>item.state==='success'||item.state==='waiting')
      if(!valid)fail('INVALID_INPUT')
     }
-    const input={binding_version:1,epoch:this.epoch,...submitted,effective_materials:effective,code:null,...(event?{clarification_event_key:key}:{}),...(guidance?{learning_guidance:guidance}:{}),conversation}
+    const input={binding_version:1,epoch:this.epoch,...submitted,effective_materials:effective,code:null,
+     ...(r.learning_feedback&&!('material_question' in r.learning_feedback)?{form_feedback_protocol:formFeedbackProtocol}:{}),
+     ...(event?{clarification_event_key:key}:{}),...(guidance?{learning_guidance:guidance}:{}),conversation}
     const received:Row={...input,...this.receive(r.task_id,id,input)}
     this.db.prepare('INSERT INTO requests VALUES (?,?,?,?,?,?)').run(id,r.task_id,event?'started':'queued',JSON.stringify(config),JSON.stringify(received),new Date().toISOString())
     if(!event){

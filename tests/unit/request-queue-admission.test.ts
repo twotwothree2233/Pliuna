@@ -368,12 +368,3 @@ for (const winner of ['submit', 'abandon'] as const) {
       (SELECT count(*) FROM harness_runs WHERE task_id='task') runs`).get()).toEqual({ requests: count, inputs: count, runs: count })
   })
 }
-
-it('returns an accepted feedback alias when abandoning its original key', () => {
-  const s = setup()
-  const original = s.submit({ request_key: 'feedback-original' })
-  s.db.prepare('INSERT INTO harness_request_aliases VALUES (?,?,?,?)').run('task', 'feedback-alias', original.request_id, '{}')
-  expect(s.queue.abandon('task', 'feedback-alias')).toEqual(original)
-  expect(s.queue.statusByKey('task', 'feedback-alias')).toEqual(original)
-  expect(s.db.prepare('SELECT count(*) FROM harness_abandoned_request_keys').pluck().get()).toBe(0)
-})

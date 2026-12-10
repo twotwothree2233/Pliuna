@@ -11,6 +11,7 @@ import type { LearningContinuity } from './continuity'
 import type { LearningGuidance } from './guidance'
 import { publicExercise } from './presentation'
 import type { LearningFeedback } from './practice'
+import { feedbackProgress } from './feedback-progress'
 
 export type MaterialFeedback = Extract<LearningFeedback, { material_question: MaterialQuestion }>
 export type QuestionSnapshot = { body: MaterialExercise; current: boolean; retired?: boolean; version: string; origin: string }
@@ -148,7 +149,7 @@ export class MaterialPractice {
     if (binding.response && prior) return conflict()
     if (binding.answer_id && prior?.answer_id !== binding.answer_id)
       return fail('LEARNING_ANSWER_UNAVAILABLE', 'The selected formal answer does not belong to this question and task.')
-    return { target: `material-practice:${binding.intent_key}`, delivered: this.feedback(task, binding.intent_key)?.request_id }
+    return { target: `material-practice:${binding.intent_key}` }
   }
 
   submit(task: string, q: MaterialQuestion, intent: string, response: PracticeResponse): PracticeReceipt {
@@ -247,14 +248,15 @@ export class MaterialPractice {
 
   private state(task: string, q: MaterialQuestion, target: QuestionSnapshot, selection?: { purpose: 'hint' | 'solution' | 'transfer'; id: string }): PracticeState {
     const object = this.object(task, q, target, false), help = object ? this.guidance.view(task, object, true, selection) : null
-    const rows = this.db.prepare(`SELECT a.*,h.state FROM learning_material_attempts a LEFT JOIN harness_runs h USING(task_id,request_id)
+    const rows = this.db.prepare(`SELECT a.* FROM learning_material_attempts a
       WHERE a.task_id=? AND a.document_id=? AND a.block_id=? AND a.question_revision=? AND a.body IS NOT NULL ORDER BY a.rowid DESC LIMIT 8`)
-      .all(...identity(task, q)) as (Attempt & { state: string | null })[]
+      .all(...identity(task, q)) as Attempt[]
     return { question: publicExercise(target.body), current: target.current, history: this.versions(task, q), help,
       ...(object ? { review_object: object } : {}), draft: this.draft(task, q), attempts: rows.map(row => {
         const confirmed = this.feedback(task, row.intent_key)
-        return { kind: row.kind, intent_key: row.intent_key, response: JSON.parse(row.body!), state: row.state ?? 'submitted',
-        in_progress: row.state === 'queued' || row.state === 'running' || row.state === 'waiting',
+        const latest_request = row.request_id ? feedbackProgress(this.db, task, { requestId: row.request_id }) : null
+        return { kind: row.kind, intent_key: row.intent_key, response: JSON.parse(row.body!), state: latest_request?.state ?? 'submitted', latest_request,
+        in_progress: ['queued','confirmation_required','running','waiting'].includes(latest_request?.state ?? ''),
         ...(row.request_id ? { request_id: row.request_id } : {}), ...(row.answer_id ? { answer_id: row.answer_id } : {}),
         ...(confirmed ? { feedback: confirmed.text, feedback_request_id: confirmed.request_id } : {}),
         }

@@ -1,13 +1,122 @@
 import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
-import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
-import { openSettings } from '../helpers/settings-ui'
+import { expectLatestLearningRun, openPublishedContent, reflectionBundle, test } from '../helpers/desktop-learning-model'
+import { closeSettings, configureModel, openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 import type { Snapshot } from '../../src/shared/types'
+import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { openTaskRecords } from '../helpers/workspace-ui'
 const electronPath: string = createRequire(import.meta.url)('electron')
+
+for (const boundary of ['answer-before', 'answer-after', 'feedback-before', 'feedback-after'] as const) {
+  test(`preserves original identity after killing the built runtime: ${boundary}`, async ({}, info) => {
+    test.setTimeout(45_000)
+    const directory = await mkdtemp(join(tmpdir(), 'pliuna-desktop-hard-practice-'))
+    const feedback = boundary.startsWith('feedback'), committed = boundary.endsWith('after'), model = 'hard-practice'
+    let providerEntered = false
+    const upstream = await modelServer(({ body }, reply) => {
+      if (synthetic(body, reply)) return
+      const ctx = body.messages.some((item: { content?: string }) => item.content?.includes('"submitted_answer"'))
+      if (!ctx) return body.messages.at(-1)?.role === 'tool' ? textStream(reply, '')
+        : toolStream(reply, 'publish_learning_pages', { pages: [{ slot: 'question', bundle: reflectionBundle }] }, '', 'hard-practice-seed')
+      providerEntered = true
+      if (committed && body.messages.at(-1)?.role !== 'tool') return toolStream(reply, 'deliver_learning_reply', { delivery: 'practice_feedback', text: 'Confirmed hard-stop feedback.' }, '', 'hard-practice-confirm')
+    })
+    const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: directory } })
+    let app = await launch(), page = await app.firstWindow()
+    const title = `Hard practice ${boundary}`
+    try {
+      async function call<T>(input: HostRequest) {
+        const reply = await page.evaluate(sendTestRequest, input)
+        if (!reply.ok) throw Error(reply.error.code)
+        return reply.data as T
+      }
+      const { task } = await call<Snapshot>({ type: 'task.create', title }), task_id = task.id
+      await configureModel(page, { id: model, url: upstream.url, key: 'isolated', model, context: 32768 })
+      await page.locator('.task-row').filter({ hasText: title }).click()
+      const { request_id } = await call<{ request_id: string }>({ type: 'request.submit', task_id, text: 'Publish a managed question.', model_config_id: model, resource_ids: [], import_ids: [] })
+      await expect.poll(() => call({ type: 'request.status', task_id, request_id })).toMatchObject({ run_state: 'completed' })
+      await page.getByRole('tab', { name: '内容', exact: true }).click()
+      await page.getByLabel('你的想法').fill('Saved response before interruption.')
+      await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
+      const submit = page.getByRole('button', { name: '提交答案', exact: true })
+      const snapshot = () => call<Snapshot>({ type: 'task.snapshot', task_id })
+      if (feedback) { await submit.click(); await expect.poll(async () => (await snapshot()).answer_total).toBe(1) }
+      await app.evaluate(({ ipcMain }, mode) => {
+        const host = ipcMain as any, handlers = host._invokeHandlers, original = handlers.get('pliuna:request')
+        host.hardPractice = { sends: [], ready: false }
+        handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
+          const matches = mode.startsWith('feedback') ? input.type === 'request.submit' && input.learning_feedback : input.type === 'answer.submit'
+          if (!matches) return original(event, input)
+          host.hardPractice.sends.push(input)
+          if (mode !== 'answer-before') {
+            const result = await original(event, input)
+            if (!result.ok) return result
+          }
+          host.hardPractice.ready = true
+          return new Promise<void>(done => { host.hardPractice.release = done }).then(() => ({ ok: false, error: { code: 'UNKNOWN_RESULT', requestDispatch: 'unknown', message: 'Lost original response' } }))
+        })
+      }, boundary)
+      const sent = () => app.evaluate(({ ipcMain }) => (ipcMain as any).hardPractice as { sends: { request_key: string }[]; ready: boolean })
+      const answerId = feedback ? (await snapshot()).answers[0]!.id : ''
+      const status = () => call<import('../../src/shared/types').LearningFormFeedbackStatus>({ type: 'host.learning.form-feedback.status', task_id, answer_id: answerId })
+      if (feedback) {
+        await openTaskRecords(page, '作答记录'); await page.getByText('第 1 次提交', { exact: true }).click()
+        page.once('dialog', dialog => dialog.accept())
+        await page.getByRole('button', { name: '基于已保存作答继续' }).click()
+        await expect.poll(() => providerEntered).toBe(true)
+        await expect.poll(async () => !!(await status()).feedback).toBe(committed)
+      } else await submit.click()
+      await expect.poll(async () => (await sent()).ready).toBe(true)
+      const originalSends = (await sent()).sends
+      const key = originalSends[0]!.request_key, before = await snapshot()
+      const observed = feedback ? await status() : null
+      const oldPid = await app.evaluate(({ app }) => {
+        const runtime = app.getAppMetrics().find(metric => metric.name === 'Pliuna Runtime')!
+        process.kill(runtime.pid, 'SIGKILL'); return runtime.pid
+      })
+      await expect.poll(() => app.evaluate(({ app }, pid) => app.getAppMetrics().some(metric => metric.name === 'Pliuna Runtime' && metric.pid !== pid), oldPid)).toBe(true)
+      await expect.poll(async () => (await snapshot()).runtime_epoch).not.toBe(before.runtime_epoch)
+      expect((await sent()).sends).toEqual(originalSends)
+      // Close the old window without settling its deliberately lost response.
+      await app.evaluate(({ BrowserWindow }) => { for (const window of BrowserWindow.getAllWindows()) window.destroy() })
+      await app.close(); app = await launch(); page = await app.firstWindow()
+      await app.evaluate(({ ipcMain }) => {
+        const host = ipcMain as any, handlers = host._invokeHandlers, original = handlers.get('pliuna:request')
+        host.hardPractice = { sends: [] }
+        handlers.set('pliuna:request', (event: unknown, input: HostRequest) => {
+          if (input.type === 'answer.submit' || input.type === 'request.submit' && input.learning_feedback) host.hardPractice.sends.push(input)
+          return original(event, input)
+        })
+      })
+      await page.locator('.task-row').filter({ hasText: title }).click()
+      const lookup = await call<{ state?: string; request_id?: string } | null>({ type: 'host.learning.request', task_id, request_key: key })
+      if (feedback) {
+        expect(lookup?.request_id).toBe(observed?.latest_request?.request_id)
+        await openTaskRecords(page, '作答记录'); await page.getByText('第 1 次提交', { exact: true }).click()
+        const official = page.getByRole('region', { name: '作答反馈', exact: true })
+        if (committed) await expect(official).toContainText('Confirmed hard-stop feedback.')
+        else await expect(official).toHaveCount(0)
+        expect((await status()).feedback).toEqual(observed?.feedback)
+      } else {
+        expect(lookup?.state ?? null).toBe(committed ? 'answer_accepted' : null)
+        const recovery = page.getByRole('region', { name: '原交卷恢复' })
+        await expect(recovery.getByRole('button', { name: '用原内容重试' })).toHaveCount(0)
+        await recovery.getByRole('button', { name: '查询已保存作答状态' }).click()
+        await expect(recovery).toContainText(committed ? '已找到原作答' : '暂未查到原请求')
+      }
+      const replayedSends = (await sent()).sends.length
+      expect(originalSends).toHaveLength(1)
+      expect(replayedSends).toBe(0)
+      expect((await snapshot()).answer_total).toBe(Number(feedback || committed))
+      await info.attach('hard-practice-recovery', { contentType: 'application/json', body: JSON.stringify({ boundary, key, lookup, observed,
+        after: feedback ? await status() : null, answers: (await snapshot()).answer_total, originalSends: originalSends.length, replayedSends }) })
+    } finally { await app.close(); await upstream.close(); await rm(directory, { recursive: true, force: true }) }
+  })
+}
 
 test('keeps only the managed form identity and original key through restart', async ({ reflectionModel }) => {
   test.setTimeout(60_000)
@@ -27,8 +136,8 @@ test('keeps only the managed form identity and original key through restart', as
       return result.data as Snapshot
     })
     const task_id = snapshot.task.id, view = snapshot.views[0]!, form = view.bundle.forms[0]!.id
-    const legacy = `pliuna.learning.submission.v2:${JSON.stringify([snapshot.workspace_generation, task_id, `form:${view.id}:${view.revision}`])}`
-    const slot = `pliuna.learning.submission.v3:${JSON.stringify([snapshot.workspace_generation, task_id, ['managed-form', view.id, form, view.revision]])}`
+    const legacy = `pliuna.learning.submission.v3:${JSON.stringify([snapshot.workspace_generation, task_id, ['managed-form', view.id, form, view.revision]])}`
+    const slot = `pliuna.learning.submission.v4:${JSON.stringify([snapshot.workspace_generation, task_id, ['managed-form', view.id, form, view.revision]])}`
     await page.evaluate(legacy => localStorage.setItem(legacy, crypto.randomUUID()), legacy)
     const content = () => page.getByRole('tab', { name: '内容', exact: true }).click()
     const lookup = () => page.getByRole('button', { name: '查询已保存作答状态' })
@@ -50,7 +159,7 @@ test('keeps only the managed form identity and original key through restart', as
     await expect(lookup()).toBeEnabled()
     const originalKey = await app.evaluate(({ ipcMain }) => (ipcMain as { formKey?: string }).formKey)
     expect(typeof originalKey).toBe('string')
-    expect(await page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith('pliuna.learning.submission.v3:') && key.includes('managed-form')))).toEqual([[slot, originalKey]])
+    expect(await page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith('pliuna.learning.submission.v4:') && key.includes('managed-form')))).toEqual([[slot, originalKey]])
     await page.getByRole('tab', { name: '材料', exact: true }).click(); await content()
     await expect(page.getByRole('button', { name: '用原内容重试' })).toBeEnabled()
     await page.getByRole('tab', { name: '材料', exact: true }).click()
@@ -207,11 +316,14 @@ test('cancels and confirms deletion of a task protected by an unavailable recove
     const { resource } = await status()
     const { reservation } = await call({ type: 'maintenance.begin' })
     const { active } = await call({ type: 'maintenance.create', token: reservation.token, inputs_saved: true, replace_id: null })
-    await app.evaluate((_electron, { directory }) => {
+    await app.evaluate((_electron, { directory, id }) => {
       const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3')
-      const control = new Database(directory + '/recovery-control.sqlite')
-      control.prepare("UPDATE control SET manifest=json_set(manifest,'$.active.schema_version',1)").run(); control.close()
-    }, { directory })
+      const copy = new Database(`${directory}/recovery/${id}.sqlite`)
+      copy.exec(`DROP TABLE learning_feedback_receipts;
+        CREATE TABLE learning_feedback_receipts(task_id TEXT NOT NULL, answer_id TEXT NOT NULL, message_id TEXT NOT NULL,
+          request_id TEXT NOT NULL, PRIMARY KEY(task_id,answer_id))`)
+      copy.close()
+    }, { directory, id: active.id })
     await app.close(); app = await launch(); page = await app.firstWindow()
     await page.getByRole('button', { name: /Task protected by retained point/ }).click()
     expect(await call({ type: 'maintenance.status' })).toMatchObject({ active: null, restore_enabled: false, protected_point: { id: active.id, task_ids: expect.arrayContaining([task_id]) } })
@@ -230,5 +342,80 @@ test('cancels and confirms deletion of a task protected by an unavailable recove
       const db = new Database(directory + '/pliuna.sqlite'); const row = db.prepare('SELECT storage_key FROM resources WHERE id=?').get(id); db.close()
       return process.getBuiltinModule('fs').readFileSync(directory + '/resources/' + row.storage_key, 'utf8')
     }, { directory, id: resource.id })).toBe('Keep original local file.')
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
+})
+
+test('checks material writes before requesting any storage reservation', async ({}, info) => {
+  test.setTimeout(45_000)
+  const directory = await mkdtemp(join(tmpdir(), 'pliuna-material-preflight-'))
+  const app = await electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: directory } })
+  const page = await app.firstWindow()
+  try {
+    const call = async (input: HostRequest) => {
+      const result = await page.evaluate(sendTestRequest, input); if (!result.ok) throw Error(result.error.code); return result.data as any
+    }
+    const { task } = await call({ type: 'task.create', title: 'Material maintenance preflight' })
+    const { items } = await call({ type: 'material.text', task_id: task.id, display_name: 'Saved reference', text: 'Only pick the existing material.' })
+    await expect.poll(() => call({ type: 'material.status', task_id: task.id, operation_id: items[0].operation_id })).toMatchObject({ state: 'success' })
+    await page.locator('.task-row').filter({ hasText: 'Material maintenance preflight' }).click()
+    const { reservation } = await call({ type: 'maintenance.begin' })
+    await call({ type: 'maintenance.create', token: reservation.token, inputs_saved: true, replace_id: null })
+    await app.evaluate(({ ipcMain }) => {
+      const host = ipcMain as any, handlers = host._invokeHandlers, original = handlers.get('pliuna:request')
+      host.materialPreflight = { begins: 0, picked: false }
+      handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
+        const facts = host.materialPreflight
+        if (input.type === 'maintenance.begin') facts.begins++
+        if (input.type === 'material.pick') {
+          facts.picked = true
+          await new Promise<void>(done => { facts.release = done })
+          return { ok: false, error: { code: 'UNKNOWN_RESULT', requestDispatch: 'unknown', message: 'Injected lost material receipt' } }
+        }
+        if (input.type === 'maintenance.replica.list') return { ok: true, data: { items: [{ replica_id: 'visible-test-replica', label: 'Test replica', can_request: true }], next_before: null } }
+        if (input.type === 'maintenance.resource.list') return { ok: true, data: { items: [{ id: 'visible-test-resource', display_name: 'Test resource', can_request: true }], next_before: null } }
+        const result = await original(event, input)
+        return input.type === 'maintenance.status' && result.ok ? { ...result, data: { ...result.data, gc_enabled: true } } : result
+      })
+    })
+    const tracked = () => app.evaluate(({ ipcMain }) => ({ begins: (ipcMain as any).materialPreflight.begins, picked: (ipcMain as any).materialPreflight.picked }))
+    const release = () => app.evaluate(({ ipcMain }) => (ipcMain as any).materialPreflight.release?.())
+    const buttons = ['创建新点并替换旧点', '恢复此点的旧数据', '检查并回收暂存首批', '核验并退役此副本', '核验并回收此正式资源']
+    const checkAll = async () => {
+      await openSettings(page, '存储与恢复')
+      for (const name of buttons) {
+        await page.getByRole('button', { name, exact: true }).click()
+        await expect(page.getByRole('alert').filter({ hasText: '维护尚未开始' })).toBeVisible()
+        expect((await tracked()).begins).toBe(0)
+      }
+      await closeSettings(page)
+    }
+    const openMaterials = () => page.getByRole('button', { name: /导入或选择学习资料|本次请求材料/ }).click()
+    await openMaterials()
+    await page.getByRole('button', { name: '选择新文件并绑定请求' }).click()
+    await expect.poll(async () => (await tracked()).picked).toBe(true)
+    await page.getByRole('button', { name: '完成选择' }).click()
+    await checkAll()
+    await release()
+    await expect(page.getByRole('button', { name: '已核对原结果', exact: true })).toBeVisible()
+    await checkAll()
+    await page.getByRole('button', { name: '已核对原结果', exact: true }).click()
+    await page.getByRole('button', { name: '确认已核对' }).click()
+    await page.getByRole('tab', { name: '材料', exact: true }).click()
+    await page.getByRole('button', { name: '粘贴文本', exact: true }).click()
+    await page.getByLabel('添加为材料的文本').fill('Unsaved material text')
+    await checkAll()
+    await page.getByRole('button', { name: '丢弃未导入文本' }).click()
+    await page.getByRole('button', { name: '确认丢弃' }).click()
+    await openMaterials()
+    await page.getByRole('checkbox', { name: /Saved reference/ }).first().check()
+    await page.getByRole('button', { name: '完成选择' }).click()
+    await openSettings(page, '存储与恢复')
+    let confirmations = 0
+    page.once('dialog', dialog => { confirmations++; return dialog.dismiss() })
+    await page.getByRole('button', { name: buttons[0], exact: true }).click()
+    await expect.poll(async () => (await tracked()).begins).toBe(1)
+    await expect.poll(() => confirmations).toBe(1)
+    await expect.poll(() => call({ type: 'maintenance.status' })).toMatchObject({ phase: 'idle', reservation: null })
+    await info.attach('material-maintenance-preflight', { contentType: 'application/json', body: JSON.stringify({ blocked: buttons, cases: ['writing', 'unknown', 'unsaved'], zeroReservationCalls: 15, afterClear: await tracked(), confirmations }) })
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
 })

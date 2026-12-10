@@ -1,9 +1,10 @@
 import type { MaterialPosition } from '../../shared/learning-guidance'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { DialogFocus } from './Dialog'
 import { hostRequest } from './ModelSettings'
 import { RecordBrowser, formatBytes, formatTime } from './TaskInspector'
 import { WorkspaceIcon } from './WorkspaceIcon'
+import { materialWrite } from './material-writes'
 
 type Item = {
   operation_id: string
@@ -21,7 +22,7 @@ type Page = { items: Item[]; next_before: number | null }
 const labels = { waiting: '等待中', importing: '导入中', success: '已导入', failed: '失败', cancelled: '已取消' }
 const inProgress = (item: Item) => item.state === 'waiting' || item.state === 'importing'
 
-export function Materials({ taskId, active, onDirty, onGuide }: { taskId: string; active: boolean; onGuide?(position: MaterialPosition): void; onDirty: (id: string, dirty: boolean) => void }) {
+export function Materials({ taskId, active, onDirty, trackMaterialImports, onGuide }: { taskId: string; active: boolean; onGuide?(position: MaterialPosition): void; onDirty: (id: string, dirty: boolean) => void; trackMaterialImports(task: string, ids: string[]): void }) {
   const [recent, setRecent] = useState<Page | null>(null), [older, setOlder] = useState<Page | null>(null)
   const [view, setView] = useState<'materials' | 'history'>('materials')
   const [version, setVersion] = useState(0), [error, setError] = useState(''), [listError, setListError] = useState('')
@@ -34,10 +35,11 @@ export function Materials({ taskId, active, onDirty, onGuide }: { taskId: string
   const seenSuccess = useRef<Set<string> | null>(null)
   const pendingImports = useRef(new Set<string>())
 
-  useEffect(() => {
-    onDirty('material-text', !!text || unknown)
-    return () => onDirty('material-text', false)
-  }, [text, unknown])
+  useLayoutEffect(() => {
+    onDirty(materialWrite.text, !!text)
+    onDirty(materialWrite.library, busy || unknown)
+    return () => { onDirty(materialWrite.text, false); onDirty(materialWrite.library, false) }
+  }, [text, busy, unknown])
 
   async function loadRecent() {
     const sequence = ++loadSequence.current
@@ -96,6 +98,7 @@ export function Materials({ taskId, active, onDirty, onGuide }: { taskId: string
   }
 
   async function start(type: 'material.pick' | 'material.text') {
+    onDirty(materialWrite.library, true)
     setBusy(true)
     setError('')
     try {
@@ -103,6 +106,7 @@ export function Materials({ taskId, active, onDirty, onGuide }: { taskId: string
       const result = await hostRequest<{ cancelled?: boolean; items: Item[] }>(type === 'material.text' ? { type, ...base, display_name: name, text } : { type, ...base })
       if (result.cancelled) return
       for (const item of result.items) pendingImports.current.add(item.operation_id)
+      trackMaterialImports(taskId, result.items.filter(inProgress).map(item => item.operation_id))
       if (type === 'material.text') {
         pendingText.current = { id: result.items[0]!.operation_id, text }
         setTextPending(true)

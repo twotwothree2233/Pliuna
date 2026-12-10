@@ -149,7 +149,8 @@ function setup(content: Partial<RuntimeFeatures> = {}, modelConfiguration: impor
     const stage = kernel.stageTerminalDelivery.bind(kernel)
     vi.spyOn(kernel, 'stageTerminalDelivery').mockImplementation((...args) => { const staged = stage(...args); if (staged) callback(args[0].id); return staged })
   }
-  return { root, task, adapter, models, complete, submit, status, messages, material, beginMaterial, host, board, flow, act, reopen, close: () => store.close(), sync, events, db, kernel, useLegacyDelegation, runtime, fixtureTools, continuity, interruptAfterPublication, interruptAfterFeedback, interruptBeforeToolDispatch, onTerminalStaged, otherTask: () => store.create('Other task').task.id }
+  return { root, task, adapter, models, complete, submit, status, messages, material, beginMaterial, host, board, flow, act, reopen,
+    wire: (request: unknown) => store.handleWire(request), close: () => store.close(), sync, events, db, kernel, useLegacyDelegation, runtime, fixtureTools, continuity, interruptAfterPublication, interruptAfterFeedback, interruptBeforeToolDispatch, onTerminalStaged, otherTask: () => store.create('Other task').task.id }
 }
 
 const candidateFeatures = runtimeFeatures({ PLIUNA_LEARNING_ENTRY: 'agent-authority' })
@@ -2949,6 +2950,57 @@ async function practiceForm(s: ReturnType<typeof setup>, question: string = prac
 }
 const feedbackFor = (s: ReturnType<typeof setup>, binding: LearningFeedback, fields: Record<string, unknown> = {}) => s.host('request.submit', { request_key: randomUUID(), model_config_id: config.id, text: '请根据我的正式作答给反馈。', resource_ids: [], import_ids: [], learning_feedback: binding, ...fields }) as Status
 
+it('reads exact retry eligibility without writing and rechecks when cancellation wins', async () => {
+  const s = setup(), { view, selection, draft } = await practiceForm(s)
+  const { workspace_generation, runtime_epoch } = s.sync().snapshot!
+  const expected_state_revision = draft('原答案', view.state_revision).state_revision
+  const exact = async () => {
+    const intent_key = randomUUID()
+    s.complete.mockResolvedValueOnce(group(tool('retry-wait', '{}', 'await_learning_answer')))
+    const origin = feedbackFor(s, { ...selection, intent_key })
+    await vi.waitFor(() => expect(s.status(origin).run_state).toBe('waiting'))
+    return { origin, submission: { type: 'answer.submit', task_id: s.task, expected_epoch: runtime_epoch,
+      request_key: randomUUID(), ...selection, expected_state_revision, intent_key } }
+  }
+  const read = (submission: Record<string, unknown>, generation = workspace_generation) =>
+    s.wire({ type: 'host.learning.answer.retry-status', workspace_generation: generation, submission })
+  const facts = () => s.db().prepare(`SELECT (SELECT count(*) FROM answers) AS answers,
+    (SELECT count(*) FROM harness_independent_submissions) AS receipts,
+    (SELECT count(*) FROM records) AS records, (SELECT count(*) FROM harness_events) AS events,
+    (SELECT count(*) FROM harness_input_handoffs) AS handoffs`).get()
+  const beforeCancel = await exact(), before = facts()
+  expect(read(beforeCancel.submission)).toEqual({ state: 'retryable' })
+  expect(facts()).toEqual(before)
+  expect(() => read(beforeCancel.submission, randomUUID())).toThrow(expect.objectContaining({ code: 'WORKSPACE_CHANGED' }))
+  expect(() => read({ ...beforeCancel.submission, expected_epoch: randomUUID() })).toThrow(expect.objectContaining({ code: 'WORKSPACE_CHANGED' }))
+  s.act('run.cancel', beforeCancel.origin.run_id)
+  expect(read(beforeCancel.submission)).toMatchObject({ state: 'unavailable', code: 'LEARNING_ANSWER_UNAVAILABLE' })
+  expect(() => s.wire(beforeCancel.submission)).toThrow(expect.objectContaining({ code: 'LEARNING_ANSWER_UNAVAILABLE' }))
+  const accepted = await exact(), original = s.wire(accepted.submission)
+  s.act('run.cancel', accepted.origin.run_id)
+  const after = facts()
+  expect(read(accepted.submission)).toMatchObject({ state: 'answer_accepted', request_key: accepted.submission.request_key, answer: original })
+  expect(read({ ...accepted.submission, expected_state_revision: expected_state_revision + 1 })).toMatchObject({ state: 'unavailable', code: 'ANSWER_INTENT_CONFLICT' })
+  expect(facts()).toEqual(after)
+  const abandoned = { ...beforeCancel.submission, intent_key: undefined, request_key: randomUUID() }
+  s.host('host.learning.request.abandon', { request_key: abandoned.request_key })
+  const { intent_key: _intent, ...ordinary } = abandoned
+  expect(read(ordinary)).toMatchObject({ state: 'unavailable', code: 'HARNESS_REQUEST_ABANDONED' })
+  expect(read({ ...ordinary, request_key: randomUUID(), view_revision: view.revision + 1 })).toMatchObject({ state: 'unavailable', code: 'VERSION_CONFLICT' })
+  expect(() => s.wire({ ...ordinary, request_key: randomUUID(), view_revision: view.revision + 1 })).toThrow(expect.objectContaining({ code: 'VERSION_CONFLICT' }))
+})
+
+it('retires old in-flight managed feedback rather than upgrading its work', async () => {
+  const s = setup(), { selection } = await practiceForm(s)
+  s.complete.mockResolvedValueOnce(group(tool('old-protocol-wait', '{}', 'await_learning_answer')))
+  const wait = feedbackFor(s, { ...selection, intent_key: randomUUID() })
+  await vi.waitFor(() => expect(s.status(wait).run_state).toBe('waiting'))
+  s.db().prepare("UPDATE requests SET input_json=json_remove(input_json,'$.form_feedback_protocol') WHERE id=?").run(wait.request_id)
+  const resumed = s.reopen()
+  expect(s.status(wait)).toMatchObject({ run_state: 'cancelled', run_reason: 'LEARNING_PRACTICE_PROTOCOL_RETIRED' })
+  expect(resumed).not.toHaveBeenCalled()
+})
+
 it('accepts only one request and one initial work for a contested form practice intent', async () => {
   const s = setup(), { selection } = await practiceForm(s), peer = await practiceForm(s, 'Another question')
   const binding = { ...selection, intent_key: randomUUID() }
@@ -3146,7 +3198,7 @@ it.each([4, 8, 32])('runs %s mixed learning requests with a parked practice and 
     background_completed: times.length - front.length, waiting: 1, network_attempts_after: 0, rss_before: before, rss_after: process.memoryUsage().rss, times }, null, 2))
 }, 20_000)
 
-it('grades a previously submitted answer against its frozen question after failure and deduplicates the formal feedback', async () => {
+it('grades against the frozen question and preserves confirmed references when moving the live library to request-level receipts', async () => {
   const s = setup(), { view, selection, draft } = await practiceForm(s)
   const { answer_id } = s.host('answer.submit', { ...selection, expected_state_revision: draft('原题的答案', view.state_revision).state_revision }) as { answer_id: string }
   const saved = { answer_id }
@@ -3158,9 +3210,11 @@ it('grades a previously submitted answer against its frozen question after failu
   await vi.waitFor(() => expect(s.status(failed).run_state).toBe('failed'))
   expect(s.db().prepare('SELECT count(*) AS n FROM learning_feedback_receipts').get()).toEqual({ n: 0 })
   s.complete.mockResolvedValueOnce(group(tool('formal-feedback', '{"delivery":"practice_feedback","text":"原题反馈：下一步举一个部分写入的反例。"}', 'deliver_learning_reply'))).mockResolvedValueOnce(text(''))
-  const retried = feedbackFor(s, saved)
+  const request_key = randomUUID()
+  const retried = feedbackFor(s, saved, { request_key })
   await vi.waitFor(() => expect(s.status(retried).run_state).toBe('completed'))
-  expect(feedbackFor(s, saved).request_id).toBe(retried.request_id)
+  expect(feedbackFor(s, saved, { request_key }).request_id).toBe(retried.request_id)
+  expect(() => feedbackFor(s, saved, { request_key, text: 'different' })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_CONFLICT' }))
   const input = JSON.parse(s.complete.mock.calls.at(-2)![2].find(item => item.content?.includes('"original_question"'))!.content!)
   expect(input.original_question.html).toContain(practice.question)
   expect(input.original_question.html).not.toContain('已经换版')
@@ -3174,9 +3228,76 @@ it('grades a previously submitted answer against its frozen question after failu
   const read = () => s.host('host.learning.form-feedback', { answer_id })
   expect(read()).toEqual({ text: feedback[0]!.text, message_id: feedback[0]!.id, next_cursor: null })
   expect(s.host('host.learning.form-feedback', { task_id: s.otherTask(), answer_id })).toBeNull()
+  s.db().exec(`ALTER TABLE learning_feedback_receipts RENAME TO new_receipts;
+    CREATE TABLE learning_feedback_receipts(task_id TEXT NOT NULL REFERENCES tasks(id),
+      answer_id TEXT NOT NULL UNIQUE REFERENCES answers(id) ON DELETE CASCADE,
+      message_id TEXT NOT NULL REFERENCES records(id), request_id TEXT NOT NULL REFERENCES requests(id), PRIMARY KEY(task_id,answer_id));
+    INSERT INTO learning_feedback_receipts SELECT * FROM new_receipts; DROP TABLE new_receipts`)
   s.reopen()
+  expect(s.db().prepare('SELECT task_id,answer_id,request_id,message_id FROM learning_feedback_receipts').all()).toEqual([
+    { task_id: s.task, answer_id, request_id: retried.request_id, message_id: feedback[0]!.id },
+  ])
   expect(s.flow(feedback[0]!.id, 'message').located_result).toEqual(result)
   expect(read()).toMatchObject({ text: feedback[0]!.text, message_id: feedback[0]!.id })
+})
+
+it.each(['older first', 'newer first'] as const)('keeps separate feedback on one answer and orders it by admission: %s', async order => {
+  const s = setup(), { view, selection, draft } = await practiceForm(s)
+  const save = (value: string, revision: number) => {
+    const state = draft(value, revision).state_revision
+    return { ...(s.host('answer.submit', { ...selection, expected_state_revision: state }) as { answer_id: string }), state }
+  }
+  const first = save('original', view.state_revision), peer = save('another answer', first.state)
+  const texts = { older: `ORIGINAL-${'abcdefghijklmnop '.repeat(530)}-OLD-TAIL`, newer: 'NEWER-CONFIRMED', peer: 'OTHER-ANSWER' }
+  const calls = ['older', 'newer', 'peer'].map(name => ({ name: name as keyof typeof texts, gate: deferred<Completion>() }))
+  for (const { gate } of calls) s.complete.mockImplementationOnce(() => gate.promise)
+  const count = s.complete.mock.calls.length
+  const requests = [first, first, peer].map(({ answer_id }, index) => feedbackFor(s, { answer_id }, { text: `feedback-${index}` }))
+  expect(new Set(requests.map(request => request.request_id)).size).toBe(3)
+  const [older, newer, another] = requests
+  const result = (name: keyof typeof texts) => group(tool(`confirm-${name}`, JSON.stringify({ delivery: 'practice_feedback', text: texts[name], finish: true }), 'deliver_learning_reply'))
+  await vi.waitFor(() => expect(s.complete.mock.calls.length - count).toBeGreaterThanOrEqual(2))
+  const before = order === 'older first' ? 0 : 1, second = 1 - before
+  calls[before]!.gate.resolve(result(calls[before]!.name))
+  await vi.waitFor(() => expect(s.status(requests[before]!).run_state).toBe('completed'))
+  const progress = () => s.host('host.learning.form-feedback.status', { answer_id: first.answer_id })
+  expect(progress()).toMatchObject({ latest_request: { request_id: newer!.request_id }, feedback: { request_id: requests[before]!.request_id } })
+  type Page = { message_id: string; text: string; next_cursor: string | null }
+  const read = (extra = {}) => s.host('host.learning.form-feedback', { answer_id: first.answer_id, ...extra }) as Page
+  const early = before === 0 ? read() : null
+  calls[second]!.gate.resolve(result(calls[second]!.name)); calls[2]!.gate.resolve(result('peer'))
+  await vi.waitFor(() => requests.forEach(request => expect(s.status(request).run_state).toBe('completed')))
+  const kernel = s.kernel(), oldRun = kernel.run(s.task, older!.run_id)!
+  const savedDelivery = kernel.delivery(oldRun, 'practice-feedback')!, olderRef = savedDelivery.businessRef
+  const version = s.db().prepare('SELECT version FROM harness_candidates WHERE id=?').pluck().get(savedDelivery.candidateId) as number
+  const noSecondWrite = vi.fn(() => { throw Error('A confirmed candidate must not publish again') })
+  expect(kernel.confirm(oldRun, kernel.work(s.task, oldRun.id)[0]!, {
+    id: savedDelivery.candidateId, slot: savedDelivery.slot, version,
+  }, noSecondWrite, noSecondWrite)).toEqual(savedDelivery)
+  expect(noSecondWrite).not.toHaveBeenCalled()
+  const newRef = s.kernel().delivery(s.kernel().run(s.task, newer!.run_id)!, 'practice-feedback')!.businessRef
+  expect(read()).toMatchObject({ message_id: newRef, text: texts.newer })
+  const page = early ?? read({ message_id: olderRef })
+  expect(page).toMatchObject({ message_id: olderRef, next_cursor: expect.any(String) })
+  const continuation = read({ message_id: olderRef, cursor: page.next_cursor })
+  expect(page.text + continuation.text).toBe(texts.older)
+  expect(() => read({ message_id: newRef, cursor: page.next_cursor })).toThrow(expect.objectContaining({ code: 'INVALID_CURSOR' }))
+  expect(read({ answer_id: peer.answer_id, message_id: olderRef })).toBeNull()
+  expect(read({ task_id: s.otherTask(), message_id: olderRef })).toBeNull()
+  expect(s.flow(olderRef, 'message').located_result).toEqual({ kind: 'form-feedback', id: olderRef, answer_id: first.answer_id })
+  expect(s.host('host.learning.form-feedback', { answer_id: peer.answer_id })).toMatchObject({ text: texts.peer })
+  const exportDirectory = s.host('export.answers', {}) as { items: { id: string; feedback_id: string }[] }
+  expect(exportDirectory.items.find(item => item.id === first.answer_id)?.feedback_id).toBe(newRef)
+  const exported = s.host('export.prepare', { view_ids: [view.id], answer_ids: [first.answer_id], feedback_ids: [olderRef] }) as { id: string; html: string }
+  expect(exported.html).toContain('OLD-TAIL'); expect(exported.html).not.toContain(texts.newer)
+  s.host('export.cancel', { operation_id: exported.id })
+  expect(s.status(another!).run_state).toBe('completed')
+  s.complete.mockResolvedValueOnce(text('Separate sidebar reply.'))
+  const unconfirmed = feedbackFor(s, { answer_id: first.answer_id })
+  await vi.waitFor(() => expect(s.status(unconfirmed).run_state).toBe('completed'))
+  expect(progress()).toMatchObject({ latest_request: { request_id: unconfirmed.request_id, state: 'completed' }, feedback: { message_id: newRef } })
+  expect(s.db().prepare('SELECT count(*) n FROM learning_feedback_receipts WHERE answer_id=?').get(first.answer_id)).toEqual({ n: 2 })
+  expect(s.db().prepare('SELECT count(*) n FROM answers WHERE task_id=?').get(s.task)).toEqual({ n: 2 })
 })
 
 it('reads original formal history and exports selected feedback while hiding legacy execution after reopening a mixed workspace', async () => {
@@ -3245,6 +3366,8 @@ it('reads original formal history and exports selected feedback while hiding leg
   expect(await write(revoked, blocked, () => s.db().prepare('DELETE FROM learning_feedback_receipts WHERE message_id=?').run(feedbackId)))
     .toMatchObject({ phase: 'failed', reason: 'EXPORT_SOURCE_CHANGED' })
   expect(() => readFileSync(blocked)).toThrow(expect.objectContaining({ code: 'ENOENT' }))
+  expect(s.host('host.learning.form-feedback', { answer_id: chosen.answer_id, message_id: feedbackId })).toBeNull()
+  expect(() => prepare([chosen.answer_id], [feedbackId])).toThrow(expect.objectContaining({ code: 'EXPORT_FEEDBACK_UNAVAILABLE' }))
 })
 
 it('isolates unknown writes before restore and revokes the wait and old lease in the selected backup', async () => {

@@ -129,6 +129,8 @@ test('continuous task reading: inline records, saved drafts, history and safe re
 test('windowed answer actions use the selected answer independently of segmented JSON', async () => {
   test.setTimeout(90000)
   const requests: string[] = [], pending: { response: Parameters<typeof textStream>[0] | null } = { response: null }
+  let feedbacks = 0
+  const original = `Long feedback start. ${'Use the marked interval. '.repeat(400)} Long feedback end.`
   const server = await modelServer(({ body }, response) => {
     if (synthetic(body, response)) return
     const last = body.messages.at(-1)
@@ -140,7 +142,7 @@ test('windowed answer actions use the selected answer independently of segmented
       const practice = body.messages.find((message: { content?: string }) => message.content?.includes('"submitted_answer"'))?.content
       if (!practice) throw Error('Missing formal answer context')
       requests.push(JSON.parse(practice).answer_id)
-      toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: '已收到所选作答的继续请求。' }); return
+      toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: ++feedbacks === 1 ? original : '独立确认的新反馈。', finish: true }); return
     }
     toolStream(response, 'publish_learning_pages', { pages: [{ slot: 'long-answer', source_keys: [], bundle: {
       profile: 'managed-v1', html: '<section><h2>长作答练习</h2><label for="response">长作答内容</label><textarea id="response"></textarea><button id="submit" type="button">保存正式作答</button></section>', css: '',
@@ -219,12 +221,29 @@ test('windowed answer actions use the selected answer independently of segmented
     await continueAnswer.click()
     await expect.poll(() => requests.at(-1)).toContain(selectedId)
     await expectLatestLearningRun(page, 'completed')
-    await expect(detail).toContainText('已收到所选作答的继续请求。')
+    const feedback = detail.getByRole('region', { name: '作答反馈' })
+    await expect(feedback).toContainText('Long feedback start.')
+    await expect(feedback).not.toContainText('Long feedback end.')
+    const prior = await call({ type: 'host.learning.form-feedback', task_id: taskId, answer_id: selectedId })
+    expect(prior.next_cursor).toBeTruthy()
+    const newer = await call({ type: 'request.submit', task_id: taskId, request_key: randomUUID(), text: '独立请求另一份反馈', model_config_id: 'answer-main', resource_ids: [], import_ids: [], learning_feedback: { answer_id: selectedId } })
+    await expect.poll(() => call({ type: 'request.status', task_id: taskId, request_id: newer.request_id })).toMatchObject({ run_state: 'completed' })
+    await expect(feedback).toContainText('独立确认的新反馈。')
+    await expect(feedback).not.toContainText('Long feedback start.')
+    await expect(feedback.getByRole('button', { name: '继续读取反馈' })).toHaveCount(0)
+    await page.getByRole('tab', { name: '执行流程' }).click()
+    const earlier = page.locator('[data-flow-request]').filter({ hasText: '请根据原题和正式作答提供反馈' })
+    await earlier.locator('[data-flow-control="expand"]').click()
+    await earlier.getByRole('button', { name: '查看作答反馈' }).click()
+    const historical = page.getByRole('region', { name: '作答反馈' })
+    await historical.getByRole('button', { name: '继续读取反馈' }).click()
+    await expect(historical).toContainText('Long feedback end.')
+    await expect(historical).not.toContainText('独立确认的新反馈。')
     const independentStatus = () => call({ type: 'request.status', task_id: taskId, request_id: independent.request_id })
     expect(await independentStatus()).toMatchObject({ run_state: 'running' })
     textStream(pending.response!, '等待已结束。'); pending.response = null
     await expect.poll(independentStatus).toMatchObject({ run_state: 'completed' })
-    expect((await call({ type: 'task.snapshot', task_id: taskId })).runs).toHaveLength(3)
+    expect((await call({ type: 'task.snapshot', task_id: taskId })).runs).toHaveLength(4)
     expect(errors).toEqual([])
   } finally { pending.response?.destroy(); await app.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }
 })

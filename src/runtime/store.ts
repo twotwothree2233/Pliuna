@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import { assertDirectorySync } from '../platform/files'
 import type { Bundle,ChapterManifest,ExecutionScope,IpcRequest,ModelRequest } from '../shared/contracts.generated'
+import type { ManagedAnswerReceipt, ManagedAnswerRetry, ManagedAnswerSubmission } from '../shared/types'
 import coreSchema from '../shared/contracts/core.schema.json'
 import defaults from '../shared/contracts/development-defaults.json'
 import { diagnosticContext,issue,schemaIssues,type DiagnosticContext,type InputDiagnostic } from '../shared/input-diagnostic'
@@ -37,7 +38,8 @@ import { authorityLearningVariant } from './learning/harness-variant'
 import { validPractice } from './learning/material-practice'
 import { LearningMaterials } from './learning/materials'
 import type { ExportMaterialBinding } from './learning/material-export'
-import { assertOpenFormIntent,exportLearningFeedback,learningFormFeedback,retireUnownedFormPractice,verifyLearningFeedback } from './learning/practice'
+import { assertOpenFormIntent,exportLearningFeedback,learningFormFeedback,retireOldFormFeedback,verifyLearningFeedback } from './learning/practice'
+import { feedbackProgress } from './learning/feedback-progress'
 import { encodeLearningEditBody,learningBlockInput,learningMaterialEdits } from './learning/presentation'
 import type { LearningPublicationHost,PageCandidate,PublishedLearningPages } from './learning/publication'
 import { StructuredHandouts,handoutOperation } from './learning/structured-handout'
@@ -256,7 +258,7 @@ export class RuntimeStore {
   }
   private recoverLearningRuns(): void {
     if (this.learningStorageReady) {
-      retireUnownedFormPractice(this.db, this.learningHarness.kernel)
+      retireOldFormFeedback(this.db, this.learningHarness.kernel)
       this.learningHarness.kernel.restore(this.epoch, ['approval'], authorityLearningVariant.identity,
         (run, workId, operation, tool) => this.learningHarness.observeRetiredDelegatedEffect(run, workId, operation, tool))
       this.restoreStagedPluginApprovals()
@@ -1314,7 +1316,7 @@ export class RuntimeStore {
       if (answerBytes > 8 * 1024 * 1024) fail('EXPORT_ANSWER_SIZE_LIMIT', 'Selected answers and feedback exceed the enabled 8 MiB limit; reduce the selection')
     }
     const practice = this.learningHarness.practice
-    const feedback = new Map<string, ReturnType<typeof exportLearningFeedback>>()
+    const feedback = new Map<string, { answer_id: string; message_id: string; text: string }>()
     for (const id of r.feedback_ids ?? []) {
       const item = practice.exportFeedback(r.task_id, { feedbackId: id }) ?? exportLearningFeedback(this.db, r.task_id, id, r.answer_ids)
       if (!r.answer_ids.includes(item.answer_id) || feedback.has(item.answer_id)) fail('EXPORT_FEEDBACK_UNAVAILABLE', 'Select at most one confirmed feedback for each selected answer.')
@@ -2341,6 +2343,16 @@ export class RuntimeStore {
       return this.learningHarness.materialHelp(r.task_id, r.focus, open ? { purpose: r.purpose, model: r.model_config_id,
         ...(r.candidate_id || r.operation_key ? { identity: { candidateId: r.candidate_id, operationKey: r.operation_key } } : {}) } : undefined, true)
     }
+    if (raw && typeof raw === 'object' && (raw as Row).type === 'host.learning.answer.retry-status') {
+      const r = raw as Row
+      if (Object.keys(r).sort().join(',') !== 'submission,type,workspace_generation' || typeof r.workspace_generation !== 'string' || !r.workspace_generation)
+        return fail('INVALID_REQUEST', 'Invalid original answer lookup')
+      const submission = validateIpc(r.submission)
+      if (submission.type !== 'answer.submit') return fail('INVALID_REQUEST', 'Expected the original answer submission')
+      this.assertSubmissionEpoch(submission.expected_epoch)
+      if (r.workspace_generation !== this.journal.workspaceIdentity()) return fail('WORKSPACE_CHANGED', 'The original submission belongs to another workspace')
+      return this.answerRetryStatus(submission)
+    }
     if (raw && typeof raw === 'object' && ['host.learning.request', 'host.learning.request.abandon'].includes((raw as Row).type)) {
       const r = raw as Row
       if (Object.keys(r).some(key => !['request_key', 'task_id', 'type', 'expected_epoch'].includes(key)) || typeof r.task_id !== 'string' || typeof r.request_key !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(r.request_key) || typeof r.expected_epoch !== 'string' || !r.expected_epoch || r.expected_epoch.length > 200)
@@ -2441,13 +2453,20 @@ export class RuntimeStore {
       const checked = this.checkedBundle(r.task_id, this.bundle(history.bundle_resource_id), 'v-' + history.view_id)
       return { task_id: r.task_id, runtime_epoch: this.epoch, id: history.id, view_id: history.view_id, revision: history.view_revision, html: checked.html, css: checked.css }
     }
-    if (raw && typeof raw === 'object' && (raw as Row).type === 'host.learning.form-feedback') {
+    if (raw && typeof raw === 'object' && ['host.learning.form-feedback', 'host.learning.form-feedback.status'].includes((raw as Row).type)) {
       const r = raw as Row
-      if (Object.keys(r).some(key => !['type','task_id','answer_id','cursor'].includes(key)) || [r.task_id, r.answer_id].some(id => typeof id !== 'string' || !id || id.length > 200)
+      const status = r.type === 'host.learning.form-feedback.status', ident = (a: unknown) => typeof a === 'string' && !!a && a.length <= 200
+      if (Object.keys(r).some(key => !['type','task_id','answer_id', ...(status ? [] : ['message_id','cursor'])].includes(key)) || !ident(r.task_id) || !ident(r.answer_id)
+        || r.message_id !== undefined && !ident(r.message_id) || r.cursor !== undefined && !r.message_id
         || r.cursor !== undefined && (typeof r.cursor !== 'string' || !r.cursor || r.cursor.length > 4096)) fail('INVALID_REQUEST', 'Invalid form feedback lookup')
       this.task(r.task_id)
-      const feedback = learningFormFeedback(this.db, r.task_id, { answerId: r.answer_id })
-      if (!feedback) return null
+      const feedback = learningFormFeedback(this.db, r.task_id, r.message_id ? { messageId: r.message_id } : { answerId: r.answer_id })
+      if (status) {
+        if (!this.db.prepare('SELECT 1 FROM answers WHERE task_id=? AND id=?').get(r.task_id, r.answer_id)) return null
+        return { answer_id: r.answer_id, feedback: feedback ? { message_id: feedback.message_id, request_id: feedback.request_id } : null,
+          latest_request: feedbackProgress(this.db, r.task_id, { answerId: r.answer_id }) }
+      }
+      if (!feedback || feedback.answer_id !== r.answer_id) return null
       return { message_id: feedback.message_id, ...this.queries.messageText(r.task_id, feedback.message_id, r.cursor) }
     }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.run.activity') {
@@ -2647,25 +2666,52 @@ export class RuntimeStore {
       return { state_revision: v.state_revision + 1 }
     })()
   }
-  private submitAnswer(r: Extract<IpcRequest, { type: 'answer.submit' }>): unknown {
+  private answerSubmissionPayload(r: ManagedAnswerSubmission) {
+    const { task_id: _task, expected_epoch: _epoch, request_key, ...payload } = r
+    return { ...payload, intent_key: r.intent_key ?? `submission:${request_key}` }
+  }
+  private prepareAnswer(r: ManagedAnswerSubmission) {
+    const practiceWork = r.intent_key ? assertOpenFormIntent(this.db, r, r.intent_key) : undefined
+    const view = this.view(r.task_id, r.view_id, r.view_revision, r.expected_state_revision)
+    const bundle = this.bundle(view.bundle_resource_id), draft = JSON.parse(view.draft_json)
+    const value = answerValues(bundle, draft, r.form_id)
+    const history = this.one('SELECT id FROM view_history WHERE view_id=? AND view_revision=? AND task_id=?', view.id, view.revision, r.task_id)
+    return { practiceWork, view, bundle, draft, value, history }
+  }
+  private answerRetryStatus(r: ManagedAnswerSubmission): ManagedAnswerRetry {
     this.task(r.task_id)
-    const { task_id, expected_epoch: _epoch, request_key, intent_key: explicitIntent, ...payload } = r
-    const intent_key = explicitIntent ?? `submission:${request_key}`
-    return this.requests.submitIndependent(task_id, request_key, { ...payload, intent_key }, () => {
+    return this.db.transaction((): ManagedAnswerRetry => {
+      try {
+        const payload = this.answerSubmissionPayload(r)
+        const original = this.requests.inspectIndependent<ManagedAnswerReceipt>(r.task_id, r.request_key, payload, 'ANSWER_INTENT_CONFLICT')
+        if (original) return { state: 'answer_accepted', task_id: r.task_id, request_key: r.request_key, answer: original.receipt }
+        this.recovery.assertWrite()
+        if (answerReceipt(this.db, r, payload.intent_key))
+          return fail('ANSWER_INTENT_CONFLICT', 'Another submission already saved the response for this intent')
+        this.prepareAnswer(r)
+        return { state: 'retryable' }
+      } catch (error) {
+        if (!(error instanceof ContractError)) throw error
+        return { state: 'unavailable', code: error.code, message: error.message }
+      }
+    })()
+  }
+  private submitAnswer(r: ManagedAnswerSubmission): ManagedAnswerReceipt {
+    this.task(r.task_id)
+    const { task_id, request_key, intent_key: explicitIntent } = r
+    const payload = this.answerSubmissionPayload(r), intent_key = payload.intent_key
+    return this.requests.submitIndependent(task_id, request_key, payload, () => {
       const prior = answerReceipt(this.db, r, intent_key)
       const binding = explicitIntent ? { intent_key: explicitIntent } : {}
       if (prior) return { ...prior, ...binding }
-      const practiceWork = explicitIntent ? assertOpenFormIntent(this.db, r, explicitIntent) : undefined
-      const v = this.view(r.task_id, r.view_id, r.view_revision, r.expected_state_revision), bundle = this.bundle(v.bundle_resource_id), draft = JSON.parse(v.draft_json)
-      const value = answerValues(bundle, draft, r.form_id), raw: Row = {}
+      const { practiceWork, view, bundle, draft, value, history } = this.prepareAnswer(r), raw: Row = {}
       for (const field of bundle.forms.find(f => f.id === r.form_id)!.fields) { const val = getField(draft, field); if (val !== undefined) setField(raw, field, val) }
-      const history = this.one('SELECT id FROM view_history WHERE view_id=? AND view_revision=? AND task_id=?', v.id, v.revision, r.task_id)
-      const answerId = id(), eventId = this.record(r.task_id, 'answer.submitted', { answer_id: answerId, view_id: v.id, view_history_id: history.id, view_revision: v.revision, form_id: r.form_id, ...(r.intent_key ? { intent_key: r.intent_key } : {}) })
+      const answerId = id(), eventId = this.record(r.task_id, 'answer.submitted', { answer_id: answerId, view_id: view.id, view_history_id: history.id, view_revision: view.revision, form_id: r.form_id, ...(r.intent_key ? { intent_key: r.intent_key } : {}) })
       this.db.prepare('INSERT INTO answers VALUES (?,?,?,?,?,?,?,?)').run(answerId, r.task_id, history.id, r.form_id, json(raw), json(value), eventId, now())
       if (this.learningStorageReady) this.learningHarness.continuity.formal(r, answerId)
       saveAnswerReceipt(this.db, r, intent_key, answerId)
       if (practiceWork) this.learningHarness.matchFormPractice(task_id, practiceWork)
-      this.db.prepare('UPDATE views SET auto_edit_valid=0 WHERE id=?').run(v.id)
+      this.db.prepare('UPDATE views SET auto_edit_valid=0 WHERE id=?').run(view.id)
       return { answer_id: answerId, event_id: eventId, ...binding }
     }, 'ANSWER_INTENT_CONFLICT')
   }

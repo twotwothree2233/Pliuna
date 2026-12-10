@@ -1194,8 +1194,6 @@ export class LearningHarnessRuntime {
                   }
                   const answer = formalLearningAnswer(this.db, run.taskId, feedbackBinding)
                   if (!answer) throw new ContractError('LEARNING_ANSWER_UNAVAILABLE', 'The exact original response has not been submitted.')
-                  if (this.db.prepare('SELECT 1 FROM learning_feedback_receipts WHERE task_id=? AND answer_id=?').get(run.taskId, answer.id))
-                    throw new ContractError('LEARNING_FEEDBACK_ALREADY_CONFIRMED', 'This answer already has official form feedback. Publish a separate explanation if requested.')
                   const ref = confirmLearningFeedback(this.db, run, answer, () => this.record(run.taskId, 'harness.answer', {
                     text: value.text, feedback_for: { answer_id: answer.id, view_history_id: answer.view_history_id, view_revision: answer.view_revision, form_id: answer.form_id },
                     delivery: 'learning-feedback', request_id: run.requestId, run_id: run.id, reply_to: run.inputRecordId, model_config_id: config,
