@@ -267,7 +267,7 @@ export function TaskData({ snapshot }: { snapshot: Snapshot }) {
   </section>
 }
 
-function FormFeedback({ taskId, answerId, messageId }: { taskId: string; answerId: string; messageId: string }) {
+function FormFeedback({ taskId, answerId, messageId, onExport }: { taskId: string; answerId: string; messageId: string; onExport(answerId: string, feedbackId: string): void }) {
   const [page, setPage] = useState<LearningFormFeedbackPage | null>(null)
   const [pending, setPending] = useState(true), [error, setError] = useState(false)
   const generation = useRef(0)
@@ -286,13 +286,14 @@ function FormFeedback({ taskId, answerId, messageId }: { taskId: string; answerI
   return <section aria-label="作答反馈">
     <h5>作答反馈</h5>
     {page && <div className="task-reply-text task-reply-markup formatted-content" dangerouslySetInnerHTML={{ __html: renderContentMarkup(page.text) }} />}
+    {page && !error && <button type="button" onClick={() => onExport(answerId, messageId)}>导出这份反馈</button>}
     {pending && <p role="status">正在读取反馈…</p>}
     {error && <p role="alert">反馈暂时无法读取。</p>}
     {!pending && (error || page?.next_cursor) && <button type="button" onClick={() => void read(error ? undefined : page?.next_cursor ?? undefined)}>{error ? '重新读取反馈' : '继续读取反馈'}</button>}
   </section>
 }
 
-export function AnswerHistory({ snapshot, modelId, onReturnToContent, onAccepted, continueDisabled, initialId, feedbackId, onCloseTarget, locateRequest }: { snapshot: Snapshot; modelId: string; onReturnToContent(): void; onAccepted(): void; continueDisabled: boolean; initialId?: string; feedbackId?: string; onCloseTarget(): void; locateRequest(requestId: string): void }) {
+export function AnswerHistory({ snapshot, modelId, onReturnToContent, onAccepted, continueDisabled, initialId, feedbackId, onCloseTarget, locateRequest, onExportFeedback }: { snapshot: Snapshot; modelId: string; onReturnToContent(): void; onAccepted(): void; continueDisabled: boolean; initialId?: string; feedbackId?: string; onCloseTarget(): void; locateRequest(requestId: string): void; onExportFeedback(answerId: string, feedbackId: string): void }) {
   const targetHeading = useRef<HTMLHeadingElement>(null)
   useEffect(() => { if (initialId) targetHeading.current?.focus() }, [initialId])
   return <section className="inspector history task-reading" aria-label="作答记录查看器">
@@ -301,40 +302,47 @@ export function AnswerHistory({ snapshot, modelId, onReturnToContent, onAccepted
     {initialId && <button type="button" onClick={onCloseTarget}>查看全部作答</button>}
     <RecordBrowser key={initialId ?? ''} taskId={snapshot.task.id} kind="answer" label={initialId ? '原作答' : '全部作答'} initialId={initialId} onReturnToContent={onReturnToContent}
       answerActions={answerId => <HistoricalFeedbackSubmission key={answerId} snapshot={snapshot} answerId={answerId} messageId={answerId === initialId ? feedbackId : undefined}
-        modelId={modelId} disabled={continueDisabled} onAccepted={onAccepted} locateRequest={locateRequest} />} answers={snapshot.answers} />
+        modelId={modelId} disabled={continueDisabled} onAccepted={onAccepted} locateRequest={locateRequest} onExport={onExportFeedback} />} answers={snapshot.answers} />
   </section>
 }
 
-function HistoricalFeedbackSubmission({ snapshot, answerId, messageId, modelId, disabled, onAccepted, locateRequest }: { snapshot: Snapshot; answerId: string; messageId?: string; modelId: string; disabled: boolean; onAccepted(): void; locateRequest(requestId: string): void }) {
+function HistoricalFeedbackSubmission({ snapshot, answerId, messageId, modelId, disabled, onAccepted, locateRequest, onExport }: { snapshot: Snapshot; answerId: string; messageId?: string; modelId: string; disabled: boolean; onAccepted(): void; locateRequest(requestId: string): void; onExport(answerId: string, feedbackId: string): void }) {
   const taskId = snapshot.task.id
-  const [status, setStatus] = useState<LearningFormFeedbackStatus | null>(null), [readFailed, setReadFailed] = useState(false), [refresh, refreshStatus] = useState(0)
+  const [read, setRead] = useState<{ phase: 'loading' | 'ready' | 'unavailable' | 'failed'; value?: LearningFormFeedbackStatus }>({ phase: 'loading' })
+  const [refresh, refreshStatus] = useState(0)
   const submission = useLearningSubmission(taskId, ['historical-feedback', answerId], { onAccepted: () => { refreshStatus(n => n + 1); onAccepted() } })
   useEffect(() => {
     let disposed = false, timer: ReturnType<typeof setTimeout>
     const read = async () => {
       try {
         const result = await hostRequest<LearningFormFeedbackStatus | null>({ type: 'host.learning.form-feedback.status', task_id: taskId, answer_id: answerId })
-        if (!disposed) { setStatus(result?.answer_id === answerId ? result : null); setReadFailed(false) }
-      } catch { if (!disposed) setReadFailed(true) }
+        if (!disposed) setRead(previous => result?.answer_id === answerId && Object.hasOwn(result, 'latest_request')
+          && (result.latest_request === null || typeof result.latest_request?.request_id === 'string')
+          ? { phase: 'ready', value: result }
+          : { phase: 'unavailable', value: previous.value })
+      } catch { if (!disposed) setRead(previous => ({ phase: 'failed', value: previous.value })) }
       if (!disposed) timer = setTimeout(read, 2750)
     }
     void read()
     return () => { disposed = true; clearTimeout(timer) }
-  }, [taskId, answerId, snapshot.harness?.cursor, refresh])
+  }, [taskId, answerId, snapshot.workspace_generation, snapshot.runtime_epoch, snapshot.harness?.cursor, refresh])
   function submit() {
     if (!confirm(`将选中的正式作答发送给当前主模型？\n作答 ID：${answerId}`)) return
     void submission.submit({ type: 'request.submit', task_id: snapshot.task.id, expected_epoch: snapshot.runtime_epoch, request_key: crypto.randomUUID(),
       text: '请根据原题和正式作答提供反馈。说明理由，并给出下一步练习建议。',
       model_config_id: modelId, resource_ids: [], import_ids: [], learning_feedback: { answer_id: answerId } })
   }
-  const selected = messageId ?? status?.feedback?.message_id
-  const progress = status?.latest_request
+  const selected = messageId ?? read.value?.feedback?.message_id
+  const progress = read.value?.latest_request
   return <div className="historical-feedback"><button type="button" disabled={disabled || submission.busy || !!submission.pending} onClick={submit}>基于已保存作答继续</button>
     <SubmissionRecovery submission={submission} retryDisabled={disabled} />
     {submission.notice && <p role="status">{submission.notice}</p>}
-    {progress && <FeedbackProgress progress={progress} confirmed={progress.request_id === status.feedback?.request_id} locate={locateRequest} />}
-    {readFailed && <p role="status">暂时无法核对反馈请求状态。</p>}
-    {selected && <FormFeedback key={selected} taskId={taskId} answerId={answerId} messageId={selected} />}
+    {read.phase === 'loading' && <p role="status">正在核对反馈请求状态…</p>}
+    {read.phase === 'ready' && read.value?.latest_request === null && <p role="status">尚未请求反馈</p>}
+    {read.phase === 'failed' && <p role="status">暂时无法核对反馈请求状态。</p>}
+    {read.phase === 'unavailable' && <p role="status">反馈请求状态暂不可用。</p>}
+    {progress && <FeedbackProgress progress={progress} confirmed={progress.request_id === read.value?.feedback?.request_id} locate={locateRequest} />}
+    {selected && <FormFeedback key={selected} taskId={taskId} answerId={answerId} messageId={selected} onExport={onExport} />}
   </div>
 }
 

@@ -30,7 +30,9 @@ let managedFormVersion = 0
 let workspace: { generation: string; epoch: string } | undefined
 const storage = () => window.pliuna.transport === 'web' ? sessionStorage : localStorage
 const storagePrefix = 'pliuna.learning.submission.v4:'
-export const submissionStorageKey = (generation: string, task: string, scope: SubmissionScope) => storagePrefix + JSON.stringify([generation, task, scope])
+const managedFormStoragePrefix = 'pliuna.learning.managed-answer.v2:'
+export const submissionStorageKey = (generation: string, task: string, scope: SubmissionScope) =>
+  (typeof scope !== 'string' && scope[0] === 'managed-form' ? managedFormStoragePrefix : storagePrefix) + JSON.stringify([generation, task, scope])
 const readKey = (slot: string) => { try { return storage().getItem(slot) } catch { return null } }
 const writeKey = (slot: string, key: string | null) => {
   try { if (key) storage().setItem(slot, key); else storage().removeItem(slot) } catch { /* Keep the in-window identity. */ }
@@ -45,7 +47,7 @@ function managedFormChanged() {
 }
 function openManagedForms(generation: string, epoch: string, task: string): ManagedFormIdentity[] {
   if (!generation || !epoch || !task) return []
-  const prefix = storagePrefix + JSON.stringify([generation, task]).slice(0, -1) + ',["managed-form",'
+  const prefix = managedFormStoragePrefix + JSON.stringify([generation, task]).slice(0, -1) + ',["managed-form",'
   const slots = new Set<string>()
   try {
     const persisted = storage()
@@ -58,7 +60,7 @@ function openManagedForms(generation: string, epoch: string, task: string): Mana
   return [...slots].flatMap(slot => {
     if (!(entries.get(slot)?.state.pending || readKey(slot))) return []
     try {
-      const [, , identity] = JSON.parse(slot.slice(storagePrefix.length))
+      const [, , identity] = JSON.parse(slot.slice(managedFormStoragePrefix.length))
       return Array.isArray(identity) && identity.length === 4 && identity[0] === 'managed-form'
         && typeof identity[1] === 'string' && typeof identity[2] === 'string' && Number.isSafeInteger(identity[3]) && identity[3] > 0
         ? [['managed-form', identity[1], identity[2], identity[3]] as const] : []

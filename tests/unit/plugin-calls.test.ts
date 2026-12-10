@@ -1,3 +1,4 @@
+import { materialRegistration } from '../helpers/material-registration'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { createHash } from 'node:crypto'
@@ -159,7 +160,7 @@ function harnessRequest(text: string, resources: string[] = []) {
  return { id: run.run_id as string, status: () => call('request.status', { task_id: task, request_id: run.request_id }).run_state }
 }
 function material(id: string) {
- const operation_id = call('material.internal.register', { task_id: id, items: [{ display_name: 'Notes', source: 'text' }] }).items[0].operation_id
+ const operation_id = call('material.internal.register', { task_id: id, registration: materialRegistration(store, id), items: [{ display_name: 'Notes', source: 'text' }] }).items[0].operation_id
  const data = Buffer.from('A private test note')
  call('material.internal.begin', { task_id: id, operation_id, byte_length: data.length, media_type: 'text/plain; charset=utf-8' })
  call('material.internal.chunk', { task_id: id, operation_id, offset: 0, data: data.toString('base64') })

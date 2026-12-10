@@ -264,8 +264,19 @@ for (const timing of ['before opening the other answer', 'another answer in the 
       await page.evaluate(slot => localStorage.setItem(slot, crypto.randomUUID()), oldSlot)
       await app.evaluate(({ ipcMain }, answerId) => {
         const host = ipcMain as any, handlers = host._invokeHandlers, original = handlers.get('pliuna:request')
-        host.historyTest = { sends: [], held: false, returning: false }
+        host.historyTest = { sends: [], held: false, returning: false, statusMode: 'hold', statusHeld: false }
         handlers.set('pliuna:request', async (event: unknown, wire: HostRequest) => {
+          if (wire.type === 'host.learning.form-feedback.status' && wire.answer_id === answerId) {
+            const state = host.historyTest
+            if (state.statusMode === 'hold' && !state.statusHeld) {
+              const originalStatus = await original(event, wire)
+              state.statusHeld = true
+              await new Promise<void>(done => { host.releaseStatus = done })
+              return originalStatus
+            }
+            if (state.statusMode === 'offline') return { ok: false, error: { code: 'CONNECTION_LOST', message: 'Status read disconnected' } }
+            if (state.statusMode === 'unavailable') return { ok: true, data: null }
+          }
           const result = await original(event, wire)
           if (wire.type === 'request.submit' && wire.learning_feedback && 'answer_id' in wire.learning_feedback) {
             const id = wire.learning_feedback.answer_id
@@ -279,6 +290,8 @@ for (const timing of ['before opening the other answer', 'another answer in the 
           return result
         })
       }, ids[0])
+      const mode = (value: string) => app!.evaluate(({ ipcMain }, value) => { (ipcMain as any).historyTest.statusMode = value }, value)
+      const releaseStatus = () => app!.evaluate(({ ipcMain }) => (ipcMain as any).releaseStatus?.())
       const release = () => app!.evaluate(({ ipcMain }) => (ipcMain as any).releaseHistory?.())
       const state = () => app!.evaluate(({ ipcMain }) => (ipcMain as any).historyTest as { sends: [string, string][]; held: boolean; returning: boolean })
       const history = page.getByRole('region', { name: '作答记录查看器' })
@@ -286,6 +299,23 @@ for (const timing of ['before opening the other answer', 'another answer in the 
       const ask = history.getByRole('button', { name: '基于已保存作答继续' })
       await openTaskRecords(page, '作答记录'); await select(1)
       await expect(history.locator('.record-values').first()).toContainText('历史作答甲')
+      await expect(history.getByText('正在核对反馈请求状态…', { exact: true })).toBeVisible()
+      await expect(history.getByText('尚未请求反馈', { exact: true })).toHaveCount(0)
+      await history.getByRole('button', { name: '收起详情' }).click(); await select(2)
+      await expect(history.getByText('尚未请求反馈', { exact: true })).toBeVisible()
+      await releaseStatus()
+      await expect(history.locator('.record-values').first()).toContainText('历史作答乙')
+      await history.getByRole('button', { name: '收起详情' }).click()
+      await mode('offline'); await select(1)
+      await expect(history.getByText('暂时无法核对反馈请求状态。', { exact: true })).toBeVisible()
+      await expect(history.getByText('尚未请求反馈', { exact: true })).toHaveCount(0)
+      await mode('unavailable')
+      await expect(history.getByText('反馈请求状态暂不可用。', { exact: true })).toBeVisible({ timeout: 5000 })
+      await expect(history.getByText('尚未请求反馈', { exact: true })).toHaveCount(0)
+      await mode('normal')
+      await expect(history.getByText('尚未请求反馈', { exact: true })).toBeVisible({ timeout: 5000 })
+      expect((await state()).sends).toHaveLength(0)
+
       const composer = page.getByLabel('想从哪里开始？')
       await composer.fill('右栏独立草稿')
       await expect(ask).toBeEnabled(); page.once('dialog', dialog => dialog.accept()); await ask.click()
@@ -317,10 +347,17 @@ for (const timing of ['before opening the other answer', 'another answer in the 
       await expect(history.getByText('只属于甲的反馈。')).toBeVisible()
       await expect(history.getByText('反馈请求已结束', { exact: false })).toBeVisible()
       expect(await invoke(page, { type: 'host.learning.form-feedback.status', task_id, answer_id: ids[0]! })).toMatchObject({ latest_request: { request_id: originalReceipt.request_id, state: 'completed' } })
+      if (timing === 'another answer in the same history') {
+        await mode('offline')
+        await expect(history.getByText('暂时无法核对反馈请求状态。', { exact: true })).toBeVisible({ timeout: 5000 })
+        await expect(history.getByText('只属于甲的反馈。')).toBeVisible()
+        await expect(history.getByText('尚未请求反馈', { exact: true })).toHaveCount(0)
+        await mode('normal')
+      }
       expect((await state()).sends.map(([id]) => id)).toEqual(ids)
       expect(await invoke(page, { type: 'host.learning.request', task_id, request_key: key })).toMatchObject({ request_id: originalReceipt.request_id })
     } finally {
-      await app?.evaluate(({ ipcMain }) => (ipcMain as any).releaseHistory?.()).catch(() => {})
+      await app?.evaluate(({ ipcMain }) => { (ipcMain as any).releaseHistory?.(); (ipcMain as any).releaseStatus?.() }).catch(() => {})
       await app?.close(); await provider.close(); await rm(root, { recursive: true, force: true })
     }
   })

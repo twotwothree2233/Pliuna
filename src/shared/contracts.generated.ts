@@ -200,6 +200,7 @@ value: unknown
 maintenance_token?: string
 } | {
 type: "answer.submit"
+protocol: "managed-answer/v2"
 request_key: string
 expected_epoch: string
 task_id: string
@@ -212,6 +213,7 @@ intent_key?: string
 type: "answer.status"
 expected_epoch: string
 task_id: string
+protocol: "managed-answer/v2"
 request_key: string
 } | {
 type: "sync.subscribe"
@@ -392,14 +394,20 @@ type: "storage.inspect.cancel"
 job_id: string
 } | {
 type: "material.pick"
+registration: IpcRequestMaterialRegistration
 task_id: string
 retry_of?: string
 } | {
 type: "material.text"
+registration: IpcRequestMaterialRegistration
 task_id: string
 display_name: string
 text: string
 retry_of?: string
+} | {
+type: "material.activity"
+task_id: string
+registration: IpcRequestMaterialRegistration
 } | {
 type: "material.list"
 task_id: string
@@ -425,6 +433,7 @@ representation?: "preview"
 offset?: number
 } | {
 type: "material.internal.register"
+registration: IpcRequestMaterialRegistration
 task_id: string
 /**
  * @minItems 1
@@ -600,6 +609,11 @@ export interface IpcRequestTarget {
 kind: ("task" | "message" | "event" | "answer" | "surface" | "view" | "view_history" | "task_data" | "resource" | "object_type" | "plugin" | "capability" | "run" | "call" | "action" | "approval" | "summary" | "content_tree" | "content_node")
 id: string
 expected_revision?: number
+}
+export interface IpcRequestMaterialRegistration {
+batch_id: string
+expected_epoch: string
+workspace_generation: string
 }
 export type ModelRequest = ({
 type: "list"

@@ -1,3 +1,4 @@
+import { currentMaterialRegistration } from './material-imports'
 import { fileLstatSync as lstatSync, assertDirectorySync, entryExistsSync as existsSync, flushDirectorySync, flushFileSync, managedFile, managedRegularFile, regularFile } from '../platform/files'
 import Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
@@ -103,7 +104,7 @@ export class RecoveryManager {
     try {
       try { assertCurrentBusinessFormat(copy) }
       catch (error) { if (error instanceof ContractError && error.code === 'SCHEMA_VERSION') return false; throw error }
-      return currentFormFeedbackLayout(copy) && !!copy.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runs'").get()
+      return currentFormFeedbackLayout(copy) && currentMaterialRegistration(copy) && !!copy.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runs'").get()
     } finally { copy.close() }
   }
   private verify(point: Point): void {

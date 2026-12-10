@@ -13,7 +13,7 @@ export type LearningFeedbackProgress = {
 export type PracticeState = {
   question: PublicExercise; current: boolean; history: number[]; help: GuidanceState | null; review_object?: string
   draft: { revision: number; response: PracticeResponse } | null
-  attempts: { intent_key: string; kind: 'formal' | 'formative'; response: PracticeResponse; state: string; in_progress: boolean; request_id?: string; latest_request: LearningFeedbackProgress | null; feedback?: string; feedback_request_id?: string; answer_id?: string }[]
+  attempts: { intent_key: string; kind: 'formal' | 'formative'; response: PracticeResponse; state: string; in_progress: boolean; request_id?: string; latest_request: LearningFeedbackProgress | null; feedback?: string; feedback_id?: string; feedback_request_id?: string; answer_id?: string }[]
 }
 export type LearningPracticeRequest = { type: 'host.learning.practice'; task_id: string; question: MaterialQuestion } & (
   | { action: 'view' | 'stop' | 'review' }

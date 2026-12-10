@@ -158,9 +158,13 @@ app.whenReady().then(() => {
     }
     if (typeof (request as any)?.type==='string' && (request as any).type.startsWith('material.')) {
       try {
+        const type = (request as { type: string }).type
+        if (type.startsWith('material.internal.')) return { ok: false, error: { code: 'FORBIDDEN', message: 'Host-only transfer' } }
+        if (['material.pick', 'material.text', 'material.activity'].includes(type) &&
+            !String((request as any).registration?.batch_id ?? '').startsWith('material-v2:'))
+          return { ok: false, error: { code: 'IMPORT_PROTOCOL_RETIRED', message: 'This material batch protocol is no longer supported.' } }
         const r=validateIpc(request)
-        if(r.type.startsWith('material.internal.'))return {ok:false,error:{code:'FORBIDDEN',message:'Host-only transfer'}}
-        if(r.type==='material.pick'||r.type==='material.text')return materials.start(r).then(data=>({ok:true as const,data})).catch(error=>({ok:false as const,error:{code:/^IMPORT_[A-Z_]+$/.test(error.message)||['UNKNOWN_RESULT','CONNECTION_LOST','OFFLINE'].includes(error.message)?error.message:'IMPORT_UNAVAILABLE',message:'Material import unavailable; query original operations'}}))
+        if(r.type==='material.pick'||r.type==='material.text')return materials.start(r).then(data=>({ok:true as const,data})).catch(error=>({ok:false as const,error:{code:/^IMPORT_[A-Z_]+$/.test(error.message)||['UNKNOWN_RESULT','CONNECTION_LOST','OFFLINE','WORKSPACE_CHANGED','NOT_FOUND','MAINTENANCE_BUSY','MAINTENANCE_BLOCKED'].includes(error.message)?error.message:'IMPORT_UNAVAILABLE',message:'Material import unavailable; query original operations'}}))
       }catch{return {ok:false,error:{code:'INVALID_REQUEST',message:'Invalid material request'}}}
     }
     if (request && typeof request === 'object' && typeof (request as any).type === 'string' && (request as any).type.startsWith('storage.inspect.')) {

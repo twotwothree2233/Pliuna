@@ -3,6 +3,16 @@
   "$id": "https://pliuna.local/contracts/0.1/core.schema.json",
   "title": "Pliuna core contract draft 0.1",
   "$defs": {
+    "material_registration": {
+      "type": "object",
+      "properties": {
+        "batch_id": { "type": "string", "pattern": "^material-v2:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$" },
+        "expected_epoch": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "workspace_generation": { "type": "string", "minLength": 1, "maxLength": 200 }
+      },
+      "required": ["batch_id", "expected_epoch", "workspace_generation"],
+      "additionalProperties": false
+    },
     "view_page_offset": {
       "type": "integer",
       "minimum": 0,
@@ -2467,6 +2477,7 @@
             "type": {
               "const": "answer.submit"
             },
+            "protocol": { "const": "managed-answer/v2" },
             "request_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" },
             "expected_epoch": { "type": "string", "minLength": 1, "maxLength": 200 },
             "task_id": {
@@ -2505,6 +2516,7 @@
             "expected_state_revision",
             "form_id",
             "request_key",
+            "protocol",
             "expected_epoch"
           ],
           "additionalProperties": false
@@ -2515,9 +2527,10 @@
             "type": { "const": "answer.status" },
             "expected_epoch": { "type": "string", "minLength": 1, "maxLength": 200 },
             "task_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "protocol": { "const": "managed-answer/v2" },
             "request_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" }
           },
-          "required": ["type", "task_id", "request_key", "expected_epoch"],
+          "required": ["type", "task_id", "request_key", "protocol", "expected_epoch"],
           "additionalProperties": false
         },
         {
@@ -3437,6 +3450,7 @@
             "type": {
               "const": "material.pick"
             },
+            "registration": { "$ref": "#/$defs/material_registration" },
             "task_id": {
               "type": "string",
               "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -3448,6 +3462,7 @@
           },
           "required": [
             "type",
+            "registration",
             "task_id"
           ],
           "additionalProperties": false
@@ -3458,6 +3473,7 @@
             "type": {
               "const": "material.text"
             },
+            "registration": { "$ref": "#/$defs/material_registration" },
             "task_id": {
               "type": "string",
               "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -3478,10 +3494,21 @@
           },
           "required": [
             "type",
+            "registration",
             "task_id",
             "display_name",
             "text"
           ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "const": "material.activity" },
+            "task_id": { "type": "string", "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+            "registration": { "$ref": "#/$defs/material_registration" }
+          },
+          "required": ["type", "task_id", "registration"],
           "additionalProperties": false
         },
         {
@@ -3603,6 +3630,7 @@
             "type": {
               "const": "material.internal.register"
             },
+            "registration": { "$ref": "#/$defs/material_registration" },
             "task_id": {
               "type": "string",
               "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -3640,6 +3668,7 @@
           },
           "required": [
             "type",
+            "registration",
             "task_id",
             "items"
           ],

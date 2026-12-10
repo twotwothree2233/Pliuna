@@ -1,5 +1,6 @@
 {
   "type": "answer.submit",
+  "protocol": "managed-answer/v2",
   "task_id": "task_1",
   "view_id": "view_1",
   "view_revision": 1,

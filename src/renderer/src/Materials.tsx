@@ -4,12 +4,11 @@ import { DialogFocus } from './Dialog'
 import { hostRequest } from './ModelSettings'
 import { RecordBrowser, formatBytes, formatTime } from './TaskInspector'
 import { WorkspaceIcon } from './WorkspaceIcon'
-import { materialWrite } from './material-writes'
+import type { MaterialImportFact } from '../../shared/types'
+import { materialWrite, useUnknownMaterialWrite, type MaterialWrites } from './material-writes'
 
-type Item = {
-  operation_id: string
+type Item = MaterialImportFact & {
   display_name: string
-  state: 'waiting' | 'importing' | 'success' | 'failed' | 'cancelled'
   code: string | null
   received_bytes: number
   expected_bytes: number | null
@@ -22,13 +21,14 @@ type Page = { items: Item[]; next_before: number | null }
 const labels = { waiting: '等待中', importing: '导入中', success: '已导入', failed: '失败', cancelled: '已取消' }
 const inProgress = (item: Item) => item.state === 'waiting' || item.state === 'importing'
 
-export function Materials({ taskId, active, onDirty, trackMaterialImports, onGuide }: { taskId: string; active: boolean; onGuide?(position: MaterialPosition): void; onDirty: (id: string, dirty: boolean) => void; trackMaterialImports(task: string, ids: string[]): void }) {
+export function Materials({ taskId, active, onDirty, materialWrites, onGuide }: { taskId: string; active: boolean; onGuide?(position: MaterialPosition): void; onDirty: (id: string, dirty: boolean) => void; materialWrites: MaterialWrites }) {
   const [recent, setRecent] = useState<Page | null>(null), [older, setOlder] = useState<Page | null>(null)
   const [view, setView] = useState<'materials' | 'history'>('materials')
   const [version, setVersion] = useState(0), [error, setError] = useState(''), [listError, setListError] = useState('')
   const [busy, setBusy] = useState(false), [paging, setPaging] = useState(false)
   const [text, setText] = useState(''), [name, setName] = useState('文本材料'), [retry, setRetry] = useState<Item | null>(null)
-  const [textPending, setTextPending] = useState(false), [unknown, setUnknown] = useState(false)
+  const [textPending, setTextPending] = useState(false)
+  const unknown = useUnknownMaterialWrite(materialWrites, taskId, 'library')
   const [discardOpen, setDiscardOpen] = useState(false), [addingText, setAddingText] = useState(false)
   const [openOperation, setOpenOperation] = useState<string | null>(null), [linkedResource, setLinkedResource] = useState<string | null>(null)
   const pendingText = useRef<{ id: string; text: string } | null>(null), loadSequence = useRef(0)
@@ -37,9 +37,9 @@ export function Materials({ taskId, active, onDirty, trackMaterialImports, onGui
 
   useLayoutEffect(() => {
     onDirty(materialWrite.text, !!text)
-    onDirty(materialWrite.library, busy || unknown)
+    onDirty(materialWrite.library, busy)
     return () => { onDirty(materialWrite.text, false); onDirty(materialWrite.library, false) }
-  }, [text, busy, unknown])
+  }, [text, busy])
 
   async function loadRecent() {
     const sequence = ++loadSequence.current
@@ -51,6 +51,7 @@ export function Materials({ taskId, active, onDirty, trackMaterialImports, onGui
       const missing = [...new Set([...pendingImports.current, ...(pending ? [pending.id] : [])])].filter(id => !byId.has(id))
       for (const item of await Promise.all(missing.map(id => hostRequest<Item>({ type: 'material.status', task_id: taskId, operation_id: id })))) byId.set(item.operation_id, item)
       if (sequence !== loadSequence.current) return
+      materialWrites.observe(taskId, [...byId.values()])
       const items = [...byId.values()]
       const successes = items.filter(item => item.state === 'success')
       const previousSuccess = seenSuccess.current
@@ -90,7 +91,8 @@ export function Materials({ taskId, active, onDirty, trackMaterialImports, onGui
     setPaging(true)
     setError('')
     try {
-      setOlder(await hostRequest<Page>({ type: 'material.list', task_id: taskId, before }))
+      const page = await hostRequest<Page>({ type: 'material.list', task_id: taskId, before })
+      materialWrites.observe(taskId, page.items); setOlder(page)
       setOpenOperation(null)
       setLinkedResource(null)
     } catch (e) { setError(String(e)) }
@@ -103,10 +105,9 @@ export function Materials({ taskId, active, onDirty, trackMaterialImports, onGui
     setError('')
     try {
       const base = { task_id: taskId, ...(retry ? { retry_of: retry.operation_id } : {}) }
-      const result = await hostRequest<{ cancelled?: boolean; items: Item[] }>(type === 'material.text' ? { type, ...base, display_name: name, text } : { type, ...base })
+      const result = await materialWrites.start<Item>('library', type === 'material.text' ? { type, ...base, display_name: name, text } : { type, ...base })
       if (result.cancelled) return
       for (const item of result.items) pendingImports.current.add(item.operation_id)
-      trackMaterialImports(taskId, result.items.filter(inProgress).map(item => item.operation_id))
       if (type === 'material.text') {
         pendingText.current = { id: result.items[0]!.operation_id, text }
         setTextPending(true)
@@ -114,8 +115,7 @@ export function Materials({ taskId, active, onDirty, trackMaterialImports, onGui
       setRetry(null)
       showRecent()
     } catch (e) {
-      if (/UNKNOWN_RESULT|CONNECTION_LOST|OFFLINE/.test(String(e))) {
-        setUnknown(true)
+      if (materialWrites.unknown(taskId, 'library')) {
         setView('history')
         showRecent()
       } else setError(String(e))
@@ -126,6 +126,7 @@ export function Materials({ taskId, active, onDirty, trackMaterialImports, onGui
     setError('')
     try {
       const current = await hostRequest<Item>({ type, task_id: taskId, operation_id: item.operation_id })
+      materialWrites.observe(taskId, [current])
       setOlder(page => page && { ...page, items: page.items.map(row => row.operation_id === current.operation_id ? current : row) })
       await loadRecent()
     } catch (e) { setError(String(e)) }
@@ -159,7 +160,7 @@ export function Materials({ taskId, active, onDirty, trackMaterialImports, onGui
       <h2>丢弃未导入文本？</h2><p>只清除当前草稿。</p>
       <div className="inline-actions"><button onClick={() => setDiscardOpen(false)}>取消</button><button disabled={busy || textPending} onClick={() => { setText(''); setDiscardOpen(false) }}>确认丢弃</button></div>
     </section></div></DialogFocus>}
-    {unknown && <div role="alert" className="notice">注册结果未知。请先核对导入记录。<button onClick={() => { if (confirm('已检查原导入操作并确认结果？解除暂停不会重新导入。')) setUnknown(false) }}>已核对原结果，解除暂停</button></div>}
+    {unknown && <div role="alert" className="notice">注册结果未知。请先核对导入记录。<button onClick={() => { void materialWrites.check(taskId, 'library'); showRecent() }}>已核对原结果，解除暂停</button></div>}
     {error && <p role="alert" className="error">{error}</p>}
     <nav className="materials-nav" aria-label="材料浏览方式">
       <button aria-pressed={view === 'materials'} onClick={() => setView('materials')}>材料列表</button>

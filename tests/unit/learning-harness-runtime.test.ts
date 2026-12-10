@@ -2959,7 +2959,7 @@ it('reads exact retry eligibility without writing and rechecks when cancellation
     s.complete.mockResolvedValueOnce(group(tool('retry-wait', '{}', 'await_learning_answer')))
     const origin = feedbackFor(s, { ...selection, intent_key })
     await vi.waitFor(() => expect(s.status(origin).run_state).toBe('waiting'))
-    return { origin, submission: { type: 'answer.submit', task_id: s.task, expected_epoch: runtime_epoch,
+    return { origin, submission: { type: 'answer.submit', protocol: 'managed-answer/v2', task_id: s.task, expected_epoch: runtime_epoch,
       request_key: randomUUID(), ...selection, expected_state_revision, intent_key } }
   }
   const read = (submission: Record<string, unknown>, generation = workspace_generation) =>
@@ -2988,6 +2988,55 @@ it('reads exact retry eligibility without writing and rechecks when cancellation
   expect(read(ordinary)).toMatchObject({ state: 'unavailable', code: 'HARNESS_REQUEST_ABANDONED' })
   expect(read({ ...ordinary, request_key: randomUUID(), view_revision: view.revision + 1 })).toMatchObject({ state: 'unavailable', code: 'VERSION_CONFLICT' })
   expect(() => s.wire({ ...ordinary, request_key: randomUUID(), view_revision: view.revision + 1 })).toThrow(expect.objectContaining({ code: 'VERSION_CONFLICT' }))
+})
+
+it.each([false, true])('keeps the losing answer key unowned (preflight before winner: %s)', async preflightFirst => {
+  const s = setup(), { view, selection, draft } = await practiceForm(s)
+  const { runtime_epoch: expected_epoch, workspace_generation } = s.sync().snapshot!
+  const intent_key = randomUUID()
+  s.complete.mockResolvedValueOnce(group(tool('wait-race', '{}', 'await_learning_answer')))
+  const origin = feedbackFor(s, { ...selection, intent_key })
+  await vi.waitFor(() => expect(s.status(origin).run_state).toBe('waiting'))
+  const loser = { type: 'answer.submit', protocol: 'managed-answer/v2', task_id: s.task, expected_epoch, ...selection, intent_key,
+    expected_state_revision: draft('Atomic', view.state_revision).state_revision, request_key: randomUUID() }
+  const winner = { ...loser, request_key: randomUUID() }
+  const check = () => s.wire({ type: 'host.learning.answer.retry-status', workspace_generation, submission: loser })
+  if (preflightFirst) expect(check()).toEqual({ state: 'retryable' })
+  const receipt = s.wire(winner)
+  expect(check()).toMatchObject({ state: 'unavailable', code: 'ANSWER_INTENT_CONFLICT' })
+  expect(() => s.wire(loser)).toThrow(expect.objectContaining({ code: 'ANSWER_INTENT_CONFLICT' }))
+  expect(s.host('answer.status', { request_key: loser.request_key })).toBeNull()
+  expect(s.host('host.learning.request', { request_key: loser.request_key })).toBeNull()
+  expect(s.host('answer.status', { request_key: winner.request_key })).toEqual(receipt)
+  expect(s.wire(winner)).toEqual(receipt)
+  expect(s.db().prepare(`SELECT (SELECT count(*) FROM answers) answers,
+    (SELECT count(*) FROM harness_independent_submissions) receipts,
+    (SELECT count(*) FROM records WHERE kind='answer.submitted') events,
+    (SELECT count(*) FROM harness_input_handoffs WHERE kind='learning.form.answer') handoffs`).get())
+    .toEqual({ answers: 1, receipts: 1, events: 1, handoffs: 1 })
+})
+
+it('retires prior answer operation keys without touching the confirmed answer', async () => {
+  const s = setup(), { selection, view, draft } = await practiceForm(s)
+  const fields = { ...selection, expected_state_revision: draft('Confirmed', view.state_revision).state_revision, request_key: randomUUID() }
+  const receipt = s.host('answer.submit', fields) as { answer_id: string }
+  const crossKey = randomUUID()
+  s.db().prepare(`INSERT INTO harness_independent_submissions
+    SELECT task_id,?,json_remove(payload,'$.protocol'),receipt FROM harness_independent_submissions WHERE request_key=?`).run(crossKey, fields.request_key)
+  const old = s.sync().snapshot!
+  const currentKey = randomUUID()
+  s.reopen()
+  const fresh = s.sync().snapshot!
+  expect(() => s.wire({ ...fields, type: 'answer.submit', task_id: s.task, expected_epoch: fresh.runtime_epoch, request_key: currentKey }))
+    .toThrow(expect.objectContaining({ code: 'HARNESS_PROTOCOL_RETIRED' }))
+  expect(() => s.host('answer.submit', { ...fields, expected_epoch: old.runtime_epoch, request_key: currentKey }))
+    .toThrow(expect.objectContaining({ code: 'WORKSPACE_CHANGED' }))
+  expect(() => s.host('answer.submit', { ...fields, request_key: crossKey })).toThrow(expect.objectContaining({ code: 'HARNESS_PROTOCOL_RETIRED' }))
+  expect(() => s.host('host.learning.request', { request_key: crossKey })).toThrow(expect.objectContaining({ code: 'HARNESS_PROTOCOL_RETIRED' }))
+  expect(s.host('answer.status', { request_key: fields.request_key })).toEqual(receipt)
+  expect(s.host('host.learning.form-feedback.status', { answer_id: receipt.answer_id })).toMatchObject({ answer_id: receipt.answer_id })
+  expect(s.host('answer.status', { request_key: currentKey })).toBeNull()
+  expect(s.db().prepare('SELECT count(*) FROM answers').pluck().get()).toBe(1)
 })
 
 it('retires old in-flight managed feedback rather than upgrading its work', async () => {
@@ -3074,7 +3123,7 @@ it('waits after an explicit tool call and wakes once after the precise form answ
   expect(() => s.host('answer.submit', { ...submitted, request_key: abandonedKey })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_ABANDONED' }))
   const original = s.host('answer.submit', submitted)
   expect(s.host('answer.submit', submitted)).toEqual(original)
-  expect(s.host('answer.submit', { ...submitted, request_key: randomUUID() })).toEqual(original)
+  expect(() => s.host('answer.submit', { ...submitted, request_key: randomUUID() })).toThrow(expect.objectContaining({ code: 'ANSWER_INTENT_CONFLICT' }))
   expect(s.host('answer.status', { request_key: binding.intent_key })).toBeNull()
   expect(s.host('answer.status', { request_key: submitted.request_key })).toEqual(original)
   expect(s.host('host.learning.request.abandon', { request_key: submitted.request_key })).toMatchObject({ state: 'answer_accepted', answer: original })
@@ -3286,8 +3335,11 @@ it.each(['older first', 'newer first'] as const)('keeps separate feedback on one
   expect(read({ task_id: s.otherTask(), message_id: olderRef })).toBeNull()
   expect(s.flow(olderRef, 'message').located_result).toEqual({ kind: 'form-feedback', id: olderRef, answer_id: first.answer_id })
   expect(s.host('host.learning.form-feedback', { answer_id: peer.answer_id })).toMatchObject({ text: texts.peer })
-  const exportDirectory = s.host('export.answers', {}) as { items: { id: string; feedback_id: string }[] }
-  expect(exportDirectory.items.find(item => item.id === first.answer_id)?.feedback_id).toBe(newRef)
+  const directory = (extra = {}) => s.host('export.feedback', { answer_id: first.answer_id, ...extra }) as import('../../src/shared/types').ExportFeedbackPage
+  expect(directory().items.map(item => item.feedback_id)).toEqual([newRef, olderRef])
+  expect(directory({ feedback_id: olderRef }).items.map(item => item.feedback_id)).toEqual([olderRef])
+  expect(() => directory({ feedback_id: olderRef, answer_id: peer.answer_id })).toThrow(expect.objectContaining({ code: 'EXPORT_FEEDBACK_UNAVAILABLE' }))
+  expect(() => directory({ task_id: s.otherTask() })).toThrow(expect.objectContaining({ code: 'EXPORT_FEEDBACK_UNAVAILABLE' }))
   const exported = s.host('export.prepare', { view_ids: [view.id], answer_ids: [first.answer_id], feedback_ids: [olderRef] }) as { id: string; html: string }
   expect(exported.html).toContain('OLD-TAIL'); expect(exported.html).not.toContain(texts.newer)
   s.host('export.cancel', { operation_id: exported.id })
@@ -3298,6 +3350,21 @@ it.each(['older first', 'newer first'] as const)('keeps separate feedback on one
   expect(progress()).toMatchObject({ latest_request: { request_id: unconfirmed.request_id, state: 'completed' }, feedback: { message_id: newRef } })
   expect(s.db().prepare('SELECT count(*) n FROM learning_feedback_receipts WHERE answer_id=?').get(first.answer_id)).toEqual({ n: 2 })
   expect(s.db().prepare('SELECT count(*) n FROM answers WHERE task_id=?').get(s.task)).toEqual({ n: 2 })
+  expect(directory().items.map(item => item.feedback_id)).toEqual([newRef, olderRef])
+  if (order === 'older first') {
+    for (let i = 0; i < 19; i++) {
+      s.complete.mockResolvedValueOnce(result('newer'))
+      const request = feedbackFor(s, { answer_id: first.answer_id }, { text: `additional feedback ${i}` })
+      await vi.waitFor(() => expect(s.status(request).run_state).toBe('completed'), { interval: 10 })
+    }
+    const head = directory()
+    expect(head.items).toHaveLength(20)
+    expect(head.next_before).toEqual(expect.any(Number))
+    expect(directory({ before: head.next_before }).items.map(item => item.feedback_id)).toEqual([olderRef])
+    expect(directory({ feedback_id: olderRef }).items.map(item => item.feedback_id)).toEqual([olderRef])
+  }
+  s.db().prepare('DELETE FROM learning_feedback_receipts WHERE message_id=?').run(olderRef)
+  expect(() => directory({ feedback_id: olderRef })).toThrow(expect.objectContaining({ code: 'EXPORT_FEEDBACK_UNAVAILABLE' }))
 })
 
 it('reads original formal history and exports selected feedback while hiding legacy execution after reopening a mixed workspace', async () => {
@@ -3332,8 +3399,8 @@ it('reads original formal history and exports selected feedback while hiding leg
   expect(() => s.host('host.run.activity', { run_id: oldRun })).toThrow()
   const originalHistory = s.db().prepare('SELECT view_history_id FROM answers WHERE id=?').pluck().get(chosen.answer_id)
   expect(s.host('host.learning.view', { history_id: originalHistory, revision: view.revision })).toMatchObject({ html: expect.stringContaining(practice.question) })
-  const directory = s.host('export.answers', {}) as { items: { id: string; feedback_id: string }[] }
-  const feedbackId = directory.items.find(item => item.id === chosen.answer_id)!.feedback_id
+  const directory = s.host('export.feedback', { answer_id: chosen.answer_id }) as import('../../src/shared/types').ExportFeedbackPage
+  const feedbackId = directory.items[0]!.feedback_id
   const query = (type: 'list' | 'read', input: unknown) => s.host('task.query', { query: { type, input } })
   expect(query('list', { kind: 'message', limit: 50 })).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ id: feedbackId, kind: 'harness.answer' })]) })
   expect(s.host('host.run.activity', { run_id: s.messages().find(message => message.id === feedbackId)!.run_id })).toBeTruthy()

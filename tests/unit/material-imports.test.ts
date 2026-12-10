@@ -1,3 +1,4 @@
+import { materialRegistration } from '../helpers/material-registration'
 import { beforeEach,afterEach,it,expect,vi } from 'vitest'
 import Database from 'better-sqlite3'
 import fs from 'node:fs'
@@ -13,7 +14,7 @@ let root:string,store:RuntimeStore,task:string
 beforeEach(()=>{root=fs.mkdtempSync(join(tmpdir(),'pliuna-material-'));store=new RuntimeStore(root);task=store.create('isolated material').task.id})
 afterEach(()=>{vi.restoreAllMocks();store.close();fs.rmSync(root,{recursive:true,force:true})})
 const call=(type:string,extra:Record<string,unknown>={})=>store.handle({type,task_id:task,...extra}) as any
-function register(n=1,retry_of?:string):any[]{return call('material.internal.register',{items:Array.from({length:n},()=>({display_name:'material.txt',source:'file'})),...(retry_of?{retry_of}:{})}).items}
+function register(n=1,retry_of?:string):any[]{return call('material.internal.register',{registration:materialRegistration(store,task),items:Array.from({length:n},()=>({display_name:'material.txt',source:'file'})),...(retry_of?{retry_of}:{})}).items}
 function begin(body:Buffer,id=register()[0].operation_id,media='text/plain; charset=utf-8'):string{call('material.internal.begin',{operation_id:id,byte_length:body.length,media_type:media});return id}
 function chunk(id:string,body:Buffer,offset=0){return call('material.internal.chunk',{operation_id:id,offset,data:body.toString('base64')})}
 function save(body=Buffer.from('material'),id=begin(body)):any{if(body.length)chunk(id,body);return call('material.internal.finish',{operation_id:id})}
@@ -36,7 +37,7 @@ it('reads enforce same-task access and refuse corrupted content',()=>{const r=sa
 it('reuses verified preview bytes across chunks and refuses a changed managed file', async () => {
  const body = Buffer.alloc(binaryPreviewChunk * 2 + 8, 33)
  Buffer.from([0x89,0x50,0x4e,0x47,0x0d,0x0a,0x1a,0x0a]).copy(body)
- const operation = call('material.internal.register', { items: [{ display_name: 'large.png', source: 'file' }] }).items[0].operation_id
+ const operation = call('material.internal.register', { registration: materialRegistration(store,task), items: [{ display_name: 'large.png', source: 'file' }] }).items[0].operation_id
  begin(body, operation, 'application/octet-stream')
  for (let offset = 0; offset < body.length; offset += binaryPreviewChunk) chunk(operation, body.subarray(offset, offset + binaryPreviewChunk), offset)
  const { resource } = await call('material.internal.finish', { operation_id: operation })
@@ -54,7 +55,32 @@ it('reuses verified preview bytes across chunks and refuses a changed managed fi
 })
 it('task deletion retains file and complete source for separate explicit cleanup',()=>{const r=save();store.handle({type:'task.delete',task_id:task});expect(fs.existsSync(join(root,'resources',r.resource.id))).toBe(true);const candidate=(store.handle({type:'maintenance.resource.list'}) as any).items[0];expect(candidate.resource_id).toBe(r.resource.id);expect(candidate.phase).toBe('candidate')})
 it('pages 21 operations and bounds registration queue',()=>{register(21);const first=call('material.list'),last=call('material.list',{before:first.next_before});expect(first.items).toHaveLength(20);expect(last.items).toHaveLength(1);expect(()=>register(30)).toThrow()})
-it('host schema forbids paths, oversized batches and model importing',()=>{expect(()=>validateIpc({type:'material.pick',task_id:task,path:'/private'})).toThrow();expect(()=>validateIpc({type:'material.internal.register',task_id:task,items:Array(51).fill({display_name:'x',source:'file'})})).toThrow();expect(()=>validateModel({type:'material.pick',task_id:task})).toThrow()})
+it('reconciles the exact batch outside recent history without registering or transferring again', () => {
+ const original = materialRegistration(store,task), absent = materialRegistration(store,task)
+ const read = (registration = original, task_id = task) => call('material.activity', { task_id, registration })
+ expect(read(absent)).toMatchObject({ state: 'unknown', items: [] })
+ const items = call('material.internal.register', { registration: original, items: [{ display_name: 'original.txt', source: 'file' }] }).items
+ register(21)
+ expect(call('material.list').items.map((item: any) => item.operation_id)).not.toContain(items[0].operation_id)
+ const before = facts()
+ expect(read()).toMatchObject({ state: 'active', registration: original, items })
+ expect(() => call('material.internal.register', { registration: original, items: [{ display_name: 'duplicate', source: 'file' }] })).toThrow(expect.objectContaining({ code: 'IMPORT_BATCH_CONFLICT' }))
+ expect(() => read({ ...original, workspace_generation: 'unrelated' })).toThrow(expect.objectContaining({ code: 'WORKSPACE_CHANGED' }))
+ expect(facts()).toEqual(before)
+ const other = store.create('still active').task.id
+ const otherReg = materialRegistration(store,other)
+ call('material.internal.register', { task_id: other, registration: otherReg, items: [{ display_name:'peer', source:'text' }] })
+ store.handle({ type: 'task.delete', task_id: task })
+ expect(read()).toMatchObject({ state: 'task_gone', items: [] })
+ expect(read(otherReg, other)).toMatchObject({ state: 'active' })
+ store.close(); store = new RuntimeStore(root)
+ expect(read(otherReg, other)).toMatchObject({ state: 'settled', items: [{ state: 'failed' }] })
+ expect(read({ ...otherReg, batch_id: absent.batch_id }, other)).toMatchObject({ state: 'missing', items: [] })
+ expect(() => call('material.internal.register', { task_id: other, registration: { ...otherReg, batch_id: absent.batch_id }, items: [{ display_name: 'late', source: 'text' }] })).toThrow(expect.objectContaining({ code: 'WORKSPACE_CHANGED' }))
+ expect(() => read({ ...otherReg, batch_id: randomUUID() }, other)).toThrow(expect.objectContaining({ code: 'IMPORT_PROTOCOL_RETIRED' }))
+})
+
+it('host schema forbids paths, oversized batches and model importing',()=>{expect(()=>validateIpc({type:'material.pick',task_id:task,path:'/private'})).toThrow();expect(()=>validateIpc({type:'material.internal.register',task_id:task,items:Array(51).fill({display_name:'x',source:'file'})})).toThrow();expect(()=>validateModel({type:'material.pick',task_id:task,registration:materialRegistration(store,task)})).toThrow()})
 it('committed import is protected by recovery and remains readable after controlled restore',async()=>{
  const r=save(),token=(store.handle({type:'maintenance.begin'}) as any).reservation.token
  const point=(await store.handle({type:'maintenance.create',token,inputs_saved:true,replace_id:null}) as any).active
@@ -68,9 +94,9 @@ it('committed import is protected by recovery and remains readable after control
 it.each(['chunk','finish'])('lost %s response never replays or downgrades committed success',async phase=>{
  const source=join(root,'lost.txt');fs.writeFileSync(source,'one');let count=0
  const proxy=new MaterialSources(async r=>{const result=store.handle(r);if(r.type==='material.internal.'+phase){count++;throw Error('UNKNOWN_RESULT')}return result},async()=>[source])
- const batch=await proxy.start({type:'material.pick',task_id:task});await vi.waitFor(()=>expect(call('material.status',{operation_id:batch.items[0].operation_id}).state).toBe(phase==='finish'?'success':'failed'))
+ const batch=await proxy.start({type:'material.pick',task_id:task,registration:materialRegistration(store,task)});await vi.waitFor(()=>expect(call('material.status',{operation_id:batch.items[0].operation_id}).state).toBe(phase==='finish'?'success':'failed'))
  expect(count).toBe(1);expect(facts().resources).toHaveLength(phase==='finish'?1:0)
 })
-it('native source proxy streams files, no paths persisted and selection cancel registers nothing',async()=>{const path=join(root,'input.txt');fs.writeFileSync(path,'source');const proxy=new MaterialSources(async r=>store.handle(r),async()=>[path]);const r=await proxy.start({type:'material.pick',task_id:task});await vi.waitFor(()=>expect(call('material.status',{operation_id:r.items[0].operation_id}).state).toBe('success'));expect(JSON.stringify(facts())).not.toContain(path);const empty=new MaterialSources(async r=>store.handle(r),async()=>[]);expect(await empty.start({type:'material.pick',task_id:task})).toMatchObject({cancelled:true,items:[]});expect(fs.readFileSync(path,'utf8')).toBe('source')})
-it('cancelled native selection releases the source slot for a subsequent explicit import',async()=>{const proxy=new MaterialSources(async r=>store.handle(r),async()=>[]);expect(await proxy.start({type:'material.pick',task_id:task})).toMatchObject({cancelled:true});const r=await proxy.start({type:'material.text',task_id:task,display_name:'after-cancel',text:'ready'});await vi.waitFor(()=>expect(call('material.status',{operation_id:r.items[0].operation_id}).state).toBe('success'))})
-it.each(['symlink','directory','oversize','changed'])('native proxy reports unsafe source %s without modifying it',async mode=>{const path=join(root,'input.txt');fs.writeFileSync(path,'source');let source=path;if(mode==='symlink'){source+='.link';fs.symlinkSync(path,source)}if(mode==='directory')source=root;if(mode==='oversize')fs.truncateSync(path,268435457);const proxy=new MaterialSources(async r=>{const result=store.handle(r);if(mode==='changed'&&r.type==='material.internal.chunk')fs.writeFileSync(path,'changed');return result},async()=>[source]);const r=await proxy.start({type:'material.pick',task_id:task});await vi.waitFor(()=>expect(call('material.status',{operation_id:r.items[0].operation_id}).state).toBe('failed'));expect(facts().resources).toHaveLength(0)})
+it('native source proxy streams files, no paths persisted and selection cancel registers nothing',async()=>{const path=join(root,'input.txt');fs.writeFileSync(path,'source');const proxy=new MaterialSources(async r=>store.handle(r),async()=>[path]);const r=await proxy.start({type:'material.pick',task_id:task,registration:materialRegistration(store,task)});await vi.waitFor(()=>expect(call('material.status',{operation_id:r.items[0].operation_id}).state).toBe('success'));expect(JSON.stringify(facts())).not.toContain(path);const empty=new MaterialSources(async r=>store.handle(r),async()=>[]);expect(await empty.start({type:'material.pick',task_id:task,registration:materialRegistration(store,task)})).toMatchObject({cancelled:true,items:[]});expect(fs.readFileSync(path,'utf8')).toBe('source')})
+it('cancelled native selection releases the source slot for a subsequent explicit import',async()=>{const proxy=new MaterialSources(async r=>store.handle(r),async()=>[]);expect(await proxy.start({type:'material.pick',task_id:task,registration:materialRegistration(store,task)})).toMatchObject({cancelled:true});const r=await proxy.start({type:'material.text',task_id:task,registration:materialRegistration(store,task),display_name:'after-cancel',text:'ready'});await vi.waitFor(()=>expect(call('material.status',{operation_id:r.items[0].operation_id}).state).toBe('success'))})
+it.each(['symlink','directory','oversize','changed'])('native proxy reports unsafe source %s without modifying it',async mode=>{const path=join(root,'input.txt');fs.writeFileSync(path,'source');let source=path;if(mode==='symlink'){source+='.link';fs.symlinkSync(path,source)}if(mode==='directory')source=root;if(mode==='oversize')fs.truncateSync(path,268435457);const proxy=new MaterialSources(async r=>{const result=store.handle(r);if(mode==='changed'&&r.type==='material.internal.chunk')fs.writeFileSync(path,'changed');return result},async()=>[source]);const r=await proxy.start({type:'material.pick',task_id:task,registration:materialRegistration(store,task)});await vi.waitFor(()=>expect(call('material.status',{operation_id:r.items[0].operation_id}).state).toBe('failed'));expect(facts().resources).toHaveLength(0)})

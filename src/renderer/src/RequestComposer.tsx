@@ -5,7 +5,8 @@ import { SubmissionRecovery } from './SubmissionRecovery'
 import {hostRequest} from './ModelSettings'
 import {AgentDialog,DialogFocus} from './Dialog'
 import {shortcutLabel} from './desktop-platform'
-import { materialWrite } from './material-writes'
+import type { MaterialImportFact } from '../../shared/types'
+import { materialWrite, useUnknownMaterialWrite, type MaterialWrites } from './material-writes'
 import type {RequestQueueState} from './task-status'
 import type { GuidanceSelection, HelpMode } from '../../shared/learning-guidance'
 import type { IpcRequest } from '../../shared/contracts.generated'
@@ -23,9 +24,10 @@ function measureDraft(input: HTMLTextAreaElement) {
 
 const labels:Record<string,string>={queued:'等待材料／排队',confirmation_required:'需要本人确认',started:'已启动',cancelled:'已取消',rejected:'已拒绝'}
 const deliveryLabels:Record<string,string>={open:'待交付',complete:'已完整交付',incomplete:'交付不完整'}
-export function RequestComposer({taskId,hidden,epoch,isCurrent,active,text,setText,modelId,busy,run,composer,onDirty,trackMaterialImports,refresh,queueOpen,queueTarget,setQueueOpen,onQueueChange,guidance,setGuidance,onAccepted,currentMaterial,materialFocus,clearMaterialFocus,materialRevision,clarificationId,clearClarification}:{taskId:string;hidden?:boolean;epoch:string;isCurrent():boolean;active:boolean;text:string;setText:(value:string)=>void;modelId:string;busy:boolean;run:boolean;composer:RefObject<HTMLTextAreaElement|null>;onDirty:(id:string,value:boolean)=>void;trackMaterialImports(task:string,ids:string[]):void;refresh:()=>Promise<void>;queueOpen:boolean;queueTarget?:{id:string};setQueueOpen:(open:boolean)=>void;onQueueChange:(state:RequestQueueState)=>void;onAccepted():void;currentMaterial?:LearningFragmentRef;materialRevision?:string;clarificationId?:string;clearClarification?():void;materialFocus?: { focus: LearningMaterialFocus; label: string };clearMaterialFocus?():void;guidance?:GuidanceSelection;setGuidance?:(value?:GuidanceSelection)=>void}){
- const [resources,setResources]=useState<Row[]>([]),[imports,setImports]=useState<Row[]>([]),[resourceCursor,setResourceCursor]=useState<string|null>(null),[importBefore,setImportBefore]=useState<number|null>(null),[requests,setRequests]=useState<Row[]>([]),[requestBefore,setRequestBefore]=useState<number|null>(null),[error,setError]=useState(''),[working,setWorking]=useState(false),[importUnknown,setUnknown]=useState(false),[choice,setChoice]=useState<Row|null>(null),[replacement,setReplacement]=useState<Record<string,string>>({}),[preview,setPreview]=useState(false),[queueSummary,setQueueSummary]=useState({taskId,loaded:false,pending:0,confirmation:0})
+export function RequestComposer({taskId,hidden,epoch,isCurrent,active,text,setText,modelId,busy,run,composer,onDirty,materialWrites,refresh,queueOpen,queueTarget,setQueueOpen,onQueueChange,guidance,setGuidance,onAccepted,currentMaterial,materialFocus,clearMaterialFocus,materialRevision,clarificationId,clearClarification}:{taskId:string;hidden?:boolean;epoch:string;isCurrent():boolean;active:boolean;text:string;setText:(value:string)=>void;modelId:string;busy:boolean;run:boolean;composer:RefObject<HTMLTextAreaElement|null>;onDirty:(id:string,value:boolean)=>void;materialWrites:MaterialWrites;refresh:()=>Promise<void>;queueOpen:boolean;queueTarget?:{id:string};setQueueOpen:(open:boolean)=>void;onQueueChange:(state:RequestQueueState)=>void;onAccepted():void;currentMaterial?:LearningFragmentRef;materialRevision?:string;clarificationId?:string;clearClarification?():void;materialFocus?: { focus: LearningMaterialFocus; label: string };clearMaterialFocus?():void;guidance?:GuidanceSelection;setGuidance?:(value?:GuidanceSelection)=>void}){
+ const [resources,setResources]=useState<Row[]>([]),[imports,setImports]=useState<Row[]>([]),[resourceCursor,setResourceCursor]=useState<string|null>(null),[importBefore,setImportBefore]=useState<number|null>(null),[requests,setRequests]=useState<Row[]>([]),[requestBefore,setRequestBefore]=useState<number|null>(null),[error,setError]=useState(''),[working,setWorking]=useState(false),[choice,setChoice]=useState<Row|null>(null),[replacement,setReplacement]=useState<Record<string,string>>({}),[preview,setPreview]=useState(false),[queueSummary,setQueueSummary]=useState({taskId,loaded:false,pending:0,confirmation:0})
  const [selected,setSelected]=useWindowDraft<Row[]>(taskId,'composer-materials',[])
+ const importUnknown = useUnknownMaterialWrite(materialWrites, taskId, 'composer')
  const [picking, setPicking] = useState(false)
  const [resolutionUnknown, setResolutionUnknown] = useState(false)
  const [libraryHasMaterials,setLibraryHasMaterials]=useState(false)
@@ -57,6 +59,7 @@ export function RequestComposer({taskId,hidden,epoch,isCurrent,active,text,setTe
    do{
     const page=await hostRequest<Row>({type:'material.list',task_id:taskId,...(before?{before}:{})})
     if(stale)return
+    materialWrites.observe(taskId, page.items)
     if(page.items.some((item:Row)=>!item.removed&&item.state==='success')){setLibraryHasMaterials(true);return}
     before=page.next_before??undefined
    }while(before!==undefined)
@@ -79,11 +82,11 @@ export function RequestComposer({taskId,hidden,epoch,isCurrent,active,text,setTe
  const loaded=queueSummary.taskId===taskId&&queueSummary.loaded
  useEffect(()=>{onQueueChange({taskId,loaded,pending,confirmation,unknown})},[taskId,loaded,pending,confirmation,unknown,onQueueChange])
  useLayoutEffect(() => {
-  onDirty(materialWrite.composer, picking || importUnknown)
+  onDirty(materialWrite.composer, picking)
   return () => onDirty(materialWrite.composer, false)
- }, [picking, importUnknown])
+ }, [picking])
  async function loadRequests(older=false){const gen=++generation.current;if(older)requestPage.current=requestBefore;try{const r=await hostRequest<Row>({type:'request.list',task_id:taskId,...(requestPage.current?{before:requestPage.current}:{})});if(gen===generation.current){setRequests(r.items);setRequestBefore(r.next_before);setQueueSummary({taskId,loaded:true,pending:r.summary.pending,confirmation:r.summary.confirmation})}}catch(error){if(gen===generation.current)setQueueSummary(old=>({...old,loaded:false}));throw error}}
- async function loadMaterials(cursor?:string,before?:number){const [r,i]=await Promise.all([hostRequest<Row>({type:'task.query',task_id:taskId,query:{type:'list',input:{kind:'resource',limit:20,...(cursor?{cursor}:{})}}}),hostRequest<Row>({type:'material.list',task_id:taskId,...(before?{before}:{})})]);setResources(r.items);setResourceCursor(r.next_cursor);setImports(i.items.filter((item:Row)=>!item.removed));setImportBefore(i.next_before)}
+ async function loadMaterials(cursor?:string,before?:number){const [r,i]=await Promise.all([hostRequest<Row>({type:'task.query',task_id:taskId,query:{type:'list',input:{kind:'resource',limit:20,...(cursor?{cursor}:{})}}}),hostRequest<Row>({type:'material.list',task_id:taskId,...(before?{before}:{})})]);if(!isCurrent())return;materialWrites.observe(taskId,i.items);setResources(r.items);setResourceCursor(r.next_cursor);setImports(i.items.filter((item:Row)=>!item.removed));setImportBefore(i.next_before)}
  useEffect(()=>{void Promise.all([loadRequests(),loadMaterials()]).catch(e=>setError(String(e)));const timer=setInterval(()=>{void loadRequests().catch(e=>setError(String(e)))},1000);return()=>{clearInterval(timer);generation.current++}},[taskId])
  useEffect(()=>{if(preview)void loadMaterials().catch(e=>setError(String(e)))},[preview,taskId])
  const toggle=(kind:string,item:Row)=>{const id=kind==='resource'?item.id:item.operation_id;setSelected(old=>old.some(x=>x.kind===kind&&x.id===id)?old.filter(x=>x.kind!==kind||x.id!==id):[...old,{kind,id,name:item.display_name}])}
@@ -91,18 +94,15 @@ export function RequestComposer({taskId,hidden,epoch,isCurrent,active,text,setTe
   onDirty(materialWrite.composer, true)
   setPicking(true); setWorking(true); setError('')
   try {
-   const result = await hostRequest<Row>({ type: 'material.pick', task_id: taskId, ...(retryOf ? { retry_of: retryOf } : {}) })
+   const result = await materialWrites.start<MaterialImportFact & { display_name: string }>('composer', { type: 'material.pick', task_id: taskId, ...(retryOf ? { retry_of: retryOf } : {}) })
    if (result.cancelled) return
-   const pending = result.items.filter((item: Row) => ['waiting', 'importing'].includes(item.state)).map((item: Row) => item.operation_id as string)
-   trackMaterialImports(taskId, pending)
-   if (retryOf) setReplacement(old => ({ ...old, [retryOf]: result.items[0].operation_id }))
+   if (retryOf) setReplacement(old => ({ ...old, [retryOf]: result.items[0]!.operation_id }))
    else {
     setSelected(old => [...old, ...result.items.map((item: Row) => ({ kind: 'import', id: item.operation_id, name: item.display_name }))])
     if (selectionRef.current.length + result.items.length > 50) setError('已保留全部选择，但每次请求最多50项；请取消多余绑定后发送。导入结果可在材料页查询。')
    }
   } catch (error) {
    setError(String(error))
-   if (/UNKNOWN_RESULT|CONNECTION_LOST|OFFLINE/.test(String(error))) setUnknown(true)
    return
   } finally { setWorking(false); setPicking(false) }
   await loadMaterials().catch(error => setError(String(error)))
@@ -158,6 +158,6 @@ export function RequestComposer({taskId,hidden,epoch,isCurrent,active,text,setTe
  {(importUnknown || resolutionUnknown) && !submission.pending && <button type="button" onClick={()=>setChoice({unlock:true})}>已核对原结果</button>}</div>}
  {submission.notice&&<p role="status">{submission.notice}</p>}{error&&<p role="alert">{error}</p>}</div>}</form>
  {preview&&<AgentDialog title="本次请求材料" close={()=>setPreview(false)}>{error&&<p role="alert">{error}</p>}<button type="button" disabled={!active||working||unknown||busy||selected.length>=50} onClick={()=>void pick()}>选择新文件并绑定请求</button><button type="button" disabled={working} onClick={()=>void loadMaterials().catch(e=>setError(String(e)))}>刷新可选材料</button><p>可以先发送，Agent 会看到所选资料的导入状态。</p><h4>已有正式资源</h4>{resources.map(r=><label key={r.id}><input type="checkbox" checked={selected.some(x=>x.kind==='resource'&&x.id===r.id)} onChange={()=>toggle('resource',r)} disabled={draftLocked||(!selected.some(x=>x.kind==='resource'&&x.id===r.id)&&selected.length>=50)}/>{r.display_name} · {r.byte_length} 字节</label>)}{resourceCursor&&<button type="button" onClick={()=>void loadMaterials(resourceCursor).catch(e=>setError(String(e)))}>下一页资源</button>}<h4>导入操作（含等待／失败项）</h4>{imports.map(i=><label key={i.operation_id}><input type="checkbox" checked={selected.some(x=>x.kind==='import'&&x.id===i.operation_id)} onChange={()=>toggle('import',i)} disabled={draftLocked||(!selected.some(x=>x.kind==='import'&&x.id===i.operation_id)&&selected.length>=50)}/>{i.display_name} · {i.state}</label>)}{importBefore&&<button type="button" onClick={()=>void loadMaterials(undefined,importBefore).catch(e=>setError(String(e)))}>更早导入</button>}<ul>{selected.map(x=><li key={x.kind+x.id}>{x.name}<button type="button" disabled={draftLocked} onClick={()=>setSelected(old=>old.filter(v=>v!==x))}>取消绑定此材料</button></li>)}</ul><div className="agent-dialog-actions"><button type="button" onClick={()=>setPreview(false)}>完成选择</button></div></AgentDialog>}
- {choice&&<DialogFocus><div className="overlay"><section className="modal" role="dialog" aria-modal="true" aria-label={choice.unlock?'确认已查询原结果':'确认请求材料范围'}><h2>{choice.unlock?'解除发送暂停？':'确认请求材料范围'}</h2>{choice.unlock?<p>仅在已查询原操作并确认结果后解除。此操作不重新发送；不要将已接收请求重复登记。</p>:<><p>模型：{modelId}。{choice.partial?'明确放弃本请求失败或取消的附件，仅使用成功材料；若没有成功材料，将只发送文本。':'保留完整范围；失败项需选择其明确重试来源，已成功材料不重导。'}配置变化按当前选择重新确认，仍不自动解析。</p><pre>{choice.row.text}{choice.row.text_truncated?"（此处仅前500字摘要，完整原文保留在原请求；不会以摘要替代发送）":""}</pre><ul>{choice.row.materials.map((m:Row,index:number)=><li key={index}>{m.display_name??m.id} · {m.state}{!choice.partial&&m.state==='failed'&&m.retryable&&m.operation_id&&<button disabled={working} onClick={()=>void pick(m.operation_id)}>重新选择此失败项来源</button>}{m.state==='failed'&&!m.retryable&&<span> · 已取消项不自动重试，请仅用成功项继续或取消原请求后另发新请求</span>}{replacement[m.operation_id]&&<span> · 已选择新重试操作</span>}</li>)}</ul></>}<div><button disabled={working} onClick={()=>setChoice(null)}>取消</button><button disabled={working} onClick={()=>{if(choice.unlock){setUnknown(false);setResolutionUnknown(false);setChoice(null)}else void resolve()}}>{choice.unlock?'确认已核对':'确认继续此请求'}</button></div></section></div></DialogFocus>}
+ {choice&&<DialogFocus><div className="overlay"><section className="modal" role="dialog" aria-modal="true" aria-label={choice.unlock?'确认已查询原结果':'确认请求材料范围'}><h2>{choice.unlock?'解除发送暂停？':'确认请求材料范围'}</h2>{choice.unlock?<p>{importUnknown ? '将查询原材料批次。确认写入结束后才会解除暂停。' : '确认已核对原请求后可继续。此操作不会重新发送。'}</p>:<><p>模型：{modelId}。{choice.partial?'明确放弃本请求失败或取消的附件，仅使用成功材料；若没有成功材料，将只发送文本。':'保留完整范围；失败项需选择其明确重试来源，已成功材料不重导。'}配置变化按当前选择重新确认，仍不自动解析。</p><pre>{choice.row.text}{choice.row.text_truncated?"（此处仅前500字摘要，完整原文保留在原请求；不会以摘要替代发送）":""}</pre><ul>{choice.row.materials.map((m:Row,index:number)=><li key={index}>{m.display_name??m.id} · {m.state}{!choice.partial&&m.state==='failed'&&m.retryable&&m.operation_id&&<button disabled={working} onClick={()=>void pick(m.operation_id)}>重新选择此失败项来源</button>}{m.state==='failed'&&!m.retryable&&<span> · 已取消项不自动重试，请仅用成功项继续或取消原请求后另发新请求</span>}{replacement[m.operation_id]&&<span> · 已选择新重试操作</span>}</li>)}</ul></>}<div><button disabled={working} onClick={()=>setChoice(null)}>取消</button><button disabled={working} onClick={()=>{if(choice.unlock){void materialWrites.check(taskId,'composer');setResolutionUnknown(false);setChoice(null)}else void resolve()}}>{choice.unlock?'确认已核对':'确认继续此请求'}</button></div></section></div></DialogFocus>}
  </>
 }

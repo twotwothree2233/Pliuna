@@ -16,7 +16,7 @@ export class MaterialSources {
       if(r.type==='material.pick'&&!files.length){this.active=false;return {cancelled:true,items:[]}}
       if(files.length>50)throw Error('IMPORT_BATCH_LIMIT')
       const sources=r.type==='material.text'?[{name:r.display_name,text:r.text,path:null}]:files.map(path=>({name:basename(path).slice(0,200),path,text:null}))
-      const registered=await this.call({type:'material.internal.register',task_id:r.task_id,items:sources.map(s=>({display_name:s.name,source:s.path?'file':'text'})),...(r.retry_of?{retry_of:r.retry_of}:{})})
+      const registered=await this.call({type:'material.internal.register',task_id:r.task_id,registration:r.registration,items:sources.map(s=>({display_name:s.name,source:s.path?'file':'text'})),...(r.retry_of?{retry_of:r.retry_of}:{})})
       void this.transfer(r.task_id,sources,registered.items).catch(()=>{}).finally(()=>{this.active=false})
       return registered
     }catch(e){this.active=false;throw e}

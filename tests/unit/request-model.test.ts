@@ -1,9 +1,10 @@
+import { materialRegistration } from '../helpers/material-registration'
 import {afterEach,it,expect} from 'vitest'
 import {mkdtempSync,rmSync} from 'node:fs'
 import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import { randomUUID } from 'node:crypto'
-import {RuntimeStore} from '../../src/runtime/store'
+import {SubmissionFixtureStore as RuntimeStore} from '../helpers/submission-store'
 import {ModelService} from '../../src/runtime/model/service'
 import {modelServer,synthetic,textStream,toolStream,type Exchange} from '../helpers/model-server'
 import type {ServerResponse} from 'node:http'
@@ -21,12 +22,12 @@ async function setup(handler:(x:Exchange,r:ServerResponse)=>void){
 }
 it('lets the Agent park on the selected import and resumes the same request once it is ready',async()=>{
  let id: string
- const traffic:string[]=[];const {call,submit}=await setup((x,r)=>{
+ const traffic:string[]=[];const {store,task,call,submit}=await setup((x,r)=>{
    traffic.push(x.body.model)
    if (traffic.length === 1) toolStream(r,'await_material_import',{operation_id:id},'','wait-import')
    else textStream(r,'done')
  })
- id=call('material.internal.register',{items:[{display_name:'synthetic.txt',source:'text'}]}).items[0].operation_id
+ id=call('material.internal.register',{registration:materialRegistration(store,task),items:[{display_name:'synthetic.txt',source:'text'}]}).items[0].operation_id
  const r=submit({import_ids:[id]})
  await until(()=>call('request.status',{request_id:r.request_id}).run_state==='waiting')
  expect(traffic).toEqual(['synthetic-wire'])
@@ -36,13 +37,13 @@ it('lets the Agent park on the selected import and resumes the same request once
  expect(traffic).toEqual(['synthetic-wire','synthetic-wire'])
 })
 it('actual wire receives selected metadata but never automatically receives material body',async()=>{
- let items: unknown, wire='';const {call,submit}=await setup((x,r)=>{
+ let items: unknown, wire='';const {store,task,call,submit}=await setup((x,r)=>{
    wire+=JSON.stringify(x.body.messages)
    const receipt=x.body.messages.find((message:{tool_call_id?: string})=>message.tool_call_id==='list-test')
    if (!receipt) return toolStream(r,'list_request_materials',{},'','list-test')
    items=JSON.parse(receipt.content).data?.items;textStream(r,'done')
  })
- const id=call('material.internal.register',{items:[{display_name:'selected.txt',source:'text'}]}).items[0].operation_id,body=Buffer.from('PRIVATE_SYNTHETIC_BODY')
+ const id=call('material.internal.register',{registration:materialRegistration(store,task),items:[{display_name:'selected.txt',source:'text'}]}).items[0].operation_id,body=Buffer.from('PRIVATE_SYNTHETIC_BODY')
  call('material.internal.begin',{operation_id:id,byte_length:body.length,media_type:'text/plain; charset=utf-8'});call('material.internal.chunk',{operation_id:id,offset:0,data:body.toString('base64')});const resource=call('material.internal.finish',{operation_id:id}).resource.id
  const r=submit({resource_ids:[resource]});await until(()=>call('request.status',{request_id:r.request_id}).run_state==='completed');expect(items).toMatchObject([{material_key:expect.any(String),display_name:'selected.txt',byte_length:body.length}]);expect(wire).not.toContain('PRIVATE_SYNTHETIC_BODY');expect(call('request.status',{request_id:r.request_id}).run_id).toBe(r.run_id)
 })

@@ -38,7 +38,7 @@ import { authorityLearningVariant } from './learning/harness-variant'
 import { validPractice } from './learning/material-practice'
 import { LearningMaterials } from './learning/materials'
 import type { ExportMaterialBinding } from './learning/material-export'
-import { assertOpenFormIntent,exportLearningFeedback,learningFormFeedback,retireOldFormFeedback,verifyLearningFeedback } from './learning/practice'
+import { assertOpenFormIntent,exportLearningFeedback, listFormFeedback,learningFormFeedback,retireOldFormFeedback,verifyLearningFeedback } from './learning/practice'
 import { feedbackProgress } from './learning/feedback-progress'
 import { encodeLearningEditBody,learningBlockInput,learningMaterialEdits } from './learning/presentation'
 import type { LearningPublicationHost,PageCandidate,PublishedLearningPages } from './learning/publication'
@@ -1407,9 +1407,34 @@ export class RuntimeStore {
     if (r.type === 'export.list' && Object.keys(r).sort().join(',') === 'task_id,type') return this.exports.list(r.task_id)
     if (r.type === 'export.answers') {
       if (Object.keys(r).some(key => !['type', 'task_id', 'cursor'].includes(key)) || r.cursor !== undefined && (typeof r.cursor !== 'string' || !r.cursor || r.cursor.length > 4096)) fail('INVALID_REQUEST', 'Invalid export answer directory')
-      const page = this.queries.exportAnswers(r.task_id, r.cursor)
-      return { ...page, items: page.items.map(answer => ({ ...answer, feedback_id: (answer.kind === 'material'
-        ? this.learningHarness.practice.exportFeedback(r.task_id, { answerId: answer.id }) : learningFormFeedback(this.db, r.task_id, { answerId: answer.id }))?.message_id })) }
+      return this.queries.exportAnswers(r.task_id, r.cursor)
+    }
+    if (r.type === 'export.feedback') {
+      const ident = (value: unknown) => typeof value === 'string' && !!value && value.length <= 200
+      if (Object.keys(r).some(key => !['type','task_id','answer_id','before','feedback_id'].includes(key)) || !ident(r.answer_id)
+        || r.feedback_id !== undefined && (!ident(r.feedback_id) || r.before !== undefined)
+        || r.before !== undefined && (!Number.isSafeInteger(r.before) || r.before < 1)) fail('INVALID_REQUEST', 'Invalid export feedback directory')
+      const practice = this.learningHarness.practice
+      const attempt = practice.exportAttempt(r.task_id, r.answer_id), before = r.before ?? Number.MAX_SAFE_INTEGER
+      try {
+        if (attempt) this.learningHarness.questionForExport(r.task_id, attempt.question)
+        else {
+          const row = this.one(`SELECT h.id,h.bundle_resource_id FROM answers a
+            JOIN records m ON m.id=a.event_id AND m.task_id=a.task_id AND m.kind='answer.submitted'
+            JOIN view_history h ON h.id=a.view_history_id AND h.task_id=a.task_id
+            WHERE a.id=? AND a.task_id=? AND ${currentWorkspacePageSql('h.task_id', 'h.view_id', 'h.view_revision')}`, r.answer_id, r.task_id)
+          this.collectExportResources(r.task_id, row.id, row.bundle_resource_id, new Map())
+          this.exportCitations(r.task_id, row.id)
+        }
+      } catch (error) {
+        if (error instanceof ContractError) return fail('EXPORT_FEEDBACK_UNAVAILABLE', 'The original answer or question is no longer readable.')
+        throw error
+      }
+      const rows = attempt ? practice.listExportFeedback(r.task_id, r.answer_id, before, r.feedback_id)
+        : listFormFeedback(this.db, r.task_id, r.answer_id, before, r.feedback_id)
+      if (r.feedback_id && !rows.length) return fail('EXPORT_FEEDBACK_UNAVAILABLE', 'The selected feedback is no longer readable for this answer.')
+      const items = rows.slice(0, 20)
+      return { items, next_before: rows.length > items.length ? items.at(-1)!.ordinal : null }
     }
     if (r.type === 'export.catalog') {
       if (Object.keys(r).sort().join(',') !== 'expected_revision,offset,task_id,type' || !Number.isSafeInteger(r.offset) || r.offset < 0 || !Number.isSafeInteger(r.expected_revision)) fail('INVALID_REQUEST', 'Invalid export directory')
@@ -2347,6 +2372,7 @@ export class RuntimeStore {
       const r = raw as Row
       if (Object.keys(r).sort().join(',') !== 'submission,type,workspace_generation' || typeof r.workspace_generation !== 'string' || !r.workspace_generation)
         return fail('INVALID_REQUEST', 'Invalid original answer lookup')
+      this.assertAnswerProtocol(r.submission)
       const submission = validateIpc(r.submission)
       if (submission.type !== 'answer.submit') return fail('INVALID_REQUEST', 'Expected the original answer submission')
       this.assertSubmissionEpoch(submission.expected_epoch)
@@ -2546,16 +2572,21 @@ export class RuntimeStore {
       return this.modelConfiguration(raw)
     }
     if (raw && typeof raw === 'object' && typeof (raw as Row).type === 'string' && (raw as Row).type.startsWith('plugin.')) return this.pluginConfiguration(raw, readSignal)
+    if (raw && typeof raw === 'object' && ['answer.submit', 'answer.status'].includes((raw as Row).type)) this.assertAnswerProtocol(raw)
+    if (raw && typeof raw === 'object' && ['material.activity', 'material.internal.register'].includes((raw as Row).type) &&
+        !String((raw as Row).registration?.batch_id ?? '').startsWith('material-v2:'))
+      fail('IMPORT_PROTOCOL_RETIRED', 'This material batch protocol is no longer supported.')
     const r = validateIpc(raw)
-    const reads = ['storage.status', 'task.query', 'host.tasks.page', 'task.snapshot', 'task.data.read', 'operation.list', 'material.list', 'material.status', 'material.read', 'request.list', 'request.status', 'answer.status', 'sync.subscribe']
+    const reads = ['storage.status', 'task.query', 'host.tasks.page', 'task.snapshot', 'task.data.read', 'operation.list', 'material.list', 'material.activity', 'material.status', 'material.read', 'request.list', 'request.status', 'answer.status', 'sync.subscribe']
     if (r.type === 'request.submit' || r.type === 'answer.submit' || r.type === 'answer.status') this.assertSubmissionEpoch(r.expected_epoch)
-    if (!reads.includes(r.type) && !r.type.startsWith('maintenance.')) this.recovery.assertWrite(r.type === 'draft.save' ? r.maintenance_token : undefined)
+    if (!reads.includes(r.type) && r.type !== 'answer.submit' && !r.type.startsWith('maintenance.')) this.recovery.assertWrite(r.type === 'draft.save' ? r.maintenance_token : undefined)
     if (r.type.startsWith('request.')) {
       this.task((r as Row).task_id)
       const result = this.requests.handle(r)
       if (r.type === 'request.submit' && r.learning_workspace?.clarification_id) this.learningHarness.wakeInputWaits(r.task_id)
       return result
     }
+    if (r.type === 'material.activity') return this.materials.activity(r.task_id, r.registration)
     if (r.type.startsWith('material.')) {
       const task = (r as Row).task_id
       this.task(task)
@@ -2666,11 +2697,18 @@ export class RuntimeStore {
       return { state_revision: v.state_revision + 1 }
     })()
   }
+  private assertAnswerProtocol(raw: unknown): void {
+    if (raw && typeof raw === 'object' && (raw as Row).protocol !== 'managed-answer/v2')
+      fail('HARNESS_PROTOCOL_RETIRED', 'This managed answer operation uses a retired protocol. Read confirmed answers from the submission history.')
+  }
   private answerSubmissionPayload(r: ManagedAnswerSubmission) {
     const { task_id: _task, expected_epoch: _epoch, request_key, ...payload } = r
     return { ...payload, intent_key: r.intent_key ?? `submission:${request_key}` }
   }
-  private prepareAnswer(r: ManagedAnswerSubmission) {
+  private prepareAnswer(r: ManagedAnswerSubmission, intent: string) {
+    this.recovery.assertWrite()
+    if (answerReceipt(this.db, r, intent))
+      return fail('ANSWER_INTENT_CONFLICT', 'Another submission already saved the response for this intent')
     const practiceWork = r.intent_key ? assertOpenFormIntent(this.db, r, r.intent_key) : undefined
     const view = this.view(r.task_id, r.view_id, r.view_revision, r.expected_state_revision)
     const bundle = this.bundle(view.bundle_resource_id), draft = JSON.parse(view.draft_json)
@@ -2685,10 +2723,7 @@ export class RuntimeStore {
         const payload = this.answerSubmissionPayload(r)
         const original = this.requests.inspectIndependent<ManagedAnswerReceipt>(r.task_id, r.request_key, payload, 'ANSWER_INTENT_CONFLICT')
         if (original) return { state: 'answer_accepted', task_id: r.task_id, request_key: r.request_key, answer: original.receipt }
-        this.recovery.assertWrite()
-        if (answerReceipt(this.db, r, payload.intent_key))
-          return fail('ANSWER_INTENT_CONFLICT', 'Another submission already saved the response for this intent')
-        this.prepareAnswer(r)
+        this.prepareAnswer(r, payload.intent_key)
         return { state: 'retryable' }
       } catch (error) {
         if (!(error instanceof ContractError)) throw error
@@ -2701,10 +2736,8 @@ export class RuntimeStore {
     const { task_id, request_key, intent_key: explicitIntent } = r
     const payload = this.answerSubmissionPayload(r), intent_key = payload.intent_key
     return this.requests.submitIndependent(task_id, request_key, payload, () => {
-      const prior = answerReceipt(this.db, r, intent_key)
       const binding = explicitIntent ? { intent_key: explicitIntent } : {}
-      if (prior) return { ...prior, ...binding }
-      const { practiceWork, view, bundle, draft, value, history } = this.prepareAnswer(r), raw: Row = {}
+      const { practiceWork, view, bundle, draft, value, history } = this.prepareAnswer(r, intent_key), raw: Row = {}
       for (const field of bundle.forms.find(f => f.id === r.form_id)!.fields) { const val = getField(draft, field); if (val !== undefined) setField(raw, field, val) }
       const answerId = id(), eventId = this.record(r.task_id, 'answer.submitted', { answer_id: answerId, view_id: view.id, view_history_id: history.id, view_revision: view.revision, form_id: r.form_id, ...(r.intent_key ? { intent_key: r.intent_key } : {}) })
       this.db.prepare('INSERT INTO answers VALUES (?,?,?,?,?,?,?,?)').run(answerId, r.task_id, history.id, r.form_id, json(raw), json(value), eventId, now())

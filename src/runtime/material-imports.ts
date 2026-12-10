@@ -10,6 +10,7 @@ import { pluginFileIdentity, readPluginResource, verifiedResource, type Resource
 import { binaryPreviewChunk, binaryPreviewLimit, binaryPreviewType } from '../shared/material-formats'
 import type { RestoreJournal } from './restore-journal'
 import type { StorageLifecycle } from './storage-lifecycle'
+import type { MaterialActivity, MaterialImportFact, MaterialRegistration } from '../shared/types'
 import { isMaterialRemoved } from './material-removals'
 
 type Row = Record<string, any>
@@ -18,11 +19,37 @@ type VerifiedPreview = { resource: string; identity: string; bytes: Buffer }
 const previewCacheEntries = 2
 const now=()=>new Date().toISOString()
 const fail=(code:string):never=>{throw new ContractError(code,'Material operation unavailable; query the original result. No automatic retry or source path access.')}
+const materialBatch = `json_extract(request_json,'$.type')='material.import'`
+export function currentMaterialRegistration(db: Database.Database): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='material_registration_v2'").get()
+}
 export class MaterialImports {
   private closed = false
   private transfers=new Map<string,Transfer>()
   private previews = new Map<string, VerifiedPreview>()
-  constructor(private db:Database.Database,private root:string,private epoch:string,private storage:StorageLifecycle,private journal:RestoreJournal,private record:(task:string,kind:string,data:unknown)=>void){}
+  constructor(private db:Database.Database,private root:string,private epoch:string,private storage:StorageLifecycle,private journal:RestoreJournal,private record:(task:string,kind:string,data:unknown)=>void){
+    db.exec(`CREATE INDEX IF NOT EXISTS material_registration_v2 ON actions(task_id,json_extract(request_json,'$.batch_id')) WHERE ${materialBatch}`)
+  }
+  private batch(task: string, batch: string) {
+    return this.db.prepare(`SELECT * FROM actions WHERE task_id=? AND ${materialBatch} AND json_extract(request_json,'$.batch_id')=? ORDER BY rowid`).all(task,batch) as Row[]
+  }
+  private registration(row: Row): MaterialRegistration | undefined {
+    const source = JSON.parse(row.source_json), { batch_id } = JSON.parse(row.request_json)
+    if (source.workspace_generation && batch_id?.startsWith('material-v2:'))
+      return { batch_id, expected_epoch: source.epoch, workspace_generation: source.workspace_generation }
+  }
+  activity(task_id: string, registration: MaterialRegistration): MaterialActivity {
+    const runtime_epoch = this.epoch, result = { task_id, registration, runtime_epoch, items: [] as MaterialImportFact[] }
+    if (registration.workspace_generation !== this.journal.workspaceIdentity()) fail('WORKSPACE_CHANGED')
+    const task = this.db.prepare('SELECT state FROM tasks WHERE id=?').get(task_id) as Row | undefined
+    if (!task || task.state === 'deleting') return { ...result, state: 'task_gone' }
+    const rows = this.batch(task_id, registration.batch_id).filter(row => {
+      const saved = this.registration(row)
+      return saved?.workspace_generation === registration.workspace_generation && saved.expected_epoch === registration.expected_epoch
+    })
+    if (!rows.length) return { ...result, state: registration.expected_epoch === this.epoch ? 'unknown' : 'missing' }
+    return { ...result, state: rows.some(row => row.state !== 'ended') ? 'active' : 'settled', items: rows.map(row => this.public(row)) }
+  }
   private row(task:string,id:string):Row {
     const row=this.db.prepare("SELECT * FROM actions WHERE id=? AND task_id=? AND json_extract(request_json,'$.type')='material.import'").get(id,task) as Row|undefined
     if(!row)fail('IMPORT_NOT_FOUND');return row!
@@ -32,12 +59,14 @@ export class MaterialImports {
     if(!row.commit_valid||row.state==='ended'||source.type!=='host_import'||source.epoch!==this.epoch||t?.state!=='active')fail('IMPORT_SOURCE_INVALID')
     return row
   }
-  private public(row:Row):Row {
+  private public(row:Row) {
     const request=JSON.parse(row.request_json),result=row.result_json?JSON.parse(row.result_json):null
     const stage=this.db.prepare("SELECT received_bytes,expected_bytes FROM staging WHERE owner_id=? AND owner_kind='action'").get(row.id) as Row|undefined
     const resource = result?.resource ?? null
     const removed = resource !== null && isMaterialRemoved(this.db, row.task_id, resource.id)
-    return {operation_id:row.id,batch_id:request.batch_id,display_name:request.display_name,source:request.source,retry_of:request.retry_of??null,state:row.state==='ended'?(row.result==='success'?'success':row.result==='cancelled'?'cancelled':'failed'):row.state==='registered'?'waiting':'importing',code:result?.code??(row.state==='ended'&&row.result!=='success'?'IMPORT_INTERRUPTED':null),resource,removed,received_bytes:stage?.received_bytes??0,expected_bytes:stage?.expected_bytes??null,created_at:row.created_at,ended_at:row.ended_at}
+    const registration = this.registration(row)
+    const state: MaterialImportFact['state'] = row.state==='ended'?(row.result==='success'?'success':row.result==='cancelled'?'cancelled':'failed'):row.state==='registered'?'waiting':'importing'
+    return {operation_id:row.id,batch_id:request.batch_id,...(registration ? { registration } : {}),display_name:request.display_name,source:request.source,retry_of:request.retry_of??null,state,code:result?.code??(row.state==='ended'&&row.result!=='success'?'IMPORT_INTERRUPTED':null),resource,removed,received_bytes:stage?.received_bytes??0,expected_bytes:stage?.expected_bytes??null,created_at:row.created_at,ended_at:row.ended_at}
   }
   private remove(task: string, resource: string) {
     return this.db.transaction(() => {
@@ -58,16 +87,20 @@ export class MaterialImports {
     if(r.type==='material.internal.fail')return this.end(r.task_id,r.operation_id,'failure',r.code)
     if(r.type==='material.read')return r.representation === 'preview' ? this.preview(r.task_id, r.resource_id, r.offset ?? 0) : this.read(r.task_id,r.resource_id,r.offset??0)
     if(r.type==='material.internal.register'){
+      const registration: MaterialRegistration = r.registration, batch = registration.batch_id, ids: string[] = []
+      if (registration.workspace_generation !== this.journal.workspaceIdentity() || registration.expected_epoch !== this.epoch) fail('WORKSPACE_CHANGED')
+      return this.db.transaction(() => {
+      if (this.batch(r.task_id, batch).length) fail('IMPORT_BATCH_CONFLICT')
       const task=this.db.prepare('SELECT state FROM tasks WHERE id=?').get(r.task_id) as Row|undefined
       if(task?.state!=='active')fail('IMPORT_TASK_INACTIVE')
       const live=(this.db.prepare("SELECT count(*) n FROM actions WHERE state!='ended' AND json_extract(request_json,'$.type')='material.import'").get() as Row).n
       if(live+r.items.length>50)fail('IMPORT_QUEUE_FULL')
       if(r.retry_of&&(r.items.length!==1||this.row(r.task_id,r.retry_of).state!=='ended'||!['failure','not_executed'].includes(this.row(r.task_id,r.retry_of).result)))fail('IMPORT_RETRY_INVALID')
-      const batch=randomUUID(),ids:string[]=[]
-      this.db.transaction(()=>{for(const item of r.items){const id=randomUUID();ids.push(id);const display=item.display_name.replace(/[\x00-\x1f\x7f/\\]/g,'_').slice(0,200)
-        this.db.prepare("INSERT INTO actions (id,task_id,kind,state,source_json,request_json,commit_valid,created_at) VALUES (?,?,'mutation','registered',?,?,1,?)").run(id,r.task_id,JSON.stringify({type:'host_import',epoch:this.epoch}),JSON.stringify({type:'material.import',batch_id:batch,display_name:display,source:item.source,...(r.retry_of?{retry_of:r.retry_of}:{})}),now())
-      }})()
+      for(const item of r.items){const id=randomUUID();ids.push(id);const display=item.display_name.replace(/[\x00-\x1f\x7f/\\]/g,'_').slice(0,200)
+        this.db.prepare("INSERT INTO actions (id,task_id,kind,state,source_json,request_json,commit_valid,created_at) VALUES (?,?,'mutation','registered',?,?,1,?)").run(id,r.task_id,JSON.stringify({type:'host_import',epoch:this.epoch,workspace_generation:registration.workspace_generation}),JSON.stringify({type:'material.import',batch_id:batch,display_name:display,source:item.source,...(r.retry_of?{retry_of:r.retry_of}:{})}),now())
+      }
       return {batch_id:batch,items:ids.map(id=>this.public(this.row(r.task_id,id)))}
+      }).immediate()
     }
     const row=this.qualify(r.task_id,r.operation_id)
     try {

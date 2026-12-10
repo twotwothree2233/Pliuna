@@ -98,6 +98,7 @@ export class RequestQueue {
  }
  statusByKey(task: string, key: string): Row | null {
   const independent = this.independent(task, key)
+  if (independent) this.assertCurrentIndependent(independent.payload)
   if (independent) return { state: 'answer_accepted', task_id: task, request_key: key, answer: JSON.parse(independent.receipt) }
   const { id } = this.requestOwner(task,key)
   const row = id && this.find(task,id)
@@ -106,13 +107,19 @@ export class RequestQueue {
  private independent(task: string, key: string) {
   return this.db.prepare('SELECT payload,receipt FROM harness_independent_submissions WHERE task_id=? AND request_key=?').get(task,key) as { payload: string; receipt: string } | undefined
  }
+ private assertCurrentIndependent(payload: string): void {
+  const operation = JSON.parse(payload)
+  if (operation.type === 'answer.submit' && operation.protocol !== 'managed-answer/v2') fail('HARNESS_PROTOCOL_RETIRED')
+ }
  independentReceipt(task: string, key: string, type: string): unknown {
   const row = this.independent(task, key)
+  if (row) this.assertCurrentIndependent(row.payload)
   return row && JSON.parse(row.payload).type === type ? JSON.parse(row.receipt) : null
  }
  inspectIndependent<T>(task: string, key: string, payload: unknown, conflict = 'HARNESS_REQUEST_CONFLICT'): { receipt: T } | undefined {
    const prior = this.independent(task,key)
    if (prior) {
+    this.assertCurrentIndependent(prior.payload)
     if (!isDeepStrictEqual(JSON.parse(prior.payload), payload)) fail(conflict)
     return { receipt: JSON.parse(prior.receipt) as T }
    }

@@ -105,15 +105,23 @@ export class MaterialPractice {
     return { question, response: JSON.parse(body) as PracticeResponse }
   }
 
-  exportFeedback(task: string, target: { answerId: string } | { feedbackId: string }) {
-    return this.db.prepare(`SELECT a.answer_id,f.id AS message_id,f.text FROM learning_material_feedback f
+  private exportFeedbackQuery = `FROM learning_material_feedback f
       JOIN learning_material_attempts a ON a.task_id=f.task_id AND a.intent_key=f.intent_key
       JOIN requests q ON q.task_id=f.task_id AND q.id=f.request_id
       JOIN harness_runs h ON h.task_id=f.task_id AND h.request_id=f.request_id AND h.engine='harness'
       JOIN harness_delivery_receipts d ON d.run_id=h.id AND d.slot_key='practice-feedback' AND d.business_ref=f.id
-      WHERE f.task_id=? AND a.kind='formal' AND a.answer_id IS NOT NULL AND a.body IS NOT NULL
+      WHERE f.task_id=? AND a.kind='formal' AND a.answer_id IS NOT NULL AND a.body IS NOT NULL`
+
+  exportFeedback(task: string, target: { answerId: string } | { feedbackId: string }) {
+    return this.db.prepare(`SELECT a.answer_id,f.id AS message_id,f.text ${this.exportFeedbackQuery}
         AND ${'answerId' in target ? 'a.answer_id' : 'f.id'}=? ORDER BY q.rowid DESC LIMIT 1`)
       .get(task, 'answerId' in target ? target.answerId : target.feedbackId) as { answer_id: string; message_id: string; text: string } | undefined
+  }
+
+  listExportFeedback(task: string, answer: string, before: number, message?: string) {
+    return this.db.prepare(`SELECT f.id AS feedback_id,f.request_id,q.created_at,q.rowid AS ordinal,substr(f.text,1,100) AS excerpt ${this.exportFeedbackQuery}
+        AND a.answer_id=? AND q.rowid<? AND (? IS NULL OR f.id=?) ORDER BY q.rowid DESC LIMIT 21`)
+      .all(task, answer, before, message ?? null, message ?? null) as import('../../shared/types').ExportFeedbackVersion[]
   }
 
   private validate(value: PracticeResponse, body: MaterialExercise, draft = false) {
@@ -258,7 +266,7 @@ export class MaterialPractice {
         return { kind: row.kind, intent_key: row.intent_key, response: JSON.parse(row.body!), state: latest_request?.state ?? 'submitted', latest_request,
         in_progress: ['queued','confirmation_required','running','waiting'].includes(latest_request?.state ?? ''),
         ...(row.request_id ? { request_id: row.request_id } : {}), ...(row.answer_id ? { answer_id: row.answer_id } : {}),
-        ...(confirmed ? { feedback: confirmed.text, feedback_request_id: confirmed.request_id } : {}),
+        ...(confirmed ? { feedback: confirmed.text, feedback_id: confirmed.id, feedback_request_id: confirmed.request_id } : {}),
         }
       }) }
   }

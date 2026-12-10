@@ -748,7 +748,7 @@ test('keeps published learning material in the center across desktop and two Web
       feedback: 'Confirmed matrix feedback: newer.', feedback_request_id: newer.request_id,
     })])
     expect(replay.attempts.filter(attempt => attempt.feedback_request_id === newer.request_id)).toHaveLength(1)
-    const lastEpoch = (await callWeb<Snapshot>({ type: 'task.snapshot', task_id })).runtime_epoch
+    const { runtime_epoch: lastEpoch, workspace_generation: lastWorkspace } = await callWeb<Snapshot>({ type: 'task.snapshot', task_id })
     expect(unpack(await web({ ...waitingInput, expected_epoch: lastEpoch }))).toMatchObject({ request_id: waiting.request_id, run_state: 'completed' })
     expect(feedbackCalls).toBe(callsBeforeRestart)
     const lastDesktop = await app.firstWindow()
@@ -776,7 +776,8 @@ test('keeps published learning material in the center across desktop and two Web
         await expect(page.getByText(`Document body ${1 - index}.`, { exact: true })).toBeVisible()
       }
     }
-    const importedForWithdrawal = await callWeb<{ items: { operation_id: string }[] }>({ type: 'material.text', task_id, display_name: 'Withdrawable source', text: 'Source that will be removed.' })
+    const importedForWithdrawal = await callWeb<{ items: { operation_id: string }[] }>({ type: 'material.text', task_id, display_name: 'Withdrawable source', text: 'Source that will be removed.',
+      registration: { batch_id: `material-v2:${randomUUID()}`, expected_epoch: lastEpoch, workspace_generation: lastWorkspace! } })
     const withdrawalOp = importedForWithdrawal.items[0]!.operation_id
     const withdrawalSource = async () => (await callWeb<{ items: { state: string; operation_id: string; resource: { id: string } }[] }>({ type: 'material.list', task_id })).items.find(item => item.operation_id === withdrawalOp)
     await expect.poll(async () => (await withdrawalSource())?.state).toBe('success')

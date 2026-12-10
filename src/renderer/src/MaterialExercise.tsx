@@ -86,30 +86,34 @@ export function MaterialExercisePane({ task, selected, modelId, active, cursor, 
   </section>
 }
 
-export function MaterialExerciseBlock({ task, question, modelId, cursor, active, onAnswer, selectedRevision, locateRequest }: {
+type ExportFeedback = (answerId: string, feedbackId: string) => void
+
+export function MaterialExerciseBlock({ task, question, modelId, cursor, active, onAnswer, selectedRevision, locateRequest, onExportFeedback }: {
   task: string; question: MaterialQuestion; modelId: string; cursor?: number; active: boolean; selectedRevision?: number;
   onAnswer?(selected: SelectedExercise): void
   locateRequest(requestId: string): void
+  onExportFeedback?: ExportFeedback
 }) {
   const [history, setHistory] = useState<number | null>(), current = usePracticeState(task, question, cursor), visibleRevision = history === null ? undefined : history ?? selectedRevision
   useEffect(() => { setHistory(undefined) }, [selectedRevision])
   return <>
-    <ExerciseRevision key={questionKey(question)} task={task} question={question} modelId={modelId} active={active} current={current} onAnswer={onAnswer} locateRequest={locateRequest} />
+    <ExerciseRevision key={questionKey(question)} task={task} question={question} modelId={modelId} active={active} current={current} onAnswer={onAnswer} locateRequest={locateRequest} onExportFeedback={onExportFeedback} />
     {!!current.state?.history.length && <label className="material-question-history">历史题面 <select aria-label="历史题面" value={visibleRevision === question.question_revision ? '' : visibleRevision ?? ''} onChange={event => setHistory(Number(event.target.value) || null)}>
       <option value="">选择版本…</option>{current.state.history.map(revision => <option key={revision} value={revision}>第 {revision} 版</option>)}
     </select></label>}
     {visibleRevision !== undefined && visibleRevision !== question.question_revision && current.state?.history.includes(visibleRevision) &&
-      <OldExercise key={visibleRevision} task={task} question={{ ...question, question_revision: visibleRevision }} cursor={cursor} modelId={modelId} active={active} onAnswer={onAnswer} locateRequest={locateRequest} />}
+      <OldExercise key={visibleRevision} task={task} question={{ ...question, question_revision: visibleRevision }} cursor={cursor} modelId={modelId} active={active} onAnswer={onAnswer} locateRequest={locateRequest} onExportFeedback={onExportFeedback} />}
   </>
 }
-function OldExercise({ task, question, modelId, cursor, active, onAnswer, locateRequest }: Omit<Parameters<typeof MaterialExerciseBlock>[0], 'selectedRevision'>) {
+function OldExercise({ task, question, modelId, cursor, active, onAnswer, locateRequest, onExportFeedback }: Omit<Parameters<typeof MaterialExerciseBlock>[0], 'selectedRevision'>) {
   const current = usePracticeState(task, question, cursor)
-  return <ExerciseRevision task={task} question={question} modelId={modelId} active={active} current={current} onAnswer={onAnswer} locateRequest={locateRequest} />
+  return <ExerciseRevision task={task} question={question} modelId={modelId} active={active} current={current} onAnswer={onAnswer} locateRequest={locateRequest} onExportFeedback={onExportFeedback} />
 }
-function ExerciseRevision({ task, question, modelId, active, current, onAnswer, locateRequest }: {
+function ExerciseRevision({ task, question, modelId, active, current, onAnswer, locateRequest, onExportFeedback }: {
   task: string; question: MaterialQuestion; modelId: string; active: boolean; current: ReturnType<typeof usePracticeState>;
   onAnswer?(selected: SelectedExercise): void
   locateRequest(requestId: string): void
+  onExportFeedback?: ExportFeedback
 }) {
   const { state, failed, setState, reload } = current, [selected, setSelected] = useWindowDraft<number | undefined>(task, `choice:${questionKey(question)}`, undefined)
   const [busy, setBusy] = useState(false), [notice, setNotice] = useState('')
@@ -152,6 +156,8 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer, 
       <strong>{attempt.kind === 'formal' ? '已提交的作答' : '求助时的尝试'}</strong>
       <p>{'choice' in attempt.response ? body.choices?.[attempt.response.choice] : attempt.response.text}</p>
       {attempt.feedback && <div aria-label={attempt.kind === 'formal' ? '作答反馈' : '提示性反馈'}>{markup(attempt.feedback)}</div>}
+      {attempt.kind === 'formal' && attempt.feedback && attempt.answer_id && attempt.feedback_id && onExportFeedback &&
+        <button type="button" onClick={() => onExportFeedback(attempt.answer_id!, attempt.feedback_id!)}>导出这份反馈</button>}
       {attempt.latest_request ? <FeedbackProgress progress={attempt.latest_request} confirmed={attempt.latest_request.request_id === attempt.feedback_request_id} locate={locateRequest} />
         : !attempt.feedback && attempt.answer_id && <p>尚未请求反馈。</p>}
       {attempt.answer_id && !attempt.in_progress &&
@@ -170,7 +176,7 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer, 
       <button type="button" disabled={locked} onClick={() => void act({ action: 'stop' })}>停止本题辅助</button>
       <button type="button" disabled={locked} onClick={() => setReview(value => !value)}>安排复习</button></div>
       {hint?.text && <div aria-label="题目提示">{markup(hint.text)}</div>}{solution?.text && <div aria-label="题目解法">{markup(solution.text)}</div>}
-      {openedTransfer && <MaterialExerciseBlock key={questionKey(openedTransfer)} task={task} question={openedTransfer} modelId={modelId} active={active} onAnswer={onAnswer} locateRequest={locateRequest} />}
+      {openedTransfer && <MaterialExerciseBlock key={questionKey(openedTransfer)} task={task} question={openedTransfer} modelId={modelId} active={active} onAnswer={onAnswer} locateRequest={locateRequest} onExportFeedback={onExportFeedback} />}
       {review && <div className="inline-actions"><label>复习时间 <input type="datetime-local" value={when} onChange={e => setWhen(e.target.value)} /></label><button type="button" disabled={locked || reviewCommand.busy || !!reviewCommand.pending || !Number.isFinite(Date.parse(when))} onClick={() => void schedule()}>确认安排</button></div>}
       {reviewCommand.pending && <button type="button" disabled={reviewCommand.busy} onClick={() => void reviewCommand.check()}>核对复习安排</button>}
     </details>

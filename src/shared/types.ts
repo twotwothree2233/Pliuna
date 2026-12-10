@@ -6,6 +6,10 @@ import type { MaterialHelpPurpose } from './learning-guidance'
 import type { LearningContinuityRequest } from './learning-continuity'
 import type { Bundle, DeliveryRecord, ExecutionScope, IpcRequest, HostModelRequest, HostPluginRequest, RunnerRun } from './contracts.generated'
 export type { ArtifactCandidate, ArtifactIndex, ChapterDependency, ChapterInheritance, ChapterIntent, ChapterManifest, ChapterOwnership, ChapterProposal, ChapterPublication, ChapterRegion, ChapterReplacement, ChapterUpdate, CompositionBatch, CompositionScope, ConsumptionStage, ContentLineage, ContentNode, ContentOperation, ContentOperationPlan, ContentTree, ContributionInventory, ContributionInventoryRef, DeliveryQuery, DeliveryRecord, ExecutionAttempt, ExecutionScope, ContentPlan, InputEvent, LogicalWork, Outline, OutlineSection, OutcomeRequirement, PresentationPlan, PublicationEntry, PublicationManifest, RunnerRun, WorkDependency, WorkOutputDeclaration } from './contracts.generated'
+export type MaterialRegistration = Extract<IpcRequest, { type: 'material.activity' }>['registration']
+export type MaterialImportFact = { operation_id: string; batch_id: string; state: 'waiting' | 'importing' | 'success' | 'failed' | 'cancelled'; registration?: MaterialRegistration }
+export type MaterialActivity = { task_id: string; registration: MaterialRegistration; runtime_epoch: string;
+  state: 'active' | 'settled' | 'missing' | 'task_gone' | 'unknown'; items: MaterialImportFact[] }
 export interface Task { id: string; title: string; state: 'active' | 'stopping' | 'stopped' | 'deleting'; revision: number }
 export type TaskDirectoryPhase = 'ready' | 'review' | 'running'
 export interface TaskListItem extends Task { archived: boolean; pinned: boolean; archived_at: number | null; phase: TaskDirectoryPhase; last_activity_at: string | null }
@@ -129,7 +133,11 @@ export interface ExportSelection {
   fragment_selection?: { view_id: string; fragment_ids: string[] }[]
   material_selection?: import('./learning-presentation').LearningFragmentRef[]
 }
+export type ExportFeedbackReference = { answer_id: string; feedback_id: string }
+export type ExportFeedbackVersion = { feedback_id: string; request_id: string; created_at: string; ordinal: number; excerpt: string }
+export type ExportFeedbackPage = { items: ExportFeedbackVersion[]; next_before: number | null }
 export type ExportRequest = { type: 'export.answers'; task_id: string; cursor?: string }
+  | { type: 'export.feedback'; task_id: string; answer_id: string; before?: number; feedback_id?: string }
   | { type: 'export.catalog'; task_id: string; offset: number; expected_revision: number }
   | (ExportSelection & ({ type: 'export.check'; offset?: number } | { type: 'export.check.start' | 'export.prepare' }))
   | { type: 'export.check.status'; task_id: string; check_id: string; offset?: number }

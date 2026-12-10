@@ -192,7 +192,7 @@ test('windowed answer actions use the selected answer independently of segmented
     }
     expect(pages).toBeGreaterThan(1)
     await expect(detail).toContainText('仅显示末尾 256K 字符')
-    await expect(detail.getByRole('status')).toHaveText('全文读取完成')
+    await expect(detail.getByRole('status').filter({ hasText: /^全文读取完成$/ })).toBeVisible()
     const continueAnswer = detail.getByRole('button', { name: '基于已保存作答继续', exact: true }), returnToContent = detail.getByRole('button', { name: '回到当前内容', exact: true })
     await expect(continueAnswer).toBeEnabled()
     await expect(returnToContent).toBeVisible()

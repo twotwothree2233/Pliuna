@@ -31,8 +31,8 @@ describe('runtime persistence and transaction invariants', () => {
       { type: 'host.learning.practice', action: 'receipt', task_id, question, intent_key },
       { type: 'host.learning.request', task_id, request_key },
       { type: 'host.learning.request.abandon', task_id, request_key },
-      { type: 'answer.submit', task_id, request_key, intent_key, view_id: randomUUID(), view_revision: 1, expected_state_revision: 1, form_id: 'response' },
-      { type: 'answer.status', task_id, request_key },
+      { type: 'answer.submit', protocol: 'managed-answer/v2', task_id, request_key, intent_key, view_id: randomUUID(), view_revision: 1, expected_state_revision: 1, form_id: 'response' },
+      { type: 'answer.status', protocol: 'managed-answer/v2', task_id, request_key },
     ]
     for (const call of calls) {
       expect(() => store.handleWire(call)).toThrow(expect.objectContaining({ code: 'INVALID_REQUEST' }))

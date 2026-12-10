@@ -1,12 +1,12 @@
 import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, type Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { HostResponse, Snapshot } from '../../src/shared/types'
+import type { ExportFeedbackPage, HostResponse, MaterialActivity, MaterialRegistration, Snapshot } from '../../src/shared/types'
 import type { PracticeState } from '../../src/shared/learning-practice'
 import type { LearningMaterialPage, MaterialQuestion } from '../../src/shared/learning-presentation'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
@@ -471,7 +471,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     const prompt = [...messages].reverse().find(item => item.role === 'user')?.content
     if (prompt === 'Publish the matrix exercise.')
       return toolStream(response, 'publish_learning_material', { title: 'Admission exercise', finish: true, blocks: [{ kind: 'exercise', label: 'Original question', question: 'Which mark is nearer?', choices: ['First', 'Second'] }] }, '', 'practice-seed')
-    if (prompt === 'Publish the managed matrix question.') return toolStream(response, 'publish_learning_pages', { pages: [{ slot: 'form', bundle: reflectionBundle }] }, '', 'managed-matrix-form')
+    if (prompt === 'Publish the managed matrix question.') return toolStream(response, 'publish_learning_pages', { pages: [{ slot: 'form', bundle: { ...reflectionBundle, export: reflectionBundle.export.map(fragment => ({ ...fragment, category: 'learning' })) } }] }, '', 'managed-matrix-form')
     const ordered = messages.find(item => item.content && formGates.has(item.content))?.content
     if (ordered) {
       const gate = formGates.get(ordered)!
@@ -622,6 +622,36 @@ test('orders same-key admission and maintenance across desktop and two Web clien
       finally { db.close() }
     }, { root, task: exactTask })
     expect(facts).toEqual({ owners: 1, requests: 2, inputs: 2, answers: 1, handoffs: 1, feedback: 1 })
+    const competingAnswers = []
+    for (const checkFirst of [false, true]) {
+      const scope = await exactSnapshot(), contest = { ...exactQuestion, intent_key: randomUUID() }
+      const practice = await invoke<RequestRow>(desktop, send(exactTask, 'Wait for this bound form.', { learning_feedback: contest }))
+      await expect.poll(() => runState(exactTask, practice.request_id)).toMatchObject({ run_state: 'waiting' })
+      const winnerInput = { type: 'answer.submit' as const, protocol: 'managed-answer/v2' as const, task_id: exactTask,
+        expected_epoch: scope.runtime_epoch, ...contest, expected_state_revision: state_revision, request_key: randomUUID() }
+      const loserInput = { ...winnerInput, request_key: randomUUID() }
+      const check = { type: 'host.learning.answer.retry-status' as const, workspace_generation: scope.workspace_generation!, submission: loserInput }
+      if (checkFirst) expect(await invoke(webA, check)).toEqual({ state: 'retryable' })
+      const accepted = await invoke<{ answer_id: string }>(webB, winnerInput)
+      expect(await invoke(webA, check)).toMatchObject({ state: 'unavailable', code: 'ANSWER_INTENT_CONFLICT' })
+      expect(await request(webA, loserInput)).toMatchObject({ ok: false, error: { code: 'ANSWER_INTENT_CONFLICT' } })
+      expect(await invoke(desktop, { type: 'answer.status', task_id: exactTask, request_key: loserInput.request_key })).toBeNull()
+      expect(await invoke(desktop, winnerInput)).toEqual(accepted)
+      await expect.poll(() => runState(exactTask, practice.request_id)).toMatchObject({ run_state: 'completed' })
+      const effects = await app.evaluate((_electron, { root, task, win, lose, intent, answer, subject }) => {
+        const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3')
+        const db = new Database(`${root}/pliuna.sqlite`, { readonly: true })
+        try { return db.prepare(`SELECT
+          (SELECT count(*) FROM learning_answer_intents WHERE task_id=@task AND intent_key=@intent AND answer_id=@answer) answers,
+          (SELECT count(*) FROM harness_independent_submissions WHERE task_id=@task AND request_key=@win AND json_extract(receipt,'$.answer_id')=@answer) receipts,
+          (SELECT count(*) FROM harness_independent_submissions WHERE task_id=@task AND request_key=@lose) losing_receipts,
+          (SELECT count(*) FROM records WHERE task_id=@task AND kind='answer.submitted' AND json_extract(payload_json,'$.intent_key')=@intent) events,
+          (SELECT count(*) FROM harness_input_handoffs WHERE subject=@subject AND kind='learning.form.answer') handoffs`).get({ task, win, lose, intent, answer, subject }) }
+        finally { db.close() }
+      }, { root, task: exactTask, win: winnerInput.request_key, lose: loserInput.request_key, intent: contest.intent_key, answer: accepted.answer_id, subject: practice.request_id })
+      expect(effects).toEqual({ answers: 1, receipts: 1, losing_receipts: 0, events: 1, handoffs: 1 })
+      competingAnswers.push({ checkFirst, winnerKey: winnerInput.request_key, loserKey: loserInput.request_key, effects, submitSends: 3 })
+    }
     const formRead = () => invoke<import('../../src/shared/types').LearningFormFeedbackStatus>(desktop, {
       type: 'host.learning.form-feedback.status', task_id: exactTask, answer_id: submitted[0]!.answer_id,
     })
@@ -636,23 +666,72 @@ test('orders same-key admission and maintenance across desktop and two Web clien
       later.push({ input, receipt, gate })
     }
     const [earlier, newest] = later
+    const answer_id = submitted[0]!.answer_id
+    const firstFeedback = (await invoke<ExportFeedbackPage>(desktop, { type: 'export.feedback', task_id: exactTask, answer_id })).items[0]!
+    const panel = () => desktop.getByRole('dialog', { name: '导出离线材料' })
+    const openExport = () => desktop.getByRole('button', { name: '导出内容', exact: true }).click()
+    const firstRadio = () => panel().getByRole('radio', { name: /Feedback for the one exact answer/ })
+    await openExport()
+    const exportAnswer = panel().getByRole('checkbox', { name: new RegExp(answer_id.slice(0, 8)) })
+    await panel().getByText('可选：附带已提交作答（已选 0 份）', { exact: true }).click()
+    await exportAnswer.check(); await firstRadio().check()
+    await exportAnswer.uncheck(); await exportAnswer.check()
+    await expect(panel().getByRole('radio', { name: '不附反馈' })).toBeChecked()
+    await firstRadio().check()
     newest!.gate.release(); await expect.poll(() => runState(exactTask, newest!.receipt.request_id)).toMatchObject({ run_state: 'completed' })
     earlier!.gate.release(); await expect.poll(() => runState(exactTask, earlier!.receipt.request_id)).toMatchObject({ run_state: 'completed' })
     expect(await invoke<RequestRow>(desktop, newest!.input)).toMatchObject({ request_id: newest!.receipt.request_id })
     expect(await formRead()).toMatchObject({ feedback: { request_id: newest!.receipt.request_id } })
     const preciseBeforeCancel = await formRead()
+    // Keep the host's real cursor and items while making the window turn a page for this small fixture.
+    await app.evaluate(({ ipcMain }, target) => {
+      const handlers = (ipcMain as any)._invokeHandlers, original = handlers.get('pliuna:request')
+      handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
+        const result = await original(event, input)
+        if (input.type !== 'export.feedback' || input.answer_id !== target || input.before || input.feedback_id || !result.ok || result.data.items.length < 2) return result
+        const [first] = result.data.items
+        return { ...result, data: { items: [first], next_before: first.ordinal } }
+      })
+    }, answer_id)
+    await panel().getByRole('button', { name: '刷新反馈版本' }).click()
+    await expect(panel().getByRole('radio', { name: /Managed feedback later admission/ })).toBeVisible()
+    await expect(panel().getByText(`已选反馈 · ${firstFeedback.feedback_id.slice(0, 8)}`)).toBeVisible()
+    await panel().getByRole('button', { name: '加载更早反馈' }).click()
+    await expect(firstRadio()).toBeChecked()
+    await panel().getByRole('button', { name: '检查当前导出选择' }).click()
+    await expect(panel().getByRole('region', { name: '导出选择检查' })).toBeVisible()
+    await panel().getByRole('button', { name: '固定快照并预览' }).click()
+    const preview = () => panel().frameLocator('iframe[title="固定快照离线预览"]')
+    await expect(preview().getByText('Feedback for the one exact answer.')).toBeVisible()
+    const targetFile = join(root, 'original-feedback.html')
+    const saveTo = (file: string) => app.evaluate(({ dialog }, file) => {
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath: file })
+    }, file)
+    const save = () => panel().getByRole('button', { name: '选择位置并保存 HTML' }).click()
+    await saveTo(targetFile)
+    await save()
+    await expect(panel().getByRole('status').filter({ hasText: '导出状态：saved' })).toBeVisible()
+    const assertOriginalHtml = async (file: string) => {
+      const html = await readFile(file, 'utf8')
+      expect(html).toContain('Feedback for the one exact answer.')
+      expect(html).toContain('One answer in three clients')
+      expect(html).not.toMatch(/Managed feedback earlier admission|Managed feedback later admission/)
+    }
+    await assertOriginalHtml(targetFile)
+    await panel().getByRole('button', { name: '关闭导出' }).click()
+
     const cancelledIntent = { ...exactQuestion, intent_key: randomUUID() }
     const cancelled = await invoke<RequestRow>(webB, send(exactTask, 'Wait for cancellation in this form.', { learning_feedback: cancelledIntent }))
     await expect.poll(() => runState(exactTask, cancelled.request_id)).toMatchObject({ run_state: 'waiting' })
     const originalScope = await exactSnapshot()
-    const cancelledSubmit = { type: 'answer.submit' as const, task_id: exactTask, expected_epoch: originalScope.runtime_epoch, request_key: randomUUID(),
+    const cancelledSubmit = { type: 'answer.submit' as const, protocol: 'managed-answer/v2' as const, task_id: exactTask, expected_epoch: originalScope.runtime_epoch, request_key: randomUUID(),
       ...cancelledIntent, expected_state_revision: state_revision }
     const availability = { type: 'host.learning.answer.retry-status' as const, workspace_generation: originalScope.workspace_generation!, submission: cancelledSubmit }
     expect(await invoke(webA, availability)).toEqual({ state: 'retryable' })
     await invoke(webB, { type: 'run.cancel', task_id: exactTask, run_id: cancelled.run_id })
     expect(await invoke(desktop, availability)).toMatchObject({ state: 'unavailable', code: 'LEARNING_ANSWER_UNAVAILABLE' })
     expect(await request(webA, cancelledSubmit)).toMatchObject({ ok: false, error: { code: 'LEARNING_ANSWER_UNAVAILABLE' } })
-    expect((await exactSnapshot()).answer_total).toBe(1)
+    expect((await exactSnapshot()).answer_total).toBe(3)
     const dualFeedback = (await dualView()).attempts
     expect(dualFeedback).toEqual([expect.objectContaining({ answer_id: dualAnswer.answer_id, feedback_request_id: expect.any(String) })])
     expect([feedbackA.request_id, feedbackB.request_id]).toContain(dualFeedback[0]!.feedback_request_id)
@@ -662,7 +741,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     const selected = await Promise.all([desktop, webA, webB].map(page => page.locator('.task-heading h1').textContent()))
     expect(selected).toEqual([exactTitle, 'Admission matrix submit', 'Independent admission matrix'])
     await info.attach('exact-three-client-race', { contentType: 'application/json', body: JSON.stringify({ exactRequest: winner.data.request_id,
-      answer: submitted[0], facts, dualFeedback, feedbackRequests: [feedbackA.request_id, feedbackB.request_id], selected,
+      answer: submitted[0], facts, competingAnswers, exportedFeedback: { answer_id, feedback_id: firstFeedback.feedback_id, path: targetFile }, dualFeedback, feedbackRequests: [feedbackA.request_id, feedbackB.request_id], selected,
       managedFeedback: { admissions: later.map(item => item.receipt.request_id), confirmations: [newest!.receipt.request_id, earlier!.receipt.request_id], preview: preciseBeforeCancel, retries: 1 },
       cancelBeforeAnswer: { request: cancelled.request_id, attemptedKey: cancelledSubmit.request_key, answers: (await exactSnapshot()).answer_total },
       sends: { competing: exactSends.length, replay: 1, answer: submitted.length, materialFeedback: feedbackSends.length, independent: 1 },
@@ -722,6 +801,65 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     await closeSettings(desktop)
     await desktop.getByRole('button', { name: '丢弃未导入文本' }).click()
     await desktop.getByRole('button', { name: '确认丢弃' }).click()
+    const removedTitle = 'Delete the active material task', removedTask = await createTask(removedTitle)
+    await openTask(desktop, removedTitle)
+    await desktop.getByRole('tab', { name: '材料', exact: true }).click()
+    const heldSource = join(root, 'held-import.txt')
+    await writeFile(heldSource, 'Keep the external source when the task is deleted.')
+    const peerScope = await invoke<Snapshot>(webA, { type: 'task.snapshot', task_id: dualTask })
+    const parallelRegistration = { batch_id: `material-v2:${randomUUID()}`, expected_epoch: peerScope.runtime_epoch, workspace_generation: peerScope.workspace_generation! }
+    await app.evaluate(({ dialog, ipcMain, utilityProcess }, { source, peerTask, peerRegistration }) => {
+      dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [source] })
+      const host = ipcMain as any, handlers = host._invokeHandlers, original = handlers.get('pliuna:request')
+      const state: { activity: string[]; sends: number; registration?: MaterialRegistration; unhold?(): void } = host.deletedMaterial = { activity: [], sends: 0 }
+      const probe = utilityProcess.fork(process.cwd() + '/out/main/inspection.js', [process.cwd()]), prototype = Object.getPrototypeOf(probe)
+      const post = prototype.postMessage; probe.kill()
+      prototype.postMessage = function(input: any, ...rest: any[]) {
+        if (input?.request?.type === 'material.internal.chunk' && !state.unhold) {
+          state.unhold = () => post.call(this, input, ...rest)
+          // Seed a second real runtime registration while the single local picker is occupied.
+          post.call(this, { id: peerRegistration.batch_id, request: { type: 'material.internal.register', task_id: peerTask,
+            registration: peerRegistration, items: [{ display_name: 'Independent pending material', source: 'text' }] } })
+          return
+        }
+        return post.call(this, input, ...rest)
+      }
+      handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
+        if (input.type === 'material.pick') { state.registration = input.registration; state.sends++ }
+        const result = await original(event, input)
+        if (input.type === 'material.activity' && result.ok && input.registration.batch_id === state.registration?.batch_id) state.activity.push(result.data.state)
+        return result
+      })
+    }, { source: heldSource, peerTask: dualTask, peerRegistration: parallelRegistration })
+    const deletion = () => app.evaluate(({ ipcMain }) => {
+      const { activity, sends, registration, unhold } = (ipcMain as any).deletedMaterial
+      return { activity, sends, registration, holding: !!unhold } as { activity: string[]; sends: number; registration: MaterialRegistration; holding: boolean }
+    })
+    await desktop.getByRole('button', { name: '选择文件导入', exact: true }).click()
+    await expect.poll(async () => (await deletion()).holding).toBe(true)
+    await expect.poll(async () => (await deletion()).activity).toContain('active')
+    const parallelActivity = () => invoke<MaterialActivity>(webA, { type: 'material.activity', task_id: dualTask, registration: parallelRegistration })
+    await expect.poll(parallelActivity).toMatchObject({ state: 'active', items: [{ state: 'waiting' }] })
+    const parallelOperation = (await parallelActivity()).items[0]!.operation_id
+    const materialTracking = () => desktop.evaluate(generation => (JSON.parse(localStorage.getItem(`pliuna.material-registration.v2:${generation}`) ?? '[]') as { task: string }[]).map(item => item.task).sort(), parallelRegistration.workspace_generation)
+    await openTask(desktop, 'Admission matrix submit')
+    await desktop.getByRole('tab', { name: '材料', exact: true }).click()
+    await expect.poll(materialTracking).toEqual([removedTask, dualTask].sort())
+    await openTask(desktop, exactTitle)
+    await invoke(webB, { type: 'task.delete', task_id: removedTask })
+    await expect.poll(async () => (await deletion()).activity).toContain('task_gone')
+    const deletedFacts = await deletion()
+    expect(deletedFacts.sends).toBe(1)
+    expect(await invoke<MaterialActivity>(webA, { type: 'material.activity', task_id: removedTask, registration: deletedFacts.registration })).toMatchObject({ state: 'task_gone', items: [] })
+    await expect.poll(materialTracking).toEqual([dualTask])
+    await openSettings(desktop, '存储与恢复')
+    await desktop.getByRole('button', { name: '创建一致性恢复点', exact: true }).click()
+    await expect(desktop.getByRole('alert').filter({ hasText: '维护尚未开始' })).toBeVisible()
+    expect(await app.evaluate(({ ipcMain }) => (ipcMain as any).matrixReservationSends)).toBe(0)
+    await closeSettings(desktop)
+    await invoke(webA, { type: 'material.cancel', task_id: dualTask, operation_id: parallelOperation })
+    await expect.poll(materialTracking).toEqual([])
+    await app.evaluate(({ ipcMain }) => { (ipcMain as any).deletedMaterial.unhold() })
     const attempts = await Promise.all([desktop, webA, webB].map(page => request(page, reservation)))
     expect(attempts.filter(result => result.ok)).toHaveLength(1)
     expect(attempts.filter(result => !result.ok)).toMatchObject(Array.from({ length: 2 }, () => ({ error: { code: 'MAINTENANCE_BUSY' } })))
@@ -732,6 +870,40 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     expect(published.protected_point.id).toBe(published.active.id)
     expect(await request(webA, point)).toMatchObject({ ok: false, error: { code: 'MAINTENANCE_EXPIRED' } })
     await app.close(); app = await launch(); desktop = await app.firstWindow()
+    await openTask(desktop, exactTitle)
+    await desktop.getByRole('tab', { name: '执行流程', exact: true }).click()
+    const originalRun = desktop.locator(`[data-flow-request="${winner.data.request_id}"]`)
+    await originalRun.locator('[data-flow-control="expand"]').click()
+    await originalRun.getByRole('button', { name: '查看作答反馈' }).click()
+    await desktop.getByRole('button', { name: '导出这份反馈' }).click()
+    await expect(firstRadio()).toBeChecked()
+    await panel().getByRole('button', { name: '固定快照并预览' }).click()
+    await expect(preview().getByText('Feedback for the one exact answer.')).toBeVisible()
+    const reopenedFile = join(root, 'reopened-original-feedback.html')
+    await saveTo(reopenedFile); await save()
+    await expect(panel().getByRole('status').filter({ hasText: '导出状态：saved' })).toBeVisible()
+    await assertOriginalHtml(reopenedFile)
+    await panel().getByRole('button', { name: '关闭导出' }).click()
+    await desktop.getByRole('button', { name: '导出这份反馈' }).click()
+    await panel().getByRole('button', { name: '固定快照并预览' }).click()
+    await expect(preview().getByText('Feedback for the one exact answer.')).toBeVisible()
+    const revokedFile = join(root, 'revoked-feedback.html')
+    await app.evaluate(({ dialog }, { root, feedbackId, file }) => {
+      dialog.showSaveDialog = async () => {
+        const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3')
+        const db = new Database(`${root}/pliuna.sqlite`)
+        try { db.prepare('DELETE FROM learning_feedback_receipts WHERE message_id=?').run(feedbackId) } finally { db.close() }
+        return { canceled: false, filePath: file }
+      }
+    }, { root, feedbackId: firstFeedback.feedback_id, file: revokedFile })
+    await save()
+    await expect(panel().getByRole('alert')).toContainText('EXPORT_SOURCE_CHANGED')
+    await expect(panel().locator('iframe')).toHaveCount(0)
+    await expect(readFile(revokedFile)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect((await formRead()).feedback?.request_id).toBe(newest!.receipt.request_id)
+    await panel().getByRole('button', { name: '取消并释放本次快照' }).click()
+    await panel().getByRole('button', { name: '关闭导出' }).click()
+    await info.attach('reopened-export-feedback', { contentType: 'application/json', body: JSON.stringify({ answer_id, feedback_id: firstFeedback.feedback_id, revokedSave: 'EXPORT_SOURCE_CHANGED', wroteRevokedFile: false }) })
     expect(await invoke(desktop, { type: 'maintenance.status' })).toMatchObject({ active: { id: published.active.id }, protected_point: { id: published.active.id }, retained_candidates: 0 })
     for (const row of evidence) {
       expect(await invoke(desktop, { type: 'host.learning.request', task_id: row.task_id, request_key: row.request_key })).toMatchObject(
@@ -772,7 +944,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     await expect(oldFormPanel.getByRole('button', { name: '查询已保存作答状态' })).toBeEnabled()
     const managedKey = afterPointSends[0]!.request_key
     expect(await invoke(staleWeb, { type: 'host.learning.request', task_id: exactTask, request_key: managedKey })).toMatchObject({ state: 'answer_accepted' })
-    const oldSlot = `pliuna.learning.submission.v4:${JSON.stringify([old.workspace_generation, exactTask, ['managed-form', exactQuestion.view_id, exactQuestion.form_id, exactQuestion.view_revision]])}`
+    const oldSlot = `pliuna.learning.managed-answer.v2:${JSON.stringify([old.workspace_generation, exactTask, ['managed-form', exactQuestion.view_id, exactQuestion.form_id, exactQuestion.view_revision]])}`
     expect(await staleWeb.evaluate(slot => sessionStorage.getItem(slot), oldSlot)).toBe(managedKey)
     const awaited = staleWeb.waitForResponse(response => response.request().method() === 'POST' && response.request().postDataJSON()?.type === 'host.learning.answer.retry-status')
     await oldFormPanel.getByRole('button', { name: '用原内容重试' }).click()
@@ -794,7 +966,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     expect(afterPointSends).toHaveLength(1)
     expect(await staleWeb.evaluate(slot => sessionStorage.getItem(slot), oldSlot)).toBe(managedKey)
     expect(await invoke(desktop, { type: 'host.learning.request', task_id: exactTask, request_key: managedKey })).toBeNull()
-    expect((await exactSnapshot()).answer_total).toBe(1)
+    expect((await exactSnapshot()).answer_total).toBe(3)
     const request_key = randomUUID(), intent_key = randomUUID(), oldIdentity = { task_id, expected_epoch: old.runtime_epoch, request_key }
     const staleActions: HostRequest[] = [
       { type: 'request.submit', ...oldIdentity, text: 'Stale answer', model_config_id: practiceModel, resource_ids: [], import_ids: [],
@@ -808,7 +980,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     expect(await invoke(desktop, { type: 'host.learning.practice', task_id, question, action: 'view' })).toMatchObject({ current: true, attempts: [] })
     expect(await invoke(desktop, { type: 'request.list', task_id })).toMatchObject({ items: [{ text: 'Publish the matrix exercise.' }] })
     await info.attach('three-client-admission', { contentType: 'application/json', body: JSON.stringify({ evidence, stopOrders, peer, peerWrites,
-      reservationResults: attempts.map(result => result.ok ? 'granted' : result.error.code), point: published.active.id, staleResults,
+      deletedMaterial: { ...deletedFacts, survivingTask: dualTask, survivingBatch: parallelRegistration.batch_id, survivingOperation: parallelOperation, reservationSendsWhileActive: 0 }, reservationResults: attempts.map(result => result.ok ? 'granted' : result.error.code), point: published.active.id, staleResults,
       conflict: { reservationSends: blockedSends, peerWrite: peerWrite.items[0]!.operation_id, peerRead: peerRead.answer_total },
       managedAfterPoint: { key: managedKey, sends: afterPointSends.length, hidden: await oldFormPanel.count() === 0,
         oldReplyDelivered: oldRetryRead, lookupAfterRestore: null, retainedAnswers: (await exactSnapshot()).answer_total } }, null, 2) })

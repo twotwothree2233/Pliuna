@@ -119,8 +119,10 @@ test('exports the fixed, authorized version of a new learning material to standa
     const feedback = await call<{ request_id: string }>({ type: 'request.submit', task_id, text: 'Assess the exact answer', model_config_id: 'export-test',
       request_key: randomUUID(), resource_ids: [], import_ids: [], learning_feedback: { intent_key, material_question: question } })
     await expect.poll(async () => (await call<{ run_state: string }>({ type: 'request.status', task_id, request_id: feedback.request_id })).run_state).toBe('completed')
-    const answerDirectory = await call<{ items: { id: string; feedback_id?: string }[] }>({ type: 'export.answers', task_id })
-    expect(answerDirectory.items).toEqual([expect.objectContaining({ id: receipt.answer_id, feedback_id: expect.any(String) })])
+    const answerDirectory = await call<{ items: { id: string }[] }>({ type: 'export.answers', task_id })
+    expect(answerDirectory.items).toEqual([expect.objectContaining({ id: receipt.answer_id })])
+    const feedbackPage = await call<import('../../src/shared/types').ExportFeedbackPage>({ type: 'export.feedback', task_id, answer_id: receipt.answer_id })
+    expect(feedbackPage.items).toEqual([expect.objectContaining({ feedback_id: expect.any(String) })])
     const modelsAfterPublication = model.exchanges.length
 
     const panel = () => page.getByRole('dialog', { name: '导出离线材料' })
@@ -195,9 +197,9 @@ test('exports the fixed, authorized version of a new learning material to standa
     await open()
     await panel().getByText('可选：附带已提交作答（已选 0 份）', { exact: true }).click()
     const answerBox = panel().getByRole('checkbox', { name: new RegExp(receipt.answer_id.slice(0, 8)) })
-    const feedbackBox = panel().getByRole('checkbox', { name: '附带此作答的反馈' })
+    const feedbackBox = panel().getByRole('radio', { name: /PRIVATE_CONFIRMED_FEEDBACK/ })
     await expect(answerBox).not.toBeChecked()
-    await expect(feedbackBox).toBeDisabled()
+    await expect(feedbackBox).toHaveCount(0)
     await answerBox.check(); await feedbackBox.check(); await prepare()
     await expect(preview().getByText('Find the value of y.')).toBeVisible()
     await expect(preview().getByText('Find the value of x.')).toBeVisible()
@@ -210,6 +212,12 @@ test('exports the fixed, authorized version of a new learning material to standa
     expect(answersHtml).toContain('Find the value of x.')
     expect(answersHtml).toContain('PRIVATE_CONFIRMED_FEEDBACK')
     expect(answersHtml).not.toMatch(/PRIVATE_UNSUBMITTED_DRAFT|PRIVATE_RUBRIC|PRIVATE_SOLUTION/)
+    await panel().getByRole('button', { name: '关闭导出' }).click()
+    await page.getByRole('tab', { name: '学习', exact: true }).click()
+    await page.getByLabel('历史题面', { exact: true }).selectOption(String(question.question_revision))
+    await page.getByRole('button', { name: '导出这份反馈', exact: true }).click()
+    await expect(feedbackBox).toBeChecked()
+    await expect(feedbackBox).toHaveAccessibleName(new RegExp(feedbackPage.items[0]!.feedback_id.slice(0, 8)))
     await panel().getByRole('button', { name: '关闭导出' }).click()
     const begin = async () => (await call<{ reservation: { token: string } }>({ type: 'maintenance.begin' })).reservation.token
     const point = (await call<{ active: { id: string; database_sha256: string } }>({ type: 'maintenance.create', token: await begin(), inputs_saved: true, replace_id: null })).active

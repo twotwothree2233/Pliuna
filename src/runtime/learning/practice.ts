@@ -113,8 +113,7 @@ export function confirmLearningFeedback(db: Database.Database, run: HarnessRun, 
   return messageId
 }
 
-export function learningFormFeedback(db: Database.Database, task: string, target: { answerId: string } | { messageId: string }) {
-  return db.prepare(`SELECT f.answer_id, f.message_id, f.request_id, json_extract(m.payload_json,'$.text') AS text
+const formFeedbackQuery = `
     FROM learning_feedback_receipts f JOIN records m ON m.id=f.message_id AND m.task_id=f.task_id AND m.kind='harness.answer'
     JOIN answers a ON a.id=f.answer_id AND a.task_id=f.task_id
     JOIN records submitted ON submitted.id=a.event_id AND submitted.task_id=a.task_id AND submitted.kind='answer.submitted'
@@ -122,7 +121,7 @@ export function learningFormFeedback(db: Database.Database, task: string, target
     JOIN requests q ON q.id=f.request_id AND q.task_id=f.task_id
     JOIN harness_runs h ON h.request_id=q.id AND h.task_id=f.task_id AND h.engine='harness'
     JOIN harness_delivery_receipts d ON d.run_id=h.id AND d.business_ref=m.id AND d.slot_key='practice-feedback'
-    WHERE f.task_id=? AND ${'messageId' in target ? 'f.message_id' : 'f.answer_id'}=?
+    WHERE f.task_id=?
       AND json_extract(m.payload_json,'$.delivery')='learning-feedback' AND json_type(m.payload_json,'$.text')='text'
       AND json_extract(m.payload_json,'$.feedback_for.answer_id')=a.id
       AND json_extract(m.payload_json,'$.feedback_for.view_history_id')=v.id
@@ -130,7 +129,18 @@ export function learningFormFeedback(db: Database.Database, task: string, target
       AND json_extract(m.payload_json,'$.feedback_for.form_id')=a.form_id
       AND json_extract(m.payload_json,'$.request_id')=q.id AND json_extract(m.payload_json,'$.run_id')=h.id
       AND json_extract(m.payload_json,'$.reply_to')=h.input_record_id
-    ORDER BY q.rowid DESC LIMIT 1`).get(task, 'messageId' in target ? target.messageId : target.answerId) as { answer_id: string; message_id: string; request_id: string; text: string } | undefined
+`
+export function learningFormFeedback(db: Database.Database, task: string, target: { answerId: string } | { messageId: string }) {
+  return db.prepare(`SELECT f.answer_id, f.message_id, f.request_id, json_extract(m.payload_json,'$.text') AS text ${formFeedbackQuery}
+    AND ${'messageId' in target ? 'f.message_id' : 'f.answer_id'}=? ORDER BY q.rowid DESC LIMIT 1`)
+    .get(task, 'messageId' in target ? target.messageId : target.answerId) as { answer_id: string; message_id: string; request_id: string; text: string } | undefined
+}
+
+export function listFormFeedback(db: Database.Database, task: string, answer: string, before: number, message?: string) {
+  return db.prepare(`SELECT f.message_id AS feedback_id, f.request_id, q.created_at, q.rowid AS ordinal,
+    substr(json_extract(m.payload_json,'$.text'),1,100) AS excerpt ${formFeedbackQuery}
+    AND f.answer_id=? AND q.rowid<? AND (? IS NULL OR f.message_id=?) ORDER BY q.rowid DESC LIMIT 21`)
+    .all(task, answer, before, message ?? null, message ?? null) as import('../../shared/types').ExportFeedbackVersion[]
 }
 
 export function exportLearningFeedback(db: Database.Database, task: string, messageId: string, answers: readonly string[]) {
