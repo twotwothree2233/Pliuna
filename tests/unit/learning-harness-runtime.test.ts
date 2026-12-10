@@ -356,7 +356,8 @@ it('uses only the candidate entry with no marker, configured fixtures, errors an
 
 it('reopens compatible work, fences incompatible work, and keeps formal data readable under maintenance', async () => {
   const s = setup(), { view, selection, draft } = await practiceForm(s)
-  const answer = { ...selection, expected_state_revision: draft('Original saved answer.', view.state_revision).state_revision, intent_key: randomUUID() }
+  const request_key = randomUUID()
+  const answer = { ...selection, expected_state_revision: draft('Original saved answer.', view.state_revision).state_revision, request_key }
   const official = s.host('answer.submit', answer)
   const previous = legacyInputs(s)
   const retiredVariant = { id: 'learning', version: 1 }
@@ -388,7 +389,7 @@ it('reopens compatible work, fences incompatible work, and keeps formal data rea
   expect(s.db().prepare('SELECT execution,commit_valid FROM calls WHERE id=?').get(local)).toEqual({ execution: 'unknown', commit_valid: 0 })
   const store = roots.at(-1)!.store
   const checkpoint = store.handle({ type: 'maintenance.begin', inputs: [] }) as { reservation: { token: string } }
-  expect(s.host('answer.status', answer)).toEqual(official)
+  expect(s.host('answer.status', { request_key })).toEqual(official)
   expect(s.sync().snapshot!.views).toEqual(expect.arrayContaining([expect.objectContaining({ id: view.id })]))
   expect(() => s.submit('Blocked write')).toThrow(expect.objectContaining({ code: 'MAINTENANCE_BUSY' }))
   store.handle({ type: 'maintenance.cancel', token: checkpoint.reservation.token })
@@ -398,7 +399,7 @@ it('reopens compatible work, fences incompatible work, and keeps formal data rea
   const restarted = s.reopen(true, candidateFeatures)
   restarted.mockResolvedValueOnce(candidatePublish('Recovered from compatible checkpoint.'))
   await vi.waitFor(() => expect(s.status(active)).toMatchObject({ run_id: active.run_id, run_state: 'completed' }))
-  expect(s.host('answer.status', answer)).toEqual(official)
+  expect(s.host('answer.status', { request_key })).toEqual(official)
   expect(s.db().prepare("SELECT count(*) FROM runs WHERE state IN ('running','waiting')").pluck().get()).toBe(0)
   expect(restarted).toHaveBeenCalledOnce()
   noLegacyDispatch(s, previous)
@@ -2949,20 +2950,20 @@ async function practiceForm(s: ReturnType<typeof setup>, question: string = prac
 const feedbackFor = (s: ReturnType<typeof setup>, binding: LearningFeedback, fields: Record<string, unknown> = {}) => s.host('request.submit', { request_key: randomUUID(), model_config_id: config.id, text: '请根据我的正式作答给反馈。', resource_ids: [], import_ids: [], learning_feedback: binding, ...fields }) as Status
 
 it('reconciles an exact answer resubmission and keeps distinct answers and optimistic draft versions', async () => {
-  const s = setup(), { view, selection, draft } = await practiceForm(s), intent_key = randomUUID()
-  const first = { ...selection, expected_state_revision: draft('第一个答案', view.state_revision).state_revision, intent_key }
-  expect(s.host('answer.status', first)).toBeNull()
+  const s = setup(), { view, selection, draft } = await practiceForm(s), request_key = randomUUID()
+  const first = { ...selection, expected_state_revision: draft('第一个答案', view.state_revision).state_revision, request_key }
+  expect(s.host('answer.status', { request_key })).toBeNull()
   const original = s.host('answer.submit', first)
   const later = draft('第二个答案', first.expected_state_revision).state_revision
   expect(() => draft('旧值不得覆盖新值', first.expected_state_revision)).toThrowError(expect.objectContaining({ code: 'VERSION_CONFLICT' }))
   expect(s.host('answer.submit', first)).toEqual(original)
-  expect(s.host('answer.status', first)).toEqual(original)
+  expect(s.host('answer.status', { request_key })).toEqual(original)
   expect(() => s.host('answer.submit', { ...first, expected_state_revision: later })).toThrowError(expect.objectContaining({ code: 'ANSWER_INTENT_CONFLICT' }))
-  const fresh = s.host('answer.submit', { ...first, expected_state_revision: later, intent_key: randomUUID() })
+  const fresh = s.host('answer.submit', { ...first, expected_state_revision: later, request_key: randomUUID() })
   expect(fresh).not.toEqual(original)
   expect(s.db().prepare('SELECT value_json FROM answers ORDER BY rowid').all()).toEqual([{ value_json: '{"response":"第一个答案"}' }, { value_json: '{"response":"第二个答案"}' }])
   s.reopen()
-  expect(s.host('answer.status', first)).toEqual(original)
+  expect(s.host('answer.status', { request_key })).toEqual(original)
   expect(s.sync().snapshot!.views[0]!.draft).toEqual({ response: '第二个答案' })
 })
 
@@ -2980,9 +2981,9 @@ it('waits after an explicit tool call and wakes once after the precise legacy fo
   const cancelledBinding = { ...selection, intent_key: randomUUID() }, cancelled = feedbackFor(s, cancelledBinding)
   await vi.waitFor(() => expect(s.status(cancelled).run_state).toBe('waiting'))
   s.act('run.cancel', cancelled.run_id)
-  s.host('answer.submit', { ...cancelledBinding, expected_state_revision: after })
+  expect(() => s.host('answer.submit', { ...cancelledBinding, expected_state_revision: after })).toThrow(expect.objectContaining({ code: 'LEARNING_ANSWER_UNAVAILABLE' }))
   expect(s.status(cancelled).run_state).toBe('cancelled')
-  const other = s.host('answer.submit', { ...binding, intent_key: randomUUID(), expected_state_revision: after }) as { answer_id: string }
+  const other = s.host('answer.submit', { ...selection, expected_state_revision: after }) as { answer_id: string }
   expect(s.status(waiting).run_state).toBe('waiting')
   expect(() => feedbackFor(s, { answer_id: other.answer_id }, { task_id: s.otherTask() })).toThrowError(expect.objectContaining({ code: 'LEARNING_ANSWER_UNAVAILABLE' }))
   const waitId = s.flow(waiting.run_id).todo.items.find(item => item.kind === 'practice')!.id
@@ -2993,15 +2994,45 @@ it('waits after an explicit tool call and wakes once after the precise legacy fo
   expect(s.flow(waitId, 'wait').located_todo).toMatchObject({ kind: 'practice', id: waitId, view_id: selection.view_id })
   completion.mockResolvedValueOnce(group(tool('form-feedback', '{"delivery":"practice_feedback","text":"你解释了回滚。下一步补充原子性的边界。"}', 'deliver_learning_reply'))).mockResolvedValueOnce(text(''))
   expect(s.status(waiting).run_state).toBe('waiting')
-  const submitted = { ...binding, expected_state_revision: after }
+  const abandonedKey = randomUUID(), submitted = { ...binding, request_key: randomUUID(), expected_state_revision: after }
+  expect(s.host('host.learning.request', { request_key: abandonedKey })).toBeNull()
+  expect(s.host('host.learning.request.abandon', { request_key: abandonedKey })).toMatchObject({ state: 'abandoned' })
+  expect(() => s.host('answer.submit', { ...submitted, request_key: abandonedKey })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_ABANDONED' }))
   const original = s.host('answer.submit', submitted)
   expect(s.host('answer.submit', submitted)).toEqual(original)
+  expect(s.host('answer.submit', { ...submitted, request_key: randomUUID() })).toEqual(original)
+  expect(s.host('answer.status', { request_key: binding.intent_key })).toBeNull()
+  expect(s.host('answer.status', { request_key: submitted.request_key })).toEqual(original)
+  expect(s.host('host.learning.request.abandon', { request_key: submitted.request_key })).toMatchObject({ state: 'answer_accepted', answer: original })
+  const updated = draft('冲突的答案', after).state_revision
+  expect(() => s.host('answer.submit', { ...submitted, request_key: randomUUID(), expected_state_revision: updated })).toThrow(expect.objectContaining({ code: 'ANSWER_INTENT_CONFLICT' }))
   await vi.waitFor(() => expect(s.status(waiting).run_state).toBe('completed'))
   expect(completion).toHaveBeenCalledTimes(2)
   expect(s.flow(waiting.run_id).request).toMatchObject({ group: 'ended', todo_count: 0 })
   expect(s.flow(waiting.run_id).delivery.items).toContainEqual(expect.objectContaining({ id: 'practice-feedback', confirmed: true }))
   expect(s.db().prepare("SELECT count(*) AS n FROM harness_events WHERE run_id=? AND kind='wait.resolved'").get(waiting.run_id)).toEqual({ n: 1 })
   expect(s.db().prepare('SELECT answer_id FROM learning_feedback_receipts').all()).toEqual([{ answer_id: (original as { answer_id: string }).answer_id }])
+})
+
+it('consumes the precise form submitted before the Agent registers its wait', async () => {
+  const s = setup(), { view, selection, draft } = await practiceForm(s)
+  const binding = { ...selection, intent_key: randomUUID() }
+  const fields = { ...binding, expected_state_revision: draft('Already submitted', view.state_revision).state_revision, request_key: randomUUID() }
+  let register!: (value: Completion) => void
+  s.complete.mockImplementationOnce(() => new Promise(resolve => { register = resolve }))
+  const waiting = feedbackFor(s, binding)
+  await vi.waitFor(() => expect(register).toBeTypeOf('function'))
+  expect(s.db().prepare('SELECT count(*) FROM harness_waits').pluck().get()).toBe(0)
+  const answer = s.host('answer.submit', fields)
+  expect(s.host('answer.status', { request_key: fields.request_key })).toEqual(answer)
+  s.complete.mockResolvedValueOnce(text('Received the original answer.'))
+  register(group(tool('wait-for-the-form', '{}', 'await_learning_answer')))
+  await vi.waitFor(() => expect(s.status(waiting).run_state).toBe('completed'))
+  const messages = s.complete.mock.calls.at(-1)![2]
+  expect(result(messages, 'wait-for-the-form')).toMatchObject({ status: 'ok', data: { state: 'submitted' } })
+  expect(JSON.stringify(messages)).toContain('Already submitted')
+  expect(s.db().prepare("SELECT count(*) FROM harness_events WHERE run_id=? AND kind='wait.opened'").pluck().get(waiting.run_id)).toBe(0)
+  expect(s.db().prepare('SELECT count(*) FROM answers').pluck().get()).toBe(1)
 })
 
 it.each([4, 8, 32])('runs %s mixed learning requests with a parked practice and no leaked attempts', async size => {
@@ -3070,7 +3101,7 @@ it.each([4, 8, 32])('runs %s mixed learning requests with a parked practice and 
 
 it('grades a previously submitted answer against its frozen question after failure and deduplicates the formal feedback', async () => {
   const s = setup(), { view, selection, draft } = await practiceForm(s)
-  const { answer_id } = s.host('answer.submit', { ...selection, intent_key: randomUUID(), expected_state_revision: draft('原题的答案', view.state_revision).state_revision }) as { answer_id: string }
+  const { answer_id } = s.host('answer.submit', { ...selection, expected_state_revision: draft('原题的答案', view.state_revision).state_revision }) as { answer_id: string }
   const saved = { answer_id }
   const changed = await practiceForm(s, '已经换版的题目？')
   const changedResource = s.db().prepare('SELECT bundle_resource_id FROM views WHERE id=?').pluck().get(changed.view.id)
@@ -3105,7 +3136,7 @@ it('reads original formal history and exports selected feedback while hiding leg
   const s = setup(), { selection, draft, view } = await practiceForm(s)
   const submit = (value: string, state: number) => {
     const next = draft(value, state).state_revision
-    const answer = s.host('answer.submit', { ...selection, expected_state_revision: next, intent_key: randomUUID() }) as { answer_id: string }
+    const answer = s.host('answer.submit', { ...selection, expected_state_revision: next }) as { answer_id: string }
     return { ...answer, next: s.sync().snapshot!.views[0]!.state_revision }
   }
   const chosen = submit('PERSONAL_CHOSEN', view.state_revision), other = submit('PERSONAL_OTHER', chosen.next)
@@ -3198,7 +3229,8 @@ it('isolates unknown writes before restore and revokes the wait and old lease in
   const restored = new HarnessKernel(s.db(), [])
   expect(restored.waiting(oldWork, oldWait)).toBe(false)
   expect(() => restored.guard(oldRun, oldWork)).toThrow()
-  expect(s.host('answer.submit', fields)).toMatchObject({ answer_id: expect.any(String) })
+  expect(() => s.host('answer.submit', fields)).toThrow(expect.objectContaining({ code: 'LEARNING_ANSWER_UNAVAILABLE' }))
+  expect(s.host('answer.submit', { ...fields, intent_key: undefined })).toMatchObject({ answer_id: expect.any(String) })
   expect(s.status(waiting).run_state).toBe('cancelled')
   expect(s.complete).toHaveBeenCalledTimes(beforeRestore)
 })
@@ -3227,9 +3259,9 @@ it('runs independent publication and queries while an original plugin effect awa
 
 it('closes the new route on a failed reference check while retaining old reads', async () => {
   const s = setup(), { selection, view, draft } = await practiceForm(s)
-  const fields = { ...selection, intent_key: randomUUID(), expected_state_revision: draft('preserved answer', view.state_revision).state_revision }
+  const fields = { ...selection, request_key: randomUUID(), expected_state_revision: draft('preserved answer', view.state_revision).state_revision }
   const receipt = s.host('answer.submit', fields)
-  s.db().prepare('UPDATE learning_answer_intents SET view_revision=view_revision+1 WHERE intent_key=?').run(fields.intent_key)
+  s.db().prepare('UPDATE learning_answer_intents SET view_revision=view_revision+1 WHERE intent_key=?').run(`submission:${fields.request_key}`)
   s.reopen(true)
   expect(roots.at(-1)!.store.handle({ type: 'model.list' })).toMatchObject({ features: { learning_harness: false } })
   expect(s.sync().snapshot!.answers).toMatchObject([{ id: (receipt as { answer_id: string }).answer_id, value: { response: 'preserved answer' } }])
@@ -3733,7 +3765,7 @@ it('gates a private answer behind the exact formal question, never the draft', a
   await vi.waitFor(() => expect(s.status(action).run_state).toBe('completed'))
   expect(s.messages().find(item => item.request_id === action.request_id && item.role === 'assistant')?.text).toBe('提交正式答案后可打开。')
   expect(JSON.stringify(s.sync())).not.toContain(privateAnswer)
-  s.host('answer.submit', { ...selection, expected_state_revision: saved.state_revision, intent_key: randomUUID() })
+  s.host('answer.submit', { ...selection, expected_state_revision: saved.state_revision, request_key: randomUUID() })
   expect(open()).toMatchObject({ state: 'opened' })
   expect(learningView(s)?.help.solution).toEqual({ state: 'opened', text: privateAnswer })
 })
@@ -3771,7 +3803,7 @@ it('records actual help and transferred attempts separately from drafts, prior a
   s.host('host.learning.help', { object_id, purpose: 'hint', model_config_id: config.id }); learningView(s)
   const saved = draft('answer remains a draft', view.state_revision)
   expect(history().facts).toHaveLength(0)
-  const submit = { ...selection, expected_state_revision: saved.state_revision, intent_key: randomUUID() }
+  const submit = { ...selection, expected_state_revision: saved.state_revision, request_key: randomUUID() }
   const formal = s.host('answer.submit', submit) as { answer_id: string }
   expect(s.host('answer.submit', submit)).toEqual(formal)
   const [record] = history().facts

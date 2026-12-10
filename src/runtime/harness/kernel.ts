@@ -28,6 +28,9 @@ export type InputReference = WaitKey & Readonly<{ inputId: string }>
 export type InputReply = Readonly<{ source: 'user' | 'parent'; state: 'answered' | 'closed'; question?: string; answer?: string; reason?: string; closure_note?: string }>
 export type InputHandoff = InputReference & Readonly<{ id: string; waitId: string; acceptedRound: number | null }>
 export const parentQuestionWait = 'harness.parent-question'
+export const hostToolWait = 'harness.host-tool'
+export type HostToolWait = { id: string; runId: string; taskId: string; workId: string; operationKey: string }
+export type HostToolResult = { value: unknown } | { error: { code: string; message: string } }
 type WorkQuestion = { id: string; child_id: string; parent_id: string; question: string; state: 'pending' | 'answered' | 'closed';
   answer: string | null; reason: string | null; reply_operation: string | null; grants_json: string }
 export type ChildQuestionResponse = { action: 'progress'; body: string } | { action: 'answer'; body: string } | { action: 'close'; body: string | null }
@@ -780,6 +783,46 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
       fail('HARNESS_OPERATION_UNKNOWN', 'The original tool operation no longer holds execution authority')
   }
 
+  openHostToolWaits(): HostToolWait[] {
+    return this.db.prepare(`SELECT v.id,h.id runId,h.task_id taskId,w.id workId,v.operation_key operationKey
+      FROM harness_waits v JOIN harness_work w ON w.id=v.work_id JOIN harness_runs h ON h.id=w.run_id
+      WHERE v.kind=? AND v.state='open' AND w.state='waiting' AND h.state IN ('queued','running','waiting') ORDER BY v.rowid`).all(hostToolWait) as HostToolWait[]
+  }
+
+  guardHostToolWait(wait: HostToolWait): void {
+    if (!this.db.prepare(`SELECT 1 FROM harness_waits v JOIN harness_work w ON w.id=v.work_id
+      JOIN harness_runs h ON h.id=w.run_id JOIN tasks t ON t.id=h.task_id
+      JOIN harness_operation_state o ON o.work_id=w.id AND o.operation_key=v.operation_key
+      WHERE v.id=@id AND v.kind=@kind AND v.state='open' AND v.subject=@operationKey AND v.operation_key=@operationKey
+      AND w.id=@workId AND w.state='waiting' AND h.id=@runId AND h.task_id=@taskId AND h.engine='harness'
+      AND t.state='active' AND h.state IN ('queued','running','waiting') AND h.reason IS NOT 'paused' AND o.state='dispatched'
+      AND NOT EXISTS (SELECT 1 FROM harness_runs n WHERE n.task_id=h.task_id AND n.target_id=h.target_id AND n.generation>h.generation)`)
+      .get({ ...wait, kind: hostToolWait })) fail('HARNESS_WAIT_INVALID', 'The original host operation is no longer waiting.')
+  }
+
+  resolveHostToolWait(wait: HostToolWait, result: HostToolResult, admit: boolean): void {
+    this.db.transaction(() => {
+      this.guardHostToolWait(wait)
+      const run = this.run(wait.taskId, wait.runId)
+      this.db.prepare('INSERT INTO harness_mailbox(work_id,kind,subject,body_json,consumed_by) VALUES (?,?,?,?,?)')
+        .run(wait.workId, hostToolWait, wait.operationKey, JSON.stringify(result), wait.id)
+      this.db.prepare("UPDATE harness_waits SET state='resolved' WHERE id=?").run(wait.id)
+      // A host lookup wakes only its own work; sibling attempts keep their leases.
+      this.db.prepare("UPDATE harness_work SET state='ready' WHERE id=?").run(wait.workId)
+      this.event(run.id, 'wait.resolved', wait.id)
+      if (admit) {
+        this.db.prepare("UPDATE harness_runs SET state='queued',reason=NULL WHERE id=?").run(run.id)
+        this.db.prepare("UPDATE requests SET state='queued' WHERE id=? AND state='started'").run(run.requestId)
+      } else this.refreshLive(run)
+    }).immediate()
+  }
+
+  hostToolResult(work: HarnessWork, operationKey: string): HostToolResult | undefined {
+    const body = this.db.prepare(`SELECT m.body_json FROM harness_mailbox m JOIN harness_waits v ON v.id=m.consumed_by AND v.work_id=m.work_id
+      WHERE m.work_id=? AND m.kind=? AND m.subject=? AND v.state='resolved' AND v.operation_key=m.subject`).pluck().get(work.id, hostToolWait, operationKey) as string | undefined
+    return body === undefined ? undefined : JSON.parse(body) as HostToolResult
+  }
+
   receive(run: HarnessRun, work: HarnessWork, key: WaitKey, payload: unknown, resume: 'running' | 'queued' = 'running'): boolean {
     return this.db.transaction(() => {
       const current = this.run(run.taskId, run.id)
@@ -1298,7 +1341,7 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
 
   private fence(runId: string, preserveWorkWaits = false): void {
     this.fenceAttempts(runId)
-    this.db.prepare("UPDATE harness_waits SET state='closed' WHERE work_id IN (SELECT id FROM harness_work WHERE run_id=?) AND state='open' AND (?=0 OR kind NOT IN ('harness.work','harness.input'))").run(runId, Number(preserveWorkWaits))
+    this.db.prepare("UPDATE harness_waits SET state='closed' WHERE work_id IN (SELECT id FROM harness_work WHERE run_id=?) AND state='open' AND (?=0 OR kind NOT IN ('harness.work','harness.input',?))").run(runId, Number(preserveWorkWaits), hostToolWait)
   }
 
   private fenceAttempts(runId: string): void {
@@ -1308,7 +1351,7 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
   private requeue(runId: string, requestId: string, event: string, preserveWorkWaits = false): void {
     this.db.prepare("UPDATE harness_runs SET state='queued',reason=NULL WHERE id=?").run(runId)
     this.db.prepare(`UPDATE harness_work SET state='ready' WHERE run_id=? AND state IN ('running','waiting')
-      AND (?=0 OR NOT EXISTS(SELECT 1 FROM harness_waits WHERE work_id=harness_work.id AND state='open' AND kind IN ('harness.work','harness.input')))`).run(runId, Number(preserveWorkWaits))
+      AND (?=0 OR NOT EXISTS(SELECT 1 FROM harness_waits WHERE work_id=harness_work.id AND state='open' AND kind IN ('harness.work','harness.input',?)))`).run(runId, Number(preserveWorkWaits), hostToolWait)
     this.db.prepare("UPDATE requests SET state='queued' WHERE id=? AND state='started'").run(requestId)
     this.event(runId, event)
   }

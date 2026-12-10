@@ -132,7 +132,7 @@ export class MaterialPractice {
     if (prior?.request_id && prior.kind === 'formative' && JSON.parse(prior.body ?? 'null')?.text !== text) return conflict()
     if (!prior) this.db.prepare('INSERT INTO learning_material_attempts VALUES (?,?,?,?,?,?,NULL,?,?)')
       .run(...identity(task, q), binding.intent_key, binding.formative ? 'formative' : 'formal', request, value ? JSON.stringify(value) : null)
-    else if (!prior.request_id || binding.answer_id) this.db.prepare('UPDATE learning_material_attempts SET request_id=? WHERE task_id=? AND intent_key=?').run(request, task, binding.intent_key)
+    else this.db.prepare('UPDATE learning_material_attempts SET request_id=? WHERE task_id=? AND intent_key=?').run(request, task, binding.intent_key)
     if (value) this.continuity.materialAttempt(task, q, object, request, false)
     return answer
   }
@@ -213,7 +213,12 @@ export class MaterialPractice {
       if (raw.action === 'stop') {
         const object = this.object(task, q, target, false)
         if (object) this.guidance.stopMaterial(task, object)
-        const runs = this.db.prepare(`SELECT h.id FROM learning_material_attempts a JOIN harness_runs h USING(task_id,request_id)
+        const runs = this.db.prepare(`SELECT h.id FROM learning_material_attempts a JOIN requests q ON q.task_id=a.task_id
+          AND json_extract(q.input_json,'$.learning_feedback.intent_key')=a.intent_key
+          AND json_extract(q.input_json,'$.learning_feedback.material_question.document_id')=a.document_id
+          AND json_extract(q.input_json,'$.learning_feedback.material_question.block_id')=a.block_id
+          AND json_extract(q.input_json,'$.learning_feedback.material_question.question_revision')=a.question_revision
+          JOIN harness_runs h ON h.task_id=q.task_id AND h.request_id=q.id
           WHERE a.task_id=? AND a.document_id=? AND a.block_id=? AND a.question_revision=? AND h.state IN ('queued','running','waiting')`)
           .pluck().all(...identity(task, q)) as string[]
         for (const run of runs) this.cancel(task, run)
@@ -245,8 +250,9 @@ export class MaterialPractice {
       .all(...identity(task, q)) as (Attempt & { state: string | null })[]
     return { question: publicExercise(target.body), current: target.current, history: this.versions(task, q), help,
       ...(object ? { review_object: object } : {}), draft: this.draft(task, q), attempts: rows.map(row => {
-        const confirmed = this.feedback(task, row.intent_key)
+        const confirmed = row.request_id ? this.feedback(task, row.intent_key, row.request_id) : undefined
         return { kind: row.kind, intent_key: row.intent_key, response: JSON.parse(row.body!), state: row.state ?? 'submitted',
+        in_progress: row.state === 'queued' || row.state === 'running' || row.state === 'waiting',
         ...(row.request_id ? { request_id: row.request_id } : {}), ...(row.answer_id ? { answer_id: row.answer_id } : {}),
         ...(confirmed ? { feedback: confirmed.text } : {}),
         }

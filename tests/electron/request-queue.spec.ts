@@ -277,10 +277,10 @@ for (const mode of ['submit', 'lookup', 'switch', 'reload'] as const) {
           await lookup.click(); await expect.poll(async () => (await state()).held).toBe(true)
           await open('Other workspace'); await input.fill('Other task draft')
           await release(); await expect(input).toHaveValue('Other task draft')
-          expect(await pending()).toBe(key)
+          await expect.poll(pending).toBeNull()
           expect((await call<{ items: RequestRow[] }>({ type: 'request.list', task_id: other })).items).toHaveLength(0)
-          await open('Original workspace'); await input.fill('New draft on the original task')
-          await lookup.click(); await expect(lookup).toBeHidden()
+          await open('Original workspace'); await expect(input).toHaveValue(''); await input.fill('New draft on the original task')
+          await expect(lookup).toBeHidden()
           await expect(input).toHaveValue('New draft on the original task')
         } else {
           await page.reload(); await open('Original workspace'); await expect(lookup).toBeEnabled()
@@ -301,7 +301,7 @@ for (const mode of ['submit', 'lookup', 'switch', 'reload'] as const) {
 }
 
 for (const mode of ['not-forwarded', 'retry-original', 'accepted-restart', 'abandoned-restart', 'late-abandon'] as const) {
-  test(`reconciles the original composer key: ${mode}`, async ({ reflectionModel }) => {
+  test(`reconciles the original composer key: ${mode}`, async ({ reflectionModel }, info) => {
     const root = await mkdtemp(join(tmpdir(), 'pliuna-request-key-'))
     const launch = () => electron.launch({ executablePath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root } })
     let app = await launch(), page = await app.firstWindow()
@@ -335,7 +335,8 @@ for (const mode of ['not-forwarded', 'retry-original', 'accepted-restart', 'aban
           const result = await original(event, request)
           if (request.type === 'host.learning.request.abandon') {
             if (mode === 'late-abandon') {
-              await new Promise<void>(resolve => { state.release = resolve; state.abandoned = true })
+              state.abandoned = true
+              await new Promise<void>(resolve => { state.release = resolve })
             } else if (mode === 'abandoned-restart') { state.abandoned = true; return lost }
           }
           return result
@@ -354,19 +355,25 @@ for (const mode of ['not-forwarded', 'retry-original', 'accepted-restart', 'aban
       const { attempts: [original] } = await state()
       const request_key = original.request_key
       if (mode === 'retry-original') {
+        await open('Independent composer'); await expect(lookup()).toBeHidden()
+        await open('Recoverable composer'); await expect(retry()).toBeEnabled()
         await lookup().click(); await expect(page.getByText(/暂未查到原请求/)).toBeVisible()
         expect((await state()).attempts).toHaveLength(1)
         await input().fill('next draft'); await page.getByRole('button', { name: '开始辅导', exact: true }).click()
         await retry().click(); await expect(lookup()).toBeHidden(); await expect(input()).toHaveValue('next draft')
-        expect((await state()).attempts).toEqual([original, original]); expect(await list()).toEqual([expect.objectContaining({ text: 'original payload' })]); return
+        const { attempts } = await state(), saved = await list()
+        expect(attempts).toEqual([original, original]); expect(saved).toEqual([expect.objectContaining({ text: 'original payload' })])
+        await info.attach('composer-retry', { contentType: 'application/json', body: JSON.stringify({ request_key, attempted_sends: attempts.length,
+          accepted_rows: saved.length, retained_draft: await input().inputValue() }) })
+        return
       }
       if (mode === 'late-abandon') {
-        await abandon().click(); await expect.poll(async () => (await state()).abandoned).toBe(true)
+        await abandon().click(); await expect.poll(async () => (await state()).abandoned, { timeout: 4000 }).toBe(true)
         await open('Independent composer'); await input().fill('independent draft')
         await app.evaluate(({ ipcMain }) => (ipcMain as any).composerTest.release())
         await expect(input()).toHaveValue('independent draft')
-        await open('Recoverable composer'); await input().fill('next draft in original task')
-        await lookup().click(); await expect(lookup()).toBeHidden(); await expect(input()).toHaveValue('next draft in original task')
+        await open('Recoverable composer'); await expect(lookup()).toBeHidden()
+        await input().fill('next draft in original task'); await expect(input()).toHaveValue('next draft in original task')
         expect(await list()).toHaveLength(0); return
       }
       if (mode === 'abandoned-restart') {
@@ -494,6 +501,35 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     }
     const peerWrites = await count(peer)
     expect(peerWrites).toEqual({ requests: 2, inputs: 2, practice_inputs: 0, answers: 0, runs: 2, feedback: 0 })
+    const stopOrders = []
+    for (const first of ['stop', 'answer'] as const) {
+      const task_id = await createTask(`Independent answer before ${first}`)
+      const seed = await invoke<RequestRow>(desktop, { type: 'request.submit', task_id, request_key: randomUUID(), text: 'Publish the matrix exercise.',
+        model_config_id: practiceModel, resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material' } })
+      await expect.poll(() => invoke<RequestRow>(desktop, { type: 'request.status', task_id, request_id: seed.request_id })).toMatchObject({ run_state: 'completed' })
+      const material = (await invoke<LearningMaterialPage>(desktop, { type: 'host.learning.materials', task_id })).materials[0]!
+      const original = { type: 'host.learning.practice', action: 'submit', task_id, request_key: randomUUID(), intent_key: randomUUID(),
+        question: { document_id: material.document_id, block_id: 'block-1', question_revision: 1 }, response: { choice: 0 } } as const
+      const lookup = { type: 'host.learning.request', task_id, request_key: original.request_key } as const
+      const before = await count(task_id)
+      if (first === 'answer') {
+        const originalReceipt = await invoke(webA, original)
+        expect(await invoke(webB, original)).toEqual(originalReceipt)
+        expect(await invoke(webB, { ...original, request_key: randomUUID() })).toEqual(originalReceipt)
+        expect(await request(webB, { ...original, request_key: randomUUID(), response: { choice: 1 } })).toMatchObject({ ok: false, error: { code: 'LEARNING_ANSWER_INTENT_CONFLICT' } })
+      }
+      await invoke(desktop, { type: 'task.stop', task_id })
+      if (first === 'stop') {
+        expect(await request(webA, original)).toMatchObject({ ok: false, error: { code: 'REQUEST_TASK_INACTIVE' } })
+        expect(await invoke(webB, lookup)).toBeNull()
+      } else {
+        expect(await invoke(webB, original)).toMatchObject({ answer_id: expect.any(String) })
+        expect(await invoke(webA, lookup)).toMatchObject({ state: 'answer_accepted', answer: { answer_id: expect.any(String) } })
+      }
+      const after = await count(task_id)
+      expect(after).toEqual({ ...before, answers: Number(first === 'answer') })
+      stopOrders.push({ first, original, lookup, after })
+    }
     const reservation = { type: 'maintenance.begin' } as const
     const attempts = await Promise.all([desktop, webA, webB].map(page => request(page, reservation)))
     expect(attempts.filter(result => result.ok)).toHaveLength(1)
@@ -510,6 +546,12 @@ test('orders same-key admission and maintenance across desktop and two Web clien
       expect(await invoke(desktop, { type: 'host.learning.request', task_id: row.task_id, request_key: row.request_key })).toMatchObject(
         row.winner === 'submit' ? { request_id: (row.result as RequestRow).request_id, run_id: (row.result as RequestRow).run_id } : { state: 'abandoned', request_key: row.request_key })
       expect(await count(row.task_id)).toEqual(row.writes)
+    }
+    for (const { first, lookup, after } of stopOrders) {
+      const result = await invoke(desktop, lookup)
+      if (first === 'answer') expect(result).toMatchObject({ state: 'answer_accepted', answer: { answer_id: expect.any(String) } })
+      else expect(result).toBeNull()
+      expect(await count(lookup.task_id)).toEqual(after)
     }
     const staleWeb = await client(), { task_id, question } = retained
     const old = await invoke<{ runtime_epoch: string; workspace_generation: string }>(staleWeb, { type: 'task.snapshot', task_id })
@@ -531,7 +573,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     expect(await invoke(desktop, { type: 'host.learning.request', ...oldIdentity, expected_epoch: fresh.runtime_epoch })).toBeNull()
     expect(await invoke(desktop, { type: 'host.learning.practice', task_id, question, action: 'view' })).toMatchObject({ current: true, attempts: [] })
     expect(await invoke(desktop, { type: 'request.list', task_id })).toMatchObject({ items: [{ text: 'Publish the matrix exercise.' }] })
-    await info.attach('three-client-admission', { contentType: 'application/json', body: JSON.stringify({ evidence, peer, peerWrites,
+    await info.attach('three-client-admission', { contentType: 'application/json', body: JSON.stringify({ evidence, stopOrders, peer, peerWrites,
       reservationResults: attempts.map(result => result.ok ? 'granted' : result.error.code), point: published.active.id, staleResults }, null, 2) })
   } finally { await app.close().catch(() => {}); await provider.close(); await rm(root, { recursive: true, force: true }) }
 })

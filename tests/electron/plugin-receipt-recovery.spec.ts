@@ -11,6 +11,12 @@ import type { FlowDetail } from '../../src/shared/execution-flow'
 import { pluginReceiptFixture } from '../helpers/plugin-receipt-fixture'
 import { modelServer, textStream, toolStream } from '../helpers/model-server'
 
+function businessReceipt(value: unknown) {
+  if (!value || typeof value !== 'object') return value
+  const { receipt_cleanup: _cleanup, ...receipt } = value as Record<string, unknown>
+  return receipt
+}
+
 async function receiptExitGateBuild(root: string, ledger: string) {
   const isolated = join(root, 'instrumented-app')
   await mkdir(isolated)
@@ -103,6 +109,7 @@ test('reconciles the original plugin receipt through desktop and agent after pro
     await app!.evaluate(({ BrowserWindow }, url) => { const window = new BrowserWindow({ show: false }); void window.loadURL(url) }, origin)
     const web = await opened
     await web.waitForFunction(() => !!window.pliuna)
+    await web.setViewportSize({ width: 1360, height: 880 })
     return web
   }
   const launch = async () => {
@@ -176,19 +183,19 @@ test('reconciles the original plugin receipt through desktop and agent after pro
       await expect.poll(original).toBeDefined()
       return (await original())!
     }
-    const openTask = async () => {
-      const task = page.getByRole('button', { name: /Plugin receipt task/ }).first()
+    const openTask = async (from: Page) => {
+      const task = from.getByRole('button', { name: /Plugin receipt task/ }).first()
       await task.click()
-      await page.getByRole('tab', { name: '执行流程', exact: true }).click()
+      await from.getByRole('tab', { name: '执行流程', exact: true }).click()
     }
-    const openPending = async (requestId: string) => {
-      await openTask()
-      const row = page.locator(`[data-flow-request="${requestId}"]`)
+    const openPending = async (requestId: string, from = page) => {
+      await openTask(from)
+      const row = from.locator(`[data-flow-request="${requestId}"]`)
       const expand = row.locator('[data-flow-control="expand"]')
       await expect(expand).toBeVisible()
       if (await expand.getAttribute('aria-expanded') !== 'true') await expand.click()
       await row.getByRole('button', { name: '查看原操作', exact: true }).last().click()
-      return page.getByRole('dialog', { name: '原操作结果' })
+      return from.getByRole('dialog', { name: '原操作结果' })
     }
     const initial = await submit(crashHost, task_id, webA); await approve(initial.run_id)
     const h = await persisted(crashHost)
@@ -204,7 +211,30 @@ test('reconciles the original plugin receipt through desktop and agent after pro
     const check = details.getByRole('button', { name: '核对原插件回执' })
     await check.click()
     await expect(details.getByText('可信来源尚无原回执，可以稍后核对。')).toBeVisible()
-    await details.getByRole('button', { name: '关闭弹窗', exact: true }).click()
+    let cancelledLookup: { operation: string; supervisor: number } | undefined
+    if (process.platform !== 'win32') {
+      await writeFile(fixture.gate(h.operation), '')
+      const webDialog = await openPending(initial.request_id, webA)
+      const webCheck = webDialog.getByRole('button', { name: '核对原插件回执' })
+      await check.click()
+      await expect.poll(async () => (await ids('lookup', h.operation)).length).toBe(2)
+      await webCheck.click()
+      await expect(webDialog.getByRole('button', { name: '正在核对原插件回执…' })).toBeDisabled()
+      await details.getByRole('button', { name: '关闭弹窗', exact: true }).click()
+      await expect(details).toBeHidden()
+      const lookups = (await fixture.trace()).filter(row => row.type === 'lookup' && row.operation === h.operation)
+      expect(lookups).toHaveLength(2)
+      cancelledLookup = { operation: h.operation, supervisor: lookups[1]!.supervisor! }
+      const lookupAlive = () => { try { process.kill(-cancelledLookup!.supervisor, 0); return true } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') return false
+        throw error
+      } }
+      expect(lookupAlive()).toBe(true)
+      await webA.reload()
+      await expect.poll(lookupAlive).toBe(false)
+      expect(await settledEvents(h.operation)).toMatchObject({ events: 0, records: 1 })
+      await rm(fixture.gate(h.operation))
+    } else await details.getByRole('button', { name: '关闭弹窗', exact: true }).click()
     const collision = await submit(overlap, task_id, webA)
     const peerReadRequest = await submit(peerRead, task_id, webB)
     const other = await submit(ordinary, peer, webA)
@@ -234,8 +264,8 @@ test('reconciles the original plugin receipt through desktop and agent after pro
     const dialog = await openPending(live.request_id)
     await app!.evaluate(({ ipcMain }) => {
       const handlers = (ipcMain as any)._invokeHandlers, original = handlers.get('pliuna:request')
-      handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
-        const answer = await original(event, input)
+      handlers.set('pliuna:request', async (event: unknown, input: HostRequest, caller: unknown) => {
+        const answer = await original(event, input, caller)
         if (input.type === 'plugin.operation.status' && answer.ok) {
           handlers.set('pliuna:request', original)
           return { ok: false, error: { code: 'UNKNOWN_RESULT', message: 'Injected receipt response loss after host settlement' } }
@@ -255,10 +285,10 @@ test('reconciles the original plugin receipt through desktop and agent after pro
     expect(await settledEvents(p.operation)).toMatchObject({ events: 0, records: 1 })
     await rm(fixture.gate(p.operation))
     const [webProof, otherWebProof] = await Promise.all([fromA, fromB])
-    expect(webProof).toEqual(otherWebProof)
+    expect(businessReceipt(webProof)).toEqual(businessReceipt(otherWebProof))
     expect(webProof).toMatchObject({ operation_id: p.operation, execution: 'success', data: { value: crashPlugin } })
     await expect(dialog.getByRole('alert')).toContainText(/UNKNOWN_RESULT|Injected receipt response loss/)
-    await expect.poll(() => agentBefore).toEqual(webProof)
+    await expect.poll(() => businessReceipt(agentBefore)).toEqual(businessReceipt(webProof))
     await expect.poll(() => state(live.request_id)).toBe('waiting')
     const detail = await call<FlowDetail>({ type: 'host.execution.flow', task_id, mode: 'locate', target: { kind: 'request', id: live.request_id } })
     clarification = detail.todo.items.find(item => item.kind === 'clarification')?.id ?? clarification
@@ -266,11 +296,11 @@ test('reconciles the original plugin receipt through desktop and agent after pro
     const settled = await settledEvents(p.operation)
     expect(settled).toMatchObject({ events: 1, records: 1 })
     await restart()
-    expect((await readCall(task_id, p.operation)).data.result_data).toEqual(webProof)
-    expect(await call(peek(task_id, p.operation))).toEqual(webProof)
+    expect(businessReceipt((await readCall(task_id, p.operation)).data.result_data)).toEqual(businessReceipt(webProof))
+    expect(businessReceipt(await call(peek(task_id, p.operation)))).toEqual(businessReceipt(webProof))
     await submit('Yes, read the same original receipt.', task_id, webA, clarification)
     await wait(live.request_id)
-    expect(agentAfter).toEqual(webProof)
+    expect(businessReceipt(agentAfter)).toEqual(businessReceipt(webProof))
     expect(await settledEvents(p.operation)).toEqual(settled)
     expect(await ids('lookup', p.operation)).toEqual([p.operation])
     expect(await ids('execute', p.operation)).toEqual([p.operation])
@@ -309,7 +339,7 @@ test('reconciles the original plugin receipt through desktop and agent after pro
       expect(await state(cancelled.request_id, cancelled.task)).toBe('cancelled')
       await rm(fixture.gate(cancelled.operation))
       const proof = await checked
-      expect(proof).toMatchObject({ operation_id: cancelled.operation, execution: 'success' })
+      expect(proof).toMatchObject({ operation_id: cancelled.operation, execution: 'success', receipt_cleanup: 'unconfirmed' })
       await expect.poll(() => readFile(join(fixture.ledger, `${group}.exit-probe`), 'utf8').then(() => true, () => false)).toBe(true)
       const study = await submit(ordinary, peer, webA)
       await wait(study.request_id, peer)
@@ -333,7 +363,7 @@ test('reconciles the original plugin receipt through desktop and agent after pro
       }
       expect(await request(restore(await begin()))).toMatchObject({ ok: false, error: { code: 'PLUGIN_RECEIPT_CLEANUP_UNCONFIRMED' } })
       expect(await call({ type: 'maintenance.status' })).toMatchObject({ phase: 'idle' })
-      expect(await call(peek(cancelled.task, cancelled.operation))).toEqual(proof)
+      expect(businessReceipt(await call(peek(cancelled.task, cancelled.operation)))).toEqual(businessReceipt(proof))
       await rm(exitGate); exitGate = undefined
       await info.attach('plugin-receipt-capacity-and-cleanup', { contentType: 'application/json', body: JSON.stringify({ peakTrees, capacity, counts,
         cancelledAgent: cancelled.run_id, survivingAgent: otherAgent.run_id, queuedOperation: queued.operation, studyRun: study.run_id }) })
@@ -342,7 +372,7 @@ test('reconciles the original plugin receipt through desktop and agent after pro
     expect(result.restore.last?.point_id).toBe(point.id)
     await info.attach('plugin-recovery-facts', { contentType: 'application/json', body: JSON.stringify({ point: point.id, task_id, peer, operationHostLoss: h.operation,
       operationReplyLoss: p.operation, hostProof, webProof, firstRequest: initial, secondRequest: live, lookup: await ids('lookup'), dispatches: await ids('execute'), settled,
-      disjoint, disjointRead, ordinaryDuringLookup, oppositeScopeResult: blocked, restore: result.restore }, null, 2) })
+      disjoint, disjointRead, ordinaryDuringLookup, oppositeScopeResult: blocked, cancelledLookup, restore: result.restore }, null, 2) })
   } catch (error) {
     const trace = await fixture.trace()
     await info.attach('plugin-recovery-cut', { contentType: 'application/json', body: JSON.stringify({ modelSteps, trace }, null, 2) })

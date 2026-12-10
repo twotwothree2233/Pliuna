@@ -1,8 +1,9 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
-export async function pluginReceiptFixture(root: string) {
+export async function pluginReceiptFixture(root: string, existing = false) {
   const source = join(root, 'receipt-package'), ledger = join(root, 'provider-ledger')
+  if (!existing) {
   await mkdir(source); await mkdir(ledger)
   const descriptor = (id: string, effect: string) => ({ id, effect, description: 'Fixed plugin fixture', when_to_use: 'Local test',
     input_schema: { type: 'object' }, output_schema: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'], additionalProperties: false }, timeout_ms: 8000, errors: [], examples: [] })
@@ -48,6 +49,7 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
   }
   if(m.method==='shutdown') send(m.id,{accepted:true});
 });`)
+  }
   const trace = async () => (await readFile(join(ledger, 'trace'), 'utf8').catch(error => { if (error.code === 'ENOENT') return ''; throw error })).trim().split('\n').filter(Boolean)
     .map(line => JSON.parse(line) as { type: string; operation: string; task?: string; capability?: string; accepted?: boolean; diagnostic?: string; fields?: string[]; pid?: number; supervisor?: number })
   const publish = (id: string, value: object) => writeFile(join(ledger, `${id}.visible`), JSON.stringify(value))

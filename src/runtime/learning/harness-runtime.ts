@@ -13,8 +13,8 @@ import { ContractError,structuredError } from '../../shared/validation'
 import type { ExportResource } from '../export-control'
 import type { ContentService } from '../harness/content-service'
 import { executionFlow } from '../harness/execution-flow'
-import { HarnessKernel,type HarnessRun,type InputOwner,type InputReference,type InputReply,type Lane,type WaitKey } from '../harness/kernel'
-import { runModelWork,workOutcomeGuidance,workOutcomeTools,type HarnessTool,type ModelCheckpoint,type ToolScope,type ToolWaitScope } from '../harness/model-turn'
+import { HarnessKernel,hostToolWait,type HarnessRun,type HostToolResult,type HostToolWait,type InputOwner,type InputReference,type InputReply,type Lane,type WaitKey } from '../harness/kernel'
+import { runModelWork,ToolWorkSuspended,workOutcomeGuidance,workOutcomeTools,type HarnessTool,type ModelCheckpoint,type ToolScope,type ToolWaitScope } from '../harness/model-turn'
 import { operationStatusTool } from '../harness/operation-tools'
 import { QueryCursors } from '../harness/query-cursors'
 import { SegmentLedger } from '../harness/segments'
@@ -180,6 +180,9 @@ export class LearningHarnessRuntime {
   readonly practice: MaterialPractice
   enqueueHelp?: (task: string, origin: string, model: string, value: Preparation, key: string) => string
   workEnded?: (run: HarnessRun, workId?: string) => void
+  hostWaitTool?: (run: HarnessRun, materials: () => readonly string[], name: string) => HarnessTool | undefined
+  private readonly hostWaiting = new Map<string, { wait: HostToolWait; controller: AbortController }>()
+  private closed = false
   private readonly active = new Map<string, { runId: string; taskId: string; lane: Lane; controller: AbortController; done: Promise<string> }>()
   private readonly scheduledRuns = new Map<string, ScheduledRun>()
   private scheduledPump = false
@@ -574,6 +577,47 @@ export class LearningHarnessRuntime {
     return task === undefined ? this.active.size > 0 : [...this.active.values()].some(value => value.taskId === task)
   }
 
+  resumeHostToolWaits(): void {
+    for (const wait of this.kernel.openHostToolWaits()) this.startHostToolWait(wait)
+  }
+
+  private startHostToolWait(wait: HostToolWait): void {
+    if (this.closed || !this.db.open || this.hostWaiting.has(wait.id)) return
+    const controller = new AbortController()
+    const valid = () => { controller.signal.throwIfAborted(); this.kernel.guardHostToolWait(wait) }
+    const lookup = async (): Promise<HostToolResult> => {
+      try {
+        valid()
+        const run = this.kernel.run(wait.taskId, wait.runId), work = this.kernel.work(wait.taskId, wait.runId).find(work => work.id === wait.workId)
+        const operation = work && this.kernel.operation(run, work, wait.operationKey)
+        const saved = this.db.prepare('SELECT input_json FROM requests WHERE id=? AND task_id=?').pluck().get(run.requestId, run.taskId) as string
+        const input = JSON.parse(saved) as SavedLearningInput, target = input.learning_preparation ?? input.learning_guidance
+        if (!work || !operation || operation.effect !== 'read' || !isCurrentLearningRun(run) || this.kernel.workParent(run, work)
+          || target && this.guidance.target(run.taskId, target).restricted)
+          throw new ContractError('HARNESS_TOOL_ACCESS_DENIED', 'The original host query is no longer available.')
+        const tool = this.hostWaitTool?.(run, this.materialAccess(run, !!input.learning_preparation).materials, operation.tool)
+        if (!tool?.hostWait) throw new ContractError('HARNESS_TOOL_UNAVAILABLE', 'The original host query is no longer installed.')
+        const payload = JSON.parse(operation.input)
+        tool.validateReplay?.(payload)
+        return { value: await tool.hostWait(payload, work.id, controller.signal, valid) }
+      } catch (error) {
+        return { error: error instanceof ContractError ? { code: error.code, message: error.message }
+          : { code: 'PLUGIN_RECEIPT_UNAVAILABLE', message: 'The original plugin receipt could not be queried.' } }
+      }
+    }
+    this.hostWaiting.set(wait.id, { wait, controller })
+    void lookup().then(result => {
+      if (this.closed || !this.db.open || controller.signal.aborted) return
+      this.kernel.resolveHostToolWait(wait, result, !this.scheduledRuns.has(wait.runId))
+      this.pump()
+    }).catch(error => {
+      if (!(error instanceof ContractError) || error.code !== 'HARNESS_WAIT_INVALID') {
+        // The transaction rolled back; startup can still recover the original wait and receipt.
+        console.error('HARNESS_HOST_WAIT_SETTLEMENT_FAILED', wait.id)
+      }
+    }).finally(() => { this.hostWaiting.delete(wait.id) })
+  }
+
   preview(runId: string): string | undefined { return this.previews.get(runId)?.text }
   previewVersion(taskId: string): unknown {
     return [...this.previews].filter(([, preview]) => preview.taskId === taskId).map(([id, preview]) => [id, preview.text])
@@ -610,7 +654,7 @@ export class LearningHarnessRuntime {
     this.scheduledPump = true
     queueMicrotask(() => {
       this.scheduledPump = false
-      if (!this.db.open) return
+      if (this.closed || !this.db.open) return
       for (const [id, { run, config, attachments }] of this.scheduledRuns) {
         const current = this.kernel.run(run.taskId, id)
         if (!['queued', 'running', 'waiting'].includes(current.state) || current.reason === 'paused') { this.scheduledRuns.delete(id); continue }
@@ -1349,6 +1393,7 @@ export class LearningHarnessRuntime {
         }
       }
       account(lease, guard)
+      let suspendedHostTool: HostToolWait | undefined
       const modelWork = async () => {
       if (terminalReply && this.kernel.terminalDelivery(run, work)?.pending)
         return { outcome: { state: 'completed' as const, text: undefined }, sharedEvidence: [] }
@@ -1518,6 +1563,15 @@ export class LearningHarnessRuntime {
           }
           const scopeFor = (active: ActiveAttempt): ToolScope => ({
             operationKey, workId: work.id, attemptId: active.id, valid: id => guardAttempt(active, id),
+            ...(tool.hostWait ? { suspend: () => {
+              if (independent || effectFor(contract, input) !== 'read') throw new ContractError('HARNESS_WAIT_INVALID', 'Only an ordered host read can detach from its work.')
+              guardAttempt(active)
+              const id = this.kernel.park(run, work, { kind: hostToolWait, subject: operationKey }, active.release, operationKey)
+              active.close(true)
+              attempt = undefined
+              suspendedHostTool = { id, runId: run.id, taskId: run.taskId, workId: work.id, operationKey }
+              throw new ToolWorkSuspended()
+            } } : {}),
             wait: async (key, pending) => {
               if (independent) throw new ContractError('HARNESS_WAIT_INVALID', 'This tool declaration does not allow an approval wait')
               guardAttempt(active)
@@ -1560,6 +1614,13 @@ export class LearningHarnessRuntime {
               initial.dispatched()
               this.kernel.dispatchOperation(run, work, operationKey, initial.id)
             }).immediate()
+            const resumed = tool.hostWait && this.kernel.hostToolResult(work, operationKey)
+            if (resumed) {
+              guardAttempt(initial)
+              tool.validateReplay?.(input, 'value' in resumed ? resumed.value : undefined)
+              if ('error' in resumed) throw new ContractError(resumed.error.code, resumed.error.message)
+              return resumed.value
+            }
             const result = await runAbortableTool(execution.signal, () => tool.run(input, execution.signal, scopeFor(initial)))
             execution.signal.throwIfAborted()
             if (!attempt) throw new ContractError('HARNESS_WAIT_INVALID', 'The tool returned without resuming its pending wait')
@@ -1602,6 +1663,7 @@ export class LearningHarnessRuntime {
           || ['MODEL_CONTEXT_LENGTH_EXCEEDED', 'MODEL_OUTPUT_TOKEN_LIMIT', 'MODEL_OUTPUT_LIMIT_REQUIRED'].includes(reason)))
       }).finally(() => {
         this.active.delete(work.id); lease.release()
+        if (suspendedHostTool) this.startHostToolWait(suspendedHostTool)
         if (this.db.open && this.kernel.work(run.taskId, run.id).some(item => item.id === work.id && ['completed', 'blocked', 'failed', 'cancelled'].includes(item.state)))
           this.workEnded?.(run, work.id)
         this.pump()
@@ -1619,6 +1681,7 @@ export class LearningHarnessRuntime {
     if (this.kernel.cancel(taskId, runId, reason)) {
       this.previews.delete(runId)
       for (const active of this.active.values()) if (active.runId === runId) active.controller.abort()
+      for (const { wait, controller } of this.hostWaiting.values()) if (wait.runId === runId) controller.abort()
       this.workEnded?.(this.kernel.run(taskId, runId))
     }
   }
@@ -1641,9 +1704,11 @@ export class LearningHarnessRuntime {
   }
 
   close(): void {
+    this.closed = true
     this.previews.clear()
     this.scheduledRuns.clear()
     for (const value of this.active.values()) value.controller.abort(new ContractError('HARNESS_HOST_INTERRUPTED', 'The host closed; continue the original work when it is reopened'))
+    for (const { controller } of this.hostWaiting.values()) controller.abort()
   }
 
   openSource(task: string, ref: SourceRef) { return this.materials.open(task, ref) }

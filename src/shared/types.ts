@@ -132,5 +132,9 @@ export type ExportRequest = { type: 'export.answers'; task_id: string; cursor?: 
   | { type: 'export.resolve'; task_id: string; operation_id: string; acknowledge: boolean }
 export type HostRequest = ExecutionFlowQuery | { type: 'host.views.locate'; task_id: string; view_id: string; revision: number } | { type: 'host.learning.view'; task_id: string; history_id: string; revision: number } | IpcRequest | HostModelRequest | HostPluginRequest | ExportRequest | HostMessageRequest | { type: 'host.harness.events'; task_id: string; after?: { runtime_epoch: string; cursor: number } } | { type: 'host.messages.latest' | 'host.task.usage'; task_id: string } | { type: 'host.run.activity' | 'host.run.usage'; task_id: string; run_id: string } | { type: 'host.run.accounting'; task_id: string; run_id: string; cursor?: string } | { type: 'host.run.results'; task_id: string; run_id: string; offset: number } | { type: 'host.views.page'; task_id: string; offset: number; expected_revision: number } | { type: 'host.tasks' } | { type: 'host.cache.clear' } | { type: 'host.directory.clear' } | { type: 'host.directory.lookup'; base_url: string; provider_id: string; wire_model_id: string; refresh: boolean }
 export type HostResponse = { ok: true; data: unknown } | { ok: false; error: { code: string; message: string; requestDispatch?: 'not_dispatched' | 'unknown'; diagnostic?: import('./input-diagnostic').InputDiagnostic } }
-export interface Bridge { readonly platform: string; readonly transport?: 'desktop' | 'web'; request(request: HostRequest): Promise<HostResponse> }
+export interface Bridge {
+  readonly platform: string; readonly transport?: 'desktop' | 'web'
+  request(request: HostRequest, receiptCaller?: string): Promise<HostResponse>
+  cancelReceipt(caller: string): void
+}
 declare global { interface Window { pliuna: Bridge } }

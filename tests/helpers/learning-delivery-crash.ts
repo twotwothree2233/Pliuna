@@ -18,6 +18,8 @@ const originalPoint = crashPoint ?? point
 const dual = originalPoint === 'parallel-tool-wait'
 const practiceCrash = originalPoint?.startsWith('practice-') ?? false
 const submissionCrash = originalPoint?.startsWith('submission-') ?? false
+const independent = originalPoint?.startsWith('independent-') ?? false
+const managed = originalPoint?.includes('-form-') ?? false
 const quietCrash = originalPoint === 'default-stop-accepted'
 const handoffCrash = originalPoint?.startsWith('handoff-') ?? false
 const directHandoff = originalPoint?.startsWith('handoff-direct-') ?? false
@@ -38,7 +40,15 @@ let releaseQuiet: ((completion: Completion) => void) | undefined
 const sentHandoffs: string[] = []
 adapter.complete = async (_config, _key, messages, definitions) => {
   calls++
-  if (submissionCrash && messages.some(item => item.content === 'Set up recovery practice.'))
+  if (independent && managed && messages.some(item => item.content === 'Set up recovery practice.')) {
+    if (messages.some(item => item.tool_call_id === 'publish_learning_pages')) return text()
+    return tool('publish_learning_pages', { pages: [{ slot: 'exercise', bundle: { profile: 'managed-v1',
+      html: '<section><label for="response">Answer</label><textarea id="response"></textarea><button id="submit" type="button">Submit</button></section>', css: '',
+      state: { schema: { type: 'object', properties: { response: { type: 'string' } }, required: ['response'], additionalProperties: false }, initial: { response: '' }, compatibility_version: 'crash-test' },
+      forms: [{ id: 'exercise', fields: ['/response'] }], behaviors: [{ type: 'input', element_id: 'response', field: '/response', control: 'textarea' }, { type: 'submit', element_id: 'submit', form_id: 'exercise' }], references: [], export: [],
+    } }] })
+  }
+  if ((submissionCrash || independent) && messages.some(item => item.content === 'Set up recovery practice.'))
     return tool('publish_learning_material', { title: 'Recovery practice', finish: true,
       blocks: [{ kind: 'exercise', label: 'Intervals', question: 'What is the interval?' }] })
   if (quietCrash && messages.some(item => item.content === 'End without a delivery.'))
@@ -302,7 +312,7 @@ if (originalPoint === 'unknown-after-dispatch') {
   host.extraTools = (...args) => [...extras(...args), external]
 }
 async function run() {
-  if (submissionCrash || quietCrash) {
+  if (submissionCrash || quietCrash || independent) {
     const send = (value: object, hold: boolean) => {
       if (hold) {
         process.send!(value)
@@ -311,6 +321,36 @@ async function run() {
       }
       store.close()
       process.send!(value, () => process.disconnect())
+    }
+    if (independent) {
+      const key = requestId ?? randomUUID(), lookup = () => invoke<unknown>('host.learning.request', { request_key: key })
+      const evidence = () => ({ task: task_id, request: key, calls, result: lookup(), counts: db.prepare(`SELECT
+        (SELECT count(*) FROM answers WHERE task_id=@task)+(SELECT count(*) FROM learning_material_attempts WHERE task_id=@task AND answer_id IS NOT NULL) answers,
+        (SELECT count(*) FROM harness_independent_submissions WHERE task_id=@task) receipts,
+        (SELECT count(*) FROM learning_facts WHERE task_id=@task AND id LIKE 'formal:%') facts,
+        (SELECT count(*) FROM records WHERE task_id=@task AND kind='answer.submitted') form_events,
+        (SELECT count(*) FROM harness_events WHERE kind='wait.resolved') wakes`).get({ task: task_id }) })
+      if (point === 'reopen') { send(evidence(), false); return }
+      const lesson = submit('Set up recovery practice.', 'material')
+      await wait(lesson.request_id, 'completed')
+      if (point!.endsWith('before-commit')) {
+        const method = managed ? 'formal' : 'materialAttempt'
+        const continuity = learningHarness.continuity as unknown as Record<string, (...args: unknown[]) => void>, writeFact = continuity[method]!.bind(continuity)
+        continuity[method] = (...args) => { writeFact(...args); send(evidence(), true) }
+      }
+      if (managed) {
+        const view = store.snapshot(task_id).views[0]!
+        const selection = { view_id: view.id, view_revision: view.revision }
+        const draft = invoke<{ state_revision: number }>('draft.save', { ...selection, expected_state_revision: view.state_revision, fields: [{ path: '/response', value: 'One interval.' }] })
+        invoke('answer.submit', { ...selection, expected_state_revision: draft.state_revision, form_id: 'exercise', request_key: key })
+      } else {
+        const entry = invoke<LearningMaterialPage>('host.learning.materials').materials[0]!
+        invoke('host.learning.practice', { action: 'submit', question: { document_id: entry.document_id, block_id: 'block-1', question_revision: 1 },
+          request_key: key, intent_key: randomUUID(), response: { text: 'One interval.' } })
+      }
+      invoke('task.stop')
+      send(evidence(), true)
+      return
     }
     if (quietCrash) {
       if (point === 'reopen') {

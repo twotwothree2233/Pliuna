@@ -12,8 +12,7 @@ export class SubmissionFixtureStore extends RuntimeStore {
       || type === 'host.learning.practice' && (action === 'submit' || action === 'receipt')) {
       return super.handle({
         expected_epoch: this.epoch,
-        ...(type === 'request.submit' ? { request_key: randomUUID() } : {}),
-        ...(type === 'answer.submit' ? { intent_key: randomUUID() } : {}),
+        ...(type === 'request.submit' || type === 'answer.submit' ? { request_key: randomUUID() } : {}),
         ...(type === 'host.learning.practice' && action === 'submit' ? { request_key: input.intent_key } : {}),
         ...input,
       })

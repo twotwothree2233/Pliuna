@@ -174,13 +174,25 @@ app.whenReady().then(() => {
     return forwardRuntimeRequest(runtime, pending, request, modelOperation ? undefined : defaults.tool.execution_ms, receipt ? readSignal : undefined)
   }
   let desktopReadLifetime = new AbortController()
-  const resetDesktopReads = () => { desktopReadLifetime.abort(); desktopReadLifetime = new AbortController() }
+  const desktopReceiptCallers = new Map<string, AbortController>()
+  const resetDesktopReads = () => { desktopReadLifetime.abort(); desktopReadLifetime = new AbortController(); desktopReceiptCallers.clear() }
+  const desktopCaller = (event: { sender: Electron.WebContents; senderFrame: Electron.WebFrameMain | null }) =>
+    event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame && !event.sender.isDestroyed()
   window.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => { if (isMainFrame && !isInPlace) resetDesktopReads() })
   window.webContents.on('render-process-gone', resetDesktopReads)
   window.webContents.once('destroyed', resetDesktopReads)
-  ipcMain.handle('pliuna:request', (event, request: unknown) => {
-    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) return { ok: false, error: { code: 'FORBIDDEN', message: 'Untrusted frame' } }
-    return hostRequest(request, desktopReadLifetime.signal)
+  ipcMain.handle('pliuna:request', async (event, request: unknown, caller?: unknown) => {
+    if (!desktopCaller(event)) return { ok: false, error: { code: 'FORBIDDEN', message: 'Untrusted frame' } }
+    if (caller === undefined) return hostRequest(request, desktopReadLifetime.signal)
+    if ((request as { type?: string } | null)?.type !== 'plugin.operation.status' || typeof caller !== 'string' || !/^[a-f0-9-]{36}$/.test(caller) || desktopReceiptCallers.has(caller))
+      return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid receipt caller' } }
+    const controller = new AbortController()
+    desktopReceiptCallers.set(caller, controller)
+    try { return await hostRequest(request, AbortSignal.any([desktopReadLifetime.signal, controller.signal])) }
+    finally { if (desktopReceiptCallers.get(caller) === controller) desktopReceiptCallers.delete(caller) }
+  })
+  ipcMain.on('pliuna:cancel-receipt', (event, caller: unknown) => {
+    if (desktopCaller(event) && typeof caller === 'string') desktopReceiptCallers.get(caller)?.abort()
   })
   if (webEnabled) {
     const port = Number(applicationEnvironment(process.env, 'WEB_PORT') ?? 4173)

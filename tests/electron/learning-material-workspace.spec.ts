@@ -29,6 +29,14 @@ test('keeps published learning material in the center across desktop and two Web
   const revisionGate = new Promise<void>(resolve => { applyRevision = resolve })
   let relatedRead = false
   let feedbackCalls = 0
+  const quietAnswer = 'This answer is kept even if the turn finishes quietly.'
+  let quietRequests = 0
+  const sidebarPracticeAnswer = 'This answer receives a sidebar reply.'
+  const sidebarPracticeReply = 'Agent reply for the sidebar-only practice.'
+  const failedPracticeAnswer = 'This answer survives a provider failure.'
+  let releasePracticeReply!: () => void
+  const practiceReplyGate = new Promise<void>(resolve => { releasePracticeReply = resolve })
+  const practiceCalls = { sidebar: 0, failed: 0 }
   let submittedMaterial: string | undefined
   let cancelStarted = false
   let releaseCancelled!: () => void
@@ -53,6 +61,14 @@ test('keeps published learning material in the center across desktop and two Web
       const answer = JSON.parse(exercise)
       if (lastTurnMessage?.tool_call_id === 'practice-feedback') return textStream(response, '')
       if (answer.submission === 'not_submitted') return toolStream(response, 'await_learning_answer', {}, '', 'wait-exact-answer')
+      const submitted = answer.submitted_answer?.text ?? answer.submitted_answer
+      if (submitted === quietAnswer && ++quietRequests === 1) return textStream(response, '')
+      if (submitted === sidebarPracticeAnswer) {
+        practiceCalls.sidebar++
+        await practiceReplyGate
+        return textStream(response, sidebarPracticeReply)
+      }
+      if (submitted === failedPracticeAnswer) { practiceCalls.failed++; response.writeHead(401).end(); return }
       return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: answer.original_question.question.startsWith('Which') ? 'Feedback stays with the original scale.' : 'Your interpretation uses the right comparison.' }, '', 'practice-feedback')
     }
     const prep = body.messages.find((item: { content?: string }) => item.content?.startsWith('{"learning_target"'))?.content
@@ -439,6 +455,10 @@ test('keeps published learning material in the center across desktop and two Web
     await choiceRegion.getByRole('button', { name: '保存选择' }).click()
     await expect.poll(async () => (await practice(choice, webA)).draft?.response).toEqual({ choice: 1 })
     expect((await practice(choice, webA)).attempts).toHaveLength(0)
+    await choiceRegion.getByRole('radio', { name: 'The first' }).check()
+    await materialLink('From sources').click(); await materialLink('First').click()
+    await expect(choiceRegion.getByRole('radio', { name: 'The first' })).toBeChecked()
+    await choiceRegion.getByRole('radio', { name: 'The second' }).check()
     await choiceRegion.getByText('题目帮助').click()
     await expect(choiceRegion.getByRole('button', { name: /看解法/ })).toBeDisabled()
     await choiceRegion.getByRole('button', { name: '看提示' }).click()
@@ -446,7 +466,11 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(desktop.getByText('RULED_LINE_PRIVATE_SOLUTION')).toHaveCount(0)
     await freeRegion.getByRole('button', { name: '自由作答' }).click()
     const answerPanel = right.getByRole('region', { name: '自由作答' })
-    await answerPanel.getByRole('textbox', { name: '自由作答' }).fill('I compare one marked interval on each scale.')
+    const freeDraft = 'I compare one marked interval on each scale.'
+    await answerPanel.getByRole('textbox', { name: '自由作答' }).fill(freeDraft)
+    await answerPanel.getByRole('button', { name: '返回提问' }).click()
+    await freeRegion.getByRole('button', { name: '自由作答' }).click()
+    await expect(answerPanel.getByRole('textbox', { name: '自由作答' })).toHaveValue(freeDraft)
     await answerPanel.getByRole('button', { name: '保存草稿' }).click()
     await expect.poll(async () => (await practice(free, webB)).draft?.response).toEqual({ text: 'I compare one marked interval on each scale.' })
     await answerPanel.getByRole('button', { name: '就此求助' }).click()
@@ -609,6 +633,21 @@ test('keeps published learning material in the center across desktop and two Web
     const reopenedChoice = restored.getByRole('main').getByRole('region', { name: 'Scale check' })
     await expect(reopenedChoice.getByText('Feedback stays with the original scale.')).toBeVisible()
     await expect(restored.getByText('RULED_LINE_PRIVATE_SOLUTION')).toHaveCount(0)
+    const reopenedFree = restored.getByRole('main').getByRole('region', { name: 'Reasoning check' })
+    await reopenedFree.getByRole('button', { name: /自由作答/ }).click()
+    const restoredAnswer = restored.getByRole('region', { name: '自由作答' })
+    await restoredAnswer.getByRole('textbox', { name: '自由作答' }).fill(quietAnswer)
+    await restoredAnswer.getByRole('button', { name: '正式提交', exact: true }).click()
+    const quiet = reopenedFree.locator('.material-exercise-attempt').filter({ hasText: quietAnswer })
+    await expect(quiet).toContainText('已结束，未生成就地反馈。')
+    expect(quietRequests).toBe(1)
+    const quietState = async () => unpack<PracticeState>(await web({ type: 'host.learning.practice', task_id, question: free, action: 'view' })).attempts
+      .filter(item => 'text' in item.response && item.response.text === quietAnswer)
+    const [quietOriginal] = await quietState()
+    await quiet.getByRole('button', { name: '请求原作答反馈', exact: true }).click()
+    await expect(quiet.getByLabel('作答反馈', { exact: true })).toContainText('Your interpretation uses the right comparison.')
+    expect(await quietState()).toEqual([expect.objectContaining({ answer_id: quietOriginal!.answer_id, intent_key: quietOriginal!.intent_key })])
+    expect(quietRequests).toBe(2)
     const confirmed = { type: 'host.learning.practice', task_id, question: free, action: 'view' } as const
     await dropReply(confirmed)
     const callsBeforeRestart = feedbackCalls
@@ -693,5 +732,31 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(readable.getByRole('button', { name: '查看材料版本' })).toHaveCount(1)
     await expect(readable.getByText('A confirmed body before the summary.')).toHaveCount(0)
     await info.attach('reconciled-answer', { contentType: 'application/json', body: JSON.stringify({ receipt, confirmedFeedback: replay.attempts.find(attempt => attempt.intent_key === waitingKey), feedbackCalls, elapsedMs: Math.round(performance.now() - started) }, null, 2) })
-  } finally { release(); releaseSecondUnit(); applyRevision(); releaseCancelled(); releasePrecommit(); await app?.close(); await upstream.close(); await rm(root, { recursive: true, force: true }) }
+
+    const lastExercise = lastMain.getByRole('region', { name: 'Reasoning check' })
+    await lastExercise.getByRole('button', { name: /自由作答/ }).click()
+    const lastAnswer = lastDesktop.getByRole('region', { name: '自由作答' })
+    const submitPractice = async (answer: string) => {
+      await lastAnswer.getByRole('textbox', { name: '自由作答' }).fill(answer)
+      await lastAnswer.getByRole('button', { name: '正式提交', exact: true }).click()
+      return lastExercise.locator('.material-exercise-attempt').filter({ hasText: answer })
+    }
+    const sidebarOnly = await submitPractice(sidebarPracticeAnswer)
+    await expect(sidebarOnly.getByRole('status')).toHaveText('等待反馈…')
+    await expect(sidebarOnly.getByRole('button', { name: '请求原作答反馈' })).toHaveCount(0)
+    releasePracticeReply()
+    await expect(lastDesktop.locator('#pane-right').getByText(sidebarPracticeReply, { exact: true })).toBeVisible()
+    await expect(sidebarOnly.getByRole('status')).toHaveText('已结束，未生成就地反馈。')
+    await expect(lastMain.getByText(sidebarPracticeReply, { exact: true })).toHaveCount(0)
+    const failedPractice = await submitPractice(failedPracticeAnswer)
+    await expect(failedPractice.getByRole('status')).toHaveText('反馈未生成，原作答已保存。')
+    await expect(failedPractice.getByRole('button', { name: '请求原作答反馈' })).toBeEnabled()
+    const attempts = (await callWeb<PracticeState>(confirmed)).attempts.filter(item => 'text' in item.response && [sidebarPracticeAnswer, failedPracticeAnswer].includes(item.response.text))
+    expect(attempts.map(({ state, answer_id, in_progress, feedback }) => ({ state, answer_id, in_progress, feedback }))).toEqual([
+      { state: 'failed', answer_id: expect.any(String), in_progress: false, feedback: undefined },
+      { state: 'completed', answer_id: expect.any(String), in_progress: false, feedback: undefined },
+    ])
+    expect(practiceCalls).toEqual({ sidebar: 1, failed: 1 })
+    await info.attach('practice-feedback-outcomes', { contentType: 'application/json', body: JSON.stringify({ attempts, practiceCalls, quietRequests, originalQuietAnswer: quietOriginal?.answer_id }) })
+  } finally { release(); releaseSecondUnit(); applyRevision(); releaseCancelled(); releasePrecommit(); releasePracticeReply(); await app?.close(); await upstream.close(); await rm(root, { recursive: true, force: true }) }
 })

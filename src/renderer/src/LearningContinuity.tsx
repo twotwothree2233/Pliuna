@@ -5,6 +5,7 @@ import { hostRequest } from './ModelSettings'
 import { useSubmissionWorkspace } from './submission-workspace'
 import { useLearningSubmission } from './use-learning-submission'
 import { SubmissionRecovery } from './SubmissionRecovery'
+import { useWindowDraft } from './use-window-draft'
 
 const message = (error: unknown) => (error as { code?: string })?.code === 'LEARNING_REVIEW_CHANGED' ? '这项安排已经更新，请选择当前版本。' : '操作暂不可用，请查看原结果。'
 const commandKey = (task: string) => `pliuna.learning.operation.${task}`
@@ -149,18 +150,21 @@ export function LearningContinuityPanel({ taskId, enabled, locate, revision }: {
 
 export function LearningPracticeActions({ taskId, objectId, modelId, transfer, refresh }: { taskId: string; objectId: string; modelId: string; transfer: boolean; refresh?(): void }) {
   const { epoch: expected_epoch } = useSubmissionWorkspace()
-  const [form, setForm] = useState<'chat' | 'transfer' | 'save' | 'schedule' | 'self'>(), [response, setResponse] = useState(''), [method, setMethod] = useState(''), [time, setTime] = useState(() => localDate(Date.now() + 86_400_000))
+  const [draft, setDraft, draftVersion] = useWindowDraft(taskId, `continue:${objectId}`, {
+    form: undefined as 'chat' | 'transfer' | 'save' | 'schedule' | 'self' | undefined, response: '', method: '', time: localDate(Date.now() + 86_400_000),
+  })
+  const { form, response, method, time } = draft
   const [notice, setNotice] = useState('')
   const command = useLearningCommand(taskId)
   const submission = useLearningSubmission(taskId, `continue:${objectId}`, {
-    draft: JSON.stringify([form, response, method, modelId]),
+    draftVersion,
     onAccepted: (_key, sameDraft) => {
       if (sameDraft) choose(undefined)
       setNotice('尝试已发送；反馈会回到这条作答。'); refresh?.()
     },
   })
   const { pending, busy } = submission
-  const choose = (kind: typeof form) => { setForm(kind); setResponse(''); setMethod(''); setNotice('') }
+  const choose = (kind: typeof form) => { setDraft(old => old.form === kind ? old : { ...old, form: kind, response: '', method: '' }); setNotice('') }
   async function submit() {
     if (busy || command.busy || !form) return
     if (form === 'chat' || form === 'transfer') {
@@ -184,9 +188,9 @@ export function LearningPracticeActions({ taskId, objectId, modelId, transfer, r
     </div>
     {form && <div className="learning-practice-form">
       <label>{form === 'self' ? '我理解了什么、哪里还有疑问' : form === 'save' ? '续学备注' : form === 'schedule' ? '复习主题' : '这次尝试'}
-        <textarea rows={2} maxLength={form === 'save' || form === 'schedule' ? 240 : 20_000} value={response} onChange={event => setResponse(event.target.value)} /></label>
-      {form === 'transfer' && <label>选择的方法（可选） <input maxLength={2000} value={method} onChange={event => setMethod(event.target.value)} /></label>}
-      {form === 'schedule' && <label>复习时间 <input type="datetime-local" value={time} onChange={event => setTime(event.target.value)} /></label>}
+        <textarea rows={2} maxLength={form === 'save' || form === 'schedule' ? 240 : 20_000} value={response} onChange={event => setDraft({ ...draft, response: event.target.value })} /></label>
+      {form === 'transfer' && <label>选择的方法（可选） <input maxLength={2000} value={method} onChange={event => setDraft({ ...draft, method: event.target.value })} /></label>}
+      {form === 'schedule' && <label>复习时间 <input type="datetime-local" value={time} onChange={event => setDraft({ ...draft, time: event.target.value })} /></label>}
       <div className="inline-actions"><button type="button" disabled={busy || command.busy || !!pending || !!command.pending || (form === 'schedule' ? !Number.isFinite(Date.parse(time)) : form !== 'save' && !response.trim())} onClick={() => void submit()}>{form === 'chat' || form === 'transfer' ? '发送并获取反馈' : '确认保存'}</button>
         <button type="button" onClick={() => choose(undefined)}>取消</button></div>
     </div>}

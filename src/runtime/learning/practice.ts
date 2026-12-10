@@ -5,6 +5,7 @@ import type { HarnessKernel, HarnessRun } from '../harness/kernel'
 import type { ChatMessage } from '../model/adapter'
 import type { AnswerIdentity } from './answer-intents'
 import type { LearningHelpUse } from '../../shared/learning-continuity'
+import { currentLearningRunSql } from './harness-identity'
 
 export type LearningFeedback = NonNullable<Extract<IpcRequest, { type: 'request.submit' }>['learning_feedback']>
 const waitsForAnswer = 'learning.answer'
@@ -44,9 +45,24 @@ export function parkLearningFeedback(kernel: HarnessKernel, run: HarnessRun, wor
   else kernel.park(run, work, keyFor(run, binding))
 }
 
+export function assertOpenFormIntent(db: Database.Database, selection: AnswerIdentity, intent: string): void {
+  const owners = db.prepare(`SELECT json_extract(q.input_json,'$.learning_feedback') binding,
+    ${currentLearningRunSql('h')} AND h.state IN ('queued','running','waiting') AND q.state IN ('queued','started','confirmation_required')
+      AND NOT EXISTS (SELECT 1 FROM harness_runs n WHERE n.task_id=h.task_id AND n.target_id=h.target_id AND n.generation>h.generation) AS live
+    FROM requests q JOIN harness_runs h ON h.request_id=q.id AND h.task_id=q.task_id
+    WHERE q.task_id=? AND json_extract(q.input_json,'$.learning_feedback.intent_key')=?
+      AND json_type(q.input_json,'$.learning_feedback.view_id')='text'`).all(selection.task_id, intent) as { binding: string; live: number }[]
+  const matches = ({ binding }: { binding: string }) => {
+    const b = JSON.parse(binding)
+    return b.view_id === selection.view_id && b.view_revision === selection.view_revision && b.form_id === selection.form_id
+  }
+  if (owners.some(owner => !matches(owner)) || !owners.some(owner => owner.live)) unavailable()
+}
+
 export function wakeLearningFeedback(db: Database.Database, kernel: HarnessKernel, selection: AnswerIdentity, intent: string, answerId: string): void {
   const runs = db.prepare(`SELECT h.id,q.input_json FROM harness_runs h JOIN requests q ON q.id=h.request_id AND q.task_id=h.task_id
     WHERE h.task_id=@task AND h.state='waiting' AND h.reason='learning.answer'
+    AND ${currentLearningRunSql('h')}
     AND json_extract(q.input_json,'$.learning_feedback.intent_key')=@intent
     AND json_extract(q.input_json,'$.learning_feedback.view_id')=@view
     AND json_extract(q.input_json,'$.learning_feedback.view_revision')=@revision

@@ -37,7 +37,7 @@ import { authorityLearningVariant } from './learning/harness-variant'
 import { validPractice } from './learning/material-practice'
 import { LearningMaterials } from './learning/materials'
 import type { ExportMaterialBinding } from './learning/material-export'
-import { exportLearningFeedback,learningFormFeedback,verifyLearningFeedback,wakeLearningFeedback } from './learning/practice'
+import { assertOpenFormIntent,exportLearningFeedback,learningFormFeedback,verifyLearningFeedback,wakeLearningFeedback } from './learning/practice'
 import { encodeLearningEditBody,learningBlockInput,learningMaterialEdits } from './learning/presentation'
 import type { LearningPublicationHost,PageCandidate,PublishedLearningPages } from './learning/publication'
 import { StructuredHandouts,handoutOperation } from './learning/structured-handout'
@@ -260,6 +260,7 @@ export class RuntimeStore {
         (run, workId, operation, tool) => this.learningHarness.observeRetiredDelegatedEffect(run, workId, operation, tool))
       this.restoreStagedPluginApprovals()
       this.learningHarness.wakeInputWaits()
+      this.learningHarness.resumeHostToolWaits()
     }
   }
   private initializePlugins(): void {
@@ -567,6 +568,7 @@ export class RuntimeStore {
       (run, materials, materialWrite, delegated) => [...this.learningContentTools(run, materialWrite, delegated), ...(!delegated ? this.learningPluginTools(run, materials) : [])],
       materials, publication, this.features.prepareLearningHelp !== false)
     this.learningHarness.registerContentAdapter(this.handouts.service)
+    this.learningHarness.hostWaitTool = (run, materials, name) => this.learningPluginTools(run, materials).find(tool => tool.definition.function.name === name && tool.hostWait)
     if (this.learningStorageReady) this.handouts.service.reconcileInterrupted()
     this.requests = new RequestQueue(this.db, this.epoch, config => this.requestSelection(config), (task, resource) => this.requestMaterial(task, resource), () => !this.closing && !this.closed && (this.recovery.status() as Row).phase === 'idle', async (task, resources) => {
       for (const resource of resources) {
@@ -761,6 +763,15 @@ export class RuntimeStore {
     return row
   }
 
+  private pluginReceiptTarget(original: NonNullable<ReturnType<PluginCalls['original']>>) {
+    if (original.state !== 'ended' || original.execution !== 'unknown' || !original.may_have_dispatched
+      || !['task-write', 'external-write'].includes(original.effect ?? '')) return
+    const copy = this.plugins.get(original.package_digest)
+    const capability = copy.manifest.contributes.find(c => c.kind === 'tool' && pluginCapabilityId(copy.digest, c.id) === original.capability_id)
+    if (!capability) return fail('PLUGIN_CALL_UNAVAILABLE', 'The original plugin capability is unavailable.')
+    return { copy, capability }
+  }
+
   private async lookupPluginReceipt(task: string, operationId: string, authorizeOrigin: () => void, readStatus: () => unknown, signal?: AbortSignal): Promise<unknown> {
     const epoch = this.epoch, db = this.db, authority = this.plugins.authorizationRevision()
     const guard = () => {
@@ -772,21 +783,23 @@ export class RuntimeStore {
       return this.authorizedPluginOriginal(task, operationId)
     }
     const original = guard()
-    if (original.state !== 'ended' || original.execution !== 'unknown' || !original.may_have_dispatched
-      || !['task-write', 'external-write'].includes(original.effect ?? '')) return readStatus()
+    const withCleanup = (result: unknown) => {
+      const cleanup = this.pluginProcesses.receiptCleanup(task, operationId)
+      return cleanup === 'unconfirmed' ? { ...(result as Row), receipt_cleanup: cleanup } : result
+    }
+    const target = this.pluginReceiptTarget(original)
+    if (!target) return withCleanup(readStatus())
     if ((this.recovery.status() as Row).phase !== 'idle') return { ...(readStatus() as Row), state: 'unknown', receipt_lookup: 'maintenance' }
-    const copy = this.plugins.get(original.package_digest)
-    const capability = copy.manifest.contributes.find(c => c.kind === 'tool' && pluginCapabilityId(copy.digest, c.id) === original.capability_id)
-    if (!capability) return fail('PLUGIN_CALL_UNAVAILABLE', 'The original plugin capability is unavailable.')
+    const { copy, capability } = target
     const outcome = await this.pluginReceipts.lookup(copy, {
       operation_id: operationId, task_id: task, package_digest: copy.digest, capability: capability.id,
     }, original.capability_id, signal)
     const current = guard()
-    if (current.execution !== 'unknown') return readStatus()
+    if (current.execution !== 'unknown') return withCleanup(readStatus())
     const unknown = (reason: typeof outcome.kind | 'maintenance' | 'receipt_too_large') => ({ ...(readStatus() as Row), state: 'unknown', receipt_lookup: reason })
-    if (outcome.kind !== 'confirmed') return unknown(outcome.kind)
+    if (outcome.kind !== 'confirmed') return withCleanup(unknown(outcome.kind))
     try {
-      return this.pluginCalls.confirmOriginal(outcome.receipt, () => { guard(); this.recovery.assertWrite() })
+      return withCleanup(this.pluginCalls.confirmOriginal(outcome.receipt, () => { guard(); this.recovery.assertWrite() }))
     } catch (error) {
       if (error instanceof ContractError && error.code === 'PLUGIN_RESULT_REQUIRES_RESOURCE') return unknown('receipt_too_large')
       if (error instanceof ContractError && ['MAINTENANCE_BUSY', 'MAINTENANCE_BLOCKED'].includes(error.code)) return unknown('maintenance')
@@ -854,6 +867,10 @@ export class RuntimeStore {
     }
     const readOwned = (input: Readonly<Record<string, unknown>>, work?: string) => lookup(String(input.operation_id), work)
       ?? fail('HARNESS_SCOPE_DENIED', 'No such plugin operation is available to this work')
+    const checkPluginStatus = (input: Readonly<Record<string, unknown>>, work: string | undefined, signal: AbortSignal, valid: () => void) => {
+      const row = readOwned(input, work)
+      return this.lookupPluginReceipt(task, row.id, () => { valid(); checkOutcome(readOwned(input, work)) }, () => status(readOwned(input, work)), signal)
+    }
     const reconcile = (key: string, work?: string, resumed = false) => {
       const row = lookup('', work, key, resumed)
       if (!row) return { confirmed: false as const, notDispatched: true as const }
@@ -929,10 +946,19 @@ export class RuntimeStore {
         inspectOperation: (key, work) => inspect(key, work),
         permitsIndependentReads: true, run: (input, signal, scope) => invoke(input, signal, scope) },
       { definition: contract('plugin_status', 'Check the original plugin operation and approval state. If the write outcome is unknown, the host may query its original receipt.', sameOperation), interruptibleRead: true, refreshResult: true,
+        hostWait: checkPluginStatus,
         validateReplay: input => { checkOutcome(readOwned(input)) }, run: (input, signal, scope) => {
           const row = readOwned(input, scope.workId)
           if (stoppedBeforeDispatch(row)) return status(row)
-          return this.lookupPluginReceipt(task, row.id, () => { scope.valid(); checkOutcome(readOwned(input, scope.workId)) }, () => status(readOwned(input, scope.workId)), signal)
+          scope.valid(); checkOutcome(row)
+          const target = this.pluginReceiptTarget(this.authorizedPluginOriginal(task, row.id))
+          if (!target) {
+            const cleanup = this.pluginProcesses.receiptCleanup(task, row.id)
+            return cleanup === 'unconfirmed' ? { ...status(row), receipt_cleanup: cleanup } : status(row)
+          }
+          if ((this.recovery.status() as Row).phase !== 'idle') return { ...status(row), state: 'unknown', receipt_lookup: 'maintenance' }
+          if (!this.pluginReceiptProviders.allows(target.copy.digest, target.capability.id)) return { ...status(row), state: 'unknown', receipt_lookup: 'not_registered' }
+          return scope.suspend ? scope.suspend() : checkPluginStatus(input, scope.workId, signal, scope.valid)
         } },
       { definition: contract('await_plugin_approval', 'Wait for the decision on an exact pending plugin operation. Other work can continue.', sameOperation),
         permitsIndependentReads: true, refreshResult: true, run: (input, _signal, scope) => {
@@ -2274,9 +2300,15 @@ export class RuntimeStore {
         if (raw.action === 'receipt') return practice.receipt(task_id, question, raw.intent_key)
         this.recovery.assertWrite()
         const { request_key, intent_key, response } = raw
-        const { receipt, replay } = this.requests.submitIndependent(task_id, request_key, { type: 'material-answer', question, intent_key, response },
-          () => practice.submit(task_id, question, intent_key, response), 'LEARNING_ANSWER_INTENT_CONFLICT')
-        if (!replay && !target.retired) this.learningHarness.wakeInputWaits(task_id)
+        let accepted = false
+        const receipt = this.requests.submitIndependent(task_id, request_key, { type: 'material-answer', question, intent_key, response }, () => {
+          const original = practice.receipt(task_id, question, intent_key)
+          if (original && isDeepStrictEqual(original.response, response)) return original
+          const result = practice.submit(task_id, question, intent_key, response)
+          accepted = true
+          return result
+        }, 'LEARNING_ANSWER_INTENT_CONFLICT')
+        if (accepted && !target.retired) this.learningHarness.wakeInputWaits(task_id)
         return receipt
       }
       return this.learningHarness.practice.handle(raw, () => this.recovery.assertWrite())
@@ -2572,7 +2604,7 @@ export class RuntimeStore {
       }
       case 'draft.save': if (r.maintenance_token) this.recovery.consumeInput(r.maintenance_token, r.task_id, r.view_id); return this.saveDraft(r)
       case 'answer.submit': return this.submitAnswer(r)
-      case 'answer.status': this.task(r.task_id); return answerReceipt(this.db, r, r.intent_key) ?? null
+      case 'answer.status': this.task(r.task_id); return this.requests.independentReceipt(r.task_id, r.request_key, 'answer.submit')
       case 'harness.pause': this.currentHarnessRun(r.task_id, r.run_id); this.learningHarness.pause(r.task_id, r.run_id); return this.snapshot(r.task_id)
       case 'harness.resume': this.currentHarnessRun(r.task_id, r.run_id); this.learningHarness.kernel.resume(r.task_id, r.run_id); return this.snapshot(r.task_id)
       case 'run.cancel': this.currentHarnessRun(r.task_id, r.run_id); this.learningHarness.cancel(r.task_id, r.run_id, 'USER_CANCELLED'); return this.snapshot(r.task_id)
@@ -2615,10 +2647,15 @@ export class RuntimeStore {
     })()
   }
   private submitAnswer(r: Extract<IpcRequest, { type: 'answer.submit' }>): unknown {
-    const { task_id, expected_epoch: _epoch, intent_key, ...payload } = r
-    const { receipt, replay } = this.requests.submitIndependent(task_id, intent_key, payload, () => {
+    this.task(r.task_id)
+    const { task_id, expected_epoch: _epoch, request_key, intent_key: explicitIntent, ...payload } = r
+    const intent_key = explicitIntent ?? `submission:${request_key}`
+    let accepted = false
+    const receipt = this.requests.submitIndependent(task_id, request_key, { ...payload, intent_key }, () => {
       const prior = answerReceipt(this.db, r, intent_key)
-      if (prior) return prior
+      const binding = explicitIntent ? { intent_key: explicitIntent } : {}
+      if (prior) return { ...prior, ...binding }
+      if (explicitIntent) assertOpenFormIntent(this.db, r, explicitIntent)
       const v = this.view(r.task_id, r.view_id, r.view_revision, r.expected_state_revision), bundle = this.bundle(v.bundle_resource_id), draft = JSON.parse(v.draft_json)
       const value = answerValues(bundle, draft, r.form_id), raw: Row = {}
       for (const field of bundle.forms.find(f => f.id === r.form_id)!.fields) { const val = getField(draft, field); if (val !== undefined) setField(raw, field, val) }
@@ -2629,9 +2666,10 @@ export class RuntimeStore {
       saveAnswerReceipt(this.db, r, intent_key, answerId)
       wakeLearningFeedback(this.db, this.learningHarness.kernel, r, intent_key, answerId)
       this.db.prepare('UPDATE views SET auto_edit_valid=0 WHERE id=?').run(v.id)
-      return { answer_id: answerId, event_id: eventId }
+      accepted = true
+      return { answer_id: answerId, event_id: eventId, ...binding }
     }, 'ANSWER_INTENT_CONFLICT')
-    if (!replay && this.learningStorageReady) this.learningHarness.wakeInputWaits(task_id)
+    if (accepted && this.learningStorageReady) this.learningHarness.wakeInputWaits(task_id)
     return receipt
   }
   private purge(taskId: string): void {

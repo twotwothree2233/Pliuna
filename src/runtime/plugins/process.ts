@@ -34,7 +34,7 @@ export type PluginExecution = { call_id: string; capability: string; arguments: 
 export type PluginIdentity = { instance_id: string; digest: string; task_id: string | null; call_id: string | null }
 export type PluginInstanceEvent = { kind: 'interrupted' | 'cleanup_confirmed' | 'cleanup_failed'; instance_id: string; instance_key: string; call_ids: string[]; reason: string }
 type Instance = { id: string; key: string; copy: PluginCopy; task: string | null; receiptOnly?: boolean; activeTask?: string; process: ChildProcessWithoutNullStreams; tree: ManagedProcessTree; rpc: PluginRpc; ready: Promise<void>; exited: Promise<void>; exitConfirmed: boolean; terminating?: boolean; cleanup_error?: string; cleanupTimer?: ReturnType<typeof setTimeout>; active: PluginExecution | null; pending: number; calls: Map<string, PluginExecution>; interruption?: { call_ids: string[]; emitted: Set<PluginInstanceEvent['kind']> }; tail: Promise<void>; invalid: boolean; stderr_bytes: number }
-type ReceiptJob = { identity: ReceiptIdentity; controller: AbortController; start(): void; cancel(): void; done: Promise<void> }
+type ReceiptJob = { identity: ReceiptIdentity; controller: AbortController; start(): void; cancel(): void; done: Promise<void>; instance?: Instance }
 type ReceiptStart = { signal: AbortSignal; spawned(instance: Instance): void }
 const receiptCancelled = () => new ContractError('PLUGIN_RECEIPT_CANCELLED', 'The original receipt check was cancelled.')
 
@@ -53,6 +53,11 @@ export class PluginProcesses {
     private receiptLimits = { capacity: defaults.queues.plugin_receipt_processes, cleanupMs: defaults.cleanup.cancel_grace_ms }) {}
   live(identity: PluginIdentity): boolean { return [...this.children].some(i => !i.receiptOnly && !i.invalid && i.id === identity.instance_id && i.copy.digest === identity.digest && i.task === identity.task_id) }
   status(task: string, digest: string): unknown[] { return [...this.children].filter(i => i.copy.digest === digest && (i.task === null || i.task === task)).map(i => ({ instance_id: i.id, access_level: i.task === null ? 'global' : 'task', state: i.cleanup_error ? 'cleanup_failed' : i.invalid ? 'stopping' : i.active ? 'executing_or_finalizing' : 'idle', call_id: i.active?.call_id ?? null, pending: i.pending, ...(i.cleanup_error ? { cleanup_error: i.cleanup_error } : {}) })) }
+  receiptCleanup(task: string, operation: string): 'pending' | 'unconfirmed' | undefined {
+    const instances = [...this.receiptActive].filter(job => job.identity.task_id === task && job.identity.operation_id === operation)
+      .flatMap(job => job.instance?.invalid && !job.instance.exitConfirmed ? [job.instance] : [])
+    return instances.some(instance => instance.cleanup_error) ? 'unconfirmed' : instances.length ? 'pending' : undefined
+  }
   cleaning(task?: string, includeReceipt = true): boolean { return [...this.children].some(i => (includeReceipt || !i.receiptOnly) && i.invalid && !i.exitConfirmed && (task === undefined || i.task === task || i.activeTask === task)) }
   ownsTask(task: string): boolean { return [...this.children].some(i => !i.exitConfirmed && (i.task === task || i.activeTask === task)) }
   changed(identity: PluginIdentity, action: string, status: string): void {
@@ -171,7 +176,7 @@ export class PluginProcesses {
         reject(controller.signal.reason)
       }, start: () => {
         void this.queryReceipt(copy, identity, { signal: controller.signal, spawned: value => {
-          instance = value
+          job.instance = instance = value
           void value.exited.then(release)
           if (controller.signal.aborted) this.terminate(value, 'PLUGIN_RECEIPT_CANCELLED')
         } }).then(resolve, reject).finally(() => {

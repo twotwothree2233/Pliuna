@@ -37,13 +37,14 @@ import { captureChapterPosition, chapterElement, restoreChapterPosition, type Ch
 import { RequestComposer } from './RequestComposer'
 import { LearningMaterialWorkspace, type MaterialLocation } from './LearningMaterialWorkspace'
 import { SubmissionWorkspace, useSubmissionWorkspace } from './submission-workspace'
-import { useLearningSubmission } from './use-learning-submission'
+import { setSubmissionWorkspace, useLearningSubmission } from './use-learning-submission'
+import { setDraftWorkspace } from './use-window-draft'
 import { SubmissionRecovery } from './SubmissionRecovery'
 import './style.css'
 
 const request = hostRequest
 type FlowPractice = Extract<FlowTodo, { kind: 'practice' }>
-type AnswerSubmission = Extract<HostRequest, { type: 'answer.submit' }> & { intent_key: string }
+type AnswerSubmission = Extract<HostRequest, { type: 'answer.submit' }>
 type WorkspaceTab = 'learning' | 'surface' | 'data' | 'answers' | 'execution' | 'resources' | 'flow' | 'flow-content'
 interface ViewEditor { taskId: string; hold(): () => void; save(token?: string): Promise<void> }
 type SurfaceActionPage = { metadata: { state: string; result?: string | null }; data: { result_data?: { code?: string; error?: { code?: string } }; text?: string }; representation?: string; truncated?: boolean; next_cursor?: string | null }
@@ -117,9 +118,13 @@ function ManagedView({ view, taskId, viewOffset, enabled, refresh, onDirty, onSu
   currentManifest.current = view.chapter_manifest
   const checked = view.presentation
   const handout = isReadingHandout(view)
-  const answer = useLearningSubmission(taskId, `form:${view.id}`, {
-    onAccepted: (intent, _sameDraft, receipt) => {
-      if (practiceRef.current?.intent_key === intent) { practiceRef.current = undefined; onPracticeAccepted(intent) }
+  const mounted = useRef(false)
+  useLayoutEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
+  const answer = useLearningSubmission(taskId, `form:${view.id}:${view.revision}`, {
+    isCurrent: () => mounted.current,
+    onAccepted: (_key, _sameDraft, receipt) => {
+      const intent = receipt.intent_key ?? receipt.answer?.intent_key
+      if (intent && practiceRef.current?.intent_key === intent) { practiceRef.current = undefined; onPracticeAccepted(intent) }
       setStatus(receipt.state === 'answer_accepted' ? '已同步保存状态 · 已找到原作答' : '提交成功 · 已保存不可变答案')
       void refresh().catch(() => {})
     },
@@ -130,7 +135,7 @@ function ManagedView({ view, taskId, viewOffset, enabled, refresh, onDirty, onSu
     onSubmission(view.id, !!answer.pending || submitting.current)
     content.current?.querySelectorAll('button').forEach(button => { button.disabled = !!answer.pending || submitting.current })
     return () => onSubmission(view.id, false)
-  }, [view.id, answer.pending])
+  }, [view.id, view.revision, answer.pending])
   async function save(token?: string): Promise<void> {
     clearTimeout(timer.current)
     if (saving.current) { await saving.current; if (pending.current.size) return save(token); return }
@@ -200,7 +205,10 @@ function ManagedView({ view, taskId, viewOffset, enabled, refresh, onDirty, onSu
         host.querySelectorAll('button').forEach(button => { button.disabled = true })
         try {
           await save()
-          const intent: AnswerSubmission = { type: 'answer.submit', task_id: taskId, expected_epoch: epoch, view_id: view.id, view_revision: view.revision, expected_state_revision: revision.current, form_id: b.form_id, intent_key: practiceRef.current?.form_id === b.form_id && practiceRef.current?.revision === view.revision ? practiceRef.current.intent_key : crypto.randomUUID() }
+          if (!host.isConnected || renderedRevision.current !== view.revision) return
+          const binding = practiceRef.current
+          const intent: AnswerSubmission = { type: 'answer.submit', task_id: taskId, expected_epoch: epoch, view_id: view.id, view_revision: view.revision, expected_state_revision: revision.current, form_id: b.form_id, request_key: crypto.randomUUID(),
+            ...(binding?.form_id === b.form_id && binding.revision === view.revision ? { intent_key: binding.intent_key } : {}) }
           await answerRef.current.submit(intent)
         } catch (e) { setStatus(String(e)) }
         finally { submitting.current = false; if (!answerUnknown.current) onSubmission(view.id, false); host.querySelectorAll('button').forEach(button => { button.disabled = answerUnknown.current }) }
@@ -333,6 +341,7 @@ function App() {
   const [queueTarget, setQueueTarget] = useState<{ key: string; id: string } | null>(null)
   const [queueKey, setQueueKey] = useState<string | null>(null)
   const [flowContent, setFlowContent] = useState<PublishedFlowContent | null>(null)
+  const practiceBindings = useRef(new Map<string, FlowPractice>())
   const [flowPractice, setFlowPractice] = useState<{ key: string; target: FlowPractice } | null>(null)
   const [flowAnswer, setFlowAnswer] = useState<{ key: string; answerId: string } | null>(null)
   const [flowRecord, setFlowRecord] = useState<{ key: string; action: FlowNavigation; source: FlowSummary; approval?: FlowApprovalSummary; operation?: FlowContentOperation } | null>(null)
@@ -387,7 +396,7 @@ function App() {
     window.addEventListener('beforeunload', guard)
     return () => window.removeEventListener('beforeunload', guard)
   }, [])
-  function canLeave(skipComposer = false): boolean { if (submissions.current.size) { setError('答案提交尚未确认；请先查询已保存作答状态，不重发。'); return false }; if (maintenance.current) { setError('维护结果尚未确认，输入保持暂停；请先查询原维护结果。'); return false }; if (replacing.current) { setError('正在检查替换提交，请等待结束再切换。'); return false }; if (dirty.current.size > (skipComposer && dirty.current.has('request-materials') ? 1 : 0)) { setError('存在未保存或冲突输入，请等待保存完成或明确处理冲突后再切换任务。'); return false }; return true }
+  function canLeave(skipComposer = false): boolean { if (maintenance.current) { setError('维护结果尚未确认，输入保持暂停；请先查询原维护结果。'); return false }; if (replacing.current) { setError('正在检查替换提交，请等待结束再切换。'); return false }; if (dirty.current.size > (skipComposer && dirty.current.has('request-materials') ? 1 : 0)) { setError('存在未保存或冲突输入，请等待保存完成或明确处理冲突后再切换任务。'); return false }; return true }
   function releaseMaintenance() {
     for (const release of maintenance.current?.releases.reverse() ?? []) release()
     maintenance.current = null; setMaintenanceUnknown(false); setBusy(false)
@@ -653,6 +662,11 @@ function App() {
       }
       setText(composerDrafts.current.get(draftKey(next)) ?? '')
     }
+    if (next?.workspace_generation) {
+      setSubmissionWorkspace(next.workspace_generation, next.runtime_epoch)
+      setDraftWorkspace(next.workspace_generation)
+      for (const key of practiceBindings.current.keys()) if (!key.startsWith(`${next.workspace_generation}:${next.runtime_epoch}:`)) practiceBindings.current.delete(key)
+    }
     installedSnapshot.current = next
     setSnapshot(next)
   }
@@ -846,7 +860,9 @@ function App() {
       const next = await request<Snapshot>({ type: 'host.views.locate', task_id, view_id: action.view_id, revision: action.revision })
       assertActive()
       if (next.task.id !== task_id || next.runtime_epoch !== epoch) throw Error('Workspace changed')
-      installSnapshot(next); setFlowPractice({ key, target: action }); setTab('surface'); workspace.current?.showContent()
+      installSnapshot(next)
+      practiceBindings.current.set(`${next.workspace_generation}:${epoch}:${task_id}:${action.view_id}:${action.revision}`, action)
+      setFlowPractice({ key, target: action }); setTab('surface'); workspace.current?.showContent()
     } else if (action.kind === 'material') {
       if (!canLeave(true)) return
       const fragment = await request<import('../../shared/learning-presentation').LearningFragment>({ type: 'host.learning.fragment', task_id, material_id: action.document_id, version: action.version })
@@ -989,7 +1005,11 @@ function App() {
           {group.views.map(viewId => {
             const view = snapshot.views.find(item => item.id === viewId)
             if (!view) return null
-            return <ManagedView key={`${flowKey}:${view.id}`} practice={flowPractice?.key === flowKey && flowPractice.target.view_id === view.id ? flowPractice.target : undefined} onPracticeAccepted={intent => setFlowPractice(old => old?.key === flowKey && old.target.intent_key === intent ? null : old)} view={view} taskId={snapshot.task.id} onGuide={models.features?.learning_harness ? form_id => selectGuidance(snapshot.task.id, {kind:'new',mode:'hint',question:{view_id:view.id,revision:view.revision,form_id}}) : undefined} viewOffset={snapshot.view_page?.offset ?? 0} enabled={!busy && snapshot.task.state === 'active'} refresh={refresh} onDirty={onDirty} onSubmission={onSubmission} register={registerEditor} />
+            const bindingKey = `${snapshot.workspace_generation}:${snapshot.runtime_epoch}:${snapshot.task.id}:${view.id}:${view.revision}`
+            return <ManagedView key={`${flowKey}:${view.id}`} practice={practiceBindings.current.get(bindingKey)} onPracticeAccepted={intent => {
+              if (practiceBindings.current.get(bindingKey)?.intent_key === intent) practiceBindings.current.delete(bindingKey)
+              setFlowPractice(old => old?.key === flowKey && old.target.intent_key === intent ? null : old)
+            }} view={view} taskId={snapshot.task.id} onGuide={models.features?.learning_harness ? form_id => selectGuidance(snapshot.task.id, {kind:'new',mode:'hint',question:{view_id:view.id,revision:view.revision,form_id}}) : undefined} viewOffset={snapshot.view_page?.offset ?? 0} enabled={!busy && snapshot.task.state === 'active'} refresh={refresh} onDirty={onDirty} onSubmission={onSubmission} register={registerEditor} />
           })}
         </div>)}
         {!snapshot.views.length && <section className="empty-state"><h2>尚无已发布内容</h2><p>讲义和正式练习发布后会显示在这里。</p><button type="button" onClick={() => openLearning()}>返回学习</button></section>}

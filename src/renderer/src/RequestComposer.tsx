@@ -1,5 +1,6 @@
 import {useEffect,useLayoutEffect,useRef,useState,type RefObject} from 'react'
 import { useLearningSubmission } from './use-learning-submission'
+import { useWindowDraft } from './use-window-draft'
 import { SubmissionRecovery } from './SubmissionRecovery'
 import {hostRequest} from './ModelSettings'
 import {AgentDialog,DialogFocus} from './Dialog'
@@ -22,7 +23,8 @@ function measureDraft(input: HTMLTextAreaElement) {
 const labels:Record<string,string>={queued:'等待材料／排队',confirmation_required:'需要本人确认',started:'已启动',cancelled:'已取消',rejected:'已拒绝'}
 const deliveryLabels:Record<string,string>={open:'待交付',complete:'已完整交付',incomplete:'交付不完整'}
 export function RequestComposer({taskId,epoch,isCurrent,active,text,setText,modelId,busy,run,composer,onDirty,refresh,queueOpen,queueTarget,setQueueOpen,onQueueChange,guidance,setGuidance,onAccepted,currentMaterial,materialFocus,clearMaterialFocus,materialRevision,clarificationId,clearClarification}:{taskId:string;epoch:string;isCurrent():boolean;active:boolean;text:string;setText:(value:string)=>void;modelId:string;busy:boolean;run:boolean;composer:RefObject<HTMLTextAreaElement|null>;onDirty:(id:string,value:boolean)=>void;refresh:()=>Promise<void>;queueOpen:boolean;queueTarget?:{id:string};setQueueOpen:(open:boolean)=>void;onQueueChange:(state:RequestQueueState)=>void;onAccepted():void;currentMaterial?:LearningFragmentRef;materialRevision?:string;clarificationId?:string;clearClarification?():void;materialFocus?: { focus: LearningMaterialFocus; label: string };clearMaterialFocus?():void;guidance?:GuidanceSelection;setGuidance?:(value?:GuidanceSelection)=>void}){
- const [resources,setResources]=useState<Row[]>([]),[imports,setImports]=useState<Row[]>([]),[resourceCursor,setResourceCursor]=useState<string|null>(null),[importBefore,setImportBefore]=useState<number|null>(null),[requests,setRequests]=useState<Row[]>([]),[requestBefore,setRequestBefore]=useState<number|null>(null),[selected,setSelected]=useState<Row[]>([]),[error,setError]=useState(''),[working,setWorking]=useState(false),[importUnknown,setUnknown]=useState(false),[choice,setChoice]=useState<Row|null>(null),[replacement,setReplacement]=useState<Record<string,string>>({}),[preview,setPreview]=useState(false),[queueSummary,setQueueSummary]=useState({taskId,loaded:false,pending:0,confirmation:0})
+ const [resources,setResources]=useState<Row[]>([]),[imports,setImports]=useState<Row[]>([]),[resourceCursor,setResourceCursor]=useState<string|null>(null),[importBefore,setImportBefore]=useState<number|null>(null),[requests,setRequests]=useState<Row[]>([]),[requestBefore,setRequestBefore]=useState<number|null>(null),[error,setError]=useState(''),[working,setWorking]=useState(false),[importUnknown,setUnknown]=useState(false),[choice,setChoice]=useState<Row|null>(null),[replacement,setReplacement]=useState<Record<string,string>>({}),[preview,setPreview]=useState(false),[queueSummary,setQueueSummary]=useState({taskId,loaded:false,pending:0,confirmation:0})
+ const [selected,setSelected]=useWindowDraft<Row[]>(taskId,'composer-materials',[])
  const [libraryHasMaterials,setLibraryHasMaterials]=useState(false)
  const focusedScope=!!(guidance?.kind==='new'&&(guidance.source||guidance.question))
  const canStartFromMaterials=!clarificationId&&!guidance&&!focusedScope&&(selected.length>0||libraryHasMaterials)

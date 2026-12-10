@@ -17,11 +17,13 @@ export type ToolWaitScope = {
 export type ToolScope = {
   valid(candidateAttemptId?: string): void
   wait<T>(key: WaitKey, work: (waiting: ToolWaitScope) => Promise<T>): Promise<{ value: T; scope: ToolScope }>
+  suspend?(): never
   readonly operationKey: string
   readonly attemptId?: string
   readonly workId?: string
   readonly after?: DeliveryAfter
 }
+export class ToolWorkSuspended extends Error {}
 export function immediateToolScope(identity: Pick<ToolScope, 'operationKey' | 'attemptId' | 'workId'>, valid: () => void): ToolScope {
   const scope: ToolScope = { ...identity, valid, wait: async (_key, work) => ({ value: await work({ valid,
     review: () => { throw new ContractError('HARNESS_APPROVAL_UNAVAILABLE', 'Approval review requires a host approval segment') } }), scope }) }
@@ -39,6 +41,8 @@ export type HarnessTool = Readonly<{
   contract?: ToolContract
   leaseMs?: number
   interruptibleRead?: boolean
+  /** Host-only continuation. It never runs inside a model or tool segment. */
+  hostWait?(input: ToolInput, workId: string, signal: AbortSignal, valid: () => void): Promise<unknown>
   permitsIndependentReads?: boolean
   parallelTarget?(input: ToolInput): string | undefined
   refreshResult?: boolean
@@ -318,7 +322,9 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
     // with siblings. Unscoped effects and intersecting resources stay ordered.
     if (limits.repetitions === undefined && group.calls.length > 1) {
       const batch = group
+      const boundary = batch.calls.findIndex((call, ordinal) => ordinal >= batch.next && tools.get(call.function.name)?.hostWait)
       const candidates = batch.calls.flatMap((call, ordinal) => {
+        if (boundary !== -1 && ordinal >= boundary) return []
         if (batch.callIssues?.[ordinal]) return []
         const tool = !batch.toolNames || batch.toolNames.includes(call.function.name) ? tools.get(call.function.name) : undefined
         const parsed = normalizeToolInputJson(call.function.arguments, false, false)
@@ -449,6 +455,7 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
             results.set(key, { index: history.length, hits: 0 }); status = 'ok'
           }
         } catch (error) {
+          if (error instanceof ToolWorkSuspended) return { state: 'waiting' }
           if (error instanceof ToolOutcomeError) evidence ??= error.evidence
           status = 'failed'; ({ code, fields, message, diagnostic, details, suggestion } = toolExecutionFeedback(error, `${round}:${ordinal}`, !tool.interruptibleRead))
           if (code === 'HARNESS_OPERATION_UNKNOWN') { evidence ??= { state: 'unknown' }; group.unknownWrite = limits.repetitions !== undefined; status = 'blocked' }

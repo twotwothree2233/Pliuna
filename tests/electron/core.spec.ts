@@ -53,7 +53,7 @@ test('core slice: task, Harness publication, saved submission, data-only restart
     await expect(page.getByLabel('你的想法')).toHaveValue('答案与事件必须一起提交。')
     await expect(page.locator('[data-view]')).toHaveCount(1)
     expect(pageErrors).toEqual([])
-    expect(await page.evaluate(() => ({ node: typeof (window as unknown as { require?: unknown }).require, keys: Object.keys(window.pliuna).sort() }))).toEqual({ node: 'undefined', keys: ['platform', 'request'] })
+    expect(await page.evaluate(() => ({ node: typeof (window as unknown as { require?: unknown }).require, keys: Object.keys(window.pliuna).sort() }))).toEqual({ node: 'undefined', keys: ['cancelReceipt', 'platform', 'request'] })
     for (const width of [390, 720, 1440]) {
       await page.setViewportSize({ width, height: 900 })
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)

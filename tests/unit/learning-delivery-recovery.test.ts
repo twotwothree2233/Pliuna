@@ -16,7 +16,8 @@ beforeAll(async () => {
 }, 30_000)
 afterAll(() => { if (bundle) rmSync(bundle, { recursive: true, force: true }) })
 
-it.each(['submission-before-commit', 'submission-after-commit', 'default-stop-accepted'])('preserves the lifecycle facts after SIGKILL at %s', async point => {
+it.each(['submission-before-commit', 'submission-after-commit', 'default-stop-accepted', 'independent-form-before-commit',
+  'independent-form-after-commit', 'independent-material-before-commit', 'independent-material-after-commit'])('preserves the lifecycle facts after SIGKILL at %s', async point => {
   const root = mkdtempSync(join(tmpdir(), 'pliuna-lifecycle-crash-'))
   type Facts = { task: string; request: string; run?: string; result?: unknown }
   const run = async (prior?: Facts) => {
@@ -35,6 +36,12 @@ it.each(['submission-before-commit', 'submission-after-commit', 'default-stop-ac
     if (point === 'default-stop-accepted') {
       expect(stopped).toMatchObject({ calls: 2, peer: expect.any(String) })
       expect(reopened).toMatchObject({ run: stopped.run, calls: 0, finishes: 1, replies: 0, receipts: [] })
+    } else if (point.startsWith('independent-')) {
+      const committed = point.endsWith('after-commit'), form = point.includes('-form-')
+      expect(stopped).toMatchObject({ counts: { answers: 1, receipts: Number(committed), facts: 1, form_events: Number(form), wakes: 0 } })
+      expect(reopened).toMatchObject({ calls: 0, counts: { answers: Number(committed), receipts: Number(committed), facts: Number(committed),
+        form_events: Number(committed && form), wakes: 0 }, result: committed ? stopped.result : null })
+      if (committed) expect(stopped.result).toMatchObject({ state: 'answer_accepted', answer: { answer_id: expect.any(String) } })
     } else {
       expect(stopped).toMatchObject({ counts: { answers: 1, inputs: 1, requests: 1, feedback: 1 } })
       const committed = point === 'submission-after-commit', n = committed ? 1 : 0

@@ -11,6 +11,10 @@ import { pluginCapabilityId } from '../../src/runtime/plugins/directory'
 import { RuntimeStore } from '../../src/runtime/store'
 import type Database from 'better-sqlite3'
 import type { ManagedProcessTree } from '../../src/platform/process-tree'
+import { ChatAdapter, type Completion } from '../../src/runtime/model/adapter'
+import { ModelService } from '../../src/runtime/model/service'
+import type { LearningHarnessRuntime } from '../../src/runtime/learning/harness-runtime'
+import { SubmissionFixtureStore } from '../helpers/submission-store'
 
 it('only sends original identity to registered receipt providers and rejects their host callbacks', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pliuna-plugin-receipt-provider-')), authority = new PluginControl(root)
@@ -28,13 +32,107 @@ it('only sends original identity to registered receipt providers and rejects the
     expect(await registered.lookup(copy, identity, id)).toEqual({ kind: 'no_receipt' })
     await fixture.publish(identity.operation_id, { ...identity, execution: 'success', data: { value: 'verified' } })
     expect(await registered.lookup(copy, identity, id)).toMatchObject({ kind: 'confirmed', receipt: { operationId: identity.operation_id, task: identity.task_id, capability: id, data: { value: 'verified' } } })
-    expect(await fixture.trace()).toEqual(Array.from({ length: 2 }, () => [
+    expect(await fixture.trace()).toMatchObject(Array.from({ length: 2 }, () => [
       { type: 'lookup', operation: identity.operation_id, fields: ['capability', 'operation_id', 'package_digest', 'task_id'] },
       { type: 'callback', operation: identity.operation_id, accepted: false, diagnostic: 'PLUGIN_RECEIPT_CALLBACK_DENIED' },
     ]).flat())
     expect(callback).not.toHaveBeenCalled()
   } finally { await processes.shutdown(); authority.close(); await rm(root, { recursive: true, force: true }) }
 }, 20_000)
+
+it('parks 32 Agent queries while unrelated formal material still writes and reads', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'pliuna-agent-receipt-load-')), fixture = await pluginReceiptFixture(root)
+  const authority = new PluginControl(root), copy = await authority.install(fixture.source)
+  await authority.grant(copy.digest, { local_code: true, cross_task: false }); authority.close()
+  const adapter = new ChatAdapter(), models = new ModelService(adapter), model = 'receipt-load'
+  models.configure({ type: 'model.configure', configuration: { id: model, base_url: 'https://fixture.invalid/v1', wire_model_id: model,
+    context_tokens: 48_000, compatibility_profile: 'chat-max-tokens' }, api_key: 'fixture', confirm_memory_only: true })
+  const binding = { package_digest: copy.digest, capability: 'write' }, cap = pluginCapabilityId(copy.digest, 'write')
+  const store = new SubmissionFixtureStore(root, models, { viewReplacement: true, monty: false, pluginReceiptProviders: JSON.stringify([binding]) }, undefined, process.execPath)
+  const { db, learningHarness } = store as unknown as { db: Database.Database; learningHarness: LearningHarnessRuntime }
+  const active = (learningHarness as unknown as { active: Map<string, unknown> }).active
+  const call = (type: string, fields: object = {}) => store.handle({ type, ...fields }) as any
+  const send = (task_id: string, text: string) => call('request.submit', { task_id, text, model_config_id: model, resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material' } }) as { run_id: string; request_id: string }
+  const state = (task_id: string, request_id: string) => call('request.status', { task_id, request_id }).run_state
+  const tool = (name: string, args: object, id = name) => ({ id, type: 'function' as const, function: { name, arguments: JSON.stringify(args) } })
+  const tools = (...calls: Completion['calls']): Completion => ({ text: '', calls, finish: 'tool_calls' })
+  const finish: Completion = { text: '', calls: [], finish: 'stop' }
+  const seed: { task_id: string; operation_id: string; gate: string; request_id?: string }[] = [], received = new Map<string, unknown>()
+  const requests = new Map<string, number>()
+  const priorResults = new Map<string, { state: string; keys: string[] }>()
+  const peer = store.create('Independent formal material').task.id
+  let published = '', reads = 0
+  adapter.complete = async (_config, _key, messages) => {
+    const goal = [...messages].reverse().find(message => message.role === 'user' && /park:|publish peer|read peer/.test(message.content ?? ''))?.content ?? ''
+    requests.set(goal, (requests.get(goal) ?? 0) + 1)
+    const result = (id: string) => JSON.parse(messages.find(message => message.tool_call_id === id)?.content ?? 'null')
+    if (goal === 'publish peer') return tools(tool('publish_learning_material', { title: 'Peer receipt load', text: 'The peer wrote while every gate was closed.', finish: true }))
+    if (goal === 'read peer') {
+      if (!result('catalog')) return tools(tool('content_list', {}, 'catalog'))
+      reads = result('catalog').data.items.filter((item: { documentId: string }) => item.documentId === published).length
+      return finish
+    }
+    const operation = goal.slice('park:'.length), before = result('before'), receipt = result('receipt'), after = result('after')
+    if (!receipt) return tools(tool('content_list', {}, 'before'), tool('plugin_status', { operation_id: operation }, 'receipt'), tool('content_list', {}, 'after'))
+    received.set(operation, receipt)
+    priorResults.set(operation, { state: before?.status, keys: [before?.status, receipt?.status, after?.status] })
+    return finish
+  }
+  const sql = `INSERT INTO calls(id,task_id,capability_id,state,dispatch,execution,delivery,input_json,limits_json,commit_valid,created_at)
+    VALUES (?,?,?,'ended','sent','unknown','delivered','{"arguments":{}}',?,0,'now')`
+  try {
+    for (let index = 0; index < 32; index++) {
+      const task_id = store.create(`Receipt load ${index}`).task.id, operation_id = randomUUID(), gate = fixture.gate(operation_id)
+      const plan = await call('plugin.plan', { task_id, digest: copy.digest })
+      await call('plugin.enable', { task_id, digest: copy.digest, fingerprint: plan.fingerprint, confirm_cross_task: false })
+      await writeFile(gate, '')
+      await fixture.publish(operation_id, { ...binding, task_id, operation_id, execution: 'success', data: { value: operation_id } })
+      seed.push({ task_id, operation_id, gate })
+    }
+    // Recreate the durable state of a previously dispatched uncertain write for each owner.
+    // The Agent, tool and plugin receipt transport below are real; only those original writes are fixtures.
+    for (const entry of seed) {
+      const { run_id, request_id } = send(entry.task_id, `park:${entry.operation_id}`)
+      const work = learningHarness.kernel.work(entry.task_id, run_id)[0]!
+      db.prepare(sql).run(entry.operation_id, entry.task_id, cap, JSON.stringify({ ...binding, effect: 'task-write', harness: { run_id, request_id, work_id: work.id } }))
+      entry.request_id = request_id
+    }
+    const lookups = async () => (await fixture.trace()).filter(row => row.type === 'lookup')
+    await vi.waitFor(async () => {
+      expect(learningHarness.kernel.openHostToolWaits()).toHaveLength(32)
+      expect(active.size).toBe(0)
+      expect(await lookups()).toHaveLength(4)
+    }, { timeout: 15_000 })
+    expect([...requests.values()]).toEqual(Array.from({ length: 32 }, () => 1))
+    const before = db.prepare(`SELECT count(*) FROM harness_operation_state o JOIN harness_waits v ON v.work_id=o.work_id
+      WHERE v.kind='harness.host-tool' AND o.operation_key='1:0' AND o.state='confirmed'`).pluck().get()
+    const after = db.prepare(`SELECT count(*) FROM harness_operation_state o JOIN harness_waits v ON v.work_id=o.work_id
+      WHERE v.kind='harness.host-tool' AND o.operation_key='1:2'`).pluck().get()
+    expect([before, after]).toEqual([32, 0])
+    const write = send(peer, 'publish peer'); published = write.run_id
+    await vi.waitFor(() => expect(state(peer, write.request_id)).toBe('completed'))
+    expect(db.prepare('SELECT count(*) FROM harness_delivery_receipts WHERE run_id=?').pluck().get(published)).toBe(1)
+    const read = send(peer, 'read peer')
+    await vi.waitFor(() => expect(state(peer, read.request_id)).toBe('completed'))
+    expect(reads).toBe(1)
+    expect(await lookups()).toHaveLength(4)
+    expect(received.size).toBe(0)
+    await Promise.all(seed.map(entry => rm(entry.gate)))
+    await vi.waitFor(() => expect(seed.every(entry => state(entry.task_id, entry.request_id!) === 'completed')).toBe(true), { timeout: 18_000 })
+    const trace = await fixture.trace()
+    expect(trace.filter(event => event.type === 'execute')).toEqual([])
+    expect(await lookups()).toHaveLength(32)
+    for (const entry of seed) {
+      expect(requests.get(`park:${entry.operation_id}`)).toBe(2)
+      expect(received.get(entry.operation_id)).toMatchObject({ status: 'ok', data: { operation_id: entry.operation_id, data: { value: entry.operation_id } } })
+      expect(priorResults.get(entry.operation_id)).toEqual({ state: 'ok', keys: ['ok', 'ok', 'ok'] })
+    }
+    console.info(JSON.stringify({ parked: 32, activeWhileParked: 0, providerSlots: 4, batchedBefore: before, batchedAfter: after, formalWrite: published, formalReads: reads, lookups: 32 }))
+  } finally {
+    await store.shutdown()
+    await rm(root, { recursive: true, force: true })
+  }
+}, 45_000)
 
 it('shares receipt checks, cancels callers independently and holds a process slot until exit', async () => {
   const root = await mkdtemp(join(tmpdir(), 'pliuna-receipt-capacity-')), authority = new PluginControl(root)
@@ -106,6 +204,7 @@ it('settles a verified original only once and rejects stale authority, wrong ide
     return { operation_id, task_id, ...binding }
   }
   const lookup = (operation_id: string, task = task_id) => host('plugin.operation.status', { operation_id, task_id: task })
+  const withoutCleanup = ({ receipt_cleanup: _cleanup, ...receipt }: Record<string, unknown>) => receipt
   const count = (operation_id: string) => state.db.prepare("SELECT count(*) FROM records WHERE task_id=? AND kind='plugin.call.reconciled' AND json_extract(payload_json,'$.call_id')=?").pluck().get(task_id, operation_id)
   const entered = (id: string) => vi.waitFor(async () => expect((await fixture.trace()).some(item => item.operation === id && item.type === 'callback')).toBe(true))
   const unavailable = expect.objectContaining({ code: 'PLUGIN_CALL_UNAVAILABLE' })
@@ -124,11 +223,11 @@ it('settles a verified original only once and rejects stale authority, wrong ide
     }
     await fixture.publish(original.operation_id, receipt)
     const outcomes = await Promise.all([lookup(original.operation_id), lookup(original.operation_id)])
-    expect(outcomes[0]).toEqual(outcomes[1])
+    expect(withoutCleanup(outcomes[0])).toEqual(withoutCleanup(outcomes[1]))
     expect(outcomes[0]).toMatchObject({ operation_id: original.operation_id, execution: 'success', data: receipt.data })
     expect(count(original.operation_id)).toBe(1)
     await fixture.publish(original.operation_id, { ...original, execution: 'not_executed' })
-    expect(await lookup(original.operation_id)).toEqual(outcomes[0])
+    expect(withoutCleanup(await lookup(original.operation_id))).toEqual(withoutCleanup(outcomes[0]))
     expect(count(original.operation_id)).toBe(1)
 
     const notRun = seed()
@@ -149,7 +248,7 @@ it('settles a verified original only once and rejects stale authority, wrong ide
     try {
       await rm(fixture.gate(slow.operation_id))
       const result = await inFlight
-      expect(result).toMatchObject({ execution: 'success', data: slowReceipt.data })
+      expect(result).toMatchObject({ execution: 'success', data: slowReceipt.data, receipt_cleanup: 'unconfirmed' })
       expect(count(slow.operation_id)).toBe(1)
       const { active: point } = await host('maintenance.create', { token: await begin(), inputs_saved: true, replace_id: null })
       const restore = async () => host('maintenance.restore', { token: await begin(), point_id: point.id, database_sha256: point.database_sha256,
@@ -162,7 +261,7 @@ it('settles a verified original only once and rejects stale authority, wrong ide
       termination.mockRestore()
       await expect(restore()).resolves.toMatchObject({ restore: { last: { point_id: point.id } } })
       expect(state.epoch).not.toBe(oldEpoch)
-      expect(await lookup(slow.operation_id)).toEqual(result)
+      expect(await lookup(slow.operation_id)).toEqual(withoutCleanup(result))
       expect(count(slow.operation_id)).toBe(1)
       expect((await fixture.trace()).filter(row => row.operation === slow.operation_id && (row.type === 'execute' || row.type === 'lookup'))).toMatchObject([{ type: 'lookup' }])
     } finally { termination.mockRestore(); state.pluginProcesses.retryCleanup() }

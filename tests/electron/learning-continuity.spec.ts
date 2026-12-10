@@ -12,7 +12,7 @@ import { modelServer, synthetic, textStream, toolStream } from '../helpers/model
 import { reflectionBundle } from '../helpers/desktop-learning-model'
 import { chooseModel } from '../helpers/settings-ui'
 
-test('chat tutoring restores its review and exact form feedback after lost receipts and restart', async () => {
+test('chat tutoring restores its review and exact form feedback after lost receipts and restart', async ({}, info) => {
   test.setTimeout(90_000)
   const root = await mkdtemp(join(tmpdir(), 'pliuna-continuity-'))
   const topic = '为什么基准在原点？', added = '另一个对象：测量距离。'
@@ -142,6 +142,10 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     await content().getByRole('button', { name: '提交新题尝试' }).click()
     await content().getByLabel('这次尝试').fill(attempt)
     await content().getByLabel('选择的方法（可选）').fill('零点作为参考')
+    await content().getByRole('button', { name: '返回原解释' }).click()
+    await content().getByRole('button', { name: '查看新题' }).click()
+    await expect(content().getByLabel('这次尝试')).toHaveValue(attempt)
+    await expect(content().getByLabel('选择的方法（可选）')).toHaveValue('零点作为参考')
     await content().getByRole('button', { name: '发送并获取反馈' }).click()
     await content().getByRole('button', { name: '核对原尝试' }).click()
     await expect(content()).toContainText('尝试已发送；反馈会回到这条作答。')
@@ -191,11 +195,36 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     await expect.poll(async () => (await state(parked.request_id)).run_state).toBe('waiting')
 
     const secondDraft = await draft(response, firstDraft.state_revision)
-    const answer = { type: 'answer.submit' as const, task_id: task, ...identity, expected_state_revision: secondDraft.state_revision }
-    const lostAnswer = await dropAfterCommit(input => input.type === 'answer.submit')
-    expect(await send(answer)).toMatchObject({ ok: false, error: { code: 'CONNECTION_LOST' } })
-    expect(lostAnswer.result?.ok).toBe(true)
-    const confirmed = await call<{ answer_id: string }>({ ...answer, type: 'answer.status' })
+    await page.getByRole('tab', { name: '执行流程', exact: true }).click()
+    const row = page.locator(`[data-flow-request="${parked.request_id}"]`), expand = row.locator('[data-flow-control="expand"]')
+    if (await expand.getAttribute('aria-expanded') !== 'true') await expand.click()
+    await row.getByRole('button', { name: '打开原练习', exact: true }).click()
+    await expect(page.getByLabel('你的想法')).toHaveValue(response)
+    const answers: Extract<HostRequest, { type: 'answer.submit' }>[] = []
+    let accepted: HostResponse | undefined
+    await page.route('**/_pliuna/request', async route => {
+      const input = route.request().postDataJSON()
+      if (input.type !== 'answer.submit' || answers.length >= 2 || answers.some(answer => answer.request_key === input.request_key)) return route.continue()
+      answers.push(input)
+      if (answers.length === 2) accepted = await (await route.fetch()).json()
+      await route.abort('connectionreset')
+    })
+    const submitAnswer = page.getByRole('button', { name: '提交答案', exact: true })
+    await submitAnswer.click()
+    await expect(page.getByRole('button', { name: '放弃原提交', exact: true })).toBeEnabled()
+    await page.getByRole('button', { name: '放弃原提交', exact: true }).click()
+    await expect(submitAnswer).toBeEnabled()
+    expect(await send(answers[0]!)).toMatchObject({ ok: false, error: { code: 'HARNESS_REQUEST_ABANDONED' } })
+    expect((await state(parked.request_id)).run_state).toBe('waiting')
+    await submitAnswer.click()
+    await expect(page.getByRole('button', { name: '查询已保存作答状态', exact: true })).toBeEnabled()
+    expect(accepted?.ok).toBe(true)
+    const answer = answers[1]!, request_key = answer.request_key!
+    expect(answer).toMatchObject({ ...identity, expected_state_revision: secondDraft.state_revision })
+    expect(request_key).not.toBe(answers[0]!.request_key)
+    await page.getByRole('button', { name: '查询已保存作答状态', exact: true }).click()
+    await expect(page.locator('.managed').getByRole('status')).toContainText('已同步保存状态')
+    const confirmed = await call<{ answer_id: string }>({ type: 'answer.status', task_id: task, request_key })
     expect(await call(answer)).toEqual(confirmed)
     await expect.poll(async () => (await state(parked.request_id)).run_state).toBe('completed')
     await expect(agent()).not.toContainText(formalFeedback)
@@ -213,5 +242,10 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     await call({ type: 'host.learning.continuity', task_id: task, action: 'review.cancel', plan_id: prior.id, revision: 2, operation_key: randomUUID() })
     expect((await history()).reviews).toMatchObject([{ revision: 3, status: 'cancelled', available: true }])
     expect((await history()).facts.map(fact => fact.kind).sort()).toEqual(['formal', 'recall', 'transfer'])
+    await info.attach('form-and-continuity-submission', { contentType: 'application/json', body: JSON.stringify({
+      abandoned_key: answers[0]!.request_key, accepted_key: request_key, intent_key: identity.intent_key,
+      ui_submit_attempts: answers.length, explicit_late_probe: 1, feedback_inputs: feedbackInputs.length,
+      transfer_request_key: discardedAttempt.input && 'request_key' in discardedAttempt.input ? discardedAttempt.input.request_key : null,
+    }) })
   } finally { await app?.close().catch(() => {}); await upstream.close(); await rm(root, { recursive: true, force: true }) }
 })

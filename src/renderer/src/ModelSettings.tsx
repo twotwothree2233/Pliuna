@@ -14,9 +14,9 @@ import { ApprovalSettings } from './ApprovalSettings'
 export interface ModelOption extends ModelConfiguration { revision: number; roles: ('main' | 'approval' | 'compaction')[]; occupied: boolean; credential_storage: 'plain-file' | 'system-secure' | 'memory-only'; credential_missing: boolean; connection_test?: ConnectionTest }
 export interface ChannelOption extends ModelChannel { revision: number; remembered: boolean; credential_missing: boolean; occupied: boolean }
 export interface ModelState { models: ModelOption[]; channels?: ChannelOption[]; storage?: { available: boolean; backend: string; error?: string }; approval: { mode: 'manual' | 'assisted'; model_id: string }; features?: { view_replacement: boolean; learning_harness?: boolean } }
-export async function hostRequest<T>(input: HostRequest): Promise<T> {
+export async function hostRequest<T>(input: HostRequest, receiptCaller?: string): Promise<T> {
   if (!window.pliuna) throw new Error('桌面桥接不可用：请通过 pnpm dev 启动 Electron 使用本地数据。')
-  const response = await window.pliuna.request(input)
+  const response = receiptCaller === undefined ? await window.pliuna.request(input) : await window.pliuna.request(input, receiptCaller)
   if (!response.ok) throw Object.assign(new Error(`${response.error.code}: ${response.error.message}`), { code: response.error.code, requestDispatch: response.error.requestDispatch })
   return response.data as T
 }

@@ -55,8 +55,9 @@ for (const scenario of ['save-cancel-replace-delete', 'input-conflict', 'save-fa
     if (scenario === 'answer-unknown') {
       await expect(page.locator('.managed').getByRole('alert').filter({ hasText: '答案提交结果未知' })).toBeVisible()
       await page.getByRole('tab', { name: '记录', exact: true }).click()
-      await expect(page.getByRole('tab', { name: '内容', exact: true })).toHaveAttribute('aria-selected', 'true')
-      await expect(page.locator('.managed')).toBeVisible()
+      await expect(page.getByRole('tab', { name: '记录', exact: true })).toHaveAttribute('aria-selected', 'true')
+      await page.getByRole('tab', { name: '内容', exact: true }).click()
+      await expect(page.getByRole('button', { name: '用原内容重试', exact: true })).toBeEnabled()
       await openSettings(page, '存储与恢复')
       const modal = page.getByRole('dialog', { name: '应用设置', exact: true }); await modal.getByRole('button', { name: '创建一致性恢复点', exact: true }).click()
       await expect(modal.getByRole('alert')).toContainText('正在提交'); expect((await inspect()).control.active).toBeNull()

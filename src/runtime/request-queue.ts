@@ -106,18 +106,23 @@ export class RequestQueue {
  private independent(task: string, key: string) {
   return this.db.prepare('SELECT payload,receipt FROM harness_independent_submissions WHERE task_id=? AND request_key=?').get(task,key) as { payload: string; receipt: string } | undefined
  }
- submitIndependent<T>(task: string, key: string, payload: unknown, commit: () => T, conflict = 'HARNESS_REQUEST_CONFLICT'): { receipt: T; replay: boolean } {
+ independentReceipt(task: string, key: string, type: string): unknown {
+  const row = this.independent(task, key)
+  return row && JSON.parse(row.payload).type === type ? JSON.parse(row.receipt) : null
+ }
+ submitIndependent<T>(task: string, key: string, payload: unknown, commit: () => T, conflict = 'HARNESS_REQUEST_CONFLICT'): T {
   return this.db.transaction(() => {
    const prior = this.independent(task,key)
    if (prior) {
     if (!isDeepStrictEqual(JSON.parse(prior.payload), payload)) fail(conflict)
-    return { receipt: JSON.parse(prior.receipt) as T, replay: true }
+    return JSON.parse(prior.receipt) as T
    }
    if (this.requestOwner(task,key).id) fail('HARNESS_REQUEST_CONFLICT')
    if (this.abandoned(task,key)) fail('HARNESS_REQUEST_ABANDONED')
+   this.task(task)
    const receipt = commit()
    this.db.prepare('INSERT INTO harness_independent_submissions VALUES (?,?,?,?)').run(task,key,JSON.stringify(payload),JSON.stringify(receipt))
-   return { receipt, replay: false }
+   return receipt
   }).immediate()
  }
  private requestOwner(task: string, key: string) {

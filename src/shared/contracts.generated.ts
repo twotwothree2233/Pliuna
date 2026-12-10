@@ -200,22 +200,19 @@ value: unknown
 maintenance_token?: string
 } | {
 type: "answer.submit"
+request_key: string
 expected_epoch: string
 task_id: string
 view_id: string
 view_revision: number
 expected_state_revision: number
 form_id: string
-intent_key: string
+intent_key?: string
 } | {
 type: "answer.status"
 expected_epoch: string
 task_id: string
-view_id: string
-view_revision: number
-expected_state_revision: number
-form_id: string
-intent_key: string
+request_key: string
 } | {
 type: "sync.subscribe"
 task_id: string

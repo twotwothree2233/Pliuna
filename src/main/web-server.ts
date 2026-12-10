@@ -41,20 +41,24 @@ function body(request: IncomingMessage): Promise<Buffer> {
   })
 }
 function bridge(platform: string): string {
-  return `Object.defineProperty(window, 'pliuna', { value: Object.freeze({
+  return `(() => { const readers = new Map(); Object.defineProperty(window, 'pliuna', { value: Object.freeze({
     platform: ${JSON.stringify(platform)}, transport: 'web',
-    async request(input) {
+    async request(input, caller) {
+      if (caller !== undefined && (input?.type !== 'plugin.operation.status' || typeof caller !== 'string' || readers.has(caller)))
+        return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid receipt caller' } };
+      const controller = caller === undefined ? undefined : new AbortController();
+      if (controller) readers.set(caller, controller);
       try {
         const response = await fetch('/_pliuna/request', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          credentials: 'same-origin', cache: 'no-store', body: JSON.stringify(input)
+          credentials: 'same-origin', cache: 'no-store', body: JSON.stringify(input), signal: controller?.signal
         });
         return await response.json();
       } catch {
         return { ok: false, error: { code: 'CONNECTION_LOST', message: 'Local runtime disconnected. Query the original request.', requestDispatch: 'unknown' } };
-      }
-    }
-  }), configurable: false, writable: false });`
+      } finally { if (controller) readers.delete(caller); }
+    }, cancelReceipt(caller) { readers.get(caller)?.abort(); }
+  }), configurable: false, writable: false }); })();`
 }
 
 export async function startLocalWebServer(options: LocalWebOptions): Promise<LocalWebServer> {
@@ -120,6 +124,7 @@ export async function startLocalWebServer(options: LocalWebOptions): Promise<Loc
       response.writeHead(200, { 'Content-Type': types[extname(file)]! })
       response.end(content)
     })().catch(() => {
+      if (response.destroyed) return
       if (!response.headersSent) json(response, 500, { ok: false, error: { code: 'WEB_REQUEST_FAILED', message: 'Query the original request.', requestDispatch: 'unknown' } })
       else response.end()
     })

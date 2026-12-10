@@ -7,6 +7,7 @@ import { useLearningCommand } from './LearningContinuity'
 import { useSubmissionWorkspace } from './submission-workspace'
 import { useLearningSubmission } from './use-learning-submission'
 import { SubmissionRecovery } from './SubmissionRecovery'
+import { useWindowDraft } from './use-window-draft'
 
 export type SelectedExercise = { question: MaterialQuestion; label: string }
 type PracticeAction = LearningPracticeRequest extends infer R ? R extends LearningPracticeRequest ? Omit<R, 'type' | 'task_id' | 'question'> : never : never
@@ -48,7 +49,8 @@ function useSubmission(task_id: string, question: MaterialQuestion, model_config
 
 export function MaterialExercisePane({ task, selected, modelId, active, cursor, close }: { task: string; selected: SelectedExercise; modelId: string; active: boolean; cursor?: number; close(): void }) {
   const { question, label } = selected, { state, failed, reload } = usePracticeState(task, question, cursor)
-  const [edit, setEdit] = useState<{ text: string; base: number }>(), [notice, setNotice] = useState(''), [saving, setSaving] = useState(false)
+  const [edit, setEdit] = useWindowDraft<{ text: string; base: number } | undefined>(task, `free:${questionKey(question)}`, undefined)
+  const [notice, setNotice] = useState(''), [saving, setSaving] = useState(false)
   const field = useRef<HTMLTextAreaElement>(null), focused = useRef(false), composing = useRef(false)
   const submission = useSubmission(task, question, modelId, reload, 'free')
   const stored = state?.draft?.response, storedText = stored && 'text' in stored ? stored.text : '', text = edit?.text ?? storedText
@@ -59,7 +61,7 @@ export function MaterialExercisePane({ task, selected, modelId, active, cursor, 
     setSaving(true); setNotice('')
     try {
       const next = await api<NonNullable<PracticeState['draft']>>(task, question, { action: 'draft', expected_revision: edit.base, response: { text } })
-      setEdit({ text, base: next.revision })
+      setEdit(current => current === edit ? { text, base: next.revision } : current)
       // Keep the field stable while the canonical draft is reloaded.
       setNotice('草稿已保存。'); reload(); return true
     } catch (e) { setNotice(draftChanged(e) ? '另一个窗口已保存草稿。可保留当前输入，或读取宿主草稿。' : '草稿保存待确认。请重新读取原题。'); reload(); return false }
@@ -106,7 +108,8 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer }
   task: string; question: MaterialQuestion; modelId: string; active: boolean; current: ReturnType<typeof usePracticeState>;
   onAnswer?(selected: SelectedExercise): void
 }) {
-  const { state, failed, setState, reload } = current, [selected, setSelected] = useState<number>(), [busy, setBusy] = useState(false), [notice, setNotice] = useState('')
+  const { state, failed, setState, reload } = current, [selected, setSelected] = useWindowDraft<number | undefined>(task, `choice:${questionKey(question)}`, undefined)
+  const [busy, setBusy] = useState(false), [notice, setNotice] = useState('')
   const [review, setReview] = useState(false), [when, setWhen] = useState(''), [help, setHelp] = useState(false)
   const [openedTransfer, setOpenedTransfer] = useState<MaterialQuestion>()
   const reviewCommand = useLearningCommand(task), submission = useSubmission(task, question, modelId, reload, 'exercise')
@@ -147,8 +150,8 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer }
       <p>{'choice' in attempt.response ? body.choices?.[attempt.response.choice] : attempt.response.text}</p>
       {attempt.feedback ? <div aria-label={attempt.kind === 'formal' ? '作答反馈' : '提示性反馈'}>{markup(attempt.feedback)}</div>
         : !attempt.request_id && attempt.answer_id ? <p>尚未请求反馈。</p>
-        : <p role="status">{['failed', 'blocked', 'cancelled', 'partial'].includes(attempt.state) ? attempt.kind === 'formal' ? '反馈未生成，原作答已保存。' : '反馈未生成。' : '等待反馈…'}</p>}
-      {attempt.answer_id && !attempt.feedback && (!attempt.request_id || ['failed', 'blocked', 'cancelled', 'partial'].includes(attempt.state)) &&
+        : <p role="status">{attempt.in_progress ? '等待反馈…' : attempt.state === 'completed' ? '已结束，未生成就地反馈。' : attempt.kind === 'formal' ? '反馈未生成，原作答已保存。' : '反馈未生成。'}</p>}
+      {attempt.answer_id && !attempt.feedback && !attempt.in_progress &&
         <button type="button" disabled={locked || !modelId} onClick={() => void submission.submitPractice('previous', undefined, attempt)}>请求原作答反馈</button>}
     </div>)}
     <details open={help || undefined} onToggle={event => setHelp(event.currentTarget.open)}><summary>题目帮助</summary>

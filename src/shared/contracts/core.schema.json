@@ -2467,6 +2467,7 @@
             "type": {
               "const": "answer.submit"
             },
+            "request_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" },
             "expected_epoch": { "type": "string", "minLength": 1, "maxLength": 200 },
             "task_id": {
               "type": "string",
@@ -2503,7 +2504,7 @@
             "view_revision",
             "expected_state_revision",
             "form_id",
-            "intent_key",
+            "request_key",
             "expected_epoch"
           ],
           "additionalProperties": false
@@ -2514,13 +2515,9 @@
             "type": { "const": "answer.status" },
             "expected_epoch": { "type": "string", "minLength": 1, "maxLength": 200 },
             "task_id": { "type": "string", "minLength": 1, "maxLength": 200 },
-            "view_id": { "type": "string", "minLength": 1, "maxLength": 200 },
-            "view_revision": { "type": "integer", "minimum": 1 },
-            "expected_state_revision": { "type": "integer", "minimum": 1 },
-            "form_id": { "type": "string", "minLength": 1, "maxLength": 200 },
-            "intent_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" }
+            "request_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" }
           },
-          "required": ["type", "task_id", "view_id", "view_revision", "expected_state_revision", "form_id", "intent_key", "expected_epoch"],
+          "required": ["type", "task_id", "request_key", "expected_epoch"],
           "additionalProperties": false
         },
         {

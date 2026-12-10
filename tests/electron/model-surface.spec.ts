@@ -6,9 +6,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { openPublishedContent } from '../helpers/desktop-learning-model'
 const electronPath: string = createRequire(import.meta.url)('electron')
 
-test('HTTP model publishes an interactive page and receives the exact submitted answer', async () => {
+test('HTTP model publishes an interactive page and receives the exact submitted answer', async ({}, info) => {
   const server = await modelServer(({ body, url }, res) => {
     if (url === '/v1/models') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"data":[{"id":"wire-model"}]}'); return }
     if (synthetic(body, res)) return
@@ -40,7 +41,7 @@ test('HTTP model publishes an interactive page and receives the exact submitted 
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
     await page.getByLabel('想从哪里开始？').fill('创建一道事务练习')
     await page.getByRole('button', { name: /发送消息/ }).click()
-    await page.getByRole('tab', { name: '内容', exact: true }).click()
+    await openPublishedContent(page)
     await expect(page.getByRole('heading', { name: '事务练习', exact: true })).toBeVisible()
     await expect(page.getByText('本机合成服务已发布练习表单。', { exact: true })).toBeVisible()
     await page.getByLabel('什么是原子性？', { exact: true }).fill('事务全部成功或全部回滚。')
@@ -61,5 +62,11 @@ test('HTTP model publishes an interactive page and receives the exact submitted 
     await expect(records.getByRole('region', { name: '作答反馈' })).toContainText('正式作答已读取，原子性解释正确。')
     expect(errors).toEqual([])
     expect(server.exchanges.filter(e => !e.body?.messages?.[0]?.content.startsWith('Synthetic') && e.body)).toHaveLength(4)
+  } catch (error) {
+    const page = await app.firstWindow()
+    await info.attach('fixture-model-trace', { contentType: 'application/json',
+      body: JSON.stringify({ requests: server.exchanges.map(({ url, body }) => ({ url, last: body?.messages?.at(-1) })),
+        page: await page.locator('body').innerText().catch(() => '') }, null, 2) })
+    throw error
   } finally { await app.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }
 })

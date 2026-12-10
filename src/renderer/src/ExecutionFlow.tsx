@@ -13,6 +13,7 @@ const reasons = new Map(Object.entries({ materials_pending: '等待材料导入'
 reasons.set('HARNESS_OUTCOME_UNDECLARED', '收尾未完成')
 reasons.set('HARNESS_EMPTY_ANSWER', '模型没有返回回复')
 reasons.set('harness.input', '等待输入')
+reasons.set('harness.host-tool', '等待宿主核对')
 reasons.set('MODEL_STREAM_INTERRUPTED', '模型响应中断')
 reasons.set('MODEL_STREAM_MISSING_FINISH', '模型响应提前断开')
 reasons.set('MODEL_TIMEOUT', '模型响应超时')

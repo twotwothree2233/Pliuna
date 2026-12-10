@@ -1,61 +1,99 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useSyncExternalStore } from 'react'
 import type { HostRequest } from '../../shared/types'
 import { hostRequest } from './ModelSettings'
 import { useSubmissionWorkspace } from './submission-workspace'
 
 type SubmissionRequest = Extract<HostRequest, { type: 'request.submit' | 'answer.submit' }>
-type Receipt = { task_id?: string; request_key?: string; request_id?: string; answer_id?: string; state?: string; answer?: { answer_id?: string } }
-type Pending = { key: string; payload?: SubmissionRequest; draftVersion?: number; onAccepted?: Options['onAccepted'] }
+type Receipt = { task_id?: string; request_key?: string; request_id?: string; answer_id?: string; intent_key?: string; state?: string; answer?: { answer_id?: string; intent_key?: string } }
+type Pending = { key: string; payload?: SubmissionRequest; draftVersion?: number }
+type AcceptedDraft = Pick<Pending, 'key' | 'draftVersion'>
 type Options = {
   draft?: string
+  draftVersion?: () => number
   isCurrent?: () => boolean
   onAccepted?: (key: string, sameDraft: boolean, receipt: Receipt) => void
   explain?: (error: unknown) => string
 }
+type State = { pending?: Pending; busy: boolean; notice: string }
+type Entry = { epoch: string; state: State; listeners: Set<() => void>; draft?: string; version: number;
+  deferred?: { original: AcceptedDraft; receipt: Receipt }; recipients: Set<(original: AcceptedDraft, receipt: Receipt) => boolean> }
+const empty: State = { busy: false, notice: '' }
+const entries = new Map<string, Entry>()
+let workspace: { generation: string; epoch: string } | undefined
 const storage = () => window.pliuna.transport === 'web' ? sessionStorage : localStorage
-export const submissionStorageKey = (workspace: string, task: string, scope: string) => `pliuna.learning.submission.v2:${JSON.stringify([workspace, task, scope])}`
+export const submissionStorageKey = (generation: string, task: string, scope: string) => `pliuna.learning.submission.v2:${JSON.stringify([generation, task, scope])}`
 const readKey = (slot: string) => { try { return storage().getItem(slot) } catch { return null } }
 const writeKey = (slot: string, key: string | null) => {
   try { if (key) storage().setItem(slot, key); else storage().removeItem(slot) } catch { /* Keep the in-window identity. */ }
 }
 
+export function setSubmissionWorkspace(generation: string, epoch: string) {
+  if (workspace?.generation === generation && workspace.epoch === epoch) return
+  entries.clear()
+  workspace = { generation, epoch }
+}
+
+function entryFor(slot: string, epoch: string) {
+  const cached = entries.get(slot)
+  if (cached?.epoch === epoch) return cached
+  const key = readKey(slot)
+  const entry: Entry = { epoch, state: key ? { ...empty, pending: { key } } : empty, listeners: new Set(), recipients: new Set(), version: 0 }
+  entries.set(slot, entry)
+  return entry
+}
+
 export function useLearningSubmission(task: string, scope: string, options: Options = {}) {
   const { generation, epoch } = useSubmissionWorkspace()
-  const slot = submissionStorageKey(generation, task, scope), context = `${slot}:${epoch}`
-  const current = useRef<{ context: string; pending?: Pending; busy: boolean } | null>(null)
+  const slot = submissionStorageKey(generation, task, scope)
+  const entry = generation && epoch && task ? entryFor(slot, epoch) : undefined
   const latest = useRef(options); latest.current = options
-  const draftVersion = useRef(0)
-  const [state, setState] = useState<{ context: string; pending?: Pending; busy: boolean; notice: string }>({ context, busy: false, notice: '' })
+  const subscribe = useCallback((update: () => void) => {
+    entry?.listeners.add(update)
+    return () => { entry?.listeners.delete(update) }
+  }, [entry])
+  const state = useSyncExternalStore(subscribe, () => entry?.state ?? empty)
+  const draftVersion = () => latest.current.draftVersion?.() ?? entry?.version
   useLayoutEffect(() => {
-    const key = generation && task && readKey(slot)
-    const view = { context, busy: false, pending: key ? { key } : undefined }
-    current.current = view
-    setState({ ...view, notice: '' })
-    return () => { current.current = null }
-  }, [context, generation, slot, task])
-  useLayoutEffect(() => { draftVersion.current++ }, [options.draft])
+    if (entry && entry.draft !== options.draft) { entry.draft = options.draft; entry.version++ }
+  }, [entry, options.draft])
+  useLayoutEffect(() => {
+    if (!entry) return
+    const receive = (original: AcceptedDraft, receipt: Receipt) => {
+      if (latest.current.isCurrent?.() === false || !latest.current.onAccepted) return false
+      latest.current.onAccepted(original.key, original.draftVersion !== undefined && original.draftVersion === draftVersion(), receipt)
+      return true
+    }
+    entry.recipients.add(receive)
+    if (entry.deferred) {
+      const { original, receipt } = entry.deferred
+      entry.deferred = undefined
+      if (!receive(original, receipt)) entry.deferred = { original, receipt }
+    }
+    return () => { entry.recipients.delete(receive) }
+  }, [entry])
 
   async function execute(mode: 'submit' | 'retry' | 'check' | 'abandon', payload?: SubmissionRequest) {
-    const view = current.current
-    if (!epoch || !generation || !task || !view || view.context !== context || view.busy || latest.current.isCurrent?.() === false) return false
-    const notify = (notice: string) => setState({ ...view, notice })
-    if (mode === 'submit') {
-      if (!payload || payload.task_id !== task || payload.expected_epoch !== epoch || view.pending) return false
-      const saved = readKey(slot)
-      if (saved) { view.pending = { key: saved }; notify('请先核对原提交。'); return false }
-      const key = payload.type === 'answer.submit' ? payload.intent_key : payload.request_key
-      view.pending = { key, draftVersion: draftVersion.current, payload: structuredClone(payload), onAccepted: latest.current.onAccepted }
-      writeKey(slot, key)
+    if (!entry || entries.get(slot) !== entry || entry.state.busy || latest.current.isCurrent?.() === false) return false
+    const notify = (update: Partial<State>) => {
+      entry.state = { ...entry.state, ...update }
+      for (const listener of entry.listeners) listener()
     }
-    const original = view.pending
-    if (!original || ((mode === 'retry' || mode === 'submit') && !original.payload)) return false
-    const owns = () => current.current === view && view.pending === original && latest.current.isCurrent?.() !== false
+    if (mode === 'submit') {
+      if (!payload || payload.task_id !== task || payload.expected_epoch !== epoch || entry.state.pending) return false
+      const saved = readKey(slot)
+      if (saved) { notify({ pending: { key: saved }, notice: '请先核对原提交。' }); return false }
+      entry.state = { ...entry.state, pending: { key: payload.request_key, draftVersion: draftVersion(), payload: structuredClone(payload) } }
+      writeKey(slot, payload.request_key)
+    }
+    const original = entry.state.pending
+    const sending = mode === 'submit' || mode === 'retry'
+    if (!original || (sending && !original.payload)) return false
+    const owns = () => entries.get(slot) === entry && entry.state.pending === original
     const release = () => {
-      view.pending = undefined
+      entry.state = { ...entry.state, pending: undefined }
       if (readKey(slot) === original.key) writeKey(slot, null)
     }
-    const sending = mode === 'submit' || mode === 'retry'
-    view.busy = true; notify('')
+    notify({ busy: true, notice: '' })
     let notice = ''
     try {
       const receipt = await hostRequest<Receipt | null>(sending ? original.payload! : {
@@ -67,13 +105,15 @@ export function useLearningSubmission(task: string, scope: string, options: Opti
         release(); notice = '已放弃原提交。草稿仍可编辑或重新发送。'; return false
       }
       if (!receipt) { notice = '暂未查到原请求。已保留原提交键和草稿，请稍后再核对。'; return false }
-      if (!(receipt.task_id === task && (receipt.request_id || receipt.state === 'answer_accepted' && receipt.answer?.answer_id)
+      if (!(receipt.task_id === task && (receipt.request_id || receipt.state === 'answer_accepted' && receipt.request_key === original.key && receipt.answer?.answer_id)
         || sending && original.payload?.type === 'answer.submit' && receipt.answer_id)) {
         notice = '回执无法关联到原请求，请继续核对。'; return false
       }
       release()
-      const onAccepted = original.onAccepted ?? latest.current.onAccepted
-      onAccepted?.(original.key, original.draftVersion === draftVersion.current, receipt)
+      const accepted = { key: original.key, draftVersion: original.draftVersion }
+      let delivered = false
+      for (const receive of entry.recipients) if (receive(accepted, receipt)) delivered = true
+      if (!delivered) entry.deferred = { original: accepted, receipt }
       return true
     } catch (error) {
       if (!owns()) return false
@@ -87,12 +127,9 @@ export function useLearningSubmission(task: string, scope: string, options: Opti
       } else notice = '提交结果未知，请核对原请求。'
       return false
     } finally {
-      view.busy = false
-      if (current.current === view && latest.current.isCurrent?.() !== false) notify(notice)
+      if (entries.get(slot) === entry) notify({ busy: false, notice })
     }
   }
-  const busy = state.context === context && state.busy
-  const pending = state.context === context ? state.pending : undefined
-  return { busy, pending: pending?.key, canRetry: !!pending?.payload, notice: state.context === context ? state.notice : '',
+  return { busy: state.busy, pending: state.pending?.key, canRetry: !!state.pending?.payload, notice: state.notice,
     submit: (payload: SubmissionRequest) => execute('submit', payload), check: () => execute('check'), retry: () => execute('retry'), abandon: () => execute('abandon') }
 }

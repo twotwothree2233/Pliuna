@@ -19,9 +19,8 @@ export async function sendTestRequest(input: TestHostRequest) {
       epoch = (state.data as { runtime_epoch: string }).runtime_epoch
     }
     return window.pliuna.request({ ...input, expected_epoch: epoch,
-      ...(input.type === 'request.submit' ? { request_key: input.request_key ?? crypto.randomUUID() } : {}),
+      ...(input.type === 'request.submit' || input.type === 'answer.submit' ? { request_key: input.request_key ?? crypto.randomUUID() } : {}),
       ...(input.type === 'host.learning.practice' && input.action === 'submit' ? { request_key: input.request_key ?? input.intent_key ?? crypto.randomUUID() } : {}),
-      ...(input.type === 'answer.submit' ? { intent_key: input.intent_key ?? crypto.randomUUID() } : {}),
     } as HostRequest)
   }
   return window.pliuna.request(input as HostRequest)

@@ -208,5 +208,10 @@
     "file": "invalid-16.json",
     "definition": "runner_content_scope_revision",
     "valid": false
+  },
+  {
+    "file": "invalid-17.json",
+    "definition": "ipc_request",
+    "valid": false
   }
 ]
