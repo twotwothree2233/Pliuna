@@ -85,11 +85,12 @@ export class PluginRpc {
     if ('error' in message) { const error = message.error as Params; pending.reject(new RpcError(error.code as number, error.message as string, error.data)) }
     else pending.resolve(message.result)
   }
-  private send(message: unknown, callback?: (error?: Error | null) => void): void {
+  private send(message: unknown, callback?: (error?: Error | null) => void, beforeWrite?: () => void): void {
     if (this.ended) throw failure('PLUGIN_CONNECTION_CLOSED')
     const encoded = Buffer.from(JSON.stringify(message) + '\n')
     if (encoded.length - 1 > defaults.transport.rpc_message_bytes) throw failure('PLUGIN_FRAME_TOO_LARGE')
     if (this.queuedBytes + encoded.length > 4 * defaults.transport.rpc_message_bytes) { this.close('PLUGIN_BACKPRESSURE'); throw failure('PLUGIN_BACKPRESSURE') }
+    beforeWrite?.()
     this.queuedBytes += encoded.length
     try {
       this.output.write(encoded, error => {
@@ -99,7 +100,7 @@ export class PluginRpc {
       })
     } catch { this.queuedBytes -= encoded.length; this.close('PLUGIN_TRANSPORT_FAILED'); throw failure('PLUGIN_TRANSPORT_FAILED') }
   }
-  request(method: string, params: Params, options: { timeout?: number; signal?: AbortSignal; dispatch?: (state: 'sent' | 'unknown') => void } = {}): Promise<unknown> {
+  request(method: string, params: Params, options: { timeout?: number; signal?: AbortSignal; beforeWrite?: () => void; dispatch?: (state: 'sent' | 'unknown') => void } = {}): Promise<unknown> {
     if (this.ended || options.signal?.aborted) return Promise.reject(failure('PLUGIN_CONNECTION_CLOSED'))
     if (this.pending.size >= 100) return Promise.reject(failure('PLUGIN_REQUEST_LIMIT'))
     const id = `${this.prefix}:${++this.sequence}`, requestKey = key(id)
@@ -117,8 +118,10 @@ export class PluginRpc {
       if (options.signal) { pending.abort = () => expire('PLUGIN_REQUEST_CANCELLED'); options.signal.addEventListener('abort', pending.abort, { once: true }) }
       this.pending.set(requestKey, pending)
       try {
-        pending.attempted = true
-        this.send({ jsonrpc: '2.0', id, method, params }, error => { if (error) pending.dispatch?.('unknown'); else pending.dispatch?.('sent'); pending.dispatch = undefined })
+        this.send({ jsonrpc: '2.0', id, method, params }, error => { if (error) pending.dispatch?.('unknown'); else pending.dispatch?.('sent'); pending.dispatch = undefined }, () => {
+          options.beforeWrite?.()
+          pending.attempted = true
+        })
       } catch (error) { if (this.pending.has(requestKey)) { this.remove(requestKey, pending); reject(error as Error) } }
     })
   }

@@ -3,16 +3,16 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
-import { RuntimeStore } from '../../src/runtime/store'
+import { currentPageFixture } from './harness-page-fixture'
 import { managedControls } from './managed-controls'
 import { pluginCapabilityId } from '../../src/runtime/plugins/directory'
 
 export async function reviewRepairSample() {
-  const root = mkdtempSync(join(tmpdir(), 'pliuna-review-desktop-')), store = new RuntimeStore(root)
-  const snapshot = store.create('Review repair synthetic'), task = snapshot.task.id
-  const run = openStorageFixture(store, task)
+  const root = mkdtempSync(join(tmpdir(), 'pliuna-review-desktop-'))
+  const { store, task, publish } = currentPageFixture(root, 'Review repair synthetic')
   const bundle = managedControls()
-  fixtureStorageOperation(store, task, run, {type:'write',input:{type:'surface.update',surface_id:snapshot.surface.id,expected_revision:1,operations:[0,1].map(i=>({type:'view.create',client_ref:'v'+i,slot_id:'main',bundle:{type:'inline',bundle}}))}})
+  await publish([bundle, bundle])
+  const run = openStorageFixture(store, task)
   const view = store.snapshot(task).views[0]!, old = structuredClone(bundle)
   old.html += `<button id="open-cover" popovertarget="v-${view.id}-cover">OPEN_COVER</button><aside id="cover" popover="manual" style="position:fixed;inset:0;width:100vw;height:100vh;background:#fff;margin:0;z-index:999999">TOP_LAYER_COVER</aside>`
   const result: any = fixtureStorageOperation(store, task,run,{type:'write',input:{type:'resource.create',display_name:'historical.json',content:{type:'json',value:old}}})

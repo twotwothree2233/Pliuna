@@ -10,12 +10,19 @@ import type { Admission, HarnessKernel, HarnessRun, VariantIdentity } from './ha
 import type { LearningFeedback } from './learning/practice'
 import type { BoundGuidance, Preparation } from './learning/guidance'
 import type { GuidanceSelection } from '../shared/learning-guidance'
-import { learningQuestion, learningQuestionAnswer } from './learning/clarifications'
+import { learningQuestion, learningQuestionAnswer, matchedReplyFrom } from './learning/clarifications'
 import { captureHarnessConversation } from './runner/conversation-query'
+import { requestMaterialScope, selectedRequestMaterials, type RequestMaterialScope } from './learning/request-material-scope'
 type Row=Record<string,any>
 type Ingress = { kernel: HarnessKernel; variant: VariantIdentity; turnProtocol?: Admission['turnProtocol']; preflight(): void; feedback?(model: string, task: string, feedback: LearningFeedback, text: string): { target: string; delivered?: string }; guidance?(task: string, request: string, text: string, selection?: GuidanceSelection, independent?: boolean): BoundGuidance | undefined; start(run: HarnessRun, config: string, attachments: Row[]): string | Promise<string> }
 const pending="state IN ('queued','confirmation_required')"
-const visible=`(EXISTS (SELECT 1 FROM harness_runs h WHERE h.task_id=q.task_id AND h.request_id=q.id AND ${currentLearningRunSql('h')}) OR json_type(q.input_json,'$.clarification_event_key')='text')`
+function accepted(alias: string): string {
+ return `json_extract(${alias}.input_json,'$.binding_version')=1 AND (EXISTS (SELECT 1 FROM harness_runs h
+   JOIN records m ON m.id=h.input_record_id AND m.task_id=h.task_id AND json_extract(m.payload_json,'$.request_id')=h.request_id
+   WHERE h.task_id=${alias}.task_id AND h.request_id=${alias}.id AND ${currentLearningRunSql('h')})
+   OR (json_type(${alias}.input_json,'$.clarification_event_key')='text' AND EXISTS (SELECT 1 ${matchedReplyFrom(alias)})))`
+}
+const visible=accepted('q')
 const fail=(code:string):never=>{throw new ContractError(code,'Request not started. Query the original request and explicitly resolve its state; no automatic replay.')}
 export class RequestQueue {
  private timer:ReturnType<typeof setTimeout>|undefined
@@ -34,36 +41,49 @@ export class RequestQueue {
   if(saved)return saved.requestId
   const prior=JSON.parse(this.row(task,origin).input_json), id=randomUUID(), text='Optional learning help', config=this.selection(model)
   const inputRecord=record({ request_id:id, origin_request_id:origin, purpose:prep.purpose })
-  const input={binding_version:1,epoch:this.epoch,text,resource_ids:[],import_ids:[],code:null,conversation:prior.conversation,learning_preparation:{...prep,explicit:true},user_record_id:inputRecord}
+  const input={binding_version:1,epoch:this.epoch,text,effective_materials:selectedRequestMaterials(),code:null,conversation:prior.conversation,learning_preparation:{...prep,explicit:true},user_record_id:inputRecord}
   // The optional work has its own stable key, but no phantom user message.
   this.db.prepare("INSERT INTO requests VALUES (?,?,'queued',?,?,?)").run(id,task,JSON.stringify(config),JSON.stringify(input),new Date().toISOString())
   ingress.kernel.accept({taskId:task,requestId:id,inputRecordId:inputRecord,requestKey:key,targetId:id,generation:1,engine:'harness',variant:ingress.variant,turnProtocol:ingress.turnProtocol,entry:explicitPreparationWork})
   return id
  }
  private task(id:string):void{const t=this.db.prepare('SELECT state FROM tasks WHERE id=?').get(id) as Row|undefined;if(t?.state!=='active')fail('REQUEST_TASK_INACTIVE')}
- private row(task:string,id:string):Row{const row=this.db.prepare('SELECT * FROM requests WHERE id=? AND task_id=?').get(id,task) as Row|undefined;if(!row||JSON.parse(row.input_json).binding_version!==1)fail('REQUEST_NOT_FOUND');return row!}
+ private find(task:string,id:string):Row|undefined{return this.db.prepare(`SELECT q.* FROM requests q WHERE q.id=? AND q.task_id=? AND ${visible}`).get(id,task) as Row|undefined}
+ private row(task:string,id:string):Row{return this.find(task,id)??fail('REQUEST_NOT_FOUND')}
+ messageRequests(task: string): { id: string; state: string; code: string | null }[] {
+  return this.db.prepare(`SELECT id,state,json_extract(input_json,'$.code') AS code FROM requests q WHERE task_id=? AND ${visible} ORDER BY rowid DESC LIMIT 50`).all(task) as { id: string; state: string; code: string | null }[]
+ }
+ locate(task: string, id: string) {
+  const row = this.row(task, id)
+  const matched = this.matchedReply(row)
+  return { requestId: matched?.origin_request_id ?? id, matched }
+ }
+ private matchedReply(row: Row) {
+  if (!JSON.parse(row.input_json).clarification_event_key) return
+  const value = this.db.prepare(`SELECT (SELECT json_object('message_id',reply.id,'question_id',question.id,'origin_request_id',origin.request_id) ${matchedReplyFrom('q')})
+    FROM requests q WHERE q.id=? AND q.task_id=?`).pluck().get(row.id,row.task_id) as string|null|undefined
+  return value ? JSON.parse(value) as { message_id: string; question_id: string; origin_request_id: string } : undefined
+ }
  private action(task:string,id:string):Row{const row=this.db.prepare("SELECT * FROM actions WHERE id=? AND task_id=? AND json_extract(request_json,'$.type')='material.import'").get(id,task) as Row|undefined;if(!row)fail('REQUEST_IMPORT_INVALID');return row!}
  private inputs(row:Row):Row{const input=JSON.parse(row.input_json);if(input.epoch!==this.epoch)fail('REQUEST_SOURCE_INVALID');return input}
- private materialBinding(input:Row):{resourceIds:string[];importIds:string[]}{
-  if(input.resource_ids?.length||input.import_ids?.length)return {resourceIds:input.resource_ids??[],importIds:input.import_ids??[]}
-  // Freeze imported materials at acceptance, before a queued request can wait.
-  // Generated resources and unsuccessful imports are not default attachments.
-  const resources=this.db.prepare(`SELECT DISTINCT t.resource_id FROM actions a JOIN task_resources t ON t.task_id=a.task_id AND t.resource_id=json_extract(a.result_json,'$.resource.id') WHERE a.task_id=? AND json_extract(a.request_json,'$.type')='material.import' AND a.state='ended' AND a.result='success' AND NOT ${materialRemoved('t.task_id', 't.resource_id')} ORDER BY a.rowid LIMIT 51`).all(input.task_id) as Row[]
-  const imports=this.db.prepare("SELECT id FROM actions WHERE task_id=? AND json_extract(request_json,'$.type')='material.import' AND state!='ended' ORDER BY rowid LIMIT 51").all(input.task_id) as Row[]
-  return {resourceIds:resources.map(row=>row.resource_id),importIds:imports.map(row=>row.id)}
+ private taskHasMaterials(task: string): boolean {
+  return !!this.db.prepare(`SELECT 1 FROM actions a JOIN task_resources t ON t.task_id=a.task_id AND t.resource_id=json_extract(a.result_json,'$.resource.id')
+    WHERE a.task_id=? AND json_extract(a.request_json,'$.type')='material.import' AND a.state='ended' AND a.result='success'
+    AND NOT ${materialRemoved('t.task_id', 't.resource_id')} LIMIT 1`).get(task)
  }
  private inspect(row:Row):Row{
-  const input=JSON.parse(row.input_json),items:Row[]=[],ids=new Set<string>();let waiting=false,failed=false
+  const scope=requestMaterialScope(JSON.parse(row.input_json)),items:Row[]=[],ids=new Set<string>();let waiting=false,failed=false
   const add = (resource: Row, operation_id?: string) => {
    if(ids.has(resource.id))return
    ids.add(resource.id)
-   const removed = input.material_scope === 'request' && isMaterialRemoved(this.db,row.task_id,resource.id)
+   const removed = isMaterialRemoved(this.db,row.task_id,resource.id)
    if(removed)failed=true
    items.push({...resource,...(operation_id?{operation_id}:{}),state:removed?'removed':'success'})
   }
-  for(const id of input.resource_ids){const r=this.db.prepare('SELECT r.id,r.display_name,r.byte_length,r.media_type,r.sha256 FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE t.task_id=? AND r.id=?').get(row.task_id,id) as Row|undefined;if(r)add(r);else{items.push({id,state:'unavailable'});failed=true}}
-  for(const id of input.import_ids){
-   const a=input.material_scope==='request'?this.db.prepare("SELECT * FROM actions WHERE id=? AND task_id=? AND json_extract(request_json,'$.type')='material.import'").get(id,row.task_id) as Row|undefined:this.action(row.task_id,id)
+  if(scope.mode==='task-library')return {items,waiting,failed}
+  for(const id of scope.resource_ids){const r=this.db.prepare('SELECT r.id,r.display_name,r.byte_length,r.media_type,r.sha256 FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE t.task_id=? AND r.id=?').get(row.task_id,id) as Row|undefined;if(r)add(r);else{items.push({id,state:'unavailable'});failed=true}}
+  for(const id of scope.import_ids){
+   const a=this.db.prepare("SELECT * FROM actions WHERE id=? AND task_id=? AND json_extract(request_json,'$.type')='material.import'").get(id,row.task_id) as Row|undefined
    if(!a){items.push({operation_id:id,state:'unavailable'});failed=true;continue}
    const request=JSON.parse(a.request_json),result=a.result_json?JSON.parse(a.result_json):null
    if(a.state!=='ended'){waiting=true;items.push({operation_id:id,display_name:request.display_name,state:'waiting'})}else if(a.result==='success'&&result?.resource?.id){add(result.resource,id)}else{failed=true;items.push({operation_id:id,display_name:request.display_name,state:'failed',retryable:['failure','not_executed'].includes(a.result),code:result?.code??'IMPORT_INTERRUPTED'})}
@@ -73,15 +93,21 @@ export class RequestQueue {
  private public(row:Row):Row{
   const input=JSON.parse(row.input_json),owner=this.ingress.kernel.byRequest(row.task_id,row.id)
   const run=owner&&isCurrentLearningRun(owner)?owner:undefined
-  return {request_id:row.id,task_id:row.task_id,state:row.state,code:input.code??null,text:input.learning_feedback?.material_question?'已请求原题反馈':input.text.slice(0,500),text_truncated:!input.learning_feedback?.material_question&&input.text.length>500,model_selection:JSON.parse(row.config_selection_json),materials:this.inspect(row).items,run_id:run?.id??null,run_state:run?.state??null,created_at:row.created_at,...(input.learning_workspace?{learning_workspace:input.learning_workspace}:{}),...(run?{engine:'harness',run_reason:run.reason,missing_requirement_ids:this.ingress.kernel.missing(run)}:{})}
+  const matched = this.matchedReply(row)
+  return {request_id:row.id,task_id:row.task_id,state:row.state,code:input.code??null,text:input.learning_feedback?.material_question?'已请求原题反馈':input.text.slice(0,500),text_truncated:!input.learning_feedback?.material_question&&input.text.length>500,model_selection:JSON.parse(row.config_selection_json),materials:this.inspect(row).items,run_id:run?.id??null,run_state:run?.state??null,created_at:row.created_at,...(input.learning_workspace?{learning_workspace:input.learning_workspace}:{}),...(matched?{matched_reply:matched}:{}),...(run?{engine:'harness',run_reason:run.reason,missing_requirement_ids:this.ingress.kernel.missing(run)}:{})}
  }
  statusByKey(task: string, key: string): Row | null {
   const owner = this.ingress.kernel.byKey(task, key)
-  const id = owner?.requestId ?? this.inputEventRequest(task,key)
-  return id ? this.public(this.row(task,id)) : null
+  const id = owner?.requestId ?? this.inputEventRequest(task,key) ?? this.alias(task,key)?.request_id
+  const row = id && this.find(task,id)
+  return row ? this.public(row) : null
  }
  private inputEventRequest(task:string,key:string):string|undefined {
-  return this.db.prepare(`SELECT id FROM requests WHERE task_id=? AND json_extract(input_json,'$.clarification_event_key')=?`).pluck().get(task,key) as string|undefined
+  return this.db.prepare(`SELECT id FROM requests q WHERE task_id=? AND json_extract(input_json,'$.clarification_event_key')=? AND ${visible}`).pluck().get(task,key) as string|undefined
+ }
+ private alias(task:string,key:string): { request_id: string; submission_json: string } | undefined {
+  return this.db.prepare(`SELECT a.request_id,a.submission_json FROM harness_request_aliases a JOIN requests q ON q.id=a.request_id AND q.task_id=a.task_id
+    WHERE a.task_id=? AND a.request_key=? AND ${visible}`).get(task,key) as { request_id: string; submission_json: string } | undefined
  }
  handle(r:Row):Row{
   if(r.type==='request.list'){const rows=this.db.prepare(`SELECT rowid ordinal,* FROM requests q WHERE task_id=? AND ${visible} AND json_extract(input_json,'$.binding_version')=1 AND json_type(input_json,'$.learning_preparation') IS NULL AND rowid<? ORDER BY rowid DESC LIMIT 21`).all(r.task_id,r.before??Number.MAX_SAFE_INTEGER) as Row[];const items:Row[]=[];let bytes=0;for(const row of rows.slice(0,20)){const value=this.public(row),size=Buffer.byteLength(JSON.stringify(value));if(items.length&&bytes+size>defaults.transport.rpc_message_bytes/2)break;items.push(value);bytes+=size}const counts=this.db.prepare(`SELECT count(*) pending,COALESCE(sum(state='confirmation_required'),0) confirmation FROM requests q WHERE task_id=? AND ${visible} AND json_extract(input_json,'$.binding_version')=1 AND json_type(input_json,'$.learning_preparation') IS NULL AND state IN ('queued','confirmation_required')`).get(r.task_id);return {items,next_before:rows.length>items.length?rows[items.length-1]!.ordinal:null,summary:counts}}
@@ -89,8 +115,14 @@ export class RequestQueue {
    const ingress=this.ingress, key=r.request_key ?? randomUUID()
    const workspace=r.learning_workspace ?? {delivery:'material'}
    const original={model_config_id:r.model_config_id,resource_ids:r.resource_ids??[],import_ids:r.import_ids??[]}
+   const submitted={text:r.text,conversation_reference_id:r.conversation_reference_id,client_selection:original,learning_feedback:r.learning_feedback,guidance_selection:r.learning_guidance,learning_workspace:workspace}
    const {id,replay}=this.db.transaction(()=>{
     const prior=ingress.kernel.byKey(r.task_id,key)
+    const alias=this.alias(r.task_id,key)
+    if(alias){
+     if(!isDeepStrictEqual(JSON.parse(alias.submission_json),JSON.parse(JSON.stringify(submitted))))fail('HARNESS_REQUEST_CONFLICT')
+     return {id:alias.request_id,replay:true}
+    }
     const previous=prior?.requestId??this.inputEventRequest(r.task_id,key)
     if(previous){
      if(prior&&!isCurrentLearningRun(prior))fail('HARNESS_PROTOCOL_RETIRED')
@@ -110,7 +142,11 @@ export class RequestQueue {
     const event=question?.waits===1
     if(event&&(workspace.delivery!=='material'||workspace.focus||original.resource_ids.length||original.import_ids.length))fail('LEARNING_CLARIFICATION_SCOPE')
     const feedback=r.learning_feedback ? ingress.feedback?.(r.model_config_id,r.task_id,r.learning_feedback,r.text) ?? fail('LEARNING_FEEDBACK_UNAVAILABLE') : undefined
-    if(feedback?.delivered&&r.learning_feedback&&!('material_question' in r.learning_feedback))return {id:feedback.delivered,replay:true}
+    if(feedback?.delivered&&r.learning_feedback&&!('material_question' in r.learning_feedback)){
+     this.row(r.task_id,feedback.delivered)
+     this.db.prepare('INSERT INTO harness_request_aliases VALUES (?,?,?,?)').run(r.task_id,key,feedback.delivered,JSON.stringify(submitted))
+     return {id:feedback.delivered,replay:true}
+    }
     const config=this.selection(r.model_config_id),id=randomUUID()
     if(r.conversation_reference_id!==undefined&&workspace.clarification_id)fail('CONVERSATION_REFERENCE_INVALID')
     const conversation=captureHarnessConversation(this.db,r.task_id,r.conversation_reference_id??(!event?workspace.clarification_id:undefined))
@@ -118,14 +154,13 @@ export class RequestQueue {
     const guidance=!feedback&&hasGoal&&r.learning_guidance?ingress.guidance?.(r.task_id,id,r.text,r.learning_guidance,true):undefined
     const {resource_ids:resourceIds,import_ids:importIds}=original
     if(resourceIds.length+importIds.length>50||new Set(resourceIds).size!==resourceIds.length||new Set(importIds).size!==importIds.length)fail('REQUEST_MATERIAL_LIMIT')
-    const count=this.db.prepare(`SELECT count(*) n FROM requests WHERE task_id=? AND ${pending}`).get(r.task_id) as Row;if(count.n>=defaults.queues.task_pending)fail('REQUEST_QUEUE_FULL')
+    const count=this.db.prepare(`SELECT count(*) n FROM requests q WHERE task_id=? AND ${visible} AND ${pending}`).get(r.task_id) as Row;if(count.n>=defaults.queues.task_pending)fail('REQUEST_QUEUE_FULL')
+    const effective:RequestMaterialScope=resourceIds.length||importIds.length ? selectedRequestMaterials(resourceIds,importIds) : {mode:'task-library'}
     if(!hasGoal){
-     const explicit=resourceIds.length>0||importIds.length>0
-     const sources=explicit ? {resourceIds,importIds} : this.materialBinding(r)
-     const inspected=this.inspect({task_id:r.task_id,input_json:JSON.stringify({resource_ids:sources.resourceIds,import_ids:sources.importIds,material_scope:'request'})})
-     if(!inspected.items.some((item:Row)=>item.state==='success'||explicit&&item.state==='waiting'))fail('INVALID_INPUT')
+     const valid=effective.mode==='task-library' ? this.taskHasMaterials(r.task_id) : this.inspect({task_id:r.task_id,input_json:JSON.stringify({effective_materials:effective})}).items.some((item:Row)=>item.state==='success'||item.state==='waiting')
+     if(!valid)fail('INVALID_INPUT')
     }
-    const input={binding_version:1,epoch:this.epoch,text:r.text,resource_ids:resourceIds,import_ids:importIds,code:null,client_selection:original,learning_workspace:workspace,material_scope:'request',...(event?{clarification_event_key:key}:{}),...(feedback?{learning_feedback:r.learning_feedback}:{}),...(guidance?{learning_guidance:guidance,...(r.learning_guidance?{guidance_selection:r.learning_guidance}:{})}:{}),conversation,...(r.conversation_reference_id!==undefined?{conversation_reference_id:r.conversation_reference_id}:{})}
+    const input={binding_version:1,epoch:this.epoch,...submitted,effective_materials:effective,code:null,...(event?{clarification_event_key:key}:{}),...(guidance?{learning_guidance:guidance}:{}),conversation}
     const received:Row={...input,...this.receive(r.task_id,id,input)}
     this.db.prepare('INSERT INTO requests VALUES (?,?,?,?,?,?)').run(id,r.task_id,event?'started':'queued',JSON.stringify(config),JSON.stringify(received),new Date().toISOString())
     if(!event){
@@ -144,13 +179,31 @@ export class RequestQueue {
    this.ingress.preflight()
    const owner=this.ingress.kernel.byRequest(row.task_id,row.id)
    if(!owner||!isCurrentLearningRun(owner))fail('HARNESS_PROTOCOL_RETIRED')
-   this.task(row.task_id);if(row.state!=='confirmation_required')fail('REQUEST_NOT_CONFIRMABLE');let input=this.inputs(row);delete input.admission_route;delete input.admission_dispatch
-   for(const replacement of r.replacements??[]){if(!input.import_ids.includes(replacement.operation_id))fail('REQUEST_RETRY_INVALID');const prior=this.action(row.task_id,replacement.operation_id),next=this.action(row.task_id,replacement.new_operation_id);if(prior.state!=='ended'||!['failure','not_executed'].includes(prior.result)||JSON.parse(next.request_json).retry_of!==prior.id)fail('REQUEST_RETRY_INVALID');input={...input,import_ids:input.import_ids.map((id:string)=>id===prior.id?next.id:id)}}
-   const changed={...row,input_json:JSON.stringify(input)},inspection=this.inspect(changed)
-   if(r.use_successful){if(inspection.waiting)fail('REQUEST_IMPORT_PENDING');if(inspection.items.some((x:Row)=>x.state==='unavailable'))fail('REQUEST_MATERIAL_UNAVAILABLE');const resources=inspection.items.filter((x:Row)=>x.state==='success').map((x:Row)=>x.id);if(!input.text.trim()&&!resources.length)fail('REQUEST_MATERIALS_INCOMPLETE');input={...input,resource_ids:resources,import_ids:[]}}
-   if(!r.use_successful&&inspection.failed)fail('REQUEST_MATERIALS_INCOMPLETE')
-   const selection=this.selection(r.model_config_id)
-   this.db.transaction(()=>{this.db.prepare('UPDATE requests SET config_selection_json=? WHERE id=?').run(JSON.stringify(selection),row.id);this.update(row,'queued',{...input,code:null})})()
+   this.db.transaction(()=>{
+    this.task(row.task_id)
+    const fresh=this.row(row.task_id,row.id)
+    if(fresh.state!=='confirmation_required')fail('REQUEST_NOT_CONFIRMABLE')
+    const input=this.inputs(fresh), original=requestMaterialScope(input)
+    let effective=original
+    for(const replacement of r.replacements??[]){
+     if(effective.mode!=='selected'||!effective.import_ids.includes(replacement.operation_id))fail('REQUEST_RETRY_INVALID')
+     const prior=this.action(row.task_id,replacement.operation_id),next=this.action(row.task_id,replacement.new_operation_id)
+     if(prior.state!=='ended'||!['failure','not_executed'].includes(prior.result)||JSON.parse(next.request_json).retry_of!==prior.id)fail('REQUEST_RETRY_INVALID')
+     if(effective.mode==='selected')effective=selectedRequestMaterials(effective.resource_ids,effective.import_ids.map(id=>id===prior.id?next.id:id))
+    }
+    const inspection=this.inspect({...fresh,input_json:JSON.stringify({...input,effective_materials:effective})})
+    if(r.use_successful){
+     if(inspection.waiting)fail('REQUEST_IMPORT_PENDING')
+     if(inspection.items.some((item:Row)=>item.state==='unavailable'))fail('REQUEST_MATERIAL_UNAVAILABLE')
+     const resources=inspection.items.filter((item:Row)=>item.state==='success').map((item:Row)=>item.id)
+     if(!input.text.trim()&&!resources.length)fail('REQUEST_MATERIALS_INCOMPLETE')
+     effective=selectedRequestMaterials(resources,[])
+    }else if(inspection.failed)fail('REQUEST_MATERIALS_INCOMPLETE')
+    const selection=this.selection(r.model_config_id)
+    const {resource_ids:_resources,import_ids:_imports,material_scope:_mode,admission_route:_route,admission_dispatch:_dispatch,...retained}=input
+    this.db.prepare('UPDATE requests SET config_selection_json=? WHERE id=?').run(JSON.stringify(selection),fresh.id)
+    this.update(fresh,'queued',{...retained,effective_materials:effective,code:null})
+   }).immediate()
    this.tickTask(row.task_id);return this.public(this.row(row.task_id,row.id))
   }
   return fail('UNSUPPORTED_OPERATION')
@@ -164,13 +217,13 @@ export class RequestQueue {
   // The queue also contains work woken from a wait. Its execution configuration is already bound.
   const hasBinding=`AND NOT EXISTS (SELECT 1 FROM harness_runs h JOIN harness_bindings b ON b.run_id=h.id
      WHERE h.task_id=q.task_id AND h.request_id=q.id AND b.binding_key='execution-configuration')`
-  const unbound=this.db.prepare(`SELECT q.* FROM requests q WHERE ${pending} AND json_extract(q.input_json,'$.binding_version')=1 ${hasBinding}`).all() as Row[]
+  const unbound=this.db.prepare(`SELECT q.* FROM requests q WHERE ${pending} AND ${visible} ${hasBinding}`).all() as Row[]
   for(const row of unbound)this.update(row,'confirmation_required',{...JSON.parse(row.input_json),code:'REQUEST_CONFIGURATION_CHANGED'})
  }
- cancelTask(task:string):void{for(const row of this.db.prepare(`SELECT * FROM requests WHERE task_id=? AND ${pending} AND json_extract(input_json,'$.binding_version')=1`).all(task) as Row[])this.cancel(row,JSON.parse(row.input_json),'TASK_STOPPED')}
+ cancelTask(task:string):void{for(const row of this.db.prepare(`SELECT * FROM requests q WHERE task_id=? AND ${visible} AND ${pending} AND json_extract(input_json,'$.binding_version')=1`).all(task) as Row[])this.cancel(row,JSON.parse(row.input_json),'TASK_STOPPED')}
  private tickTask(task:string):void{
   if(this.closed||!this.available())return
-  const rows=this.db.prepare("SELECT * FROM requests WHERE task_id=? AND state='queued' AND json_extract(input_json,'$.binding_version')=1 ORDER BY rowid LIMIT ?").all(task,defaults.queues.task_pending) as Row[]
+  const rows=this.db.prepare(`SELECT * FROM requests q WHERE task_id=? AND state='queued' AND ${visible} ORDER BY rowid LIMIT ?`).all(task,defaults.queues.task_pending) as Row[]
   for(const row of rows)this.tickRequest(row)
  }
  private startFailed(row:Row,error:unknown):void{
@@ -198,7 +251,8 @@ export class RequestQueue {
     const saved=JSON.parse(row.config_selection_json)
     if(JSON.stringify(saved)!==JSON.stringify(this.selection(saved.id)))fail('REQUEST_CONFIGURATION_CHANGED')
     const previous=this.ingress.kernel.binding<{attachments:string[]}>(owner,'execution-configuration')
-    const result=this.ingress.start(owner,saved.id,(previous?.attachments??input.resource_ids).map((id:string)=>({kind:'resource',id})))
+    const effective=requestMaterialScope(input)
+    const result=this.ingress.start(owner,saved.id,(previous?.attachments??(effective.mode==='selected'?effective.resource_ids:[])).map(id=>({kind:'resource',id})))
     if(typeof result!=='string'){
      deferred=true
      void result.then(()=>this.afterStart(row)).catch(error=>{this.checking.delete(row.id);this.startFailed(row,error)})
@@ -242,7 +296,7 @@ export class RequestQueue {
  private schedule():void{this.timer=setTimeout(()=>{if(this.closed)return;try{
   // Fix each sweep's end so continuous arrivals cannot starve an earlier wait.
   if(this.after===0)this.through=(this.db.prepare('SELECT COALESCE(max(rowid),0) ordinal FROM requests').get() as Row).ordinal
-  const rows=this.db.prepare("SELECT rowid ordinal,* FROM requests WHERE state='queued' AND json_extract(input_json,'$.binding_version')=1 AND rowid>? AND rowid<=? ORDER BY rowid LIMIT 50").all(this.after,this.through) as Row[]
+  const rows=this.db.prepare(`SELECT rowid ordinal,* FROM requests q WHERE state='queued' AND ${visible} AND rowid>? AND rowid<=? ORDER BY rowid LIMIT 50`).all(this.after,this.through) as Row[]
   for(const row of rows)this.tickRequest(row)
   this.after=rows.length===50&&rows.at(-1)!.ordinal<this.through?rows.at(-1)!.ordinal:0
  }catch{/* Original persistent requests remain queryable after a scheduling failure. */}this.schedule()},250);this.timer.unref?.()}

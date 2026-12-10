@@ -5,29 +5,30 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, hostToolStream } from '../helpers/model-server'
+import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { demoProposal, enableDesktopDemoPlugin } from '../helpers/desktop-plugin'
 const electronPath: string = createRequire(import.meta.url)('electron')
 
 test('desktop uses an untested model, general loop, manual approval, memory-only credentials', async () => {
-  let dataId = ''
-  let correctedInvalidValue = false
+  let correctedInvalidValue = false, capability = ''
+  const terminal = '本机合成模型完成，无真实服务调用。'
   const server = await modelServer(({ body, url }, res) => {
     if (url === '/v1/models') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"data":[{"id":"wire-model"}]}'); return }
     if (synthetic(body, res)) return
-    if (body.messages.at(-1).role === 'tool') {
-      const result = JSON.parse(body.messages.at(-1).content)
-      if (result.error?.code === 'INVALID_DATA') {
-        expect(result.error.message).toContain('expected object, received string')
-        correctedInvalidValue = true
-        hostToolStream(res, 'write', { type: 'task_data.replace', id: dataId, expected_revision: 1, value: { stage: 'updated' }, references: [] }, '', 'corrected-value')
-        return
-      }
-      if (result.data?.id) dataId = result.data.id
-      textStream(res, '本机合成模型完成，无真实服务调用。'); return
+    const last = body.messages.at(-1)
+    if (last.role !== 'tool') return toolStream(res, 'list_plugins', {}, '', 'approval-list')
+    const result = JSON.parse(last.content)
+    if (last.tool_call_id === 'approval-list') {
+      capability = result.data.find((item: { description: string }) => item.description.startsWith('Propose')).id
+      return toolStream(res, 'invoke_plugin', { capability, arguments: { operation: 'create_data', text: 123 } }, '', 'invalid-value')
     }
-    const request = JSON.parse(body.messages.findLast((m: any) => m.role === 'user').content).request as string
-    if (request === '创建学习进度') hostToolStream(res, 'write', { type: 'task_data.create', data: { schema: { type: 'object', properties: { stage: { type: 'string' } }, required: ['stage'], additionalProperties: false }, value: { stage: 'initial' }, references: [] } })
-    else hostToolStream(res, 'write', { type: 'task_data.replace', id: dataId, expected_revision: 1, value: '{"stage":"updated"}', references: [] })
+    if (last.tool_call_id === 'invalid-value') {
+      expect(result.status).toBe('failed')
+      expect(result.fields.some((field: { path: string }) => field.path.endsWith('/text'))).toBe(true)
+      correctedInvalidValue = true
+      return toolStream(res, 'invoke_plugin', { capability, arguments: { operation: 'create_data', text: 'initial' } }, '', 'demo-invoke')
+    }
+    return demoProposal(body, res, {}, terminal)
   })
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-model-desktop-'))
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory } })
@@ -52,19 +53,11 @@ test('desktop uses an untested model, general loop, manual approval, memory-only
     await page.getByLabel('任务名称').fill('模型审批任务')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
     await chooseModel(page, mainId)
+    await enableDesktopDemoPlugin(app, page)
     await page.getByLabel('想从哪里开始？').fill('创建学习进度')
     await page.getByRole('button', { name: /发送消息/ }).click()
-    await expect(page.getByText('本机合成模型完成，无真实服务调用。', { exact: true })).toHaveCount(1)
-    await expect(page.locator('.agent-status')).toContainText('已完成')
-    expect(dataId).not.toBe('')
-    await openTaskRecords(page, '任务数据');await page.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
-    await page.getByRole('button', { name: new RegExp(dataId) }).click()
-    await expect(page.locator('.record-values')).toContainText('initial')
-    await page.getByLabel('想从哪里开始？').fill('更新已有进度')
-    await page.getByRole('button', { name: /发送消息/ }).click()
     const conversation = () => page.getByRole('region', { name: '任务对话', exact: true })
-    const pendingApproval = () => page.locator('#pane-right').getByRole('article', { name: '学习请求', exact: true }).filter({ hasText: '更新已有进度' })
-      .getByRole('article', { name: `更新任务数据：${dataId}`, exact: true })
+    const pendingApproval = () => conversation().getByRole('article', { name: '学习请求', exact: true }).filter({ hasText: '创建学习进度' }).locator('.approval-card')
     const approval = pendingApproval()
     await expect(approval).toBeVisible()
     expect(correctedInvalidValue).toBe(true)
@@ -79,14 +72,16 @@ test('desktop uses an untested model, general loop, manual approval, memory-only
     await test.info().attach('Agent 审批', { body: await page.locator('#pane-right').screenshot(), contentType: 'image/png' })
     await approval.getByRole('button', { name: '批准', exact: true }).click()
     await page.setViewportSize({ width: 1200, height: 865 })
-    await expect(page.locator('.agent-status')).toContainText('已完成');await page.getByRole('tab', { name: '学习', exact: true }).click();await expect(conversation().getByText('本机合成模型完成，无真实服务调用。', { exact: true })).toHaveCount(2)
+    await expect(conversation().getByText(terminal, { exact: true })).toHaveCount(1)
     await expect(approval).toHaveCount(0)
-    await openTaskRecords(page, '任务数据');await page.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
-    await page.getByRole('button', { name: new RegExp(dataId) }).click()
-    await expect(page.locator('.record-values')).toContainText('updated')
-    await openTaskRecords(page, '执行记录')
-    await page.locator('.execution-category > summary').filter({ hasText: /^原动作$/ }).click()
-    await expect(page.getByRole('region', { name: '原动作分页浏览', exact: true })).toContainText('success')
+    await openTaskRecords(page, '任务数据')
+    const records = page.getByRole('region', { name: '全部任务数据分页浏览', exact: true })
+    await expect(async () => {
+      await records.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
+      await expect(records.locator('.record-row')).toHaveCount(1, { timeout: 500 })
+    }).toPass({ timeout: 5000 })
+    await records.locator('.record-row').click()
+    await expect(records.locator('.record-values')).toContainText('initial')
     expect(errors).toEqual([])
     await app.close()
     const dbBytes = await readFile(join(directory, 'pliuna.sqlite'))

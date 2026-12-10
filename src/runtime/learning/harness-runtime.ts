@@ -42,13 +42,14 @@ import { confirmLearningFeedback,formalLearningAnswer,formalPracticeContext,lear
 import { LearningPresentation,learningBlockInput,learningPresentationSchema,materialPresentationSchema,presentationText,publicExercise,type StoredLearningBlock } from './presentation'
 import { artifactSlot,deliveryKey,reconcileLearningPublication,workspacePageTools,type LearningPublicationHost } from './publication'
 import { learningDirectReply,learningDirectReplyDefinition } from './reply-tool'
+import { effectiveRequestMaterials } from './request-material-scope'
 
 type RecordEvent = (taskId: string, kind: string, payload: Record<string, unknown>) => string
 type ExtraTools = (run: HarnessRun, materials: () => readonly string[], materialWrite: boolean, delegated?: { workId: string; grants(): readonly string[] }) => HarnessTool[]
 type LearningConversationInput = { text: string; conversation: ConversationBinding }
 type WorkspaceReply = 'answer' | 'sidebar' | 'clarification' | 'coordination' | 'new_material'
 type ReplyBody = ReturnType<typeof answerEvidence> & { contentSources: BlockRef[] }
-type SavedLearningInput = LearningConversationInput & { material_scope?: 'request'; client_selection?: { resource_ids: string[]; import_ids: string[] }; learning_workspace?: { delivery: 'material' | 'sidebar'; current_material?: LearningFragmentRef; focus?: LearningMaterialFocus; clarification_id?: string }; learning_feedback?: LearningFeedback; learning_guidance?: BoundGuidance; learning_preparation?: Preparation; learning_preference?: HelpMode }
+type SavedLearningInput = LearningConversationInput & { learning_workspace?: { delivery: 'material' | 'sidebar'; current_material?: LearningFragmentRef; focus?: LearningMaterialFocus; clarification_id?: string }; learning_feedback?: LearningFeedback; learning_guidance?: BoundGuidance; learning_preparation?: Preparation; learning_preference?: HelpMode }
 const materialEditingGuidance = 'Choose whether to answer, edit, or ask based on the learner’s intent. A selected passage is context. When editing existing material, update it in place by default. To preserve the original, insert the addition where it belongs. For an insertion or move, check what is on both sides of the destination. If the intended location is still unclear, ask before changing it. Publish separate material for a separate result.'
 const finalReplyGuidance = 'Final text without tool calls is a reply in the Agent pane.'
 const workspaceReplyGuidance = `${finalReplyGuidance} Use the material tools to publish or change content in the learning area. Use the message tool when you need to send a message before continuing or wait for an answer.`
@@ -236,12 +237,23 @@ export class LearningHarnessRuntime {
     return { body: publicExercise(original.body), citations: original.sources.map(source => this.exportCitation(task, source, false)) }
   }
 
-  private currentMaterials(task: string, input: SavedLearningInput, fallback: readonly string[]): readonly string[] {
-    const explicit = input.client_selection
-    if (!explicit) return fallback
-    return explicit.resource_ids.length || explicit.import_ids.length
-      ? [...new Set([...explicit.resource_ids, ...this.materials.imports(task, explicit.import_ids)])]
-      : this.materials.imports(task)
+  private materialAccess(run: Pick<HarnessRun, 'taskId' | 'requestId'>, restricted = false) {
+    const scope = () => effectiveRequestMaterials(this.db, run.taskId, run.requestId)
+    const importIds = () => {
+      const current = scope()
+      return !restricted && current.mode === 'selected' ? current.import_ids : []
+    }
+    const resourceIds = () => {
+      const current = scope()
+      return !restricted && current.mode === 'selected' ? current.resource_ids : []
+    }
+    const materials = () => {
+      if (restricted) return []
+      const current = scope()
+      return current.mode === 'task-library' ? this.materials.imports(run.taskId)
+        : [...new Set([...current.resource_ids, ...this.materials.imports(run.taskId, current.import_ids)])]
+    }
+    return { importIds, resourceIds, materials }
   }
 
   private inputReady(task: string, key: WaitKey): boolean {
@@ -258,6 +270,7 @@ export class LearningHarnessRuntime {
   }
 
   private matchInput(owner: InputOwner, key: WaitKey) {
+    if (key.kind === 'material.import' && !this.materialAccess(owner).importIds().includes(key.subject)) return true
     if (key.kind !== 'learning.clarification') return this.inputReady(owner.taskId, key)
     const result = learningClarificationResult(this.db, owner, key.subject)
     return result ? { inputId: result.answer.message_id } : false
@@ -361,17 +374,17 @@ export class LearningHarnessRuntime {
       const run = owner(intent.current.taskId, intent.principal), task = run.taskId
       const row = this.db.prepare('SELECT input_json FROM requests WHERE task_id=? AND id=?').pluck().get(task, run.requestId) as string
       const input = JSON.parse(row) as SavedLearningInput
-      const selection = this.kernel.binding<{ attachments: string[] }>(run, 'execution-configuration')
-      const original = [...(selection?.attachments ?? []), ...(input.material_scope === 'request' ? [] : input.conversation.resource_ids ?? [])]
+      const original = this.kernel.binding<{ attachments: string[] }>(run, 'execution-configuration')?.attachments ?? []
+      const target = input.learning_preparation ?? input.learning_guidance
+      const access = this.materialAccess(run, !!input.learning_preparation || !!(target && this.guidance.target(task, target).restricted))
       const work = editingWork(run, intent)
-      const current = () => this.currentMaterials(task, input, original)
       const allowed = () => {
-        const ids = current()
-        const live = new Set([...ids.map(id => `read:${id}`), ...this.importGrants(task, input.client_selection?.import_ids ?? [])])
+        const ids = access.materials().filter(id => this.materials.available(task, id))
+        const live = new Set([...ids.map(id => `read:${id}`), ...this.importGrants(task, access.importIds())])
         const grants = work && this.kernel.workRegistration(run, work, live)?.grants
         return grants ? this.grantedMaterials(task, ids, grants) : ids
       }
-      const materials = this.materials.forRequest(task, work?.kind === 'agent' ? allowed() : original, input.learning_workspace ? allowed : undefined)
+      const materials = this.materials.forRequest(task, original, allowed)
       const sources = readEvidence(work ? this.kernel.readCheckpoint<ModelCheckpoint>(run, work)?.history ?? [] : [], task, this.materials)
       return { resolve: (key, kind) => { const id = materials.resourceFor(key); return id ? this.materials.media(task, id, kind) : undefined }, sources }
     }, (task, resource) => this.mediaAvailable(task, resource), (task, refs) => {
@@ -643,15 +656,13 @@ export class LearningHarnessRuntime {
         const canAwaitPracticeAnswer = practiceTools && (materialBinding ? !materialBinding.formative : 'view_id' in practiceTools)
         // A practice request can end with an explicit in-place delivery and no sidebar reply.
         if (terminalReply && !feedbackBinding && input.learning_workspace?.delivery === 'sidebar') this.kernel.bindTerminalDelivery(run, work, tutoringReplySlot)
-        const saved = input, { text: originalInstructions, conversation } = saved, selected = selection.attachments
-        const inherited = saved.material_scope === 'request' ? [] : conversation?.resource_ids ?? []
-        const authorized = target?.restricted || prep && prep.purpose !== 'representation' ? [] : [...selected, ...inherited]
+        const saved = input, { text: originalInstructions, conversation } = saved
         const dynamicMaterials = !target?.restricted && !prep
-        const currentMaterials = () => dynamicMaterials ? this.currentMaterials(run.taskId, saved, authorized) : authorized
+        const access = this.materialAccess(run, !dynamicMaterials)
+        const currentMaterials = access.materials
         const canWriteMaterials = saved.learning_workspace?.delivery === 'material' && !target?.restricted
-        const importIds = !target?.restricted ? saved.client_selection?.import_ids ?? [] : []
         const delegable = () => new Set([...currentMaterials().filter(id => this.materials.available(run.taskId, id)).map(id => `read:${id}`),
-          ...this.importGrants(run.taskId, importIds),
+          ...this.importGrants(run.taskId, access.importIds()),
           ...(!target?.restricted ? this.presentation.documentIds(run.taskId).filter(id => this.canReadMaterial(run.taskId, id)).flatMap(id =>
             [`content:discover:${id}`, `content:read:${id}`, ...(canWriteMaterials ? [`content:write:${id}`] : [])]) : []),
           ...(canWriteMaterials ? ['learning:publish'] : [])])
@@ -660,7 +671,7 @@ export class LearningHarnessRuntime {
         const grants = () => this.kernel.workRegistration(run, work, delegable())?.grants ?? [...delegable()]
         const workMaterials = () => delegated ? this.grantedMaterials(run.taskId, currentMaterials(), grants()) : currentMaterials()
         const ownsMaterialScope = dynamicMaterials && (!delegated || registration?.grants.some(grant => grant.startsWith('read:') || grant.startsWith('material-import:')))
-        const materials = this.materials.forRequest(run.taskId, delegated ? workMaterials() : authorized,
+        const materials = this.materials.forRequest(run.taskId, ownsMaterialScope ? selection.attachments : [],
           ownsMaterialScope ? workMaterials : undefined, ownsMaterialScope ? new QueryCursors(this.db, work.id, 'materials') : undefined)
         const selectedFocus = delegated ? undefined : saved.learning_workspace?.focus
         const currentMaterial = delegated || target?.restricted ? undefined : saved.learning_workspace?.current_material
@@ -764,7 +775,7 @@ export class LearningHarnessRuntime {
             interruptibleRead: true, refreshResult: true, run: readClarification, validateReplay: args => { readClarification(args) } })
         }
         if (!target?.restricted) {
-          const allowedImport = (operation: string) => importIds.includes(operation) && (!delegated || grants().includes(`material-import:${operation}`))
+          const allowedImport = (operation: string) => access.importIds().includes(operation) && (!delegated || grants().includes(`material-import:${operation}`))
           const queryImport = (operation: string) => allowedImport(operation) ? this.materials.importStatus(run.taskId, operation) : { operation_id: operation, state: 'unavailable' as const }
           const inspectImport = (operation: string) => {
             const found = queryImport(operation)
@@ -807,7 +818,7 @@ export class LearningHarnessRuntime {
         const currentDeliveryData = () => {
           if (delegated) return { role: 'user' as const, content: JSON.stringify({ delegated_work: { authorized_grants: grants() } }) }
           const { selected_paragraph: _previous, ...data } = deliveryContext
-          const status = focusStatus(), explicit = saved.client_selection?.resource_ids ?? selected
+          const status = focusStatus(), explicit = access.resourceIds()
           const currentSnapshot = currentMaterial && this.canReadMaterial(run.taskId, currentMaterial.document_id)
             ? this.presentation.snapshot(run.taskId, currentMaterial.document_id) : undefined
           const materialContext = !currentMaterial ? {} : currentSnapshot ? { current_material: currentMaterial, current_material_version: currentSnapshot.version }
@@ -817,7 +828,7 @@ export class LearningHarnessRuntime {
             ...(status === 'available' ? { selected_paragraph: selectedFocus } : status ? { selected_paragraph_status: status } : {}),
             ...(!delegated && !target?.restricted ? { attachments: materials.inventory(explicit),
               selected_resources: explicit.map(id => ({ resource_id: id, state: this.materials.available(run.taskId, id) ? 'available' : 'unavailable' })),
-              imports: importIds.map(id => this.materials.importStatus(run.taskId, id)) } : {}),
+              imports: access.importIds().map(id => this.materials.importStatus(run.taskId, id)) } : {}),
           } }) }
         }
         const blockCandidates = (input: unknown, sources?: ReadonlyMap<string, SourceRef>, address?: Parameters<LearningPresentation['validate']>[3]) => this.presentation.validate(input, (key, kind) => {
@@ -1023,8 +1034,8 @@ export class LearningHarnessRuntime {
               })
             }).immediate(),
           })
-          if (selection.attachments.length || input.learning_workspace) Object.assign(deliveryContext, {
-            attachments: materials.inventory(selection.attachments), ...(input.learning_workspace ? { delivery: input.learning_workspace.delivery, goal_provided: !!instructions.trim() } : {}),
+          if (input.learning_workspace) Object.assign(deliveryContext, {
+            attachments: materials.inventory(access.resourceIds()), delivery: input.learning_workspace.delivery, goal_provided: !!instructions.trim(),
           })
           if (guidance && !delegated) tools.push({
             refreshResult: true,

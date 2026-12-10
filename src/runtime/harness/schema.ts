@@ -22,6 +22,13 @@ export function installHarnessSchema(db: Database.Database): void {
       UNIQUE(task_id, target_id, generation)
     );
     CREATE INDEX IF NOT EXISTS harness_flow_owners ON harness_runs(task_id,created_at DESC,id DESC) WHERE engine='harness';
+    CREATE TABLE IF NOT EXISTS harness_request_aliases (
+      task_id TEXT NOT NULL REFERENCES tasks(id),
+      request_key TEXT NOT NULL,
+      request_id TEXT NOT NULL REFERENCES requests(id) ON DELETE CASCADE,
+      submission_json TEXT NOT NULL CHECK(json_valid(submission_json)),
+      PRIMARY KEY(task_id,request_key)
+    );
     CREATE TABLE IF NOT EXISTS harness_work (
       id TEXT PRIMARY KEY,
       run_id TEXT NOT NULL REFERENCES harness_runs(id) ON DELETE CASCADE,

@@ -1,14 +1,14 @@
+import { randomUUID } from 'node:crypto'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, hostToolStream } from '../helpers/model-server'
+import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { managedControls } from '../helpers/managed-controls'
 const electronPath: string = createRequire(import.meta.url)('electron')
 
 test('open HTML/CSS remains isolated, interactive, exportable and restart-safe', async () => {
-  let surface: { id: string; revision: number }
   const bundle = managedControls()
   bundle.html = '<style>@media(min-width:1px){.details{font-family:monospace;box-shadow:0 1px 3px #0003}}</style><aside role="note" data-proof="open" style="letter-spacing:2px"><details open><summary>OPEN_MARKUP</summary><meter value="0.5">Half</meter></details></aside>' + bundle.html
   bundle.css += ':root{--ink:rgb(12,34,56)} div{color:var(--ink)} button{font-family:monospace} .details::before{content:"DECORATION"} .details{background:linear-gradient(white,#eee);width:calc(100% - 2px)} @keyframes emphasis{from{opacity:.9}to{opacity:1}} .details{animation:emphasis 10s infinite} @media(min-width:1px){.details{border-radius:7px}}'
@@ -17,7 +17,7 @@ test('open HTML/CSS remains isolated, interactive, exportable and restart-safe',
   const server = await modelServer(({ body }, res) => {
     if (synthetic(body, res)) return
     if (body.messages.at(-1).role === 'tool') { textStream(res, 'CONTROLS_READY'); return }
-    hostToolStream(res, 'write', { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'controls', slot_id: 'main', bundle: { type: 'inline', bundle } }] })
+    toolStream(res, 'publish_learning_pages', { pages: [{ slot: 'controls', bundle: bundle }] })
   })
   const root = await mkdtemp(join(tmpdir(), 'pliuna-controls-'))
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root } })
@@ -31,9 +31,9 @@ test('open HTML/CSS remains isolated, interactive, exportable and restart-safe',
     await page.getByLabel('任务名称').fill('Declared controls')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
     const task = (await call({ type: 'host.tasks' }))[0]
-    surface = (await call({ type: 'task.snapshot', task_id: task.id })).surface
-    await call({ type: 'task.submit', task_id: task.id, text: 'Publish controls', model_config_id: 'controls', attachments: [] })
+    await call({ type: 'request.submit', task_id: task.id, request_key: randomUUID(), text: 'Publish controls', model_config_id: 'controls', resource_ids: [], import_ids: [] })
     await expect(page.getByText('CONTROLS_READY', { exact: true })).toBeVisible()
+    await page.getByRole('tab', { name: '内容', exact: true }).click()
     const count = server.exchanges.length
     const view = page.locator('.managed')
     await expect(view.getByText('OPEN_MARKUP', { exact: true })).toBeVisible()
@@ -89,6 +89,7 @@ test('open HTML/CSS remains isolated, interactive, exportable and restart-safe',
     await expect(view.getByRole('status')).toContainText('提交成功')
     await app.close(); app = await launch(); page = await app.firstWindow()
     await page.getByRole('button', { name: /Declared controls/ }).click()
+    await page.getByRole('tab', { name: '内容', exact: true }).click()
     await expect(page.getByLabel('Choice', { exact: true })).toHaveValue('b')
     await expect(page.getByLabel('Multiple', { exact: true })).toHaveValues(['x', 'y'])
     await expect(page.getByLabel('Radio B', { exact: true })).toBeChecked()

@@ -61,7 +61,7 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
       await database('conflict')
       await page.getByLabel('你的想法').evaluate(inputElement => { const input = inputElement as HTMLTextAreaElement; input.value = '必须保留的冲突输入'; input.dispatchEvent(new Event('input', { bubbles: true })); Array.from(document.querySelectorAll('button')).find(b => b.textContent === '检查并回收暂存首批')!.click() })
       await expect(panel.getByRole('alert')).toContainText('VERSION_CONFLICT'); expect((await database()).ops).toHaveLength(0); expect(await readdir(join(directory, 'resources'))).toEqual(files)
-      await expect(page.getByLabel('你的想法')).toHaveValue('必须保留的冲突输入'); await panel.getByRole('button', { name: /^返回工作台/ }).click(); page.once('dialog', d => d.accept()); await page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }).click()
+      await expect(page.getByLabel('你的想法')).toHaveValue('必须保留的冲突输入'); await panel.getByRole('button', { name: /^返回工作台/ }).click(); await Promise.all([page.waitForEvent('dialog').then(dialog => dialog.accept()), page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }).click()]); await expect(page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true })).toHaveCount(0)
     } else {
       let confirmation = ''
       page.once('dialog', async dialog => { confirmation = dialog.message(); if (scenario === 'cancel') await dialog.dismiss(); else await dialog.accept() })

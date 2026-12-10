@@ -1,53 +1,30 @@
 import { openTaskRecords } from '../helpers/workspace-ui'
-import { pendingApprovals } from '../helpers/agent-ui'
 import { closeSettings, configureModel, openSettings, testRole } from '../helpers/settings-ui'
-import { modelInputFromHost } from '../helpers/model-server'
 import { _electron as electron, expect, test, type Page } from '@playwright/test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, frame } from '../helpers/model-server'
-import type { ServerResponse } from 'node:http'
+import { modelServer, synthetic } from '../helpers/model-server'
+import { enableDesktopDemoPlugin, serveMutation, submitDesktopMutation, type FixtureMutation } from '../helpers/desktop-plugin'
+import type { Bundle } from '../../src/shared/contracts.generated'
 const electronPath: string = createRequire(import.meta.url)('electron')
-const schema = { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false }
-const bundle = { profile: 'managed-v1', html: '<label for="a">证据作答</label><textarea id="a"></textarea><button id="s">提交依据答案</button>', css: '', state: { schema, initial: { text: '' }, compatibility_version: 'e1' }, forms: [{ id: 'f', fields: ['/text'] }], behaviors: [{ type: 'input', element_id: 'a', field: '/text', control: 'textarea' }, { type: 'submit', element_id: 's', form_id: 'f' }], references: [], export: [] }
-function tool(res: ServerResponse, args: unknown, id: string) {
-  res.writeHead(200, { 'content-type': 'text/event-stream' })
-  res.end(frame({ role: 'assistant', tool_calls: [{ index: 0, id, type: 'function', function: { name: 'write', arguments: JSON.stringify(modelInputFromHost('write', args)) } }] }) + frame({}, 'tool_calls') + 'data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 1000 } }) + '\n\ndata: [DONE]\n\n')
-}
-
+const schema: Extract<FixtureMutation, { type: 'task_data.create' }>['data']['schema'] = { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false }
+const bundle: Bundle = { profile: 'managed-v1', html: '<label for="a">证据作答</label><textarea id="a"></textarea><button id="s">提交依据答案</button>', css: '', state: { schema, initial: { text: '' }, compatibility_version: 'e1' }, forms: [{ id: 'f', fields: ['/text'] }], behaviors: [{ type: 'input', element_id: 'a', field: '/text', control: 'textarea' }, { type: 'submit', element_id: 's', form_id: 'f' }], references: [], export: [] }
 test('immutable evidence: real desktop publication, answer, source removal, continuation and restart', async () => {
   test.setTimeout(90000)
   const original = '<script>globalThis.EVIDENCE_EXECUTED=true</script>' + '原始中文😀\\\"\n'.repeat(2000) + '冻结全文末尾'
   let dataId = '', resourceId = '', taskId = '', surfaceId = ''
-  const failures: string[] = []
-  const server = await modelServer(({ body, url }, res) => {
-    if (url === '/v1/models') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"data":[{"id":"evidence-model"}]}'); return }
+  const mutations = new Map<string, FixtureMutation>()
+  const server = await modelServer(({ body }, res) => {
     if (synthetic(body, res)) return
-    const request = JSON.parse(body.messages.findLast((m: any) => m.role === 'user').content).request
-    const last = body.messages.at(-1), result = last.role === 'tool' ? JSON.parse(last.content) : null
-    if (result && result.execution !== 'success') failures.push(last.tool_call_id + ':' + JSON.stringify(result.error))
-    if (request === '发布冻结依据') {
-      if (!result) tool(res, { type: 'resource.create', display_name: '原始参考材料', content: { type: 'text', text: '原材料正文' } }, 'resource')
-      else if (last.tool_call_id === 'resource') { resourceId = result.data.id; tool(res, { type: 'task_data.create', data: { schema, value: { text: original }, references: [{ name: '资料', target: { kind: 'resource', id: resourceId } }] } }, 'data') }
-      else if (last.tool_call_id === 'data') { dataId = result.data.id; tool(res, { type: 'surface.update', surface_id: surfaceId, expected_revision: 1, snapshot_sources: [{ kind: 'task_data', id: dataId, expected_revision: 1 }], operations: [{ type: 'view.create', client_ref: 'evidence', slot_id: 'main', bundle: { type: 'inline', bundle } }] }, 'publish') }
-      else textStream(res, '冻结发布完成')
-    } else if (request === '更新源') {
-      if (!result) tool(res, { type: 'task_data.replace', id: dataId, expected_revision: 1, value: { text: '当前新版，不得替代旧依据' }, references: [] }, 'update')
-      else textStream(res, '源更新完成')
-    } else {
-      if (!result) tool(res, { type: 'task_data.remove', id: dataId, expected_revision: 2 }, 'remove')
-      else textStream(res, '源移除完成')
-    }
+    const request = body.messages.findLast((m: { role: string }) => m.role === 'user').content
+    return serveMutation(body, res, mutations.get(request)!)
   })
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-evidence-desktop-'))
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory } })
   let app = await launch()
   const errors: string[] = []
-  async function send(page: Page, text: string) {
-    await page.getByLabel('想从哪里开始？').fill(text); await page.getByRole('button', { name: /发送消息/ }).click()
-  }
   async function full(region: ReturnType<Page['getByRole']>) {
     await expect(region.locator('pre').first()).not.toHaveText('')
     const next = region.getByRole('button', { name: '继续读取全文', exact: true })
@@ -71,13 +48,22 @@ test('immutable evidence: real desktop publication, answer, source removal, cont
       const snapshot: any = await window.pliuna.request({ type: 'task.snapshot', task_id: tasks.data[0].id }); return snapshot.data
     })
     taskId = snapshot.task.id; surfaceId = snapshot.surface.id
-    await send(page, '发布冻结依据'); await expect(page.getByText('冻结发布完成', { exact: true })).toBeVisible()
+    await enableDesktopDemoPlugin(app, page)
+    const send = async (text: string, mutation: FixtureMutation, decision?: '批准') => {
+      mutations.set(text, mutation)
+      const result = await submitDesktopMutation(page, taskId, text, decision)
+      expect(result.result, JSON.stringify(result)).toBe('success')
+      return result.result_data.data
+    }
+    resourceId = (await send('保存参考材料', { type: 'resource.create', display_name: '原始参考材料', content: { type: 'text', text: '原材料正文' } }))!.id!
+    dataId = (await send('保存证据来源', { type: 'task_data.create', data: { schema, value: { text: original }, references: [{ name: '资料', target: { kind: 'resource', id: resourceId } }] } }))!.id!
+    await send('发布冻结依据', { type: 'surface.update', surface_id: surfaceId, expected_revision: 1,
+      snapshot_sources: [{ kind: 'task_data', id: dataId, expected_revision: 1 }], operations: [{ type: 'view.create', client_ref: 'evidence', slot_id: 'main', bundle: { type: 'inline', bundle } }] })
+    await page.getByRole('tab', { name: '内容', exact: true }).click()
     await page.getByLabel('证据作答').fill('原版作答'); await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
     await page.getByRole('button', { name: '提交依据答案', exact: true }).click(); await expect(page.locator('.managed').getByRole('status')).toContainText('提交成功')
-    for (const request of ['更新源', '移除源']) {
-      await send(page, request); await pendingApprovals(page); await page.getByRole('button', { name: '批准', exact: true }).click()
-      await expect(page.getByText(request === '更新源' ? '源更新完成' : '源移除完成', { exact: true })).toBeVisible()
-    }
+    await send('更新源', { type: 'task_data.replace', id: dataId, expected_revision: 1, value: { text: '当前新版，不得替代旧依据' }, references: [] }, '批准')
+    await send('移除源', { type: 'task_data.remove', id: dataId, expected_revision: 2 }, '批准')
     await openTaskRecords(page, '执行记录')
     await page.locator('.execution-category > summary').filter({ hasText: /^界面历史依据$/ }).click()
     const history = page.getByRole('region', { name: '界面历史依据分页浏览' })
@@ -100,6 +86,6 @@ test('immutable evidence: real desktop publication, answer, source removal, cont
     const damaged = await full(answers)
     expect(damaged.view_history.evidence.sources[0].value.text).toBe(original)
     expect(damaged.view_history.resource_status).toContainEqual({ id: resourceId, integrity: 'unavailable', reason: 'RESOURCE_CORRUPT' })
-    expect(server.exchanges.length).toBe(requests); expect(failures).toEqual([]); expect(errors).toEqual([])
+    expect(server.exchanges.length).toBe(requests); expect(errors).toEqual([])
   } finally { await app.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }
 })

@@ -305,8 +305,10 @@ test('a plugin approval stays on its originating message while another Run is st
     await expect(card).toBeVisible()
     await card.getByRole('button',{name:'批准',exact:true}).click()
     await expect.poll(async () => (await snapshot()).approvals.find(p => p.id === pending.id)?.decision).toBe('approve')
+    await expect(chat.getByText(new RegExp(complete))).toBeVisible()
+    const continuation = server.exchanges.at(-1)?.body.messages.at(-1)
+    expect(JSON.parse(continuation.content), continuation.content).toMatchObject({ status: 'ok', data: { execution: 'success', data: { scheduled: true } } })
     await expect.poll(async () => (await snapshot()).task_data.total).toBe(1)
-    await expect(chat.getByText(complete, { exact: true })).toHaveCount(1)
     await expect(row(beta)).toContainText('本次执行已停止')
     await expect(card).toHaveCount(0)
   } finally {

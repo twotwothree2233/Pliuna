@@ -16,6 +16,7 @@ import { materialRemoved } from './material-removals'
 import { conversationPage, conversationText } from './runner/conversation-query'
 import { confirmedHarnessAnswer } from './runner/conversation'
 import type { VariantIdentity } from './harness/kernel'
+import { currentWorkspacePageSql } from './learning/harness-identity'
 
 type Row = Record<string, any>
 type Query = Extract<ModelRequest, { type: 'list' | 'read' }>
@@ -24,8 +25,8 @@ const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(valu
 const directories: Record<string, { from: string; scope: string; time?: string; status?: string; name?: string; extra?: string }> = {
   task: { from: 'tasks o', scope: 'o.id=?', status: 'o.state', name: 'o.title' },
   surface: { from: 'surfaces o', scope: 'o.task_id=?' },
-  view: { from: 'views o JOIN surfaces s ON s.id=o.surface_id', scope: 's.task_id=?' },
-  view_history: { from: 'view_history o', scope: 'o.task_id=?' },
+  view: { from: 'views o JOIN surfaces s ON s.id=o.surface_id', scope: `s.task_id=? AND ${currentWorkspacePageSql('s.task_id', 'o.id', 'o.revision')}` },
+  view_history: { from: 'view_history o', scope: `o.task_id=? AND ${currentWorkspacePageSql('o.task_id', 'o.view_id', 'o.view_revision')}` },
   task_data: { from: 'task_data o', scope: 'o.task_id=?' },
   message: { from: 'records o', scope: 'o.task_id=?', time: 'o.created_at', extra: `o.kind LIKE 'message.%' OR (o.kind='harness.answer' AND EXISTS
     (SELECT 1 FROM records r WHERE r.id=o.id AND r.task_id=o.task_id AND ${confirmedHarnessAnswer}))` },
@@ -66,7 +67,7 @@ export class ObjectQueries {
     const binding = hash(['export-answers', task]), previous = cursor ? this.position(cursor, binding) : null
     const rows = this.db.prepare(`WITH submitted AS (
       SELECT a.id,a.created_at,'view' AS kind FROM answers a JOIN view_history h ON h.id=a.view_history_id AND h.task_id=a.task_id
-      JOIN records m ON m.id=a.event_id AND m.task_id=a.task_id AND m.kind='answer.submitted' WHERE a.task_id=@task
+      JOIN records m ON m.id=a.event_id AND m.task_id=a.task_id AND m.kind='answer.submitted' WHERE a.task_id=@task AND ${currentWorkspacePageSql('h.task_id', 'h.view_id', 'h.view_revision')}
       UNION ALL
       SELECT a.answer_id,strftime('%Y-%m-%dT%H:%M:%fZ',f.at / 1000.0,'unixepoch'),'material'
       FROM learning_material_attempts a JOIN learning_facts f ON f.task_id=a.task_id AND f.id='formal:' || a.answer_id

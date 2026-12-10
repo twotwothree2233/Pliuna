@@ -1,28 +1,18 @@
-import { openTaskRecords } from '../helpers/workspace-ui'
-import { pendingApprovals } from '../helpers/agent-ui'
 import { chooseModel, openSettings, closeSettings, addChannel, addModel } from '../helpers/settings-ui'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp, readFile, rm, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, hostToolStream } from '../helpers/model-server'
+import { modelServer, synthetic, textStream } from '../helpers/model-server'
 const electronPath: string = createRequire(import.meta.url)('electron')
 
 test('A remembered connection works without testing after restart and removing its credential persists', async () => {
-  let dataId = ''
-  const server = await modelServer(({ body, url }, res) => {
-    if (url === '/v1/models') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"data":[{"id":"saved-wire"}]}'); return }
+  const server = await modelServer(({ body }, res) => {
     if (synthetic(body, res)) return
-    if (body.messages.at(-1).role === 'tool') {
-      const result = JSON.parse(body.messages.at(-1).content)
-      if (result.data?.id) dataId = result.data.id
-      textStream(res, 'RESTORED_DATA_RUN_ENDED'); return
-    }
-    const request = JSON.parse(body.messages.findLast((message: any) => message.role === 'user').content).request
-    if (request === 'create initial data') hostToolStream(res, 'write', { type: 'task_data.create', data: { schema: { type: 'object', properties: { stage: { type: 'string' } }, required: ['stage'], additionalProperties: false }, value: { stage: 'initial' }, references: [] } })
-    else if (request === 'approve update' || request === 'deny update') hostToolStream(res, 'write', { type: 'task_data.replace', id: dataId, expected_revision: request === 'approve update' ? 1 : 2, value: { stage: request === 'approve update' ? 'updated' : 'rejected-test' }, references: [] })
-    else textStream(res, 'RESTORED_CONNECTION_OK')
+    const request = body.messages.findLast((m: { role: string }) => m.role === 'user').content
+    expect(request).toBe('仅回复 RESTORED_CONNECTION_OK')
+    textStream(res, 'RESTORED_CONNECTION_OK')
   })
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-file-desktop-'))
   const profile = join(directory, '.pliuna')
@@ -57,36 +47,11 @@ test('A remembered connection works without testing after restart and removing i
     await page.getByRole('button', { name: /发送消息/ }).click()
     await expect(page.getByText('RESTORED_CONNECTION_OK', { exact: true })).toBeVisible()
     expect(server.exchanges.at(-1)!.authorization).toBe('Bearer ' + sentinel)
-    const send = async (request: string) => { await page.getByLabel('想从哪里开始？').fill(request); await page.getByRole('button', { name: /发送消息/ }).click() }
-    await send('create initial data')
-    await expect(page.getByText('RESTORED_DATA_RUN_ENDED', { exact: true })).toHaveCount(1)
-    await openTaskRecords(page, '任务数据')
-    await page.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
-    await page.getByRole('button', { name: new RegExp(dataId) }).click()
-    await expect(page.locator('.record-values')).toContainText('initial')
-    await send('approve update')
-    await pendingApprovals(page)
-    await expect(page.getByRole('button', { name: '批准', exact: true })).toBeVisible()
-    await page.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
-    await page.getByRole('button', { name: new RegExp(dataId) }).click()
-    await expect(page.locator('.record-detail')).toContainText('数据值 · r1')
-    await expect(page.locator('.record-values')).toContainText('initial')
-    await pendingApprovals(page)
-    await page.getByRole('button', { name: '批准', exact: true }).click()
-    await expect(page.locator('.agent-status')).toContainText('已完成');await page.getByRole('tab', { name: /^内容/ }).click();await expect(page.getByText('RESTORED_DATA_RUN_ENDED', { exact: true })).toHaveCount(1);await openTaskRecords(page, '任务数据')
-    await page.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
-    await page.getByRole('button', { name: new RegExp(dataId) }).click()
-    await expect(page.locator('.record-detail')).toContainText('数据值 · r2')
-    await expect(page.locator('.record-values')).toContainText('updated')
-    await send('deny update');await pendingApprovals(page)
-    await expect(page.getByRole('button', { name: '拒绝', exact: true })).toBeVisible()
-    await page.getByRole('button', { name: '拒绝', exact: true }).click()
-    await expect(page.locator('.agent-status')).toContainText('已完成');await page.getByRole('tab', { name: /^内容/ }).click();await expect(page.getByText('RESTORED_DATA_RUN_ENDED', { exact: true })).toHaveCount(1);await openTaskRecords(page, '任务数据')
-    await page.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
-    await page.getByRole('button', { name: new RegExp(dataId) }).click()
-    await expect(page.locator('.record-detail')).toContainText('数据值 · r2')
-    await expect(page.locator('.record-values')).toContainText('updated')
-    await expect(page.locator('.object-list>button')).toHaveCount(1)
+    const replayCount = server.exchanges.length
+    await app.close(); app = await launch(); page = await app.firstWindow()
+    await page.getByRole('button', { name: /记住连接重启测试/ }).click()
+    await expect(page.getByText('RESTORED_CONNECTION_OK', { exact: true })).toHaveCount(1)
+    expect(server.exchanges).toHaveLength(replayCount)
     await openSettings(page, '存储与恢复')
     const cacheRequests = server.exchanges.length
     const settingsBeforeClear = await readFile(join(profile, 'settings.json'), 'utf8')
@@ -111,7 +76,7 @@ test('A remembered connection works without testing after restart and removing i
     await openSettings(page)
     await expect(page.locator('.channel-credentials')).toContainText('缺少凭据')
     await expect(page.getByRole('button',{name:'测试连接',exact:true})).toBeDisabled()
-    await expect(page.getByLabel('本次模型').locator('option')).toHaveCount(2)
+    await expect(page.getByLabel('本次模型').locator('option')).toHaveText(['尚无可用模型'])
     await page.getByRole('button',{name:'编辑模型 Remembered main',exact:true}).click()
     await expect(page.getByLabel('输出上限（留空由服务决定）')).toHaveValue('2048')
     const scan = async (directory: string): Promise<void> => {

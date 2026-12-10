@@ -4,7 +4,7 @@ import { mkdtemp, writeFile, readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, hostToolStream } from '../helpers/model-server'
+import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { pdfFixture } from '../helpers/pdf-fixture'
 const electronPath: string = process.env.PLIUNA_CANDIDATE_EXECUTABLE || createRequire(import.meta.url)('electron')
 test('PDF bundled runtime with empty PATH, source navigation and isolated restart without replay', async () => {
@@ -16,7 +16,7 @@ test('PDF bundled runtime with empty PATH, source navigation and isolated restar
     if (synthetic(body, res)) return
     business++
     if (body.messages.at(-1).role === 'tool') return textStream(res, 'PDF_DESKTOP_DONE')
-    hostToolStream(res, 'call', { capability, arguments: { resource_id: resourceId }, references: [] })
+    toolStream(res, 'invoke_plugin', { capability, arguments: { resource_id: resourceId }, references: [{ name: 'source', target: { kind: 'resource', id: resourceId } }] })
   })
   const launch = () => electron.launch({ executablePath: electronPath, args: process.env.PLIUNA_CANDIDATE_EXECUTABLE ? [] : ['.'], env: { ...Object.fromEntries(Object.entries(process.env).filter(([key, value]) => value !== undefined && !['PLIUNA_ENABLE_MONTY', 'PLIUNA_ENABLE_VIEW_REPLACEMENT'].includes(key))) as Record<string, string>, PATH: '', ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root } })
   let app = await launch(), page = await app.firstWindow()

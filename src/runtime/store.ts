@@ -29,7 +29,7 @@ import type { HarnessTool,ReviewRequest,ToolScope,ToolWaitScope } from './harnes
 import { harnessCursor,harnessEvents,harnessTaskProjection } from './harness/projection'
 import type { ContentAdapter,ContentAuthority } from './harness/structured-content'
 import { answerReceipt,saveAnswerReceipt } from './learning/answer-intents'
-import { currentLearningRunSql,isCurrentLearningRun } from './learning/harness-identity'
+import { currentLearningPageSql,currentLearningRunSql,currentWorkspacePageSql,isCurrentLearningRun } from './learning/harness-identity'
 import { LearningToolGrant } from './learning/harness-permissions'
 import { LearningHarnessRuntime } from './learning/harness-runtime'
 import { authorityLearningVariant } from './learning/harness-variant'
@@ -207,10 +207,9 @@ export class RuntimeStore {
     this.journal = new RestoreJournal(directory, createEncoding)
     this.journal.selected()
     this.exports = new ExportControl(directory, true, true, this.journal.identityEncoding)
-    const currentFormatOnly = !this.features.legacyDataUpgrade
-    this.db = prepareBusinessDatabase(directory, this.journal, () => this.plugins.list(), currentFormatOnly)
+    this.db = prepareBusinessDatabase(directory, this.journal, () => [], true)
     this.storage = new StorageLifecycle(this.db, this.root, this.epoch, (action, task) => this.storageOwner(action, task))
-    this.recovery = new RecoveryManager(this.db, this.root, () => this.executionBusy(), held => this.storage.pause(held), () => ({ models: this.models.recoverySettings(), approval: { mode: this.approvalMode, model_id: this.approvalModel }, features: { ...this.features } }), this.journal, file => this.rebindDatabase(file), () => this.plugins.list(), () => this.pluginProcesses.stopForRebind(), currentFormatOnly)
+    this.recovery = new RecoveryManager(this.db, this.root, () => this.executionBusy(), held => this.storage.pause(held), () => ({ models: this.models.recoverySettings(), approval: { mode: this.approvalMode, model_id: this.approvalModel }, features: { ...this.features } }), this.journal, file => this.rebindDatabase(file), () => this.plugins.list(), () => this.pluginProcesses.stopForRebind())
     this.gc = new RestrictedGc(this.root, () => this.db, () => this.journal.selected(), () => this.journal.retainedDatabases(), key => this.exports.protects(key) || this.journal.resourceRetired(key) || this.recovery.protects(key), () => this.recovery.retainedPointIds(), file => this.journal.retired(file), file => this.journal.released(file), this.journal.identityEncoding)
     this.resourceCleanup = new ResourceCleanupManager(this.root, () => this.db, this.journal, this.recovery, this.gc)
     this.replicas = new ReplicaRetirement(this.root, this.journal, this.recovery, (exclude?: string) => this.gc.assertDependencies(exclude))
@@ -234,7 +233,8 @@ export class RuntimeStore {
     this.db.transaction(() => {
       this.db.prepare("UPDATE runs SET state=COALESCE(intended_terminal,'interrupted'), primary_reason=COALESCE(primary_reason,'runtime_restart'), commit_valid=0,ended_at=? WHERE state IN ('running','waiting')").run(now())
       this.db.prepare(`UPDATE calls SET state='ended',commit_valid=0,execution=COALESCE(execution,CASE WHEN dispatch='not_sent'
-        AND NOT (json_extract(limits_json,'$.staged_approval') IS 1 AND state='executing') THEN 'not_executed' ELSE 'unknown' END),ended_at=?
+        AND json_extract(limits_json,'$.dispatch_claim') IS NOT 1
+        AND NOT (json_extract(limits_json,'$.dispatch_guard') IS NOT 1 AND json_extract(limits_json,'$.staged_approval') IS 1 AND state='executing') THEN 'not_executed' ELSE 'unknown' END),ended_at=?
         WHERE state!='ended' AND NOT (json_extract(limits_json,'$.staged_approval') IS 1 AND state='waiting' AND wait_reason='approval' AND dispatch='not_sent'
         AND EXISTS(SELECT 1 FROM actions a JOIN approvals p ON p.action_id=a.id WHERE a.call_id=calls.id AND a.state='waiting'
           AND a.commit_valid=1 AND p.validity='valid' AND p.decision IN ('pending','approve') AND p.expires_at>?
@@ -570,7 +570,7 @@ export class RuntimeStore {
         this.learningHarness.practice.accept(task, input.learning_feedback, request, input.text)
         return { conversation, user_record_id: this.record(task, 'learning.practice.input', { request_id: request, learning_feedback: input.learning_feedback }) }
       }
-      const record = this.record(task, 'message.user', { text: input.text, request_id: request, resource_ids: input.resource_ids, import_ids: input.import_ids,
+      const record = this.record(task, 'message.user', { text: input.text, request_id: request, resource_ids: input.client_selection?.resource_ids ?? [], import_ids: input.client_selection?.import_ids ?? [],
         ...(input.conversation_reference_id ? { reference_message_id: input.conversation_reference_id } : {}),
         ...(input.learning_workspace?.clarification_id ? { clarification_id: input.learning_workspace.clarification_id } : {}),
         ...(input.learning_workspace ? { learning_workspace: input.learning_workspace } : {}), ...(input.learning_guidance ? { learning_object_id: input.learning_guidance.object_id } : {}) })
@@ -595,20 +595,12 @@ export class RuntimeStore {
   }
   private assertAuthorityPreflight(): void {
     if (!this.learningPreflight) fail('LEARNING_DB_PREFLIGHT', 'Resolve the storage preflight before accepting learning work')
-    // A dispatched legacy plugin may have an effect beyond the task. Keep
-    // its original call for reconciliation without replaying it.
-    if (this.db.prepare(`SELECT 1 FROM calls c WHERE c.execution='unknown'
-      AND json_extract(c.limits_json,'$.package_digest') IS NOT NULL AND json_extract(c.limits_json,'$.effect') IS NOT 'read'
-      AND NOT EXISTS (SELECT 1 FROM harness_runs h WHERE h.id=json_extract(c.limits_json,'$.harness.run_id')
-        AND h.task_id=c.task_id AND h.variant_id=? AND h.variant_version=?) LIMIT 1`)
-      .get(authorityLearningVariant.identity.id, authorityLearningVariant.identity.version))
-      fail('LEARNING_CUTOVER_UNRESOLVED', 'Reconcile the original plugin call before accepting learning work')
   }
   private currentLearningDocument(task: string, documentId: string) {
     return this.db.prepare(`SELECT 1 FROM views v JOIN surfaces s ON s.id=v.surface_id
       JOIN view_history h ON h.task_id=s.task_id AND h.view_id=v.id AND h.view_revision=v.revision AND h.bundle_resource_id=v.bundle_resource_id
       JOIN harness_content_heads c ON c.task_id=h.task_id AND c.document_id=h.view_id AND c.version=h.id
-      WHERE s.task_id=? AND v.id=?`).get(task, documentId)
+      WHERE s.task_id=? AND v.id=? AND ${currentLearningPageSql('s.task_id', 'v.id', 'v.revision')}`).get(task, documentId)
   }
 
   private learningContentTools(run: HarnessRun, materialWrite: boolean, delegated?: { workId: string; grants(): readonly string[] }): HarnessTool[] {
@@ -767,9 +759,9 @@ export class RuntimeStore {
     const saved = JSON.parse(selection.config_selection_json)
     const lookup = (id: string, work?: string, key?: string, resumed = false) => this.db.prepare(`SELECT c.*,a.id AS action_id,a.source_json,p.id AS approval_id,
       p.decision,p.validity,p.expires_at FROM calls c LEFT JOIN actions a ON a.call_id=c.id AND a.task_id=c.task_id
-      LEFT JOIN approvals p ON p.action_id=a.id WHERE c.task_id=? AND json_extract(c.limits_json,'$.harness.run_id')=?
+      LEFT JOIN approvals p ON p.action_id=a.id WHERE c.task_id=? AND json_extract(c.limits_json,'$.harness.run_id')=? AND json_extract(c.limits_json,'$.harness.request_id')=?
       AND (? IS NULL OR json_extract(c.limits_json,'$.harness.work_id')=?)
-      AND (? IS NULL OR c.id=?) AND (? IS NULL OR json_extract(c.limits_json,?)=?)`).get(task, run.id, work ?? null, work ?? null,
+      AND (? IS NULL OR c.id=?) AND (? IS NULL OR json_extract(c.limits_json,?)=?)`).get(task, run.id, run.requestId, work ?? null, work ?? null,
       id || null, id || null, key ?? null, resumed ? '$.harness.resume_key' : '$.harness.operation_key', key ?? null) as Row | undefined
     const checkOriginal = (row: Row) => checkInvocation({ capability: row.capability_id, ...JSON.parse(row.input_json) }, false)
     const stoppedBeforeDispatch = (row: Row) => row.state === 'ended' && row.dispatch === 'not_sent' && row.execution === 'not_executed'
@@ -793,7 +785,8 @@ export class RuntimeStore {
       if (row.state === 'ended') {
         const unknown = row.execution === 'unknown' || row.dispatch !== 'not_sent'
         return { state: unknown ? 'unknown' : 'not_executed', operation_id: row.id, dispatch: row.dispatch, delivery: row.delivery,
-          error: unknown ? { code: 'HARNESS_OPERATION_UNKNOWN', message: 'No final result was recorded. Do not repeat the original write to determine its outcome.' }
+          error: unknown ? { code: 'HARNESS_OPERATION_UNKNOWN', message: 'No final result was recorded. Query the original operation later; do not repeat the write to determine its outcome.',
+            details: { operation_id: row.id, query_tool: 'plugin_status' } }
             : { code: 'PLUGIN_NOT_DISPATCHED', message: 'The host recorded that the operation was not sent.' } }
       }
       if (row.state !== 'waiting' || !row.approval_id) return { state: 'executing', operation_id: row.id }
@@ -840,6 +833,11 @@ export class RuntimeStore {
         ...(scope.workId ? { work_id: scope.workId } : {}) }
       const result = await this.pluginCalls.call(task, request.input.capability, request.input.arguments, request.input.references, {
         run_id: null, chain: [], signal, valid, harness: identity,
+        canInspect: id => {
+          const original = lookup(id, scope.workId)
+          if (!original) return false
+          try { checkOriginal(original); return true } catch { return false }
+        },
         authorize: action => {
           if (action.type === 'call' && !isDeepStrictEqual(action, request)) fail('HARNESS_SCOPE_DENIED', 'Plugin cannot expand the original call')
           if (action.type === 'read' && !references.has(action.input.target.id)) fail('HARNESS_SCOPE_DENIED', 'Plugin can only read declared material references')
@@ -1200,7 +1198,8 @@ export class RuntimeStore {
     if (r.feedback_ids !== undefined && (!Array.isArray(r.feedback_ids) || r.feedback_ids.length > r.answer_ids.length || new Set(r.feedback_ids).size !== r.feedback_ids.length || r.feedback_ids.some((value: unknown) => typeof value !== 'string' || value.length > 200))) fail('INVALID_REQUEST', 'Invalid explicit feedback selection')
     if (r.fragment_selection !== undefined && (!Array.isArray(r.view_ids) || !Array.isArray(r.fragment_selection) || r.fragment_selection.length !== r.view_ids.length || new Set(r.fragment_selection.map((s: Row) => s?.view_id)).size !== r.view_ids.length || r.fragment_selection.some((s: Row) => !s || Object.keys(s).sort().join(',') !== 'fragment_ids,view_id' || !r.view_ids.includes(s.view_id) || !Array.isArray(s.fragment_ids) || new Set(s.fragment_ids).size !== s.fragment_ids.length || s.fragment_ids.some((id: unknown) => typeof id !== 'string')))) fail('INVALID_REQUEST', 'Fragment selection must cover each explicitly selected View exactly once')
     if (r.expected_revision !== undefined && (!Number.isSafeInteger(r.expected_revision) || this.one('SELECT revision FROM surfaces WHERE task_id=?', r.task_id).revision !== r.expected_revision)) fail('VERSION_CONFLICT', 'Surface changed; reopen the export selection')
-    const rows: Row[] = r.view_ids ? r.view_ids.map((view: string) => this.one('SELECT v.*,h.id history_id FROM views v JOIN surfaces s ON s.id=v.surface_id JOIN view_history h ON h.view_id=v.id AND h.view_revision=v.revision WHERE s.task_id=? AND v.id=?', r.task_id, view)) : hasMaterials ? [] : this.db.prepare('SELECT v.*,h.id history_id FROM views v JOIN surfaces s ON s.id=v.surface_id JOIN view_history h ON h.view_id=v.id AND h.view_revision=v.revision WHERE s.task_id=? ORDER BY v.rowid LIMIT 51').all(r.task_id) as Row[]
+    const availableViews = `SELECT v.*,h.id history_id FROM views v JOIN surfaces s ON s.id=v.surface_id JOIN view_history h ON h.view_id=v.id AND h.task_id=s.task_id AND h.view_revision=v.revision WHERE s.task_id=? AND ${currentWorkspacePageSql('s.task_id', 'v.id', 'v.revision')}`
+    const rows: Row[] = r.view_ids ? r.view_ids.map((view: string) => this.one(`${availableViews} AND v.id=?`, r.task_id, view)) : hasMaterials ? [] : this.db.prepare(`${availableViews} ORDER BY v.rowid LIMIT 51`).all(r.task_id) as Row[]
     if ((!rows.length && !hasMaterials) || rows.length > 50) fail('EXPORT_VIEW_LIMIT', 'Select 1–50 published materials or Views')
     const resources = new Map<string, any>()
     const documents = (r.material_selection as import('../shared/learning-presentation').LearningFragmentRef[] | undefined ?? []).map(ref => this.learningHarness.materialForExport(r.task_id, ref))
@@ -1247,7 +1246,7 @@ export class RuntimeStore {
       countAnswerBytes(this.one('SELECT length(CAST(value_json AS BLOB)) n FROM answers WHERE id=? AND task_id=?', answer, r.task_id).n)
       const row = this.one(`SELECT a.id,a.value_json,h.id history_id,h.view_id,h.view_revision,h.bundle_resource_id FROM answers a
         JOIN view_history h ON h.id=a.view_history_id AND h.task_id=a.task_id JOIN records m ON m.id=a.event_id AND m.task_id=a.task_id AND m.kind='answer.submitted'
-        WHERE a.id=? AND a.task_id=?`, answer, r.task_id)
+        WHERE a.id=? AND a.task_id=? AND ${currentWorkspacePageSql('h.task_id', 'h.view_id', 'h.view_revision')}`, answer, r.task_id)
       return { binding: { ...base, history_id: row.history_id }, originalView: { id: row.view_id, revision: row.view_revision, history_id: row.history_id },
         input: { bundle_id: row.bundle_resource_id, resource_ids: collect(row.history_id, row.bundle_resource_id), value: JSON.parse(row.value_json),
           label: `正式作答 · 原题版本 ${row.view_revision}`, feedback: item?.text, citations: this.exportCitations(r.task_id, row.history_id) } }
@@ -1324,9 +1323,9 @@ export class RuntimeStore {
     }
     if (r.type === 'export.catalog') {
       if (Object.keys(r).sort().join(',') !== 'expected_revision,offset,task_id,type' || !Number.isSafeInteger(r.offset) || r.offset < 0 || !Number.isSafeInteger(r.expected_revision)) fail('INVALID_REQUEST', 'Invalid export directory')
-      const surface = this.one('SELECT revision,layout_json FROM surfaces WHERE task_id=?', r.task_id)
+      const surface = this.one('SELECT id,revision,layout_json FROM surfaces WHERE task_id=?', r.task_id)
       if (surface.revision !== r.expected_revision) fail('VERSION_CONFLICT', 'Surface changed; reopen the export selection')
-      const ids: string[] = JSON.parse(surface.layout_json).slots.flatMap((slot: Row) => slot.groups.flatMap((group: Row) => group.views))
+      const ids = this.visibleViewOrder(r.task_id, surface.id, JSON.parse(surface.layout_json).slots.flatMap((slot: Row) => slot.groups.flatMap((group: Row) => group.views)))
       return { items: ids.slice(r.offset, r.offset + 20).map(id => {
         const row = this.one('SELECT v.id,v.revision,v.bundle_resource_id,h.id history_id FROM views v JOIN surfaces s ON s.id=v.surface_id JOIN view_history h ON h.view_id=v.id AND h.view_revision=v.revision WHERE s.task_id=? AND v.id=?', r.task_id, id)
         const bundle = this.bundle(row.bundle_resource_id)
@@ -1423,10 +1422,11 @@ export class RuntimeStore {
     const row = this.task(taskId)
     const task: Task = { id: row.id, title: row.title, state: row.state, revision: row.revision }
     const surface = this.one('SELECT * FROM surfaces WHERE task_id=?', taskId)
-    const total = this.one('SELECT count(*) n FROM views WHERE surface_id=?', surface.id).n
+    const totalStored = this.one('SELECT count(*) n FROM views WHERE surface_id=?', surface.id).n
+    const layout = JSON.parse(surface.layout_json), stored = layout.slots.flatMap((slot: Row) => slot.groups.flatMap((group: Row) => group.views)) as string[]
+    if (new Set(stored).size !== totalStored || stored.length !== totalStored) fail('INVALID_LAYOUT', 'Persisted layout does not match current Views')
+    const ordered = this.visibleViewOrder(taskId, surface.id, stored), total = ordered.length
     const offset = Math.min(viewOffset, Math.max(0, Math.floor((total - 1) / 10) * 10))
-    const layout = JSON.parse(surface.layout_json), ordered = layout.slots.flatMap((slot: Row) => slot.groups.flatMap((group: Row) => group.views)) as string[]
-    if (new Set(ordered).size !== total || ordered.length !== total) fail('INVALID_LAYOUT', 'Persisted layout does not match current Views')
     const rows = ordered.slice(offset, offset + 10).map(viewId => this.one('SELECT * FROM views WHERE surface_id=? AND id=?', surface.id, viewId))
     const pageIds = new Set(rows.map(v => v.id))
     for (const slot of layout.slots) slot.groups = slot.groups.map((group: Row) => ({ ...group, views: group.views.filter((v: string) => pageIds.has(v)), ...(group.column_weights ? { column_weights: group.column_weights.filter((_: number, index: number) => pageIds.has(group.views[index])) } : {}) })).filter((group: Row) => group.views.length)
@@ -1456,7 +1456,7 @@ export class RuntimeStore {
       approval_total: this.one(`SELECT count(*) n FROM approvals p JOIN actions a ON a.id=p.action_id WHERE a.task_id=? ${this.boardApprovalFilter()}`, taskId).n,
       record_total: this.one(`SELECT count(*) n FROM records r WHERE task_id=? ${boardRecords}`, taskId).n,
       approvals: this.approvals(taskId),
-      message_requests: this.messageRequests(taskId),
+      message_requests: this.requests.messageRequests(taskId),
       surface_updates: [...this.surfaceWaiters].filter(([action, w]) => w.taskId === taskId && (this.db.prepare(`SELECT 1 FROM actions a WHERE a.id=? AND a.task_id=? ${this.boardApprovalFilter()}`).get(action, taskId))).map(([action_id, w]) => ({ action_id, run_id: w.runId, request: { input: { operations: (w.request as Row).input.operations.map((op: Row) => ({ type: op.type, ...(op.view_id ? { view_id: op.view_id } : {}) })) } }, request_truncated: true, reset_requires_confirmation: w.reset, expires_at: w.expires })),
       runs: harness?.runs.map(({ preview: _preview, ...run }) => run) ?? [],
       records: boundedRecent((this.db.prepare(`SELECT id,kind,created_at,CASE WHEN length(CAST(payload_json AS BLOB))<=4096 THEN payload_json ELSE json_object('text',substr(json_extract(payload_json,'$.text'),1,600),'truncated',json('true'),'original_event_id',id) END payload_json FROM records r WHERE task_id=? ${boardRecords} ORDER BY sequence DESC LIMIT 200`).all(taskId) as Row[]).map(r => ({ id: r.id, kind: r.kind, payload: snapshotValue(r.payload_json, { kind: 'event', id: r.id }), created_at: r.created_at })), 96 * 1024).reverse(),
@@ -1464,10 +1464,9 @@ export class RuntimeStore {
       answers: boundedRecent((this.db.prepare("SELECT id,created_at,CASE WHEN length(CAST(raw_json AS BLOB))+length(CAST(value_json AS BLOB))<=4096 THEN raw_json ELSE 'null' END raw_json,CASE WHEN length(CAST(raw_json AS BLOB))+length(CAST(value_json AS BLOB))<=4096 THEN value_json END value_json FROM answers WHERE task_id=? ORDER BY rowid DESC LIMIT 200").all(taskId) as Row[]).map(a => ({ id: a.id, raw: JSON.parse(a.raw_json), value: a.value_json === null ? null : JSON.parse(a.value_json), ...(a.value_json === null ? { truncated: true } : {}), created_at: a.created_at })), 96 * 1024).reverse()
     }
   }
-  private messageRequests(task: string): NonNullable<Snapshot['message_requests']> {
-    return this.db.prepare(`SELECT id,state,json_extract(input_json,'$.code') AS code FROM requests q WHERE task_id=?
-      AND (EXISTS (SELECT 1 FROM harness_runs h WHERE h.request_id=q.id AND h.task_id=q.task_id AND ${currentLearningRunSql('h')}) OR json_type(q.input_json,'$.clarification_event_key')='text')
-      ORDER BY rowid DESC LIMIT 50`).all(task) as NonNullable<Snapshot['message_requests']>
+  private visibleViewOrder(task: string, surface: string, stored: string[]): string[] {
+    const available = new Set(this.db.prepare(`SELECT v.id FROM views v WHERE v.surface_id=@surface AND ${currentWorkspacePageSql('@task', 'v.id', 'v.revision')}`).pluck().all({ surface, task }))
+    return stored.filter(view => available.has(view))
   }
   private taskArchived(task: string): boolean {
     return !!this.db.prepare('SELECT 1 FROM task_organization WHERE task_id=? AND archived=1').get(task)
@@ -1480,7 +1479,7 @@ export class RuntimeStore {
       this.one('SELECT revision FROM tasks WHERE id=?', task), this.taskArchived(task),
       this.db.prepare('SELECT revision,state_revision FROM views WHERE surface_id IN (SELECT id FROM surfaces WHERE task_id=?) ORDER BY id').all(task),
       harnessCursor(this.db, task, authorityLearningVariant.identity), this.learningHarness.previewVersion(task),
-      this.messageRequests(task),
+      this.requests.messageRequests(task),
       this.approvals(task),
       [...this.surfaceWaiters].filter(([, value]) => value.taskId === task).map(([key]) => key)
     ])
@@ -1491,7 +1490,7 @@ export class RuntimeStore {
   }
   private view(taskId: string, viewId: string, revision: number, stateRevision: number): Row {
     this.task(taskId)
-    const v = this.one('SELECT v.* FROM views v JOIN surfaces s ON s.id=v.surface_id WHERE v.id=? AND s.task_id=?', viewId, taskId)
+    const v = this.one(`SELECT v.* FROM views v JOIN surfaces s ON s.id=v.surface_id WHERE v.id=? AND s.task_id=? AND ${currentWorkspacePageSql('s.task_id', 'v.id', 'v.revision')}`, viewId, taskId)
     if (v.revision !== revision || v.state_revision !== stateRevision) fail('VERSION_CONFLICT', 'Content or draft changed; retain local input and reload remote state')
     return v
   }
@@ -2245,6 +2244,7 @@ export class RuntimeStore {
         ? r.request_id !== undefined && !ident(r.request_id) || r.material_id !== undefined && (!ident(r.material_id) || r.request_id !== undefined) || r.before !== undefined && (!Number.isSafeInteger(r.before) || r.before < 1)
         : !ident(r.material_id) || typeof r.source_key !== 'string' || !/^S\d+\.\d+$/.test(r.source_key))) fail('INVALID_REQUEST', 'Invalid learning material selection')
       this.task(r.task_id)
+      if (list && r.request_id) this.requests.locate(r.task_id, r.request_id)
       return list ? this.learningHarness.listMaterials(r.task_id, r.before, r.request_id, r.material_id) : this.learningHarness.materialSource(r.task_id, r.material_id, r.source_key)
     }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.learning.continuity') {
@@ -2291,9 +2291,18 @@ export class RuntimeStore {
       const query = parseExecutionFlow(raw)
       this.task(query.task_id)
       const task = query.task_id
-      return executionFlow(this.db, query, this.epoch, { variant: authorityLearningVariant.identity, checking: id => this.requests.checkingRequest(id),
+      let requested: ReturnType<RequestQueue['locate']> | undefined
+      if (query.mode !== 'overview' && query.target.kind === 'request') {
+        try { requested = this.requests.locate(task, query.target.id) }
+        catch (error) {
+          if (error instanceof ContractError && error.code === 'REQUEST_NOT_FOUND') fail('EXECUTION_FLOW_UNAVAILABLE', 'Execution is unavailable in this task')
+          throw error
+        }
+      }
+      const flow = executionFlow(this.db, requested?.matched && query.mode !== 'overview' ? { ...query, target: { kind: 'request', id: requested.requestId } } : query, this.epoch, { variant: authorityLearningVariant.identity, checking: id => this.requests.checkingRequest(id),
         resolveResult: (ref, receipt) => this.learningHarness.resolveFlowResult(task, ref, receipt),
         surface: [...this.surfaceWaiters].filter(([, wait]) => wait.taskId === query.task_id && wait.reset && Date.parse(wait.expires) > Date.now()).map(([id]) => id) })
+      return requested?.matched && flow.mode !== 'overview' && query.mode !== 'overview' ? { ...flow, target: query.target, matched_reply: requested.matched } : flow
     }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.views.locate') {
       const r = raw as Row
@@ -2301,7 +2310,7 @@ export class RuntimeStore {
       const surface = this.one('SELECT id,layout_json FROM surfaces WHERE task_id=?', r.task_id)
       this.one('SELECT id FROM views WHERE surface_id=? AND id=? AND revision=?', surface.id, r.view_id, r.revision)
       const layout = JSON.parse(surface.layout_json), ordered = layout.slots.flatMap((slot: Row) => slot.groups.flatMap((group: Row) => group.views)) as string[]
-      const position = ordered.indexOf(r.view_id)
+      const position = this.visibleViewOrder(r.task_id, surface.id, ordered).indexOf(r.view_id)
       if (position < 0) fail('EXECUTION_FLOW_UNAVAILABLE', 'View is unavailable in this task')
       return this.snapshot(r.task_id, Math.floor(position / 10) * 10)
     }
@@ -2309,7 +2318,7 @@ export class RuntimeStore {
       const r = raw as Row
       if (Object.keys(r).sort().join(',') !== 'history_id,revision,task_id,type' || typeof r.task_id !== 'string' || typeof r.history_id !== 'string' || !Number.isSafeInteger(r.revision) || r.revision < 1) fail('INVALID_REQUEST', 'Invalid learning view lookup')
       this.task(r.task_id)
-      const history = this.one('SELECT id,view_id,view_revision,bundle_resource_id,evidence_snapshot_json FROM view_history WHERE task_id=? AND id=? AND view_revision=?', r.task_id, r.history_id, r.revision)
+      const history = this.one(`SELECT id,view_id,view_revision,bundle_resource_id,evidence_snapshot_json FROM view_history h WHERE task_id=? AND id=? AND view_revision=? AND ${currentLearningPageSql('h.task_id', 'h.view_id', 'h.view_revision')}`, r.task_id, r.history_id, r.revision)
       this.learningHarness.assertSources(r.task_id, JSON.parse(history.evidence_snapshot_json).learning_sources ?? [])
       const checked = this.checkedBundle(r.task_id, this.bundle(history.bundle_resource_id), 'v-' + history.view_id)
       return { task_id: r.task_id, runtime_epoch: this.epoch, id: history.id, view_id: history.view_id, revision: history.view_revision, html: checked.html, css: checked.css }

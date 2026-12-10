@@ -202,3 +202,95 @@ for (const scenario of ['bound', 'partial', 'retry', 'parallel', 'cancel', 'conf
     }
   })
 }
+
+for (const mode of ['submit', 'lookup', 'switch', 'reload'] as const) {
+  test(`late request receipt owns only the original draft: ${mode}`, async ({ reflectionModel }) => {
+    const root = await mkdtemp(join(tmpdir(), 'pliuna-request-draft-'))
+    const app = await electron.launch({ executablePath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root } })
+    const page = await app.firstWindow()
+    try {
+      const call = <T,>(request: HostRequest) => invoke<T>(page, request)
+      const input = page.getByLabel('想从哪里开始？'), send = page.getByRole('button', { name: '发送消息', exact: true })
+      const task_id = (await call<{ task: { id: string } }>({ type: 'task.create', title: 'Original workspace' })).task.id
+      const other = (await call<{ task: { id: string } }>({ type: 'task.create', title: 'Other workspace' })).task.id
+      await page.reload()
+      const open = (title: string) => page.getByRole('button', { name: new RegExp(title) }).click()
+      await open('Original workspace'); await reflectionModel(page, 'reply')
+      const submit = async (text: string) => { await input.fill(text); await send.click() }
+      const lookup = page.getByRole('button', { name: '核对原请求', exact: true })
+      const storageKey = `pliuna.learning.request.${task_id}`
+      const pending = () => page.evaluate(key => localStorage.getItem(key), storageKey)
+      const state = () => app.evaluate(({ ipcMain }) => (ipcMain as any).receiptTestState)
+      const release = () => app.evaluate(({ ipcMain }) => (ipcMain as any).releaseReceiptTest?.())
+      await app.evaluate(({ ipcMain }, mode) => {
+        const host = ipcMain as any, handlers = host._invokeHandlers, original = handlers.get('pliuna:request')
+        host.receiptTestState = { submits: 0, lookups: 0, held: false }
+        handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
+          const state = host.receiptTestState
+          const result = await original(event, input)
+          if (input.type === 'request.submit' && ++state.submits === 1) {
+            if (mode !== 'submit') return { ok: false, error: { code: 'UNKNOWN_RESULT', message: 'Fixture dropped receipt' } }
+            state.held = true; await new Promise<void>(resolve => { host.releaseReceiptTest = resolve })
+          }
+          if (input.type === 'host.learning.request') {
+            const count = ++state.lookups
+            if (mode === 'lookup' && count === 1) return { ok: true, data: null }
+            if (mode === 'lookup' && count === 2) return { ok: false, error: { code: 'CONNECTION_LOST', message: 'Fixture lookup disconnected' } }
+            if (mode === 'switch' && count === 1) {
+              state.held = true; await new Promise<void>(resolve => { host.releaseReceiptTest = resolve })
+            }
+          }
+          return result
+        })
+      }, mode)
+      if (mode === 'submit') {
+        await call({ type: 'material.text', task_id, display_name: 'New binding notes', text: 'Only for the next draft.' })
+        await submit('Original input')
+        await expect.poll(async () => (await state()).held).toBe(true)
+        await input.fill('Next input')
+        await page.getByRole('button', { name: '开始辅导', exact: true }).click()
+        await page.getByRole('button', { name: '导入或选择学习资料', exact: true }).click()
+        const materials = page.getByRole('dialog', { name: '本次请求材料' })
+        await materials.getByRole('checkbox', { name: /New binding notes.*字节/ }).check()
+        await materials.getByRole('button', { name: '完成选择', exact: true }).click()
+        await release()
+        await expect(send).toBeEnabled()
+        await expect(input).toHaveValue('Next input')
+        await expect(page.getByRole('button', { name: '取消绑定 New binding notes', exact: true })).toBeVisible()
+        await expect(page.getByRole('combobox', { name: '新学习问题' })).toBeVisible()
+      } else {
+        await submit('Original input'); await expect(lookup).toBeEnabled()
+        const key = await pending(); expect(key).toBeTruthy()
+        if (mode === 'lookup') {
+          await lookup.click(); await expect(page.getByText(/暂未查到原请求/)).toBeVisible()
+          expect(await pending()).toBe(key)
+          await lookup.click(); await expect(page.getByText(/暂时无法核对原请求/)).toBeVisible()
+          expect(await pending()).toBe(key)
+          await lookup.click(); await expect(input).toHaveValue('')
+          expect(await pending()).toBeNull()
+        } else if (mode === 'switch') {
+          await lookup.click(); await expect.poll(async () => (await state()).held).toBe(true)
+          await open('Other workspace'); await input.fill('Other task draft')
+          await release(); await expect(input).toHaveValue('Other task draft')
+          expect(await pending()).toBe(key)
+          expect((await call<{ items: RequestRow[] }>({ type: 'request.list', task_id: other })).items).toHaveLength(0)
+          await open('Original workspace'); await input.fill('New draft on the original task')
+          await lookup.click(); await expect(lookup).toBeHidden()
+          await expect(input).toHaveValue('New draft on the original task')
+        } else {
+          await page.reload(); await open('Original workspace'); await expect(lookup).toBeEnabled()
+          expect(await pending()).toBe(key)
+          await input.fill('New draft after reopening')
+          await lookup.click(); await expect(lookup).toBeHidden()
+          await expect(input).toHaveValue('New draft after reopening')
+        }
+      }
+      expect((await state()).submits).toBe(1)
+      expect((await call<{ items: RequestRow[] }>({ type: 'request.list', task_id })).items).toEqual([expect.objectContaining({ text: 'Original input' })])
+    } finally {
+      await app.evaluate(({ ipcMain }) => (ipcMain as any).releaseReceiptTest?.()).catch(() => {})
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().forEach(window => window.destroy())).catch(() => {})
+      await app.close(); await rm(root, { recursive: true, force: true })
+    }
+  })
+}

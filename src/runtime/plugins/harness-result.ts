@@ -3,7 +3,7 @@ import { ToolOutcomeError } from '../harness/tool-feedback'
 import type { ToolEvidence } from '../harness/tool-contract'
 
 type PluginResult = { operation_id?: string; execution: string; dispatch?: string; delivery: string;
-  error?: { code: string; message?: string; diagnostic?: InputDiagnostic; rpc_code?: number } }
+  error?: { code: string; message?: string; diagnostic?: InputDiagnostic; rpc_code?: number; details?: Record<string, string | number | boolean>; suggestion?: string } }
 
 export function pluginEvidence(value: unknown): ToolEvidence {
   const result = value as Partial<PluginResult> & { state?: string }
@@ -19,8 +19,8 @@ export function usablePluginResult(result: PluginResult): PluginResult {
     const evidence = pluginEvidence(result), unknown = execution === 'unknown'
     throw new ToolOutcomeError(unknown ? 'HARNESS_OPERATION_UNKNOWN' : error?.code ?? 'HARNESS_PLUGIN_FAILED',
       error?.message ?? (unknown ? 'The original plugin operation has no confirmed outcome.' : 'The original plugin operation did not deliver a usable result.'),
-      'Use plugin_status with details.operation_id when available. Inspect the original outcome before deciding whether another call is appropriate.',
-      { execution, delivery, ...(dispatch ? { dispatch } : {}), ...(operation_id ? { operation_id } : {}),
+      error?.suggestion ?? 'Use plugin_status with details.operation_id when available. Inspect the original outcome before deciding whether another call is appropriate.',
+      { execution, delivery, ...(dispatch ? { dispatch } : {}), ...(operation_id ? { operation_id } : {}), ...error?.details,
         ...(unknown && error?.code ? { cause_code: error.code } : {}), ...(error?.rpc_code !== undefined ? { rpc_code: error.rpc_code } : {}) }, error?.diagnostic, evidence)
   }
   return result

@@ -44,3 +44,37 @@ for (const boundary of ['sent', 'prepared', 'committed']) it('plugin SIGKILL at 
     store?.close(); fs.rmSync(root, { recursive: true, force: true })
   }
 }, 15000)
+
+it('recovers a current Harness write killed after the backend receives it without dispatching again', async () => {
+  const root = fs.mkdtempSync(join(tmpdir(), 'pliuna-harness-plugin-crash-'))
+  let store = new RuntimeStore(root)
+  const task = store.create('Harness plugin crash').task.id
+  store.close()
+  const child = fork(executable, [root, task, 'harness-write-sent'], { env: { ...process.env, NODE_PATH: join(process.cwd(), 'node_modules') }, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] })
+  const exit = once(child, 'exit')
+  let errors = ''
+  child.stderr!.on('data', data => { errors += data })
+  try {
+    const accepted = await new Promise<{ request_key: string; request_id: string; run_id: string }>((resolve, reject) => {
+      const timer = setTimeout(() => reject(Error('Write not observed: ' + errors)), 10_000)
+      child.once('message', value => { clearTimeout(timer); resolve(value as never) })
+      child.once('exit', () => { clearTimeout(timer); reject(Error('Host exited before dispatch: ' + errors)) })
+    })
+    const received = () => fs.readFileSync(join(root, 'dispatches'), 'utf8').trim().split('\n')
+    const [operation_id] = received()
+    expect(received()).toEqual([expect.any(String)])
+    child.kill('SIGKILL'); await exit
+    store = new RuntimeStore(root)
+    expect(store.handle({ type: 'host.learning.request', task_id: task, request_key: accepted.request_key })).toMatchObject({ request_id: accepted.request_id, run_id: accepted.run_id })
+    const db = new Database(join(root, 'pliuna.sqlite'))
+    try {
+      expect(db.prepare("SELECT id,dispatch,execution,json_extract(limits_json,'$.harness.run_id') AS run_id FROM calls").all()).toEqual([
+        { id: operation_id, run_id: accepted.run_id, dispatch: 'sent', execution: 'unknown' },
+      ])
+    } finally { db.close() }
+    expect(received()).toEqual([operation_id])
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await exit }
+    await store.shutdown(); fs.rmSync(root, { recursive: true, force: true })
+  }
+}, 20_000)

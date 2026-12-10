@@ -88,9 +88,9 @@ function setup(content: Partial<RuntimeFeatures> = {}, modelConfiguration: impor
   const host = (type: string, fields: Record<string, unknown>) => store.handle({ type, ...(!['plugin.internal.install', 'plugin.trust'].includes(type) ? { task_id: task } : {}), ...fields })
   const board = () => host('host.execution.flow', { mode: 'overview' }) as FlowOverview
   const flow = (id: string, kind: FlowTarget['kind'] = 'run') => host('host.execution.flow', { mode: 'locate', target: { kind, id } }) as FlowDetail
-  const beginMaterial = (content: string | Buffer, display_name = 'Notes', media_type = 'text/plain; charset=utf-8', target = task) => {
+  const beginMaterial = (content: string | Buffer, display_name = 'Notes', media_type = 'text/plain; charset=utf-8', target = task, retry_of?: string) => {
     const call = (type: string, fields: Record<string, unknown>) => host(type, { ...fields, task_id: target }) as { items: { operation_id: string }[]; resource: { id: string } }
-    const operation_id = call('material.internal.register', { items: [{ display_name, source: Buffer.isBuffer(content) ? 'file' : 'text' }] }).items[0]!.operation_id
+    const operation_id = call('material.internal.register', { items: [{ display_name, source: Buffer.isBuffer(content) ? 'file' : 'text' }], ...(retry_of ? { retry_of } : {}) }).items[0]!.operation_id
     const bytes = Buffer.from(content)
     call('material.internal.begin', { operation_id, byte_length: bytes.length, media_type })
     return { operation_id, finish: () => {
@@ -404,25 +404,39 @@ it('reopens compatible work, fences incompatible work, and keeps formal data rea
   noLegacyDispatch(s, previous)
 })
 
-it('closes candidate admission on storage preflight failure or an unbounded legacy effect', async () => {
+it('admits learning despite a retired call but rejects inconsistent current storage', async () => {
   const s = setup(), { view } = await practiceForm(s)
   const previous = legacyInputs(s)
   const call = randomUUID(), at = new Date().toISOString()
   s.db().prepare(`INSERT INTO calls(id,task_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at)
     VALUES (?,?,'legacy-plugin','executing','sent','pending','{}','{"package_digest":"external-fixture"}',1,?)`).run(call, s.task, at)
   let candidate = s.reopen(true, candidateFeatures)
-  expect(() => s.submit('Must not dispatch')).toThrow(expect.objectContaining({ code: 'LEARNING_CUTOVER_UNRESOLVED' }))
+  candidate.mockResolvedValueOnce(text('Learning continues.'))
+  const admitted = s.submit('Learn without using plugins')
+  await vi.waitFor(() => expect(s.status(admitted).run_state).toBe('completed'))
   expect(s.sync().snapshot?.views[0]?.id).toBe(view.id)
-  expect(candidate).not.toHaveBeenCalled()
+  expect(candidate).toHaveBeenCalledOnce()
   expect(s.db().prepare('SELECT execution FROM calls WHERE id=?').pluck().get(call)).toBe('unknown')
-  // Simulate conclusive reconciliation of the original external call, then an unrelated bad learning binding.
-  s.db().prepare("UPDATE calls SET execution='success' WHERE id=?").run(call)
   s.db().prepare("UPDATE records SET payload_json=json_set(payload_json,'$.request_id','mismatched') WHERE id IN (SELECT input_record_id FROM harness_runs)").run()
   candidate = s.reopen(true, candidateFeatures)
   expect(() => s.submit('Still closed after failed preflight')).toThrow(expect.objectContaining({ code: 'LEARNING_DB_PREFLIGHT' }))
   expect(s.sync().snapshot?.views[0]?.id).toBe(view.id)
   expect(candidate).not.toHaveBeenCalled()
   noLegacyDispatch(s, previous)
+})
+
+it('keeps retired material on disk without exposing it in the current workspace', async () => {
+  const s = setup(), old = await practiceForm(s), current = await practiceForm(s, 'Another question')
+  const history = s.db().prepare('SELECT id FROM view_history WHERE view_id=?').pluck().get(old.view.id)
+  s.db().prepare('DELETE FROM harness_delivery_receipts WHERE business_ref=?').run(history)
+  s.reopen()
+  const snapshot = s.sync().snapshot!
+  expect(snapshot.views.map(view => view.id)).toEqual([current.view.id])
+  expect(() => s.host('host.learning.view', { history_id: history, revision: 1 })).toThrow()
+  expect(() => s.host('host.views.locate', { view_id: old.view.id, revision: 1 })).toThrow()
+  expect(() => s.host('export.prepare', { view_ids: [old.view.id], answer_ids: [] })).toThrow()
+  expect(s.host('task.query', { query: { type: 'list', input: { kind: 'view' } } })).toMatchObject({ items: [{ id: current.view.id }] })
+  expect(s.db().prepare('SELECT id FROM view_history WHERE view_id=?').pluck().get(old.view.id)).toBe(history)
 })
 
 it('keeps formal effects independent of the Agent stop and preserves distinct publication receipts', async () => {
@@ -1495,6 +1509,47 @@ it('does not park on a successful import that arrives before the Agent registers
   expect(s.complete).toHaveBeenCalledTimes(3)
 })
 
+it('uses the replacement import through a wait and reboot while a parallel request reads only its selection', async () => {
+  const s = setup(), a = s.beginMaterial('Discarded upload', 'A'), other = await s.material('Parallel-only notes', 'C')
+  await s.host('material.internal.fail', { operation_id: a.operation_id, code: 'IMPORT_TRANSFER_FAILED' })
+  const b = s.beginMaterial('Replacement notes', 'B', 'text/plain; charset=utf-8', s.task, a.operation_id)
+  const importTool = (id: string, operation_id: string, name = 'material_import_status') => tool(id, JSON.stringify({ operation_id }), name)
+  const submit = (text: string, resource_ids: string[], import_ids: string[] = []) => s.host('request.submit', { request_key: randomUUID(), text,
+    model_config_id: config.id, resource_ids, import_ids, learning_workspace: { delivery: 'material' } }) as Status
+  vi.spyOn(s.runtime(), 'start').mockImplementationOnce(() => { throw new ContractError('REQUEST_CONFIGURATION_CHANGED', 'Fixture: reconfirm before starting.') })
+  const original = submit('Read the replacement', [], [a.operation_id])
+  expect(original.state).toBe('confirmation_required')
+  s.complete.mockResolvedValueOnce(group(importTool('check-A', a.operation_id), importTool('wait-B', b.operation_id, 'await_material_import'), read('deny-C', other)))
+  const confirmed = s.host('request.resolve', { request_id: original.request_id, model_config_id: config.id, use_successful: false, confirm: true,
+    replacements: [{ operation_id: a.operation_id, new_operation_id: b.operation_id }] }) as Status
+  expect(confirmed).toMatchObject({ request_id: original.request_id, run_id: original.run_id })
+  await vi.waitFor(() => expect(s.status(original).run_state).toBe('waiting'))
+  s.complete.mockResolvedValueOnce(group(tool('parallel-list', '{}'))).mockImplementationOnce(async (_c, _k, history) => {
+    expect(result(history, 'parallel-list').data.items).toEqual([expect.objectContaining({ id: other })])
+    return text('Parallel reply.')
+  })
+  const independent = submit('Read only the other selection', [other])
+  await vi.waitFor(() => expect(s.status(independent).run_state).toBe('completed'))
+  expect(s.status(original).run_state).toBe('waiting')
+  s.complete.mockImplementationOnce(async () => new Promise<Completion>(() => {}))
+  const replacement = await b.finish()
+  const resumed = s.reopen().mockImplementationOnce(async (_c, _k, history) => {
+    expect(result(history, 'check-A').status).toBe('failed')
+    expect(result(history, 'deny-C').status).toBe('failed')
+    expect(result(history, 'wait-B')).toMatchObject({ status: 'ok', data: { operation_id: b.operation_id } })
+    return group(importTool('check-B', b.operation_id), read('read-B', replacement), tool('replacement-list', '{}'))
+  }).mockImplementationOnce(async (_c, _k, history) => {
+    expect(result(history, 'check-B').data).toMatchObject({ state: 'available', resource_id: replacement })
+    expect(result(history, 'read-B').data.text).toBe('Replacement notes')
+    expect(result(history, 'replacement-list').data.items).toEqual([expect.objectContaining({ id: replacement })])
+    return text('Replacement reply.')
+  })
+  await vi.waitFor(() => expect(s.status(original)).toMatchObject({ run_id: original.run_id, run_state: 'completed' }))
+  expect(resumed).toHaveBeenCalledTimes(2)
+  expect(s.db().prepare("SELECT count(*) FROM harness_events WHERE run_id=? AND kind='wait.resolved'").pluck().get(original.run_id)).toBe(1)
+  expect(s.status(independent).run_id).toBe(independent.run_id)
+})
+
 it('releases an ordered material after a reversed unit arrival and checks confirmed versions after reopening', async () => {
   const s = setup(), key = randomUUID(), origin = 'Make three continuous learning units'
   const request = () => s.host('request.submit', { request_key: key, text: origin, model_config_id: config.id, resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material' } }) as Status
@@ -1957,12 +2012,38 @@ it('reopens an after-wait and resumes only for its original confirmed question',
   })
   const key = randomUUID(), answer = submit('The second example.', question, key)
   expect(submit('The second example.', question, key).request_id).toBe(answer.request_id)
+  expect(s.status(answer)).toMatchObject({ run_id: null, matched_reply: { question_id: question, origin_request_id: request.request_id } })
+  expect(s.flow(answer.request_id, 'request')).toMatchObject({ target: { id: answer.request_id }, request: { request_id: request.request_id }, matched_reply: { question_id: question } })
   await vi.waitFor(async () => {
     for (const call of restored.mock.results) await call.value
     expect(s.status(request).run_state).toBe('completed')
   })
   expect(restored).toHaveBeenCalledTimes(2)
   expect(s.messages().filter(item => item.role === 'assistant' && item.request_id === request.request_id).map(item => item.id)).toEqual([question])
+})
+
+it('recovers the matched reply receipt after admission loses its response at restart', async () => {
+  const s = setup()
+  s.complete.mockResolvedValueOnce(group(tool('question', '{"delivery":"clarification","text":"Which section?","after":"wait_for_answer"}', 'deliver_learning_reply')))
+  const origin = s.submit('Explain the handout.')
+  await vi.waitFor(() => expect(s.status(origin).run_state).toBe('waiting'))
+  const question = s.messages().find(item => item.delivery === 'learning-clarification')!.id
+  const input = { request_key: randomUUID(), text: 'The second section.', model_config_id: config.id, resource_ids: [], import_ids: [],
+    learning_workspace: { delivery: 'material', clarification_id: question } }
+  vi.spyOn(s.runtime(), 'wakeInputWaits').mockImplementationOnce(() => { throw Error('reply lost after admission') })
+  expect(() => s.host('request.submit', input)).toThrow('reply lost after admission')
+  const byKey = () => s.host('host.learning.request', { request_key: input.request_key })
+  const receipt = byKey()
+  expect(receipt).toMatchObject({ run_id: null, matched_reply: { question_id: question, origin_request_id: origin.request_id } })
+  const resumed = s.reopen().mockResolvedValueOnce(text('Here is the second section.'))
+  expect(byKey()).toEqual(receipt)
+  expect(s.host('request.submit', input)).toEqual(receipt)
+  expect(() => s.host('request.submit', { ...input, text: 'The first section.' })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_CONFLICT' }))
+  await vi.waitFor(() => expect(s.status(origin).run_state).toBe('completed'))
+  expect(resumed).toHaveBeenCalledOnce()
+  expect(s.db().prepare('SELECT count(*) FROM harness_runs').pluck().get()).toBe(1)
+  expect(s.db().prepare("SELECT count(*) FROM records WHERE kind='message.user' AND json_extract(payload_json,'$.clarification_id')=?").pluck().get(question)).toBe(1)
+  expect(s.db().prepare("SELECT count(*) FROM harness_events WHERE run_id=? AND kind='wait.resolved'").pluck().get(origin.run_id)).toBe(1)
 })
 
 it('reports an empty bound reply separately from pending, waiting, unbound and revoked results', async () => {
@@ -2726,6 +2807,9 @@ it('keeps the same execution flow request through import, concurrent dispatch, a
   ])
   expect(s.board().groups.ended.items.map(row => row.request_id).sort()).toEqual([publication.request_id, first.request_id, later.request_id].sort())
   expect(s.messages().find(item => item.text === 'CONFIRMED_FIRST')?.request_id).toBe(first.request_id)
+  const secondReply = reply.id, firstReply = s.messages().find(item => item.text === 'CONFIRMED_FIRST')!.id
+  console.info('concurrent learning', JSON.stringify({ accepted: 3, model_dispatches: s.complete.mock.calls.length, confirmed_results: 3,
+    original_requests: [publication.request_id, first.request_id, later.request_id], results: [publicationFlow.delivery.items[0]!.result, firstReply, secondReply] }))
 })
 
 it('returns an aligned receipt for every call and a path for invalid arguments', async () => {

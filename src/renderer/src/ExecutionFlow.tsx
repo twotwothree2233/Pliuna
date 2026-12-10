@@ -183,6 +183,7 @@ export function ExecutionFlow({ taskId, epoch, focus, paused, onRemember, onNavi
     </section>
     return <div className="execution-flow-detail">
       <div className="execution-flow-links">{control({ kind: 'message', id: summary.message_id, version: 1 }, summary, '原消息')}
+        {value.matched_reply && control({ kind: 'message', id: value.matched_reply.message_id, version: 1 }, summary, '查看澄清回复')}
         {control({ kind: 'record', id: summary.run_id }, summary, '执行记录')}
         {summary.can_pause && control({ kind: 'pause', id: summary.run_id }, summary, '暂停')}
         {summary.can_resume && control({ kind: 'resume', id: summary.run_id }, summary, '继续')}

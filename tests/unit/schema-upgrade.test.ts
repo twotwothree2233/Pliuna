@@ -52,8 +52,8 @@ function runtimeRoot(): string {
   const root = mkdtempSync(join(tmpdir(), 'pliuna-runtime-schema-')); roots.push(root)
   return root
 }
-function runtime(root: string, legacyDataUpgrade = false): RuntimeStore {
-  const store = new RuntimeStore(root, undefined, { viewReplacement: true, legacyDataUpgrade }); runtimes.push(store)
+function runtime(root: string): RuntimeStore {
+  const store = new RuntimeStore(root, undefined, { viewReplacement: true }); runtimes.push(store)
   return store
 }
 function currentDatabase(root: string): Database.Database {
@@ -265,46 +265,27 @@ it('blocks automatic downgrade after real v2 business writes', () => {
   expect(() => journal.rollback()).toThrow(/New v2 business writes/)
   expect(journal.selected()).toBe(op.target.file)
 })
-it('keeps v1 recovery points immutable and upgrades only their restored candidate', async () => {
+it('rejects v1 recovery points without opening or replacing the current data', async () => {
   const { root, journal } = profile(), prior = legacy(root, journal.selected())
-  let db = prior.db
-  let manager = new RecoveryManager(db, root, () => false, () => {}, () => ({}), journal, file => { db = openBusinessDatabase(root, file); connections.push(db); return db })
-  managers.push(manager)
-  const token = (manager.begin() as any).reservation.token
-  const result = await manager.create(token, null) as any, point = result.active
+  const old = new RecoveryManager(prior.db, root, () => false, () => {}, () => ({}), journal, () => prior.db)
+  managers.push(old)
+  await old.create((old.begin() as any).reservation.token, null)
+  old.close(); prior.db.close()
+  const saved = new Database(join(root, 'recovery-control.sqlite'), { readonly: true }); connections.push(saved)
+  const point = JSON.parse(saved.prepare('SELECT manifest FROM control WHERE id=1').pluck().get() as string).active
   expect(point.schema_version).toBe(1)
-  const original = readFileSync(join(root, 'recovery', point.id + '.sqlite'))
-  manager.close(); db.close()
-  db = prepareBusinessDatabase(root, journal); connections.push(db)
-  const rebind = vi.fn(() => db)
-  const current = new RecoveryManager(db, root, () => false, () => {}, () => ({}), journal, rebind, undefined, undefined, true); managers.push(current)
+  const file = join(root, 'recovery', point.id + '.sqlite'), bytes = readFileSync(file)
+  const currentDb = prepareBusinessDatabase(root, journal); connections.push(currentDb)
+  const rebind = vi.fn(() => currentDb)
+  const current = new RecoveryManager(currentDb, root, () => false, () => {}, () => ({}), journal, rebind); managers.push(current)
   const selected = journal.selected(), restoreToken = (current.begin() as any).reservation.token
-  expect(() => current.restore(restoreToken, point.id, point.database_sha256)).toThrow(/pre-release format/)
+  expect(current.status()).toMatchObject({ active: null, restore_enabled: false })
+  expect(() => current.restore(restoreToken, point.id, point.database_sha256)).toThrow(/unsupported pre-release format/)
   expect(rebind).not.toHaveBeenCalled()
   expect(journal.selected()).toBe(selected)
-  current.cancel(restoreToken); current.close()
-  manager = new RecoveryManager(db, root, () => false, () => {}, () => ({}), journal, file => { db = openBusinessDatabase(root, file); connections.push(db); return db }); managers.push(manager)
-  const restored = await manager.restore((manager.begin() as any).reservation.token, point.id, point.database_sha256) as any
-  expect(restored.last.outcome).toBe('restored')
-  expect(readBusinessSchema(db)).toBe(2)
-  expect(readFileSync(join(root, 'recovery', point.id + '.sqlite'))).toEqual(original)
-  expect(db.prepare('SELECT id FROM runs').all()).toEqual([{ id: prior.run }])
-  expect(db.prepare('SELECT * FROM records').all()).toEqual([prior.record])
-})
-it('keeps the default v1 path closed to newer recovery points', async () => {
-  const { root, journal } = profile(), prior = legacy(root, journal.selected())
-  const modern = new Database(':memory:'); connections.push(modern)
-  modern.exec(coreSql); upgradeCandidate(modern, null)
-  const source = new RecoveryManager(modern, root, () => false, () => {}, () => ({}), journal, () => modern); managers.push(source)
-  const result = await source.create((source.begin() as any).reservation.token, null) as any
-  expect(result.active.schema_version).toBe(2)
-  source.close()
-  const current = new RecoveryManager(prior.db, root, () => false, () => {}, () => ({}), journal, () => prior.db); managers.push(current)
-  const token = (current.begin() as any).reservation.token
-  expect(() => current.restore(token, result.active.id, result.active.database_sha256)).toThrow(/required business schema/)
-  expect(readBusinessSchema(prior.db)).toBe(1)
-  expect(prior.db.prepare('SELECT * FROM records').all()).toEqual([prior.record])
-  expect(control(root).operations).toEqual([])
+  expect(readFileSync(file)).toEqual(bytes)
+  expect(readBusinessSchema(currentDb)).toBe(2)
+  current.cancel(restoreToken)
 })
 it('removes outline history only inside the controlled Task deletion transaction', () => {
   const { root, journal } = profile(), db = prepareBusinessDatabase(root, journal); connections.push(db)
@@ -348,36 +329,11 @@ it('creates schema v2 through RuntimeStore and reopens the same task without ano
 it('rejects a pre-release workspace in the default runtime without upgrading it', () => {
   const root = runtimeRoot(), prior = legacy(root, 'pliuna.sqlite')
   prior.db.close()
-  expect(() => new RuntimeStore(root, undefined, runtimeFeatures({}))).toThrow(/pre-release format/)
+  expect(() => new RuntimeStore(root, undefined, runtimeFeatures({ PLIUNA_ALLOW_LEGACY_DATA_UPGRADE: '1' }))).toThrow(/pre-release format/)
   const db = currentDatabase(root)
   expect(readBusinessSchema(db)).toBe(1)
   expect(db.prepare('SELECT * FROM records').all()).toEqual([prior.record])
   expect(control(root).operations).toEqual([])
-})
-
-it('migrates v1 history through RuntimeStore once without inventing runner attribution', () => {
-  const root = runtimeRoot(), prior = legacy(root, 'pliuna.sqlite')
-  const original = {
-    requests: prior.db.prepare('SELECT * FROM requests').all(),
-    runs: prior.db.prepare('SELECT *,NULL AS chapter_update_id FROM runs').all(),
-    records: prior.db.prepare('SELECT * FROM records').all()
-  }
-  prior.db.close()
-  const bytes = readFileSync(join(root, 'pliuna.sqlite')), store = runtime(root, true), db = currentDatabase(root)
-  expect(readBusinessSchema(db)).toBe(2)
-  expect(store.tasks()).toEqual([expect.objectContaining({ id: prior.task, title: 'Legacy task' })])
-  for (const [table, rows] of Object.entries(original)) expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual(rows)
-  for (const table of ['runner_inputs', 'runner_runs', 'runner_outlines', 'runner_artifacts']) expect(db.prepare(`SELECT * FROM ${table}`).all()).toEqual([])
-  expect(readFileSync(join(root, 'pliuna.sqlite'))).toEqual(bytes)
-  const saved = control(root)
-  expect(saved.operations).toEqual([expect.objectContaining({ kind: 'schema_upgrade', phase: 'completed', previous: 'pliuna.sqlite' })])
-  db.close(); store.close()
-  const reopened = runtime(root), current = currentDatabase(root)
-  expect(reopened.tasks()).toEqual([expect.objectContaining({ id: prior.task })])
-  expect(control(root).selected).toBe(saved.selected)
-  expect(control(root).operations).toEqual(saved.operations)
-  for (const [table, rows] of Object.entries(original)) expect(current.prepare(`SELECT * FROM ${table}`).all()).toEqual(rows)
-  expect(readFileSync(join(root, 'pliuna.sqlite'))).toEqual(bytes)
 })
 
 it('deletes the complete runner graph through RuntimeStore while preserving another task', () => {

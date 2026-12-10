@@ -100,8 +100,9 @@ test('deleting a material excludes it from new requests and preserves existing r
     const task_id = (await call<{ id: string }[]>({ type: 'host.tasks' }))[0]!.id
     const source = join(root, '待删.txt'), kept = join(root, '保留.txt')
     await Promise.all([writeFile(source, 'HISTORICAL MATERIAL'), writeFile(kept, 'ACTIVE MATERIAL')])
-    await app.evaluate(({ dialog }, paths) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: paths }) }, [source, kept])
     await page.getByRole('tab', { name: '材料', exact: true }).click()
+    await expect(page.getByRole('region', { name: '材料导入' })).toBeVisible()
+    await app.evaluate(({ dialog }, paths) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: paths }) }, [source, kept])
     await page.getByRole('button', { name: '选择文件导入', exact: true }).click()
     const row = page.getByRole('group', { name: '待删.txt', exact: true })
     await expect(row).toBeVisible()

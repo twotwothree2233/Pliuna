@@ -9,8 +9,8 @@ it('ignores retired execution and workspace selectors during launch', () => {
   }
 })
 
-it('retains independent configuration for data migration and current turn protocol', () => {
+it('ignores the retired data migration switch and retains current turn configuration', () => {
   expect(runtimeFeatures({ PLIUNA_ALLOW_LEGACY_DATA_UPGRADE: '1', PLIUNA_AGENT_TURN_OUTCOME: 'declared-v1', PLIUNA_PREPARE_LEARNING_HELP: '0' })).toEqual({
-    monty: true, viewReplacement: true, legacyDataUpgrade: true, declaredTurnOutcome: true, prepareLearningHelp: false,
+    monty: true, viewReplacement: true, declaredTurnOutcome: true, prepareLearningHelp: false,
   })
 })

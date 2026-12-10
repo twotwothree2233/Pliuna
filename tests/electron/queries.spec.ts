@@ -99,6 +99,6 @@ test('bounded desktop queries: pagination, Unicode continuation, original result
     await restored.getByRole('button', { name: '刷新原动作', exact: true }).click()
     await restored.getByRole('button', { name: /original-success/ }).click()
     await expect(restored.locator('pre')).toContainText('原操作成功标记')
-    await expect(page.locator('.agent-note')).toContainText('选择主模型后即可发送')
+    await expect(page.getByText('选择主模型后即可提问', { exact: false })).toBeVisible()
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
 })

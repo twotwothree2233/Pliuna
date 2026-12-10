@@ -6,6 +6,7 @@ import { ContractError } from '../../src/shared/validation'
 import { HarnessKernel, type HarnessRun } from '../../src/runtime/harness/kernel'
 import { installHarnessSchema } from '../../src/runtime/harness/schema'
 import { authorityLearningVariant } from '../../src/runtime/learning/harness-variant'
+import { effectiveRequestMaterials } from '../../src/runtime/learning/request-material-scope'
 
 const coreSql = readFileSync(new URL('../../src/shared/contracts/001-core.sql', import.meta.url), 'utf8')
 const runnerSql = readFileSync(new URL('../../src/shared/contracts/002-runner.sql', import.meta.url), 'utf8')
@@ -87,6 +88,21 @@ it('binds keyed and unkeyed sends to the same current protocol and replays only 
   expect(s.db.prepare('SELECT count(*) n FROM records').get()).toEqual({ n: 2 })
 })
 
+it('accepts one input and one work for concurrent callers of the same key', async () => {
+  const s = setup(), key = 'concurrent-key', resource = s.resource('selected', 4)
+  const submit = (extra: Record<string, unknown> = {}) => Promise.resolve().then(() => s.submit({ request_key: key, resource_ids: [resource], ...extra }))
+  const sends = await Promise.allSettled([submit(), submit(), submit({ text: 'another input' }), submit({ resource_ids: [] })])
+  const [first, same, changedText, changedScope] = sends
+  expect(first).toMatchObject({ status: 'fulfilled' })
+  expect(same).toEqual(first)
+  expect(changedText).toMatchObject({ status: 'rejected', reason: { code: 'HARNESS_REQUEST_CONFLICT' } })
+  expect(changedScope).toMatchObject({ status: 'rejected', reason: { code: 'HARNESS_REQUEST_CONFLICT' } })
+  expect(s.db.prepare("SELECT (SELECT count(*) FROM requests) requests,(SELECT count(*) FROM records) inputs,(SELECT count(*) FROM harness_work) work").get()).toEqual({ requests: 1, inputs: 1, work: 1 })
+  expect(s.start).toHaveBeenCalledOnce()
+  if (first.status !== 'fulfilled') throw first.reason
+  console.info('concurrent admission', JSON.stringify({ request_id: first.value.request_id, run_id: first.value.run_id, accepted: 1, started: s.start.mock.calls.length, formal_results: 0 }))
+})
+
 it('pins workspace conversation to admission and only binds an explicit authorized message', () => {
   const s = setup({ canAdmit: () => true })
   const workspace = { learning_workspace: { delivery: 'material' } }
@@ -117,6 +133,26 @@ it('keeps late results attached to their own persisted input and run', () => {
   expect(s.status(b.request_id)).toMatchObject({ run_id: b.run_id, run_state: 'completed' })
   expect(s.submit({ request_key: 'first', text: 'first question' })).toMatchObject({ run_id: a.run_id, run_state: 'failed' })
   expect(s.start).toHaveBeenCalledTimes(2)
+})
+
+it('uses the same persisted owner for every request lookup and operation', () => {
+  const s = setup(); s.available(false)
+  const current = s.submit({ request_key: 'owned' })
+  const retired = s.submit({ request_key: 'retired' })
+  s.db.prepare("UPDATE harness_runs SET engine='legacy' WHERE id=?").run(retired.run_id)
+  s.db.prepare("INSERT INTO requests VALUES ('forged','task','queued','{}',?,'now')").run(JSON.stringify({ binding_version: 1, epoch: 'epoch', clarification_event_key: 'metadata-only' }))
+  const read = (type: string, request_id: string, task_id = 'task') => s.queue.handle({ type, task_id, request_id })
+  expect(s.queue.handle({ type: 'request.list', task_id: 'task' })).toMatchObject({ items: [{ request_id: current.request_id }], summary: { pending: 1 } })
+  expect(s.queue.messageRequests('task')).toMatchObject([{ id: current.request_id }])
+  expect(s.queue.statusByKey('task', 'owned')?.request_id).toBe(current.request_id)
+  for (const key of ['retired', 'metadata-only']) expect(s.queue.statusByKey('task', key)).toBeNull()
+  for (const [id, task] of [[current.request_id, 'other'], [retired.request_id, 'task'], ['forged', 'task']]) {
+    for (const type of ['request.status', 'request.cancel', 'request.resolve']) {
+      expect(() => read(type, id, task)).toThrow(expect.objectContaining({ code: 'REQUEST_NOT_FOUND' }))
+    }
+    expect(() => s.queue.locate(task, id)).toThrow(expect.objectContaining({ code: 'REQUEST_NOT_FOUND' }))
+  }
+  expect(s.db.prepare("SELECT state FROM requests WHERE id='forged'").pluck().get()).toBe('queued')
 })
 
 it('lets a ready request pass an importing request without changing its original bindings', () => {
@@ -234,6 +270,21 @@ it('keeps a failed original request unconfirmed while an independent request sta
   expect(s.status(a.request_id).state).toBe('confirmation_required')
   const confirmed = s.queue.handle({ type: 'request.resolve', task_id: 'task', request_id: a.request_id, model_config_id: 'model', use_successful: true })
   expect(confirmed.state).toBe('started')
+  expect(effectiveRequestMaterials(s.db, 'task', a.request_id)).toEqual({ mode: 'selected', resource_ids: [], import_ids: [] })
+  expect(effectiveRequestMaterials(s.db, 'task', b.request_id)).toEqual({ mode: 'task-library' })
+})
+
+it('persists the replacement import without changing the original keyed payload', () => {
+  const s = setup({ feedback: true }), a = s.materialImport('A', true), b = s.materialImport('B')
+  s.db.prepare("UPDATE actions SET request_json=json_set(request_json,'$.retry_of',?) WHERE id=?").run(a,b)
+  const submit = (id = a) => s.submit({ request_key: 'original', import_ids: [id] })
+  const first = submit()
+  expect(first.state).toBe('confirmation_required')
+  const resolved = s.queue.handle({ type: 'request.resolve', task_id: 'task', request_id: first.request_id, model_config_id: 'model', replacements: [{ operation_id: a, new_operation_id: b }] })
+  expect(resolved).toMatchObject({ request_id: first.request_id, materials: [{ operation_id: b, state: 'waiting' }] })
+  expect(effectiveRequestMaterials(s.db, 'task', first.request_id)).toEqual({ mode: 'selected', resource_ids: [], import_ids: [b] })
+  expect(submit()).toEqual(resolved)
+  expect(() => submit(b)).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_CONFLICT' }))
 })
 
 it('does not dispatch while storage availability is lost during preflight', async () => {

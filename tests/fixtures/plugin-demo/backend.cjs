@@ -26,7 +26,13 @@ async function listSurface(task, independent) {
 async function propose(task, input) {
   if (stopped) return
   let mutation
-  if (input.operation === 'create_data') mutation = { type: 'task_data.create', data: { schema: { type: 'object', properties: { stage: { type: 'string' } }, required: ['stage'], additionalProperties: false }, value: { stage: input.text }, references: [] } }
+  if (input.operation === 'apply') {
+    mutation = input.mutation
+    if (mutation.type === 'surface.update') {
+      const draft = await request('surface.stage', { task_id: task, mutation })
+      return request('actions.submit', { task_id: task, action: { type: 'surface.commit', draft_id: draft.draft_id } })
+    }
+  } else if (input.operation === 'create_data') mutation = { type: 'task_data.create', data: { schema: { type: 'object', properties: { stage: { type: 'string' } }, required: ['stage'], additionalProperties: false }, value: { stage: input.text }, references: [] } }
   else if (input.operation === 'replace_data') {
     const list = await request('objects.list', { task_id: task, input: { kind: 'task_data' } })
     if (list.items.length !== 1) throw Error('requires exactly one acceptance data object')

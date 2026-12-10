@@ -208,7 +208,7 @@ function summaries(db: Database.Database, params: Params, ids: string[], groups:
     substr(ltrim(json_extract(q.input_json,'$.text')),1,140) excerpt,h.state run_state,q.state queue_state,h.reason,
     json_extract(q.input_json,'$.code') queue_reason,
     EXISTS(SELECT 1 FROM actions a JOIN approvals p ON p.action_id=a.id WHERE ${validApproval} AND p.handling='evaluating') evaluating,
-    q.state='queued' AND EXISTS(SELECT 1 FROM json_each(q.input_json,'$.import_ids') j JOIN actions a ON a.id=j.value AND a.task_id=q.task_id
+    q.state='queued' AND EXISTS(SELECT 1 FROM json_each(COALESCE(json_extract(q.input_json,'$.effective_materials.import_ids'),json_extract(q.input_json,'$.import_ids'))) j JOIN actions a ON a.id=j.value AND a.task_id=q.task_id
       WHERE a.state!='ended' AND json_extract(a.request_json,'$.type')='material.import') material_wait,
     COALESCE(ws.running,0) running,COALESCE(ws.waiting,0) waiting,COALESCE(ws.undeclared,0) undeclared, (${current}) AND h.state='running' AND COALESCE(ws.waiting,0)=0 AND NOT EXISTS(
       SELECT 1 FROM harness_attempts a WHERE a.run_id=h.id AND a.state='active' AND a.resource='tool' AND a.dispatched=1) can_pause,

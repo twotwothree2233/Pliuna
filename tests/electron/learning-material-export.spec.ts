@@ -145,7 +145,16 @@ test('exports the fixed, authorized version of a new learning material to standa
 
     await materialRequest(page, task_id, revise, [], { document_id, version })
     expect((await directory()).materials[0]!.version).not.toBe(version)
-    await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, targetFile)
+    await writeFile(targetFile, 'PREEXISTING_FILE')
+    await app.evaluate(({ dialog }, path) => {
+      dialog.showSaveDialog = async () => ({ canceled: false, filePath: path })
+      dialog.showMessageBox = async () => ({ response: 0, checkboxChecked: false })
+    }, targetFile)
+    await save()
+    await expect(panel().getByRole('button', { name: '选择位置并保存 HTML' })).toBeEnabled()
+    expect(await readFile(targetFile, 'utf8')).toBe('PREEXISTING_FILE')
+    expect((await jobs()).find(job => job.id === original.id)?.phase).toBe('preview')
+    await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false }) })
     await save()
     await expect(panel().getByRole('status').filter({ hasText: '导出状态：saved' })).toBeVisible()
     const html = await readFile(targetFile, 'utf8')

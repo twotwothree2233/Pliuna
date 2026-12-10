@@ -29,7 +29,7 @@ export async function pluginCapabilities(root: string, copy: PluginCopy): Promis
   }
   return result
 }
-export type PluginExecution = { call_id: string; capability: string; arguments: unknown; references: unknown[]; signal: AbortSignal; nested?: boolean; dispatch(state: 'sent' | 'unknown'): void; valid(): void; started?(instance: string): void; ended?(reason: string): void; settle?(output: unknown): unknown | Promise<unknown> }
+export type PluginExecution = { call_id: string; capability: string; arguments: unknown; references: unknown[]; signal: AbortSignal; nested?: boolean; beforeDispatch?(): void; dispatch(state: 'sent' | 'unknown'): void; valid(): void; started?(instance: string): void; ended?(reason: string): void; settle?(output: unknown): unknown | Promise<unknown> }
 export type PluginIdentity = { instance_id: string; digest: string; task_id: string | null; call_id: string | null }
 export type PluginInstanceEvent = { kind: 'interrupted' | 'cleanup_confirmed' | 'cleanup_failed'; instance_id: string; instance_key: string; call_ids: string[]; reason: string }
 type Instance = { id: string; key: string; copy: PluginCopy; task: string | null; activeTask?: string; process: ChildProcessWithoutNullStreams; tree: ManagedProcessTree; rpc: PluginRpc; ready: Promise<void>; exited: Promise<void>; exitConfirmed: boolean; terminating?: boolean; cleanup_error?: string; cleanupTimer?: ReturnType<typeof setTimeout>; active: PluginExecution | null; pending: number; calls: Map<string, PluginExecution>; interruption?: { call_ids: string[]; emitted: Set<PluginInstanceEvent['kind']> }; tail: Promise<void>; invalid: boolean; stderr_bytes: number }
@@ -170,8 +170,12 @@ export class PluginProcesses {
       if (request.signal.aborted) cancel()
       const clock = { remaining: descriptor.capability.timeout_ms, started: Date.now(), paused: false, timeout: () => this.terminate(instance, 'PLUGIN_REQUEST_TIMEOUT'), timer: undefined as ReturnType<typeof setTimeout> | undefined }
       clock.timer = setTimeout(clock.timeout, clock.remaining); clock.timer.unref?.(); this.clocks.set(request.call_id, clock)
+      let dispatching = false
       try {
-        const result = await instance.rpc.request('tools.execute', { call_id: request.call_id, task_id: task, capability: request.capability, arguments: request.arguments, references: request.references }, { timeout: defaults.tool.operation_timeout_ms, signal: request.signal, dispatch: request.dispatch })
+        const result = await instance.rpc.request('tools.execute', { call_id: request.call_id, task_id: task, capability: request.capability, arguments: request.arguments, references: request.references }, {
+          timeout: defaults.tool.operation_timeout_ms, signal: request.signal, dispatch: request.dispatch,
+          beforeWrite: () => { request.valid(); request.beforeDispatch?.(); dispatching = true },
+        })
         request.valid()
         if (request.signal.aborted || instance.invalid) fail('PLUGIN_CALL_CANCELLED')
         if (!descriptor.output(result)) throw structuredError('PLUGIN_OUTPUT_INVALID', diagnosticContext(descriptor.capability.id, 'host_response', 'stop'),
@@ -179,7 +183,7 @@ export class PluginProcesses {
           'The plugin responded, but its result does not match its declared output contract.')
         return request.settle ? await request.settle(result) : result
       } catch (error) {
-        if (!request.signal.aborted && !(error instanceof RpcError)) this.terminate(instance, 'PLUGIN_CALL_FAILED')
+        if (dispatching && !request.signal.aborted && !(error instanceof RpcError)) this.terminate(instance, 'PLUGIN_CALL_FAILED')
         else if (request.signal.aborted && isReferencePdfPlugin(copy.manifest.id)) this.terminate(instance, 'PLUGIN_CALL_CANCELLED')
         else if (request.signal.aborted) {
           // An aborted RPC cannot prove the plugin has stopped; do not reuse its serial slot.
