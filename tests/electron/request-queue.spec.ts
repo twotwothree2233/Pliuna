@@ -2,6 +2,7 @@ import { _electron as electron, expect, type Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
+import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { HostRequest, HostResponse } from '../../src/shared/types'
@@ -67,7 +68,7 @@ for (const scenario of ['bound', 'partial', 'retry', 'parallel', 'cancel', 'conf
         const original = handlers.get('pliuna:request')!
         handlers.set('pliuna:request', async (event, request) => {
           const result = await original(event, request)
-          return request.type === type && result.ok ? { ok: false, error: { code: 'UNKNOWN_RESULT', message: 'isolated lost response' } } : result
+          return request.type === type && result.ok ? { ok: false, error: { code: 'UNKNOWN_RESULT', requestDispatch: 'unknown', message: 'isolated lost response' } } : result
         })
       }, type)
       if (scenario === 'bound') {
@@ -229,7 +230,7 @@ for (const mode of ['submit', 'lookup', 'switch', 'reload'] as const) {
           const state = host.receiptTestState
           const result = await original(event, input)
           if (input.type === 'request.submit' && ++state.submits === 1) {
-            if (mode !== 'submit') return { ok: false, error: { code: 'UNKNOWN_RESULT', message: 'Fixture dropped receipt' } }
+            if (mode !== 'submit') return { ok: false, error: { code: 'UNKNOWN_RESULT', requestDispatch: 'unknown', message: 'Fixture dropped receipt' } }
             state.held = true; await new Promise<void>(resolve => { host.releaseReceiptTest = resolve })
           }
           if (input.type === 'host.learning.request') {
@@ -294,3 +295,191 @@ for (const mode of ['submit', 'lookup', 'switch', 'reload'] as const) {
     }
   })
 }
+
+for (const mode of ['not-forwarded', 'retry-original', 'accepted-restart', 'abandoned-restart', 'late-abandon'] as const) {
+  test(`reconciles the original composer key: ${mode}`, async ({ reflectionModel }) => {
+    const root = await mkdtemp(join(tmpdir(), 'pliuna-request-key-'))
+    const launch = () => electron.launch({ executablePath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root } })
+    let app = await launch(), page = await app.firstWindow()
+    const call = <T,>(request: HostRequest) => invoke<T>(page, request)
+    const open = (title: string) => page.getByRole('button', { name: new RegExp(title) }).click()
+    const restart = async () => { await app.close(); app = await launch(); page = await app.firstWindow(); await open('Recoverable composer') }
+    try {
+      const task_id = (await call<{ task: { id: string } }>({ type: 'task.create', title: 'Recoverable composer' })).task.id
+      await call({ type: 'task.create', title: 'Independent composer' })
+      await page.reload(); await open('Recoverable composer'); await reflectionModel(page, 'reply')
+      const input = () => page.getByLabel('想从哪里开始？'), send = () => page.getByRole('button', { name: '发送消息', exact: true })
+      const lookup = () => page.getByRole('button', { name: '核对原请求', exact: true })
+      const retry = () => page.getByRole('button', { name: '用原内容重试', exact: true })
+      const abandon = () => page.getByRole('button', { name: '放弃原提交', exact: true })
+      const state = () => app.evaluate(({ ipcMain }) => (ipcMain as any).composerTest)
+      const list = async () => (await call<{ items: RequestRow[] }>({ type: 'request.list', task_id })).items
+      await app.evaluate(({ ipcMain }, mode) => {
+        const host = ipcMain as any, handlers = host._invokeHandlers, original = handlers.get('pliuna:request')
+        host.composerTest = { attempts: [], abandoned: false }
+        handlers.set('pliuna:request', async (event: unknown, request: HostRequest) => {
+          const state = host.composerTest
+          const lost = { ok: false, error: { code: 'UNKNOWN_RESULT', requestDispatch: 'unknown', message: 'Response lost' } }
+          if (request.type === 'request.submit') {
+            state.attempts.push(request)
+            if (state.attempts.length === 1) {
+              if (mode === 'not-forwarded') return { ok: false, error: { code: 'OFFLINE', requestDispatch: 'not_dispatched', message: 'Before forwarding' } }
+              if (mode === 'accepted-restart') await original(event, request)
+              return lost
+            }
+          }
+          const result = await original(event, request)
+          if (request.type === 'host.learning.request.abandon') {
+            if (mode === 'late-abandon') {
+              await new Promise<void>(resolve => { state.release = resolve; state.abandoned = true })
+            } else if (mode === 'abandoned-restart') { state.abandoned = true; return lost }
+          }
+          return result
+        })
+      }, mode)
+      await input().fill('original payload'); await send().click()
+      if (mode === 'not-forwarded') {
+        await expect(page.getByText(/未送出。草稿已保留/)).toBeVisible()
+        await expect(input()).toHaveValue('original payload'); await expect(send()).toBeEnabled()
+        expect(await list()).toHaveLength(0)
+        await send().click(); await expect(input()).toHaveValue('')
+        const { attempts } = await state(); expect(attempts[1].request_key).not.toBe(attempts[0].request_key)
+        expect(await list()).toHaveLength(1); return
+      }
+      await expect(lookup()).toBeEnabled()
+      const { attempts: [original] } = await state()
+      const request_key = original.request_key
+      if (mode === 'retry-original') {
+        await lookup().click(); await expect(page.getByText(/暂未查到原请求/)).toBeVisible()
+        expect((await state()).attempts).toHaveLength(1)
+        await input().fill('next draft'); await page.getByRole('button', { name: '开始辅导', exact: true }).click()
+        await retry().click(); await expect(lookup()).toBeHidden(); await expect(input()).toHaveValue('next draft')
+        expect((await state()).attempts).toEqual([original, original]); expect(await list()).toEqual([expect.objectContaining({ text: 'original payload' })]); return
+      }
+      if (mode === 'late-abandon') {
+        await abandon().click(); await expect.poll(async () => (await state()).abandoned).toBe(true)
+        await open('Independent composer'); await input().fill('independent draft')
+        await app.evaluate(({ ipcMain }) => (ipcMain as any).composerTest.release())
+        await expect(input()).toHaveValue('independent draft')
+        await open('Recoverable composer'); await input().fill('next draft in original task')
+        await lookup().click(); await expect(lookup()).toBeHidden(); await expect(input()).toHaveValue('next draft in original task')
+        expect(await list()).toHaveLength(0); return
+      }
+      if (mode === 'abandoned-restart') {
+        await abandon().click(); await expect(page.getByText(/暂时无法确认是否已放弃/)).toBeVisible()
+      }
+      await restart(); await expect(lookup()).toBeEnabled(); await expect(retry()).toHaveCount(0)
+      expect(await page.evaluate(key => localStorage.getItem(key), `pliuna.learning.request.${task_id}`)).toBe(request_key)
+      const before = await call<RequestRow | { state: 'abandoned'; request_key: string }>({ type: 'host.learning.request', task_id, request_key })
+      await input().fill('post-restart draft'); await lookup().click(); await expect(lookup()).toBeHidden(); await expect(input()).toHaveValue('post-restart draft')
+      const after = await call<RequestRow | { state: 'abandoned'; request_key: string }>({ type: 'host.learning.request', task_id, request_key })
+      if (mode === 'accepted-restart') {
+        expect(after).toMatchObject({ request_id: (before as RequestRow).request_id, run_id: (before as RequestRow).run_id })
+        expect(await list()).toHaveLength(1)
+      } else {
+        expect(before).toMatchObject({ state: 'abandoned', request_key }); expect(after).toEqual(before)
+        expect(await list()).toHaveLength(0)
+        const late = await page.evaluate(({ expected_epoch: _, ...request }) => window.pliuna.request(request), original)
+        expect(late).toMatchObject({ ok: false, error: { code: 'HARNESS_REQUEST_ABANDONED' } })
+      }
+      console.info('composer recovery', JSON.stringify({ mode, task_id, request_key, before, after, requests: (await list()).length }))
+    } finally {
+      await app.evaluate(({ ipcMain }) => (ipcMain as any).composerTest?.release?.()).catch(() => {})
+      await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().forEach(window => window.destroy())).catch(() => {})
+      await app.close(); await rm(root, { recursive: true, force: true })
+    }
+  })
+}
+
+test('orders same-key admission and maintenance across desktop and two Web clients', async ({ reflectionModel }, info) => {
+  test.setTimeout(60_000)
+  const root = await mkdtemp(join(tmpdir(), 'pliuna-three-client-admission-'))
+  const port = await new Promise<number>((resolve, reject) => {
+    const socket = createServer().once('error', reject).listen(0, '127.0.0.1', () => {
+      const { port } = socket.address() as { port: number }
+      socket.close(error => error ? reject(error) : resolve(port))
+    })
+  })
+  const launch = () => electron.launch({ executablePath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '',
+    PLIUNA_TEST_DATA: root, PLIUNA_WEB: 'desktop', PLIUNA_WEB_PORT: String(port) } })
+  let app = await launch(), desktop = await app.firstWindow()
+  const client = async () => {
+    const opened = app.waitForEvent('window')
+    await app.evaluate(({ BrowserWindow }, url) => { const window = new BrowserWindow({ show: false }); void window.loadURL(url) }, `http://127.0.0.1:${port}`)
+    const page = await opened
+    await page.waitForFunction(() => !!window.pliuna)
+    return page
+  }
+  const request = (page: Page, input: HostRequest) => page.evaluate(input => window.pliuna.request(input), input)
+  const createTask = async (title: string) => (await invoke<{ task: { id: string } }>(desktop, { type: 'task.create', title })).task.id
+  const count = (task_id: string) => app.evaluate((_electron, { root, task_id }) => {
+    const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3')
+    const db = new Database(`${root}/pliuna.sqlite`, { readonly: true })
+    try { return db.prepare(`SELECT (SELECT count(*) FROM requests WHERE task_id=@task_id) requests,
+      (SELECT count(*) FROM records WHERE task_id=@task_id AND kind='message.user') inputs,
+      (SELECT count(*) FROM harness_runs WHERE task_id=@task_id) runs`).get({ task_id }) }
+    finally { db.close() }
+  }, { root, task_id })
+  try {
+    const webA = await client(), webB = await client(), peer = await createTask('Independent admission matrix')
+    await reflectionModel(desktop, 'reply')
+    const evidence = []
+    for (const winner of ['submit', 'abandon'] as const) {
+      const task_id = await createTask(`Admission matrix ${winner}`), request_key = randomUUID()
+      const submit: Extract<HostRequest, { type: 'request.submit' }> = { type: 'request.submit', task_id, request_key,
+        text: `same-key ${winner}`, model_config_id: reflectionModelId, resource_ids: [], import_ids: [] }
+      const abandon = { type: 'host.learning.request.abandon', task_id, request_key } as const
+      const lookup = { type: 'host.learning.request', task_id, request_key } as const
+      const [first, second] = winner === 'submit' ? [submit, abandon] : [abandon, submit]
+      let arrived = false, release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      const route = '**/_pliuna/request'
+      await webA.route(route, async interception => {
+        const input = interception.request().postDataJSON()
+        if (input.type === second.type && input.request_key === request_key) { arrived = true; await gate }
+        await interception.continue()
+      })
+      const late = request(webA, second)
+      try {
+        await expect.poll(() => arrived).toBe(true)
+        expect(await invoke(webB, lookup)).toBeNull()
+        const independent = await invoke<RequestRow>(webB, { ...submit, task_id: peer })
+        const result = await invoke<RequestRow | { state: 'abandoned'; request_key: string }>(desktop, first)
+        release()
+        if (winner === 'submit') {
+          expect(await late).toMatchObject({ ok: true, data: { request_id: (result as RequestRow).request_id, run_id: (result as RequestRow).run_id } })
+          const replays = await Promise.all([webA, webB].map(page => invoke<RequestRow>(page, submit)))
+          expect(new Set(replays.map(row => row.request_id))).toEqual(new Set([(result as RequestRow).request_id]))
+          expect(await request(webB, { ...submit, text: 'changed payload' })).toMatchObject({ ok: false, error: { code: 'HARNESS_REQUEST_CONFLICT' } })
+          await expect.poll(() => invoke<RequestRow>(desktop, lookup)).toMatchObject({ run_state: 'completed' })
+        } else {
+          expect(await late).toMatchObject({ ok: false, error: { code: 'HARNESS_REQUEST_ABANDONED' } })
+          expect(await invoke(webB, lookup)).toEqual(result)
+        }
+        await expect.poll(() => invoke<RequestRow>(desktop, { ...lookup, task_id: peer })).toMatchObject({ request_id: independent.request_id, run_state: 'completed' })
+        const writes = await count(task_id), expected = winner === 'submit' ? 1 : 0
+        expect(writes).toEqual({ requests: expected, inputs: expected, runs: expected })
+        evidence.push({ winner, task_id, request_key, result, independent, writes })
+      } finally { release(); await late.catch(() => {}); await webA.unroute(route) }
+    }
+    expect(await count(peer)).toEqual({ requests: 2, inputs: 2, runs: 2 })
+    const reservation = { type: 'maintenance.begin' } as const
+    const attempts = await Promise.all([desktop, webA, webB].map(page => request(page, reservation)))
+    expect(attempts.filter(result => result.ok)).toHaveLength(1)
+    expect(attempts.filter(result => !result.ok)).toMatchObject(Array.from({ length: 2 }, () => ({ error: { code: 'MAINTENANCE_BUSY' } })))
+    const granted = attempts.find(result => result.ok)!.data as { reservation: { token: string } }
+    const { token } = granted.reservation
+    const point = { type: 'maintenance.create', token, inputs_saved: true, replace_id: null } as const
+    const published = await invoke<{ active: { id: string }; protected_point: { id: string } }>(webB, point)
+    expect(published.protected_point.id).toBe(published.active.id)
+    expect(await request(webA, point)).toMatchObject({ ok: false, error: { code: 'MAINTENANCE_EXPIRED' } })
+    await app.close(); app = await launch(); desktop = await app.firstWindow()
+    expect(await invoke(desktop, { type: 'maintenance.status' })).toMatchObject({ active: { id: published.active.id }, protected_point: { id: published.active.id }, retained_candidates: 0 })
+    for (const row of evidence) {
+      expect(await invoke(desktop, { type: 'host.learning.request', task_id: row.task_id, request_key: row.request_key })).toMatchObject(
+        row.winner === 'submit' ? { request_id: (row.result as RequestRow).request_id, run_id: (row.result as RequestRow).run_id } : { state: 'abandoned', request_key: row.request_key })
+      expect(await count(row.task_id)).toEqual(row.writes)
+    }
+    await info.attach('three-client-admission', { contentType: 'application/json', body: JSON.stringify({ evidence, peer, peerWrites: await count(peer), reservationResults: attempts.map(result => result.ok ? 'granted' : result.error.code), point: published.active.id }, null, 2) })
+  } finally { await app.close().catch(() => {}); await rm(root, { recursive: true, force: true }) }
+})

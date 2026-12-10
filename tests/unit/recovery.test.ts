@@ -1,4 +1,6 @@
 import { closeStorageFixture, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
+import { currentPageFixture } from '../helpers/harness-page-fixture'
+import type { Bundle } from '../../src/shared/contracts.generated'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
@@ -10,7 +12,7 @@ import type { Snapshot } from '../../src/shared/types'
 let root: string, store: RuntimeStore, db: Database.Database, task: Snapshot
 const state = (): any => store.handle({ type: 'maintenance.status' })
 const begin = (): string => (store.handle({ type: 'maintenance.begin' }) as any).reservation.token
-const create = (token = begin(), replace_id = state().active?.id ?? null): Promise<any> => store.handle({ type: 'maintenance.create', token, inputs_saved: true, replace_id }) as Promise<any>
+const create = (token = begin(), replace_id = state().protected_point?.id ?? null): Promise<any> => store.handle({ type: 'maintenance.create', token, inputs_saved: true, replace_id }) as Promise<any>
 const control = (): any => { const d = new Database(join(root, 'recovery-control.sqlite')); try { return JSON.parse((d.prepare('SELECT manifest FROM control').get() as any).manifest) } finally { d.close() } }
 const restart = () => { store.close(); store = new RuntimeStore(root) }
 const submit = (task_id: string) => store.handle({ type: 'request.submit', task_id, text: 'Inspect this task', model_config_id: 'recovery-fixture', resource_ids: [], import_ids: [] }) as { run_id: string }
@@ -134,7 +136,10 @@ it('requires explicit entire-point invalidation before task deletion and stale c
   expect(store.tasks()).toHaveLength(1)
   store.handle({ type: 'task.delete', task_id: task.task.id, invalidate_recovery_id: p })
   expect(control()).toMatchObject({ active: null, invalidated: [p] }); expect(store.tasks()).toEqual([])
-  restart(); expect(state().active).toBeNull()
+  expect(state()).toMatchObject({ active: null, protected_point: null, restore_enabled: false })
+  const next = await create(begin(), null)
+  expect(next).toMatchObject({ active: { task_ids: [] }, protected_point: { task_ids: [] } })
+  restart(); expect(state().active).toEqual(next.active); expect(control().invalidated).toContain(p)
 })
 it('control tombstone overrides an old valid projection from an older database', async () => {
   const p = (await create()).active.id
@@ -157,10 +162,11 @@ it('rejects missing control with existing recovery facts rather than reconstruct
 it('enforces same-directory writer ownership and releases it on normal close', () => { expect(() => new RuntimeStore(root)).toThrow(/Another runtime/); restart(); expect(store.tasks()).toHaveLength(1) })
 it('never exposes restore, migration or GC host commands', () => { for (const type of ['maintenance.restore', 'storage.gc', 'storage.migrate']) expect(() => store.handle({ type })).toThrow() })
 it('permits one version-checked save only for a registered editor; ordinary and repeated saves are denied', async () => {
-  vi.useFakeTimers(); const run = openStorageFixture(store, task.task.id)
-  const bundle = { profile: 'managed-v1', html: '<label for="a">答案</label><textarea id="a"></textarea>', css: '', state: { schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false }, initial: { text: '' }, compatibility_version: 'v1' }, forms: [], behaviors: [{ type: 'input', element_id: 'a', field: '/text', control: 'textarea' }], references: [], export: [] }
-  fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'surface.update', surface_id: task.surface.id, expected_revision: 1, operations: [{ type: 'view.create', client_ref: 'editor', slot_id: 'main', bundle: { type: 'inline', bundle } }] } })
-  closeStorageFixture(store, task.task.id, run); vi.useRealTimers()
+  store.close()
+  const fixture = currentPageFixture(root, 'current editor')
+  store = fixture.store; task = store.snapshot(fixture.task)
+  const bundle: Bundle = { profile: 'managed-v1', html: '<label for="a">答案</label><textarea id="a"></textarea>', css: '', state: { schema: { type: 'object', properties: { text: { type: 'string' } }, required: ['text'], additionalProperties: false }, initial: { text: '' }, compatibility_version: 'v1' }, forms: [], behaviors: [{ type: 'input', element_id: 'a', field: '/text', control: 'textarea' }], references: [], export: [] }
+  await fixture.publish([bundle])
   const view = store.snapshot(task.task.id).views[0]!, token = (store.handle({ type: 'maintenance.begin', inputs: [{ task_id: task.task.id, view_id: view.id }] }) as any).reservation.token
   const save = { type: 'draft.save', task_id: task.task.id, view_id: view.id, view_revision: 1, expected_state_revision: 1, fields: [{ path: '/text', value: 'saved by barrier' }] }
   expect(() => store.handle(save)).toThrow(/Maintenance/)
@@ -189,4 +195,32 @@ it('fails closed when preparing backup metadata itself fails, without leaving cr
   const original = Database.prototype.prepare, token = begin()
   vi.spyOn(Database.prototype, 'prepare').mockImplementation(function (this: Database.Database, sql: string) { if (sql === 'SELECT id FROM tasks ORDER BY id') throw new Error('injected metadata read failure'); return original.call(this, sql) })
   await expect(create(token)).rejects.toThrow(/failed/); expect(state()).toMatchObject({ phase: 'blocked', last: { outcome: 'failed' } })
+})
+
+it('arbitrates replacement and deletion under the same maintenance reservation, then recovers the published result', async () => {
+  const independent = store.create('independent task').task.id, resource = material()
+  const first = (await create()).active.id, token = begin()
+  const original = Database.prototype.backup
+  let opened!: () => void, release!: () => void
+  const entered = new Promise<void>(resolve => { opened = resolve }), barrier = new Promise<void>(resolve => { release = resolve })
+  vi.spyOn(Database.prototype, 'backup').mockImplementationOnce(async function (this: Database.Database, ...args: Parameters<typeof original>) {
+    opened(); await barrier; return original.apply(this, args)
+  })
+  const next = create(token, first)
+  await entered
+  expect(() => begin()).toThrow(expect.objectContaining({ code: 'MAINTENANCE_BUSY' }))
+  expect(() => store.handle({ type: 'task.delete', task_id: task.task.id, invalidate_recovery_id: first })).toThrow(expect.objectContaining({ code: 'MAINTENANCE_BUSY' }))
+  release(); await next // Simulate the first client dropping the success response.
+  const published = control().active.id
+  restart()
+  expect(state()).toMatchObject({ active: { id: published }, protected_point: { id: published } })
+  expect(() => store.handle({ type: 'task.delete', task_id: task.task.id, invalidate_recovery_id: first })).toThrow(expect.objectContaining({ code: 'RECOVERY_CHANGED' }))
+  expect(store.snapshot(independent).task.id).toBe(independent)
+  const deleteResult = store.handle({ type: 'task.delete', task_id: task.task.id, invalidate_recovery_id: published })
+  expect(deleteResult).toMatchObject({ deleted: true, resource_cleanup: 'retained_pending_explicit_confirmation' })
+  restart()
+  expect(state()).toMatchObject({ active: null, protected_point: null }); expect(store.tasks()).toEqual([expect.objectContaining({ id: independent })])
+  expect(readFileSync(join(root, 'resources', resource), 'utf8')).toBe('original')
+  expect(control()).toMatchObject({ retired: [first], invalidated: [published] })
+  console.info('recovery point arbitration', JSON.stringify({ first, published, independent, resource, active_after_delete: state().active }))
 })

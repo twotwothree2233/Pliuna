@@ -30,6 +30,7 @@ import { harnessCursor,harnessEvents,harnessTaskProjection } from './harness/pro
 import type { ContentAdapter,ContentAuthority } from './harness/structured-content'
 import { answerReceipt,saveAnswerReceipt } from './learning/answer-intents'
 import { currentLearningPageSql,currentLearningRunSql,currentWorkspacePageSql,isCurrentLearningRun } from './learning/harness-identity'
+import { materialMessageSql } from './learning/material-publication'
 import { LearningToolGrant } from './learning/harness-permissions'
 import { LearningHarnessRuntime } from './learning/harness-runtime'
 import { authorityLearningVariant } from './learning/harness-variant'
@@ -65,6 +66,7 @@ import { PluginDrafts } from './plugins/drafts'
 import { pluginEvidence,usablePluginResult } from './plugins/harness-result'
 import { PluginProcesses,type PluginIdentity,type PluginInstanceEvent } from './plugins/process'
 import { PluginQueries } from './plugins/queries'
+import { PluginReceiptLookup, PluginReceiptProviders } from './plugins/receipt-provider'
 import { readPluginBytes,readPluginResource } from './plugins/resource-reader'
 import { RpcError } from './plugins/rpc'
 import { PluginUploads } from './plugins/uploads'
@@ -164,6 +166,8 @@ export class RuntimeStore {
   private pluginDirectory!: PluginDirectory
   private pluginQueries!: PluginQueries
   private pluginProcesses!: PluginProcesses
+  private readonly pluginReceiptProviders: PluginReceiptProviders
+  private pluginReceipts!: PluginReceiptLookup
   private pluginCalls!: PluginCalls
   private monty!: MontyCalls
   private pluginActions!: PluginActions
@@ -195,6 +199,7 @@ export class RuntimeStore {
   private surfaceWaiters = new Map<string, { taskId: string; runId: string | null; context?: ExecutionActionContext; request: SurfaceWrite; reset: boolean; expires: string; check(): void; resolve: (proceed: boolean | ContractError) => void; timer: ReturnType<typeof setTimeout> }>()
   private surfaceCompletions = new Map<string, { promise: Promise<void>; resolve(): void }>()
   constructor(directory: string, readonly models = new ModelService(), private features: RuntimeFeatures = runtimeFeatures({}), private exportRunner?: ExportRunner, private appRuntime?: string, checkRunner: CheckRunner = backgroundCheck) {
+    this.pluginReceiptProviders = new PluginReceiptProviders(features.pluginReceiptProviders)
     this.exportChecks = new ExportChecks(checkRunner)
     this.root = directory
     mkdirSync(directory, { recursive: true, mode: 0o700 })
@@ -209,7 +214,8 @@ export class RuntimeStore {
     this.exports = new ExportControl(directory, true, true, this.journal.identityEncoding)
     this.db = prepareBusinessDatabase(directory, this.journal, () => [], true)
     this.storage = new StorageLifecycle(this.db, this.root, this.epoch, (action, task) => this.storageOwner(action, task))
-    this.recovery = new RecoveryManager(this.db, this.root, () => this.executionBusy(), held => this.storage.pause(held), () => ({ models: this.models.recoverySettings(), approval: { mode: this.approvalMode, model_id: this.approvalModel }, features: { ...this.features } }), this.journal, file => this.rebindDatabase(file), () => this.plugins.list(), () => this.pluginProcesses.stopForRebind())
+    const { pluginReceiptProviders: _hostOnly, ...businessFeatures } = this.features
+    this.recovery = new RecoveryManager(this.db, this.root, () => this.executionBusy(), held => this.storage.pause(held), () => ({ models: this.models.recoverySettings(), approval: { mode: this.approvalMode, model_id: this.approvalModel }, features: businessFeatures }), this.journal, file => this.rebindDatabase(file), () => this.plugins.list(), () => this.pluginProcesses.stopForRebind())
     this.gc = new RestrictedGc(this.root, () => this.db, () => this.journal.selected(), () => this.journal.retainedDatabases(), key => this.exports.protects(key) || this.journal.resourceRetired(key) || this.recovery.protects(key), () => this.recovery.retainedPointIds(), file => this.journal.retired(file), file => this.journal.released(file), this.journal.identityEncoding)
     this.resourceCleanup = new ResourceCleanupManager(this.root, () => this.db, this.journal, this.recovery, this.gc)
     this.replicas = new ReplicaRetirement(this.root, this.journal, this.recovery, (exclude?: string) => this.gc.assertDependencies(exclude))
@@ -266,6 +272,7 @@ export class RuntimeStore {
       if (!this.plugins.available(task, copy.digest)) fail('PLUGIN_DISABLED', 'Plugin is not currently enabled for this task')
       await this.plugins.executable(copy.digest)
     }, (identity, method, params) => this.pluginCallback(identity, method, params), () => { if (!this.closed) { this.pluginActions?.check(); this.pluginUploads?.check(); for (const pending of this.pluginIndependentCalls.values()) { try { pending.context.valid() } catch { pending.controller.abort() } }; this.settlePluginCleanup() } }, this.appRuntime, event => this.pluginInstanceEvent(event))
+    this.pluginReceipts = new PluginReceiptLookup(this.pluginReceiptProviders, this.pluginProcesses)
     this.pluginActions = new PluginActions(this.db, this.epoch, (identity, task) => this.qualifyPlugin(identity, task), (task, raw, context) => this.executePluginAction(task, raw, context), (identity, action, status) => this.pluginProcesses.changed(identity, action, status), identity => identity.call_id ? this.pluginCalls.source(identity.call_id)?.source : undefined)
     this.pluginUploads = new PluginUploads(this.db, this.root, this.epoch, this.storage, (identity, task, call) => {
       this.qualifyPlugin({ ...identity, call_id: call }, task)
@@ -522,6 +529,10 @@ export class RuntimeStore {
     if (request.type === 'plugin.list') { this.task(request.task_id); const page = this.pluginDirectory.list(request.task_id, request.before) as Row; return { ...page, items: page.items.map((p: Row) => ({ ...p, instances: this.pluginProcesses.status(request.task_id, p.digest), unsupported: this.plugins.unsupported(p.digest) })) } }
     if (request.type === 'plugin.content') { this.task(request.task_id); return this.pluginDirectory.content(request.task_id, request.digest, request.contribution_id, request.offset) }
     if (request.type === 'plugin.plan') { this.task(request.task_id); return this.plugins.plan(request.task_id, request.digest, request.choices) }
+    if (request.type === 'plugin.operation.status') return this.lookupPluginReceipt(request.task_id, request.operation_id, () => {}, () => {
+      const status = this.pluginCalls.status(request.operation_id) as Row
+      return status.result ?? { operation_id: request.operation_id, state: status.state, execution: status.execution, dispatch: status.dispatch, delivery: status.delivery }
+    })
     if (request.type !== 'plugin.disable' && request.type !== 'plugin.revoke') this.recovery.assertWrite()
     switch (request.type) {
       case 'plugin.internal.install': idle(null); { const copy = await this.plugins.install(request.source); this.requests.invalidateConfiguration(); return { digest: copy.digest, manifest: copy.manifest } }
@@ -614,6 +625,7 @@ export class RuntimeStore {
       allows: (action, doc, block) => {
         if (delegated && !delegated.grants().includes(`content:${action}:${doc.documentId}`)) return false
         if (!this.learningHarness.presentation.isMaterial(task, doc.documentId)) return action !== 'write' && !!this.currentLearningDocument(task, doc.documentId)
+        if ('version' in doc && typeof doc.version === 'string' && !this.learningHarness.presentation.hasConfirmedVersion(task, doc.documentId, doc.version)) return false
         if (action === 'discover' || !block) {
           if (!this.learningHarness.canReadMaterial(task, doc.documentId)) return false
         } else if (!this.learningHarness.canReadMaterialBlock(task, doc.documentId, block)) return false
@@ -735,6 +747,45 @@ export class RuntimeStore {
         }
       })
     } finally { this.learningPublicationSources.delete(action) }
+  }
+
+  private authorizedPluginOriginal(task: string, operationId: string) {
+    const row = this.pluginCalls.original(task, operationId)
+    if (!row || this.task(task).state !== 'active' || !row.package_digest
+      || !this.pluginDirectory.discovery(task).some(item => item.id === row.capability_id && item.package_digest === row.package_digest))
+      return fail('PLUGIN_CALL_UNAVAILABLE', 'The original operation is not available with the current task and plugin authorization.')
+    return row
+  }
+
+  private async lookupPluginReceipt(task: string, operationId: string, authorizeOrigin: () => void, readStatus: () => unknown): Promise<unknown> {
+    const epoch = this.epoch, db = this.db, authority = this.plugins.authorizationRevision()
+    const guard = () => {
+      this.acceptWork()
+      if (this.epoch !== epoch || this.db !== db || this.plugins.authorizationRevision() !== authority)
+        return fail('PLUGIN_CALL_UNAVAILABLE', 'Workspace or plugin authorization changed during the original operation check.')
+      authorizeOrigin()
+      return this.authorizedPluginOriginal(task, operationId)
+    }
+    const original = guard()
+    if (original.state !== 'ended' || original.execution !== 'unknown' || !original.may_have_dispatched
+      || !['task-write', 'external-write'].includes(original.effect ?? '')) return readStatus()
+    const copy = this.plugins.get(original.package_digest)
+    const capability = copy.manifest.contributes.find(c => c.kind === 'tool' && pluginCapabilityId(copy.digest, c.id) === original.capability_id)
+    if (!capability) return fail('PLUGIN_CALL_UNAVAILABLE', 'The original plugin capability is unavailable.')
+    const outcome = await this.pluginReceipts.lookup(copy, {
+      operation_id: operationId, task_id: task, package_digest: copy.digest, capability: capability.id,
+    }, original.capability_id)
+    const current = guard()
+    if (current.execution !== 'unknown') return readStatus()
+    const unknown = (reason: typeof outcome.kind | 'maintenance' | 'receipt_too_large') => ({ ...(readStatus() as Row), state: 'unknown', receipt_lookup: reason })
+    if (outcome.kind !== 'confirmed') return unknown(outcome.kind)
+    try {
+      return this.pluginCalls.confirmOriginal(outcome.receipt, () => { guard(); this.recovery.assertWrite() })
+    } catch (error) {
+      if (error instanceof ContractError && error.code === 'PLUGIN_RESULT_REQUIRES_RESOURCE') return unknown('receipt_too_large')
+      if (error instanceof ContractError && ['MAINTENANCE_BUSY', 'MAINTENANCE_BLOCKED'].includes(error.code)) return unknown('maintenance')
+      throw error
+    }
   }
 
   private learningPluginTools(run: HarnessRun, materials: () => readonly string[]): HarnessTool[] {
@@ -871,8 +922,12 @@ export class RuntimeStore {
           authorize: (input, phase) => { checkInvocation(input, phase !== 'replay') }, evidence: pluginEvidence }, reconcile,
         inspectOperation: (key, work) => inspect(key, work),
         permitsIndependentReads: true, run: (input, signal, scope) => invoke(input, signal, scope) },
-      { definition: contract('plugin_status', 'Read the original plugin operation and approval state.', sameOperation), interruptibleRead: true, refreshResult: true,
-        validateReplay: input => { checkOutcome(readOwned(input)) }, run: (input, _signal, scope) => status(readOwned(input, scope.workId)) },
+      { definition: contract('plugin_status', 'Check the original plugin operation and approval state. If the write outcome is unknown, the host may query its original receipt.', sameOperation), interruptibleRead: true, refreshResult: true,
+        validateReplay: input => { checkOutcome(readOwned(input)) }, run: (input, _signal, scope) => {
+          const row = readOwned(input, scope.workId)
+          if (stoppedBeforeDispatch(row)) return status(row)
+          return this.lookupPluginReceipt(task, row.id, () => { scope.valid(); checkOutcome(readOwned(input, scope.workId)) }, () => status(readOwned(input, scope.workId)))
+        } },
       { definition: contract('await_plugin_approval', 'Wait for the decision on an exact pending plugin operation. Other work can continue.', sameOperation),
         permitsIndependentReads: true, refreshResult: true, run: (input, _signal, scope) => {
           const row = readOwned(input, scope.workId), state = status(row)
@@ -1202,7 +1257,7 @@ export class RuntimeStore {
     const rows: Row[] = r.view_ids ? r.view_ids.map((view: string) => this.one(`${availableViews} AND v.id=?`, r.task_id, view)) : hasMaterials ? [] : this.db.prepare(`${availableViews} ORDER BY v.rowid LIMIT 51`).all(r.task_id) as Row[]
     if ((!rows.length && !hasMaterials) || rows.length > 50) fail('EXPORT_VIEW_LIMIT', 'Select 1–50 published materials or Views')
     const resources = new Map<string, any>()
-    const documents = (r.material_selection as import('../shared/learning-presentation').LearningFragmentRef[] | undefined ?? []).map(ref => this.learningHarness.materialForExport(r.task_id, ref))
+    const documents = (r.material_selection as import('../shared/learning-presentation').LearningFragmentRef[] | undefined ?? []).map(ref => this.learningHarness.materialForExport(r.task_id, ref, true))
     for (const document of documents) for (const resource of document.resources) resources.set(resource.id, resource)
     const collect = (history: string, bundleId: string): string[] => {
       return this.collectExportResources(r.task_id, history, bundleId, resources)
@@ -1447,9 +1502,9 @@ export class RuntimeStore {
       return { id: v.id, revision: v.revision, state_revision: v.state_revision, draft: JSON.parse(v.draft_json), bundle: checked.bundle, presentation: { html: checked.html, css: checked.css, ...(error ? { error } : {}) }, ...(manifest && manifest.view_revision === v.revision ? { chapter_manifest: manifest } : {}) }
     })
     const harness = harnessTaskProjection(this.db, taskId, run => this.learningHarness.preview(run), authorityLearningVariant.identity)
-    const boardRecords = `AND (r.kind IN ('message.user','answer.submitted','material.imported','material.removed') OR ${confirmedHarnessAnswer})`
+    const boardRecords = `AND (r.kind IN ('message.user','answer.submitted','material.imported','material.removed') OR ${confirmedHarnessAnswer}) AND ${materialMessageSql('r')}`
     return {
-      runtime_epoch: this.epoch, task, task_archived: this.taskArchived(taskId), surface: { id: surface.id, revision: surface.revision, layout }, view_page: { offset, limit: 10, total },
+      runtime_epoch: this.epoch, workspace_generation: this.journal.selected(), task, task_archived: this.taskArchived(taskId), surface: { id: surface.id, revision: surface.revision, layout }, view_page: { offset, limit: 10, total },
       ...(harness ? { harness } : {}),
       task_data: { items: this.db.prepare('SELECT id,revision FROM task_data WHERE task_id=? ORDER BY rowid DESC LIMIT 200').all(taskId) as { id: string; revision: number }[], total: this.one('SELECT count(*) AS total FROM task_data WHERE task_id=?', taskId).total },
       views,
@@ -1575,6 +1630,14 @@ export class RuntimeStore {
     this.journal.assertMaterials(this.db.prepare('SELECT r.id,r.storage_key FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE t.task_id=?').all(taskId) as Row[])
     this.task(taskId)
     const kind = request.type === 'list' ? request.input.kind : request.input.target.kind
+    if (request.type === 'read' && (kind === 'call' || kind === 'action')) {
+      const from = kind === 'call' ? 'calls c' : 'actions a JOIN calls c ON c.id=a.call_id AND c.task_id=a.task_id'
+      const target = kind === 'call' ? 'c' : 'a'
+      const operation = this.db.prepare(`SELECT c.id FROM ${from} WHERE ${target}.id=? AND ${target}.task_id=?
+        AND c.capability_id LIKE 'plugin:%' AND json_extract(c.limits_json,'$.harness.run_id') IS NOT NULL
+        AND json_extract(c.limits_json,'$.effect') IN ('task-write','external-write')`).pluck().get(request.input.target.id, taskId) as string | undefined
+      if (operation) this.authorizedPluginOriginal(taskId, operation)
+    }
     if (kind === 'summary') {
       const current = this.currentSummary(taskId)
       const row = this.db.prepare("SELECT id FROM records WHERE task_id=? AND kind='context.summary.installed' ORDER BY sequence DESC LIMIT 1").get(taskId) as Row | undefined
@@ -2229,11 +2292,16 @@ export class RuntimeStore {
       return this.learningHarness.materialHelp(r.task_id, r.focus, open ? { purpose: r.purpose, model: r.model_config_id,
         ...(r.candidate_id || r.operation_key ? { identity: { candidateId: r.candidate_id, operationKey: r.operation_key } } : {}) } : undefined, true)
     }
-    if (raw && typeof raw === 'object' && (raw as Row).type === 'host.learning.request') {
+    if (raw && typeof raw === 'object' && ['host.learning.request', 'host.learning.request.abandon'].includes((raw as Row).type)) {
       const r = raw as Row
-      if (Object.keys(r).sort().join(',') !== 'request_key,task_id,type' || typeof r.task_id !== 'string' || typeof r.request_key !== 'string' || !/^[a-f0-9-]{36}$/.test(r.request_key))
+      if (Object.keys(r).some(key => !['request_key', 'task_id', 'type', 'expected_epoch'].includes(key)) || typeof r.task_id !== 'string' || typeof r.request_key !== 'string' || !/^[a-f0-9-]{36}$/.test(r.request_key) || (r.expected_epoch !== undefined && typeof r.expected_epoch !== 'string'))
         fail('INVALID_REQUEST', 'Invalid original request lookup')
+      if (r.expected_epoch !== undefined && r.expected_epoch !== this.epoch) fail('WORKSPACE_CHANGED', 'Query the current workspace before resolving the original request')
       this.task(r.task_id)
+      if (r.type === 'host.learning.request.abandon') {
+        this.recovery.assertWrite()
+        return this.requests.abandon(r.task_id, r.request_key)
+      }
       return this.requests.statusByKey(r.task_id, r.request_key)
     }
     if (raw && typeof raw === 'object' && ['host.learning.materials', 'host.learning.material.source'].includes((raw as Row).type)) {
@@ -2343,7 +2411,7 @@ export class RuntimeStore {
       if (Object.keys(r).sort().join(',') !== 'task_id,type' || typeof r.task_id !== 'string') fail('INVALID_REQUEST', 'Invalid latest message lookup')
       this.task(r.task_id)
       const latest = (condition: string) => this.db.prepare(`SELECT id,kind,created_at FROM records r WHERE task_id=? AND (${condition}) ORDER BY sequence DESC LIMIT 1`).get(r.task_id) ?? null
-      return { request: latest("kind='message.user'"), reply: latest(`kind IN ('message.assistant','message.assistant.partial') OR ${confirmedHarnessAnswer}`) }
+      return { request: latest("kind='message.user'"), reply: latest(`(kind IN ('message.assistant','message.assistant.partial') OR ${confirmedHarnessAnswer}) AND ${materialMessageSql('r')}`) }
     }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.harness.events') {
       const r = raw as Row
@@ -2413,6 +2481,7 @@ export class RuntimeStore {
     const reads = ['storage.status', 'task.query', 'host.tasks.page', 'task.snapshot', 'task.data.read', 'operation.list', 'material.list', 'material.status', 'material.read', 'request.list', 'request.status', 'answer.status', 'sync.subscribe']
     if (!reads.includes(r.type) && !r.type.startsWith('maintenance.')) this.recovery.assertWrite(r.type === 'draft.save' ? r.maintenance_token : undefined)
     if (r.type.startsWith('request.')) {
+      if (r.type === 'request.submit' && r.expected_epoch !== undefined && r.expected_epoch !== this.epoch) fail('WORKSPACE_CHANGED', 'The request was not submitted to a different workspace')
       this.task((r as Row).task_id)
       const result = this.requests.handle(r)
       if (r.type === 'request.submit' && r.learning_workspace?.clarification_id) this.learningHarness.wakeInputWaits(r.task_id)

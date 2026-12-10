@@ -74,7 +74,9 @@ export class ContentService {
     const address = { taskId: authority.taskId, documentId }
     if (!authority.allows('discover', address) || !this.index.get(address)) return denied()
     if (version !== undefined && !this.index.get(address, version)) authority.retainVersion?.(address, version)
-    return this.capabilities(this.index.get(address, version) ?? changed())
+    const snapshot = this.index.get(address, version) ?? changed()
+    if (!authority.allows('discover', snapshot)) return denied()
+    return this.capabilities(snapshot)
   }
 
   private cursor<T extends Cursor['kind']>(authority: ContentAuthority, id: string, kind: T): Extract<Cursor, { kind: T }> {
@@ -143,7 +145,7 @@ export class ContentService {
       const ref = from.refs[offset++]!, address = { taskId: authority.taskId, documentId: ref.documentId }
       if (!authority.allows('discover', address) || !this.index.get(address)) continue
       const saved = this.index.get(address, ref.version), snapshot = saved && this.capabilities(saved)
-      if (snapshot) items.push({ ...ref, title: clip(snapshot.title), rootId: snapshot.rootId,
+      if (snapshot && authority.allows('discover', snapshot)) items.push({ ...ref, title: clip(snapshot.title), rootId: snapshot.rootId,
         operations: authority.allows('write', address) ? snapshot.operations : [],
         ...(snapshot.operations.length && authority.canPlanEdit?.(snapshot) ? { planEditOperations: snapshot.operations } : {}) })
     }

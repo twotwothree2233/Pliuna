@@ -20,6 +20,7 @@ type PreparedCall = { approval: (action: string, input: unknown) => void } | { c
 export type PluginCallResourceScope = { call_id: string; task_id: string; run_id: string | null; parent_call_id: string | null; instance_key: string; instance_id: string | null; owner?: ExecutionScope }
 export type VerifiedPluginReceipt = Readonly<{ operationId: string; task: string; packageDigest: string; capability: string } &
   ({ execution: 'success'; data: unknown } | { execution: 'not_executed' })>
+type OriginalPluginCall = { id: string; task_id: string; capability_id: string; package_digest: string; state: string; execution: string | null; effect: string | null; may_have_dispatched: number }
 type Active = { task: string; digest: string; source: CallSource; controller: AbortController; settled: Promise<void>; instance?: string; ended_reason?: string }
 const now = () => new Date().toISOString()
 export class PluginCalls {
@@ -233,10 +234,20 @@ export class PluginCalls {
   async drain(): Promise<void> { while (this.active.size) await Promise.all([...this.active.values()].map(active => active.settled)) }
   busy(task: string): boolean { return [...this.active.values()].some(active => active.task === task) }
   cancel(id: string): void { const active = this.active.get(id); if (active) { this.invalidate(id); active.controller.abort() } }
+  original(task: string, operationId: string): OriginalPluginCall | undefined {
+    return this.db.prepare(`SELECT c.id,c.task_id,c.capability_id,c.state,c.execution,
+      json_extract(c.limits_json,'$.package_digest') AS package_digest,json_extract(c.limits_json,'$.effect') AS effect,
+      (c.dispatch<>'not_sent' OR COALESCE(json_extract(c.limits_json,'$.dispatch_claim'),0)=1) AS may_have_dispatched
+      FROM calls c JOIN harness_runs h ON h.id=json_extract(c.limits_json,'$.harness.run_id') AND h.task_id=c.task_id
+      AND h.request_id=json_extract(c.limits_json,'$.harness.request_id') AND ${currentLearningRunSql('h')}
+      JOIN requests q ON q.id=h.request_id AND q.task_id=h.task_id
+      WHERE c.id=? AND c.task_id=?`).get(operationId, task) as OriginalPluginCall | undefined
+  }
   /** Called only by a host adapter that has independently verified the original effect. This never sends a plugin request. */
-  confirmOriginal(receipt: VerifiedPluginReceipt): unknown {
+  confirmOriginal(receipt: VerifiedPluginReceipt, authorize: () => void = () => {}): unknown {
     const unavailable = () => { throw new ContractError('PLUGIN_CALL_UNAVAILABLE', 'No plugin receipt is available for this operation identity.') }
     return this.db.transaction(() => {
+      authorize()
       const row = this.db.prepare(`SELECT c.execution,c.dispatch,c.result_json FROM calls c
         JOIN harness_runs h ON h.id=json_extract(c.limits_json,'$.harness.run_id') AND h.task_id=c.task_id
           AND h.request_id=json_extract(c.limits_json,'$.harness.request_id') AND ${currentLearningRunSql('h')}

@@ -279,13 +279,17 @@ it('rejects v1 recovery points without opening or replacing the current data', a
   const rebind = vi.fn(() => currentDb)
   const current = new RecoveryManager(currentDb, root, () => false, () => {}, () => ({}), journal, rebind); managers.push(current)
   const selected = journal.selected(), restoreToken = (current.begin() as any).reservation.token
-  expect(current.status()).toMatchObject({ active: null, restore_enabled: false })
+  expect(current.status()).toMatchObject({ active: null, restore_enabled: false, protected_point: { id: point.id, task_ids: point.tasks } })
+  expect(() => current.create(restoreToken, null)).toThrow(/confirm replacement/)
   expect(() => current.restore(restoreToken, point.id, point.database_sha256)).toThrow(/unsupported pre-release format/)
   expect(rebind).not.toHaveBeenCalled()
   expect(journal.selected()).toBe(selected)
   expect(readFileSync(file)).toEqual(bytes)
   expect(readBusinessSchema(currentDb)).toBe(2)
   current.cancel(restoreToken)
+  const replacement = await current.create((current.begin() as any).reservation.token, point.id)
+  expect(replacement).toMatchObject({ active: { schema_version: 2 }, protected_point: { task_ids: point.tasks } })
+  if (point.tasks.length) expect(() => current.invalidateForDelete(point.tasks[0], point.id)).toThrow(expect.objectContaining({ code: 'RECOVERY_CHANGED' }))
 })
 it('removes outline history only inside the controlled Task deletion transaction', () => {
   const { root, journal } = profile(), db = prepareBusinessDatabase(root, journal); connections.push(db)

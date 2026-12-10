@@ -5,6 +5,7 @@ import { conversationBoundary, conversationRecordKinds, type ConversationBinding
 import { runnerFailureReason } from './failure-reason'
 import { harnessRunProjection } from '../harness/projection'
 import type { VariantIdentity } from '../harness/kernel'
+import { materialMessageSql } from '../learning/material-publication'
 import { materialRemoved } from '../material-removals'
 
 interface Cursors { read(binding: string, cursor: string): unknown; write(binding: string, value: unknown): string }
@@ -32,6 +33,7 @@ const publicationReceipt = `EXISTS (SELECT 1 FROM runner_chapter_publications p
 const visible = `(${conversationRecordKinds} OR (json_type(${payload},'$.text')='text' AND (
   r.kind IN ('chapter.route.clarification','runner.input.clarification','conversation.delivery') OR (r.kind='message.assistant.partial'
     AND json_type(${payload},'$.owner') IS NULL AND json_type(${payload},'$.routing_operation_id') IS NULL))))
+  AND ${materialMessageSql('r')}
   AND (r.kind!='runner.answer' OR (${productionReceipt} OR ${publicationReceipt}))`
 const run = `CASE WHEN r.kind='harness.answer' THEN ${field('run_id')} ELSE (SELECT id FROM runs WHERE task_id=r.task_id AND id=${field('run_id')}) END`
 const request = `COALESCE(${field('request_id')},${field('runner_input.request_id')},(SELECT request_id FROM runs WHERE task_id=r.task_id AND id=${run}))`

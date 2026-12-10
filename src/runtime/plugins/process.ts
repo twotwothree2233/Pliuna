@@ -9,6 +9,7 @@ import { diagnosticContext, schemaIssues } from '../../shared/input-diagnostic'
 import defaults from '../../shared/contracts/development-defaults.json'
 import { PluginRpc, RpcError } from './rpc'
 import { readPluginEntry, type PluginCopy } from './package'
+import type { ReceiptIdentity } from './receipt-provider'
 
 export type PluginCapability = { id: string; description: string; when_to_use: string; input_schema: Record<string, unknown>; output_schema: Record<string, unknown>; effect: 'read' | 'task-write' | 'external-write'; timeout_ms: number; errors: string[]; examples: { input: unknown; output: unknown }[] }
 type Descriptor = { capability: PluginCapability; input: ValidateFunction; output: ValidateFunction }
@@ -32,7 +33,7 @@ export async function pluginCapabilities(root: string, copy: PluginCopy): Promis
 export type PluginExecution = { call_id: string; capability: string; arguments: unknown; references: unknown[]; signal: AbortSignal; nested?: boolean; beforeDispatch?(): void; dispatch(state: 'sent' | 'unknown'): void; valid(): void; started?(instance: string): void; ended?(reason: string): void; settle?(output: unknown): unknown | Promise<unknown> }
 export type PluginIdentity = { instance_id: string; digest: string; task_id: string | null; call_id: string | null }
 export type PluginInstanceEvent = { kind: 'interrupted' | 'cleanup_confirmed' | 'cleanup_failed'; instance_id: string; instance_key: string; call_ids: string[]; reason: string }
-type Instance = { id: string; key: string; copy: PluginCopy; task: string | null; activeTask?: string; process: ChildProcessWithoutNullStreams; tree: ManagedProcessTree; rpc: PluginRpc; ready: Promise<void>; exited: Promise<void>; exitConfirmed: boolean; terminating?: boolean; cleanup_error?: string; cleanupTimer?: ReturnType<typeof setTimeout>; active: PluginExecution | null; pending: number; calls: Map<string, PluginExecution>; interruption?: { call_ids: string[]; emitted: Set<PluginInstanceEvent['kind']> }; tail: Promise<void>; invalid: boolean; stderr_bytes: number }
+type Instance = { id: string; key: string; copy: PluginCopy; task: string | null; receiptOnly?: boolean; activeTask?: string; process: ChildProcessWithoutNullStreams; tree: ManagedProcessTree; rpc: PluginRpc; ready: Promise<void>; exited: Promise<void>; exitConfirmed: boolean; terminating?: boolean; cleanup_error?: string; cleanupTimer?: ReturnType<typeof setTimeout>; active: PluginExecution | null; pending: number; calls: Map<string, PluginExecution>; interruption?: { call_ids: string[]; emitted: Set<PluginInstanceEvent['kind']> }; tail: Promise<void>; invalid: boolean; stderr_bytes: number }
 
 export class PluginProcesses {
   private instances = new Map<string, Instance>()
@@ -43,7 +44,7 @@ export class PluginProcesses {
   private pdfTasks = new Set<string>()
   private clocks = new Map<string, { remaining: number; started: number; timer?: ReturnType<typeof setTimeout>; timeout(): void; paused: boolean }>()
   constructor(private root: string, private qualify: (copy: PluginCopy, task: string) => Promise<void>, private callback: (identity: PluginIdentity, method: string, params: Record<string, unknown>) => unknown | Promise<unknown>, private disconnected: () => void = () => {}, private appRuntime?: string, private onInstanceEvent?: (event: PluginInstanceEvent) => void) {}
-  live(identity: PluginIdentity): boolean { return [...this.children].some(i => !i.invalid && i.id === identity.instance_id && i.copy.digest === identity.digest && i.task === identity.task_id) }
+  live(identity: PluginIdentity): boolean { return [...this.children].some(i => !i.receiptOnly && !i.invalid && i.id === identity.instance_id && i.copy.digest === identity.digest && i.task === identity.task_id) }
   status(task: string, digest: string): unknown[] { return [...this.children].filter(i => i.copy.digest === digest && (i.task === null || i.task === task)).map(i => ({ instance_id: i.id, access_level: i.task === null ? 'global' : 'task', state: i.cleanup_error ? 'cleanup_failed' : i.invalid ? 'stopping' : i.active ? 'executing_or_finalizing' : 'idle', call_id: i.active?.call_id ?? null, pending: i.pending, ...(i.cleanup_error ? { cleanup_error: i.cleanup_error } : {}) })) }
   cleaning(task?: string): boolean { return [...this.children].some(i => i.invalid && !i.exitConfirmed && (task === undefined || i.task === task || i.activeTask === task)) }
   ownsTask(task: string): boolean { return [...this.children].some(i => !i.exitConfirmed && (i.task === task || i.activeTask === task)) }
@@ -69,9 +70,10 @@ export class PluginProcesses {
     const opening = this.start(copy, task, generation).finally(() => this.opening.delete(key))
     this.opening.set(key, opening); return opening
   }
-  private async start(copy: PluginCopy, task: string, generation: number): Promise<Instance> {
+  private async start(copy: PluginCopy, task: string, generation: number, receiptCapability?: string): Promise<Instance> {
     await this.qualify(copy, task)
-    const descriptors = await pluginCapabilities(this.root, copy)
+    const descriptors = (await pluginCapabilities(this.root, copy)).filter(d => !receiptCapability || d.capability.id === receiptCapability)
+    if (receiptCapability && !descriptors.length) fail('PLUGIN_CAPABILITY_UNAVAILABLE')
     await this.qualify(copy, task)
     if (this.closed || generation !== this.generation || !copy.manifest.backend) fail('PLUGIN_PROCESS_REVOKED')
     const env: NodeJS.ProcessEnv = {}
@@ -96,7 +98,8 @@ export class PluginProcesses {
       })
     } catch { return fail('PLUGIN_START_FAILED') }
     const child = tree.process as ChildProcessWithoutNullStreams
-    instance = { id: randomUUID(), key: this.key(copy, task), copy, task: copy.manifest.access_level === 'global' ? null : task, process: child, tree, active: null, pending: 0, calls: new Map(), tail: Promise.resolve(), invalid: false, exitConfirmed: false, stderr_bytes: 0 } as unknown as Instance
+    instance = { id: randomUUID(), key: receiptCapability ? `receipt:${randomUUID()}` : this.key(copy, task), copy, task: copy.manifest.access_level === 'global' ? null : task,
+      ...(receiptCapability ? { receiptOnly: true, activeTask: task } : {}), process: child, tree, active: null, pending: 0, calls: new Map(), tail: Promise.resolve(), invalid: false, exitConfirmed: false, stderr_bytes: 0 } as unknown as Instance
     instance.exited = new Promise(resolve => {
       const exited = () => {
         if (instance.exitConfirmed) return
@@ -111,12 +114,13 @@ export class PluginProcesses {
       child.on('error', () => { instance.cleanup_error = 'PLUGIN_PROCESS_ERROR'; this.disconnected() })
     })
     instance.rpc = new PluginRpc(child.stdout, child.stdin, (method, params) => {
+      if (instance.receiptOnly) fail('PLUGIN_RECEIPT_CALLBACK_DENIED')
       if (instance.invalid) fail('PLUGIN_PROCESS_REVOKED')
       return this.callback({ instance_id: instance.id, digest: copy.digest, task_id: instance.task, call_id: instance.active?.call_id ?? null }, method, params)
     }, reason => this.terminate(instance, reason))
     child.stderr.on('data', (chunk: Buffer) => { instance.stderr_bytes = Math.min(65536, instance.stderr_bytes + chunk.length) })
     child.once('error', () => this.terminate(instance, 'PLUGIN_START_FAILED'))
-    this.instances.set(this.key(copy, task), instance)
+    if (!instance.receiptOnly) this.instances.set(instance.key, instance)
     this.children.add(instance)
     const handshake = { protocol_version: '0.1', plugin_id: copy.manifest.id, package_digest: copy.digest, access_level: copy.manifest.access_level, instance_id: instance.id, task_id: instance.task, capabilities: descriptors.map(d => d.capability.id) }
     assertContract('plugin_initialize', handshake)
@@ -129,6 +133,24 @@ export class PluginProcesses {
     }).catch(error => { this.terminate(instance, 'PLUGIN_HANDSHAKE_FAILED'); throw error })
     try { await instance.ready } catch (error) { await instance.exited; throw error }
     return instance
+  }
+  async lookupReceipt(copy: PluginCopy, identity: ReceiptIdentity): Promise<unknown> {
+    if (this.closed || copy.digest !== identity.package_digest) return fail('PLUGIN_PROCESS_REVOKED')
+    const generation = this.generation
+    const descriptor = (await pluginCapabilities(this.root, copy)).find(d => d.capability.id === identity.capability)
+    if (!descriptor || descriptor.capability.effect === 'read') return fail('PLUGIN_CAPABILITY_UNAVAILABLE')
+    const instance = await this.start(copy, identity.task_id, generation, identity.capability)
+    try {
+      const result = await instance.rpc.request('tools.lookup_receipt', {
+        operation_id: identity.operation_id, task_id: identity.task_id, package_digest: copy.digest, capability: identity.capability,
+      }, { timeout: descriptor.capability.timeout_ms, beforeWrite: () => {
+        if (this.closed || instance.invalid) fail('PLUGIN_PROCESS_REVOKED')
+      } })
+      if (instance.invalid || this.closed) return fail('PLUGIN_PROCESS_REVOKED')
+      if (result && typeof result === 'object' && (result as Record<string, unknown>).execution === 'success'
+        && !descriptor.output((result as Record<string, unknown>).data)) return fail('PLUGIN_RECEIPT_INVALID')
+      return result
+    } finally { this.terminate(instance, 'PLUGIN_RECEIPT_QUERY_FINISHED') }
   }
   async execute(copy: PluginCopy, task: string, request: PluginExecution): Promise<unknown> {
     if (!isReferencePdfPlugin(copy.manifest.id)) return this.executeOne(copy, task, request)
@@ -210,6 +232,7 @@ export class PluginProcesses {
     })
   }
   private instanceEvent(instance: Instance, kind: PluginInstanceEvent['kind'], reason: string): void {
+    if (instance.receiptOnly) return
     const interruption = instance.interruption ??= { call_ids: [...instance.calls.keys()], emitted: new Set() }
     if (interruption.emitted.has(kind)) return
     interruption.emitted.add(kind)

@@ -38,6 +38,8 @@ test('keeps published learning material in the center across desktop and two Web
   const materialReads: string[] = []
   const observedScopes = new Map<string, string[]>()
   const initial = new Promise<void>(resolve => { release = resolve })
+  let secondUnitWaiting = false, releaseSecondUnit!: () => void
+  const secondUnitGate = new Promise<void>(resolve => { releaseSecondUnit = resolve })
   const sidebarInput = `Sidebar\n\n${'Keep all of my request in the conversation. '.repeat(26)}\n\nEnd of my request.`
   const sidebarAnswer = `AUTHORIZED_SIDEBAR\n\n${'Compare the marked intervals before comparing the total lengths. '.repeat(18)}\n\nEnd of the Agent response.`
   const upstream = await modelServer(async ({ body }, response) => {
@@ -151,7 +153,11 @@ test('keeps published learning material in the center across desktop and two Web
     }
     if (input === 'Second') return toolStream(response, 'plan_learning_material', { title: 'Second', units: ['Start', 'Continue'] }, '', 'second-plan')
     if (lastTurnMessage?.tool_call_id === 'second-plan') return toolStream(response, 'publish_learning_unit', { unit: 2, text: '## Published Second\n\nThe word failed is part of this lesson.' }, '', 'second-unit')
-    if (lastTurnMessage?.tool_call_id === 'second-unit') return toolStream(response, 'publish_learning_unit', { unit: 1, text: 'Read the origin first.' }, '', 'first-unit')
+    if (lastTurnMessage?.tool_call_id === 'second-unit') {
+      secondUnitWaiting = true
+      await secondUnitGate
+      return toolStream(response, 'publish_learning_unit', { unit: 1, text: 'Read the origin first.' }, '', 'first-unit')
+    }
     if (lastTurnMessage?.tool_call_id === 'first-unit') return toolStream(response, 'publish_learning_material', { publication_key: 'companion', title: 'Companion', text: 'A separate reference for these scales.' }, '', 'companion')
     if (lastTurnMessage?.role === 'tool' && lastTurnMessage?.tool_call_id !== 'read-learning-library') return textStream(response, '')
     if (input === 'First') await initial
@@ -246,6 +252,12 @@ test('keeps published learning material in the center across desktop and two Web
     const later = make('Second'), fail = make('Failure')
     const [accepted, failed] = await Promise.all([transport<{ request_id: string }>(later, webA), transport<{ request_id: string }>(fail, webB)])
     const status = (request_id: string) => transport<{ run_state: string }>({ type: 'request.status', task_id, request_id })
+    await expect.poll(() => secondUnitWaiting).toBe(true)
+    const confirmedPages = await Promise.all([desktop, webA, webB].map(page => transport<LearningMaterialPage>(materialQuery, page)))
+    const partial = confirmedPages[0]!.materials[0]!
+    expect(partial).toMatchObject({ title: 'Second', request_id: accepted.request_id, published_units: 1, required_units: 2 })
+    for (const page of confirmedPages) expect(page).toEqual({ materials: [partial], next_before: null })
+    releaseSecondUnit()
     await expect.poll(async () => (await status(accepted.request_id)).run_state).toBe('completed')
     await expect.poll(async () => (await status(failed.request_id)).run_state).toBe('failed')
     const materialLink = (title: string) => right.getByRole('article', { name: '学习材料回执' }).getByRole('button', { name: title, exact: true })
@@ -253,6 +265,8 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(materialLink('Second')).toHaveCount(1)
     await expect(materialLink('Companion')).toHaveCount(1)
     const receipts = (await transport<LearningMaterialPage>(materialQuery)).materials
+    expect(receipts.find(item => item.document_id === partial.document_id)).toMatchObject({ published_units: 2, required_units: 2, version: expect.not.stringMatching(partial.version) })
+    await info.attach('material-publication-barrier', { contentType: 'application/json', body: JSON.stringify({ partial, complete: receipts.find(item => item.document_id === partial.document_id), readers: ['desktop', 'webA', 'webB'] }) })
     for (const title of ['Second', 'Companion']) {
       const document = receipts.find(item => item.title === title)!
       await materialLink(title).click()
@@ -640,5 +654,5 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(readable.getByRole('button', { name: '查看材料版本' })).toHaveCount(1)
     await expect(readable.getByText('A confirmed body before the summary.')).toHaveCount(0)
     await info.attach('reconciled-answer', { contentType: 'application/json', body: JSON.stringify({ receipt, confirmedFeedback: replay.attempts.find(attempt => attempt.intent_key === waitingKey), feedbackCalls, elapsedMs: Math.round(performance.now() - started) }, null, 2) })
-  } finally { release(); applyRevision(); releaseCancelled(); releasePrecommit(); await app?.close(); await upstream.close(); await rm(root, { recursive: true, force: true }) }
+  } finally { release(); releaseSecondUnit(); applyRevision(); releaseCancelled(); releasePrecommit(); await app?.close(); await upstream.close(); await rm(root, { recursive: true, force: true }) }
 })

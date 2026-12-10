@@ -3772,6 +3772,7 @@
             "type": {
               "const": "request.submit"
             },
+            "expected_epoch": { "type": "string", "minLength": 1, "maxLength": 200 },
             "conversation_reference_id": { "type": "string", "minLength": 1, "maxLength": 200 },
             "learning_workspace": {
               "type": "object",
@@ -4559,6 +4560,16 @@
     },
     "host_plugin_request": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": { "const": "plugin.operation.status" },
+            "task_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "operation_id": { "type": "string", "minLength": 1, "maxLength": 200 }
+          },
+          "required": ["type", "task_id", "operation_id"],
+          "additionalProperties": false
+        },
         {
           "type": "object",
           "properties": {

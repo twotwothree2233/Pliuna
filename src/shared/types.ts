@@ -48,7 +48,7 @@ export type HostMessageRequest =
   | { type: 'host.learning.materials'; task_id: string; before?: number; request_id?: string; material_id?: string }
   | { type: 'host.learning.material.source'; task_id: string; material_id: string; source_key: string }
   | { type: 'host.learning.material.help'; task_id: string; focus: LearningMaterialFocus; purpose?: MaterialHelpPurpose; model_config_id?: string; candidate_id?: string; operation_key?: string }
-  | { type: 'host.learning.request'; task_id: string; request_key: string }
+  | { type: 'host.learning.request' | 'host.learning.request.abandon'; task_id: string; request_key: string; expected_epoch?: string }
   | { type: 'host.learning.form-feedback'; task_id: string; answer_id: string; cursor?: string }
   | { type: 'host.messages.page'; task_id: string; before?: string; after?: string }
   | { type: 'host.messages.read'; task_id: string; message_id: string; cursor?: string }
@@ -103,7 +103,7 @@ export interface Snapshot {
   harness?: HarnessTaskProjection
   task_archived?: boolean
   message_requests?: MessageRequestState[]
-  runtime_epoch: string; task: Task; surface: { id: string; revision: number; layout?: { slots: { id: string; groups: { id: string; type: string; views: string[]; gap?: string; align?: string; column_weights?: number[] }[] }[] } }; views: View[];
+  runtime_epoch: string; workspace_generation?: string; task: Task; surface: { id: string; revision: number; layout?: { slots: { id: string; groups: { id: string; type: string; views: string[]; gap?: string; align?: string; column_weights?: number[] }[] }[] } }; views: View[];
   view_page?: { offset: number; limit: number; total: number };
   task_data: { items: { id: string; revision: number }[]; total: number };
   approvals: { id: string; action_id: string; run_id: string | null; message_ids?: string[]; decision: string; validity: string; handling: string; mode: string; expires_at: string; summary?: { type: string; target?: string; operations?: string[] }; request: unknown; request_truncated?: boolean; evaluation: unknown; result: string | null }[];
@@ -131,6 +131,6 @@ export type ExportRequest = { type: 'export.answers'; task_id: string; cursor?: 
   | { type: 'export.save'; task_id: string; operation_id: string; partial: boolean }
   | { type: 'export.resolve'; task_id: string; operation_id: string; acknowledge: boolean }
 export type HostRequest = ExecutionFlowQuery | { type: 'host.views.locate'; task_id: string; view_id: string; revision: number } | { type: 'host.learning.view'; task_id: string; history_id: string; revision: number } | IpcRequest | HostModelRequest | HostPluginRequest | ExportRequest | HostMessageRequest | { type: 'host.harness.events'; task_id: string; after?: { runtime_epoch: string; cursor: number } } | { type: 'host.messages.latest' | 'host.task.usage'; task_id: string } | { type: 'host.run.activity' | 'host.run.usage'; task_id: string; run_id: string } | { type: 'host.run.accounting'; task_id: string; run_id: string; cursor?: string } | { type: 'host.run.results'; task_id: string; run_id: string; offset: number } | { type: 'host.views.page'; task_id: string; offset: number; expected_revision: number } | { type: 'host.tasks' } | { type: 'host.cache.clear' } | { type: 'host.directory.clear' } | { type: 'host.directory.lookup'; base_url: string; provider_id: string; wire_model_id: string; refresh: boolean }
-export type HostResponse = { ok: true; data: unknown } | { ok: false; error: { code: string; message: string; diagnostic?: import('./input-diagnostic').InputDiagnostic } }
+export type HostResponse = { ok: true; data: unknown } | { ok: false; error: { code: string; message: string; requestDispatch?: 'not_dispatched' | 'unknown'; diagnostic?: import('./input-diagnostic').InputDiagnostic } }
 export interface Bridge { readonly platform: string; readonly transport?: 'desktop' | 'web'; request(request: HostRequest): Promise<HostResponse> }
 declare global { interface Window { pliuna: Bridge } }

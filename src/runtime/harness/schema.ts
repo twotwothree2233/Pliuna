@@ -29,6 +29,11 @@ export function installHarnessSchema(db: Database.Database): void {
       submission_json TEXT NOT NULL CHECK(json_valid(submission_json)),
       PRIMARY KEY(task_id,request_key)
     );
+    CREATE TABLE IF NOT EXISTS harness_abandoned_request_keys (
+      task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+      request_key TEXT NOT NULL,
+      PRIMARY KEY(task_id,request_key)
+    );
     CREATE TABLE IF NOT EXISTS harness_work (
       id TEXT PRIMARY KEY,
       run_id TEXT NOT NULL REFERENCES harness_runs(id) ON DELETE CASCADE,
@@ -216,6 +221,9 @@ export function installHarnessSchema(db: Database.Database): void {
       FOREIGN KEY(run_id,slot_key) REFERENCES harness_slots(run_id,slot_key) ON DELETE CASCADE
     );
     CREATE INDEX IF NOT EXISTS harness_delivery_by_business_ref ON harness_delivery_receipts(business_ref);
+    CREATE INDEX IF NOT EXISTS learning_material_publication_version ON records(task_id,
+      json_extract(payload_json,'$.fragment_id'),json_extract(payload_json,'$.material_version'))
+      WHERE kind='harness.answer' AND json_valid(payload_json) AND json_extract(payload_json,'$.delivery')='learning-material';
     CREATE TABLE IF NOT EXISTS harness_terminal_deliveries (
       work_id TEXT PRIMARY KEY REFERENCES harness_work(id) ON DELETE CASCADE,
       run_id TEXT NOT NULL REFERENCES harness_runs(id) ON DELETE CASCADE,

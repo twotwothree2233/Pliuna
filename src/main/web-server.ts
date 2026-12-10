@@ -51,7 +51,7 @@ function bridge(platform: string): string {
         });
         return await response.json();
       } catch {
-        return { ok: false, error: { code: 'CONNECTION_LOST', message: 'Local runtime disconnected; result may be unknown. Do not automatically resend.' } };
+        return { ok: false, error: { code: 'CONNECTION_LOST', message: 'Local runtime disconnected. Query the original request.', requestDispatch: 'unknown' } };
       }
     }
   }), configurable: false, writable: false });`
@@ -112,7 +112,7 @@ export async function startLocalWebServer(options: LocalWebOptions): Promise<Loc
       response.writeHead(200, { 'Content-Type': types[extname(file)]! })
       response.end(content)
     })().catch(() => {
-      if (!response.headersSent) json(response, 500, failure('WEB_REQUEST_FAILED', 'Local web operation failed; query the original result before retrying'))
+      if (!response.headersSent) json(response, 500, { ok: false, error: { code: 'WEB_REQUEST_FAILED', message: 'Query the original request.', requestDispatch: 'unknown' } })
       else response.end()
     })
   })

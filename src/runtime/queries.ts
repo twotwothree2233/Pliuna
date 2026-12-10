@@ -17,6 +17,7 @@ import { conversationPage, conversationText } from './runner/conversation-query'
 import { confirmedHarnessAnswer } from './runner/conversation'
 import type { VariantIdentity } from './harness/kernel'
 import { currentWorkspacePageSql } from './learning/harness-identity'
+import { materialMessageSql, materialReleaseSql } from './learning/material-publication'
 
 type Row = Record<string, any>
 type Query = Extract<ModelRequest, { type: 'list' | 'read' }>
@@ -28,9 +29,9 @@ const directories: Record<string, { from: string; scope: string; time?: string; 
   view: { from: 'views o JOIN surfaces s ON s.id=o.surface_id', scope: `s.task_id=? AND ${currentWorkspacePageSql('s.task_id', 'o.id', 'o.revision')}` },
   view_history: { from: 'view_history o', scope: `o.task_id=? AND ${currentWorkspacePageSql('o.task_id', 'o.view_id', 'o.view_revision')}` },
   task_data: { from: 'task_data o', scope: 'o.task_id=?' },
-  message: { from: 'records o', scope: 'o.task_id=?', time: 'o.created_at', extra: `o.kind LIKE 'message.%' OR (o.kind='harness.answer' AND EXISTS
+  message: { from: 'records o', scope: `o.task_id=? AND ${materialMessageSql('o')}`, time: 'o.created_at', extra: `o.kind LIKE 'message.%' OR (o.kind='harness.answer' AND EXISTS
     (SELECT 1 FROM records r WHERE r.id=o.id AND r.task_id=o.task_id AND ${confirmedHarnessAnswer}))` },
-  event: { from: 'records o', scope: 'o.task_id=?', time: 'o.created_at' },
+  event: { from: 'records o', scope: `o.task_id=? AND ${materialMessageSql('o')}`, time: 'o.created_at' },
   answer: { from: 'answers o', scope: 'o.task_id=?', time: 'o.created_at' },
   run: { from: 'runs o', scope: 'o.task_id=?', time: 'o.created_at', status: 'o.state' },
   action: { from: 'actions o', scope: 'o.task_id=?', time: 'o.created_at', status: 'o.state' },
@@ -71,6 +72,7 @@ export class ObjectQueries {
       UNION ALL
       SELECT a.answer_id,strftime('%Y-%m-%dT%H:%M:%fZ',f.at / 1000.0,'unixepoch'),'material'
       FROM learning_material_attempts a JOIN learning_facts f ON f.task_id=a.task_id AND f.id='formal:' || a.answer_id
+      JOIN learning_material_releases release ON release.task_id=a.task_id AND release.document_id=a.document_id AND ${materialReleaseSql('release')}
       WHERE a.task_id=@task AND a.kind='formal' AND a.answer_id IS NOT NULL AND a.body IS NOT NULL)
       SELECT * FROM submitted WHERE @date IS NULL OR (created_at,id)>(@date,@id) ORDER BY created_at,id LIMIT 51`)
       .all({ task, date: previous?.[0] ?? null, id: previous?.[1] ?? null }) as { id: string; created_at: string; kind: 'view' | 'material' }[]

@@ -116,7 +116,58 @@ for (const scenario of ['save-cancel-replace-delete', 'input-conflict', 'save-fa
       page.removeAllListeners('dialog'); page.on('dialog', d => d.accept())
       await page.getByRole('button', { name: '删除', exact: true }).click(); await expect(page.getByRole('button', { name: '创建第一个任务' })).toBeVisible()
       expect((await inspect()).control).toMatchObject({ active: null, invalidated: [next.control.active.id] })
+      await expect(page.getByText('任务已删除，原恢复点已废止。资源文件保留。', { exact: true })).toBeVisible()
+      await openSettings(page, '存储与恢复')
+      const restartedPanel = page.getByRole('dialog', { name: '应用设置', exact: true })
+      await restartedPanel.getByRole('button', { name: '创建一致性恢复点', exact: true }).click()
+      await expect(restartedPanel.getByText('恢复点已创建。')).toBeVisible()
+      const immediate = await inspect(true); expect(immediate.control.active.tasks).toEqual([])
+      expect(immediate.control.invalidated).toContain(next.control.active.id)
     }
     expect(errors).toEqual([])
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
+})
+
+test('cancels and confirms deletion of a task protected by an unavailable recovery point', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'pliuna-recovery-protected-'))
+  const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: directory } })
+  let app = await launch(), page = await app.firstWindow()
+  try {
+    const call = async (input: Parameters<typeof window.pliuna.request>[0]) => {
+      const response = await page.evaluate(input => window.pliuna.request(input), input)
+      if (!response.ok) throw Error(response.error.code)
+      return response.data as any
+    }
+    const task_id = (await call({ type: 'task.create', title: 'Task protected by retained point' })).task.id
+    await call({ type: 'task.create', title: 'Independent retained task' })
+    const { items } = await call({ type: 'material.text', task_id, display_name: 'Retained notes.txt', text: 'Keep original local file.' })
+    const status = () => call({ type: 'material.status', task_id, operation_id: items[0].operation_id })
+    await expect.poll(async () => (await status()).state).toBe('success')
+    const { resource } = await status()
+    const { reservation } = await call({ type: 'maintenance.begin' })
+    const { active } = await call({ type: 'maintenance.create', token: reservation.token, inputs_saved: true, replace_id: null })
+    await app.evaluate((_electron, { directory }) => {
+      const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3')
+      const control = new Database(directory + '/recovery-control.sqlite')
+      control.prepare("UPDATE control SET manifest=json_set(manifest,'$.active.schema_version',1)").run(); control.close()
+    }, { directory })
+    await app.close(); app = await launch(); page = await app.firstWindow()
+    await page.getByRole('button', { name: /Task protected by retained point/ }).click()
+    expect(await call({ type: 'maintenance.status' })).toMatchObject({ active: null, restore_enabled: false, protected_point: { id: active.id, task_ids: expect.arrayContaining([task_id]) } })
+    await page.getByLabel('任务管理', { exact: true }).click()
+    let count = 0
+    page.on('dialog', d => ++count === 2 ? d.dismiss() : d.accept())
+    const remove = page.getByRole('button', { name: '删除', exact: true })
+    await remove.click(); await expect(remove).toBeEnabled()
+    expect(count).toBe(2); expect(await call({ type: 'host.tasks' })).toHaveLength(2)
+    expect((await call({ type: 'maintenance.status' })).protected_point.id).toBe(active.id)
+    await remove.click(); await expect(page.getByText('任务已删除，原恢复点已废止。资源文件保留。', { exact: true })).toBeVisible()
+    expect(await call({ type: 'host.tasks' })).toHaveLength(1)
+    expect(await call({ type: 'maintenance.status' })).toMatchObject({ active: null, protected_point: null })
+    expect(await app.evaluate((_electron, { directory, id }) => {
+      const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3')
+      const db = new Database(directory + '/pliuna.sqlite'); const row = db.prepare('SELECT storage_key FROM resources WHERE id=?').get(id); db.close()
+      return process.getBuiltinModule('fs').readFileSync(directory + '/resources/' + row.storage_key, 'utf8')
+    }, { directory, id: resource.id })).toBe('Keep original local file.')
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
 })

@@ -46,7 +46,7 @@ export class RecoveryManager {
   private last: { token: string; outcome: string; point_id?: string } | null = null
   private operation?: Promise<unknown>
   private folder: string
-  private activeSupported = false
+  private recoverablePointId: string | null = null
   constructor(private db: Database.Database, private root: string, private busy: () => boolean, private pause: (held: boolean) => void, private settings: () => Record<string, unknown>, private journal: RestoreJournal, private rebind: (file: string) => Database.Database, private pluginCopies: () => PluginCopy[] = () => [], private beforeRebind: () => Promise<void> = async () => {}) {
     this.folder = join(root, 'recovery')
     try {
@@ -68,8 +68,10 @@ export class RecoveryManager {
       if (state.version === 1) this.write({ ...state, version: 2, active: state.active ? { ...state.active, plugins: [] } : null, candidates: state.candidates.map((p: Point) => ({ ...p, plugins: [] })) })
       else this.state = state
       // Interrupted candidates are never promoted, but retain their pins until a later safe publication.
-      this.activeSupported = this.state.active !== null && this.supported(this.state.active)
-      if (this.activeSupported) this.verify(this.state.active!)
+      if (this.state.active && this.supported(this.state.active)) {
+        this.verify(this.state.active)
+        this.recoverablePointId = this.state.active.id
+      }
       this.project()
     } catch { this.error = 'RECOVERY_CONTROL_INVALID'; this.pause(true) }
   }
@@ -92,6 +94,7 @@ export class RecoveryManager {
     RecoveryManager.validateControl(next)
     this.control!.transaction(() => { this.control!.prepare('UPDATE control SET manifest=? WHERE id=1').run(JSON.stringify(next)) })()
     this.state = next
+    if (this.recoverablePointId !== next.active?.id) this.recoverablePointId = null
   }
   private supported(point: Point): boolean {
     if (point.schema_version !== 2) return false
@@ -139,8 +142,10 @@ export class RecoveryManager {
     if (!this.reservation?.inputs.delete(taskId + ':' + viewId)) fail('MAINTENANCE_INPUT_INVALID', 'Only one save per registered mounted editor is allowed; retain input')
   }
   status(): unknown {
-    const active = this.activeSupported ? this.state.active : null
-    return { phase: this.error ? 'blocked' : this.reservation?.phase ?? 'idle', error: this.error, reservation: this.reservation ? { token: this.reservation.token, expires_at: new Date(this.reservation.expires).toISOString() } : null, active: active ? { id: active.id, created_at: active.created_at, task_ids: active.tasks, resource_count: active.resources.length, database_sha256: active.database_sha256, app_version: active.app_version, schema_version: active.schema_version } : null, last: this.last, retained_candidates: this.state.candidates.length, restore_enabled: !this.error && !!active, restore: this.journal.status(), gc_enabled: false, migration_enabled: false }
+    const current = this.state.active
+    const active = current?.id === this.recoverablePointId ? current : null
+    const protected_point = current ? { id: current.id, task_ids: current.tasks } : null
+    return { phase: this.error ? 'blocked' : this.reservation?.phase ?? 'idle', error: this.error, reservation: this.reservation ? { token: this.reservation.token, expires_at: new Date(this.reservation.expires).toISOString() } : null, active: active ? { id: active.id, created_at: active.created_at, task_ids: active.tasks, resource_count: active.resources.length, database_sha256: active.database_sha256, app_version: active.app_version, schema_version: active.schema_version } : null, protected_point, last: this.last, retained_candidates: this.state.candidates.length, restore_enabled: !this.error && !!active, restore: this.journal.status(), gc_enabled: false, migration_enabled: false }
   }
   begin(inputs: { task_id: string; view_id: string }[] = []): unknown {
     this.assertWrite()
@@ -164,7 +169,7 @@ export class RecoveryManager {
     this.assertWrite(token)
     this.journal.assertRecoverySafe(this.db)
     if (!this.reservation || this.reservation.phase !== 'preparing') fail('MAINTENANCE_EXPIRED', 'A saved-input reservation is required')
-    if ((this.activeSupported ? this.state.active?.id : null) !== replace) fail('RECOVERY_CHANGED', 'Recovery point changed; refresh and explicitly confirm replacement')
+    if ((this.state.active?.id ?? null) !== replace) fail('RECOVERY_CHANGED', 'Recovery point changed; refresh and explicitly confirm replacement')
     if (this.busy()) fail('MAINTENANCE_EXECUTION_ACTIVE', 'Execution became active; no recovery point was created')
     this.reservation!.phase = 'creating'; clearTimeout(this.timer)
     this.operation = this.publish()
@@ -187,7 +192,7 @@ export class RecoveryManager {
       flushDirectorySync(this.folder)
       point.database_sha256 = digest(readFileSync(path)); this.verify(point)
       this.write({ ...this.state, active: point, candidates: [], retired: [...this.state.retired, ...this.state.candidates.filter(p => p.id !== point.id).map(p => p.id), ...(this.state.active ? [this.state.active.id] : [])] })
-      switched = true; this.activeSupported = point.schema_version === 2; this.project(); this.release('created', point.id)
+      switched = true; this.recoverablePointId = point.schema_version === 2 ? point.id : null; this.project(); this.release('created', point.id)
       return this.status()
     } catch {
       // Any control/projection ambiguity closes writes. Restart reconciles from the independent control, never from the backup.
@@ -199,8 +204,8 @@ export class RecoveryManager {
   invalidateForDelete(taskId: string, confirmation?: string): void {
     this.assertWrite()
     const affected = this.state.active?.tasks.includes(taskId) ? this.state.active : null
-    if (affected && confirmation !== affected.id) fail('RECOVERY_CONFIRMATION_REQUIRED', 'Deleting this task invalidates the entire current recovery point; confirm its exact ID')
-    if (confirmation && confirmation !== affected?.id) fail('RECOVERY_CHANGED', 'Recovery point changed; refresh deletion scope')
+    if (confirmation && confirmation !== affected?.id) fail('RECOVERY_CHANGED', 'Recovery point changed; refresh deletion scope before confirming the entire current point')
+    if (affected && !confirmation) fail('RECOVERY_CONFIRMATION_REQUIRED', 'Deleting this task invalidates the entire current recovery point; confirm its exact ID')
     try {
       const candidates = this.state.candidates.filter(p => p.tasks.includes(taskId))
       if (affected || candidates.length) {
@@ -239,7 +244,7 @@ export class RecoveryManager {
     this.assertWrite(token)
     if (!this.reservation || this.reservation.phase !== 'preparing') fail('MAINTENANCE_EXPIRED', 'A saved-input reservation is required')
     if (!this.state.active || this.state.active.id !== pointId || this.state.active.database_sha256 !== sha256) fail('RECOVERY_CHANGED', 'Refresh and personally confirm the current recovery point')
-    if (!this.activeSupported || !this.supported(this.state.active!)) fail('SCHEMA_VERSION', 'This recovery point uses an unsupported pre-release format')
+    if (this.recoverablePointId !== pointId || !this.supported(this.state.active!)) fail('SCHEMA_VERSION', 'This recovery point uses an unsupported pre-release format')
     this.journal.assertRecoverySafe(this.db)
     assertHarnessRestoreReady(this.db)
     if (this.busy()) fail('MAINTENANCE_EXECUTION_ACTIVE', 'Wait for all executions before restoration')

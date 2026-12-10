@@ -2030,6 +2030,10 @@ it('recovers the matched reply receipt after admission loses its response at res
   const question = s.messages().find(item => item.delivery === 'learning-clarification')!.id
   const input = { request_key: randomUUID(), text: 'The second section.', model_config_id: config.id, resource_ids: [], import_ids: [],
     learning_workspace: { delivery: 'material', clarification_id: question } }
+  const abandoned = randomUUID()
+  expect(s.host('host.learning.request.abandon', { request_key: abandoned })).toMatchObject({ state: 'abandoned', request_key: abandoned })
+  expect(() => s.host('request.submit', { ...input, request_key: abandoned })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_ABANDONED' }))
+  expect(s.status(origin).run_state).toBe('waiting')
   vi.spyOn(s.runtime(), 'wakeInputWaits').mockImplementationOnce(() => { throw Error('reply lost after admission') })
   expect(() => s.host('request.submit', input)).toThrow('reply lost after admission')
   const byKey = () => s.host('host.learning.request', { request_key: input.request_key })
@@ -2037,6 +2041,7 @@ it('recovers the matched reply receipt after admission loses its response at res
   expect(receipt).toMatchObject({ run_id: null, matched_reply: { question_id: question, origin_request_id: origin.request_id } })
   const resumed = s.reopen().mockResolvedValueOnce(text('Here is the second section.'))
   expect(byKey()).toEqual(receipt)
+  expect(s.host('host.learning.request.abandon', { request_key: input.request_key })).toEqual(receipt)
   expect(s.host('request.submit', input)).toEqual(receipt)
   expect(() => s.host('request.submit', { ...input, text: 'The first section.' })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_CONFLICT' }))
   await vi.waitFor(() => expect(s.status(origin).run_state).toBe('completed'))
@@ -4546,3 +4551,82 @@ it('reconciles a confirmed answer and hides the question, feedback and reading a
   expect(restored).not.toHaveBeenCalled()
   expect(s.db().prepare('SELECT count(*) FROM learning_material_feedback').pluck().get()).toBe(1)
 })
+
+it('filters mixed v1, missing and mismatched material receipts before pagination and across restart', async () => {
+  const s = setup(), step = (name: string, args: object = {}, id = name) => tool(id, JSON.stringify(args), name)
+  const wait = async (request: Status) => vi.waitFor(() => expect(s.status(request).run_state).toBe('completed'))
+  const page = (fields: Record<string, unknown> = {}) => s.host('host.learning.materials', fields) as LearningMaterialPage
+  const blocks = (label: string) => [{ kind: 'markdown', text: `${label} private body` }, { kind: 'exercise', label, question: `${label} private question` }]
+  s.complete.mockResolvedValueOnce(group(step('publish_learning_material', { title: 'Valid single', text: 'An authorized lesson.' }))).mockResolvedValueOnce(text(''))
+  const single = s.submit('Publish a standalone current lesson'); await wait(single)
+  let releaseNext!: (result: Completion) => void
+  s.complete.mockResolvedValueOnce(group(step('plan_learning_material', { title: 'Valid segmented', units: ['First', 'Second'] })))
+    .mockResolvedValueOnce(group(step('publish_learning_unit', { unit: 1, blocks: blocks('Current') }, 'unit-one')))
+    .mockImplementationOnce(() => new Promise(resolve => { releaseNext = resolve })).mockResolvedValueOnce(text(''))
+  const segmented = s.submit('Publish a segmented current lesson')
+  await vi.waitFor(() => expect(releaseNext).toBeTypeOf('function'))
+  const partial = page({ request_id: segmented.request_id }).materials[0]!
+  expect(partial).toMatchObject({ published_units: 1, required_units: 2 })
+  releaseNext(group(step('publish_learning_unit', { unit: 2, text: 'A confirmed second section.' }, 'unit-two')))
+  await wait(segmented)
+  const valid = page({ request_id: segmented.request_id }).materials[0]!
+  expect(valid).toMatchObject({ document_id: partial.document_id, published_units: 2, required_units: 2 })
+  expect(valid.version).not.toBe(partial.version)
+  expect(s.host('host.learning.fragment', { material_id: partial.document_id, version: partial.version })).toMatchObject({ blocks: expect.arrayContaining([expect.objectContaining({ fallback: 'Current private body' })]) })
+  const db = s.db(), legacy = s.runtime().presentation
+  // Seed the earlier writer's actual shapes: a content head and release row,
+  // with v1's run identity and original confirmation records still present.
+  s.complete.mockResolvedValueOnce(group(step('publish_learning_material', { title: 'V1 legacy secret', blocks: blocks('Legacy') }))).mockResolvedValueOnce(text(''))
+  const oldRun = s.submit('Old structured publication'); await wait(oldRun)
+  const old = page({ request_id: oldRun.request_id }).materials[0]!
+  const legacySource = s.material('Old citation secret', 'Old source secret')
+  db.prepare('UPDATE learning_material_releases SET sources=? WHERE task_id=? AND document_id=?').run(JSON.stringify([{ key: 'S0.1', resource_id: legacySource }]), s.task, old.document_id)
+  db.prepare('UPDATE harness_runs SET variant_version=1 WHERE id=?').run(oldRun.run_id)
+  const missing = Array.from({ length: 21 }, (_, index) => {
+    const document = randomUUID(), ref = legacy.register(s.task, document, [{ body: { kind: 'markdown', text: `Unconfirmed body ${index}` } }], `Missing receipt ${index}`, true)
+    legacy.release({ task: s.task, document, request: single.request_id, receipt: randomUUID(), title: `Missing receipt ${index}`, published: 1, required: 1, sources: [] })
+    return ref
+  })
+  const mismatched = legacy.register(s.task, randomUUID(), [{ body: { kind: 'markdown', text: 'Mismatched private body' } }], 'Wrong receipt', true)
+  legacy.release({ task: s.task, document: mismatched.document_id, request: segmented.request_id, receipt: valid.receipt_id, title: 'Wrong receipt', published: 1, required: 1, sources: [] })
+  db.prepare('INSERT INTO learning_material_reading(task_id,document_id,block_id) VALUES (?,?,?)').run(s.task, old.document_id, 'block-2')
+  const unavailable = expect.objectContaining({ code: 'CONTENT_ACCESS_DENIED' })
+  const verify = () => {
+    expect(page().materials.map(item => item.title)).toEqual(['Valid segmented', 'Valid single'])
+    expect(page().next_before).toBeNull()
+    expect(page({ request_id: single.request_id }).materials).toHaveLength(1)
+    for (const ref of [old, missing[0]!, mismatched]) {
+      const material_id = ref.document_id
+      expect(page({ material_id }).materials).toEqual([])
+      expect(() => s.host('host.learning.fragment', { material_id })).toThrow(unavailable)
+      expect(() => s.host('host.learning.block', { ...ref, document_id: material_id, version: ref.version, material_id, block_id: 'block-1' })).toThrow()
+      expect(() => s.host('host.learning.fragment.export', { material_id, document_id: material_id, version: ref.version })).toThrow(unavailable)
+      expect(() => s.runtime().materialForExport(s.task, ref, true)).toThrow(unavailable)
+    }
+    expect(() => s.host('host.learning.practice', { action: 'view', question: { document_id: old.document_id, block_id: 'block-2', question_revision: 1 } })).toThrow(unavailable)
+    expect(() => s.host('host.learning.material.source', { material_id: old.document_id, source_key: 'S0.1' })).toThrow(unavailable)
+    expect(s.host('host.learning.reading', { action: 'view' })).toBeNull()
+    expect(s.messages().some(message => message.id === old.receipt_id)).toBe(false)
+    for (const kind of ['message', 'event']) {
+      expect(() => s.host('task.query', { query: { type: 'read', input: { target: { kind, id: old.receipt_id } } } })).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+      expect(s.host('task.query', { query: { type: 'read', input: { target: { kind, id: partial.receipt_id } } } })).toMatchObject({ data: { id: partial.receipt_id } })
+    }
+    expect(s.host('host.learning.practice', { action: 'view', question: { document_id: valid.document_id, block_id: 'unit-1-block-2', question_revision: 1 } })).toBeTruthy()
+  }
+  verify()
+  const readId = { documentId: old.document_id, version: old.version, blockId: 'block-1' }, peer = s.otherTask()
+  const model = s.reopen().mockResolvedValueOnce(group(step('content_list'), step('content_read', readId),
+    step('content_submit', { documentId: old.document_id, version: old.version, edits: [{ type: 'replace', blockId: 'block-1', body: 'Never applied' }] }),
+    step('content_read', { ...readId, documentId: peer }, 'foreign-read'))).mockImplementationOnce(async (_config, _key, messages) => {
+    expect(result(messages, 'content_list').data.items.map((item: { title: string }) => item.title).sort()).toEqual(['Valid segmented', 'Valid single'])
+    for (const id of ['content_read', 'content_submit', 'foreign-read']) expect(result(messages, id).status).toBe('failed')
+    expect(JSON.stringify(messages)).not.toContain('Legacy private body')
+    return text('Only confirmed versions are available.')
+  })
+  verify()
+  const probe = s.host('request.submit', { request_key: randomUUID(), text: 'Use the selected text if it is still readable.', model_config_id: config.id,
+    resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material', current_material: { document_id: old.document_id, version: old.version }, focus: { document_id: old.document_id, version: old.version, block_id: 'block-1' } } }) as Status
+  await wait(probe); for (const { value } of model.mock.results) await value
+  expect(s.db().prepare('SELECT count(*) FROM learning_material_revisions WHERE request_id=?').pluck().get(probe.request_id)).toBe(0)
+  console.info('material publication isolation', JSON.stringify({ single: single.request_id, segmented: valid.document_id, versions: [partial.version, valid.version], hidden: 23 }))
+}, 12_000)

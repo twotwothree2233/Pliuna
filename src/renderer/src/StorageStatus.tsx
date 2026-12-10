@@ -19,7 +19,7 @@ export function StorageStatus({ close, createRecovery, restoreRecovery, collectS
   const [replicaBefore, setReplicaBefore] = useState<number | null>(null)
   const [replicas, setReplicas] = useState<{ replica_id: string; label: string; eligible: boolean; can_request: boolean; checked: boolean; operation: ReplicaRetirementStatus | null }[]>([])
   const [replicaError, setReplicaError] = useState('')
-  const [recovery, setRecovery] = useState<{ phase: string; error: string | null; active: RecoveryPoint | null; restore_enabled: boolean; gc_enabled: boolean; gc: { error: string | null; last: GcResult | null }; restore: { last: { id: string; phase: string } | null }; retained_candidates: number } | null>(null)
+  const [recovery, setRecovery] = useState<{ phase: string; error: string | null; active: RecoveryPoint | null; protected_point: { id: string; task_ids: string[] } | null; restore_enabled: boolean; last: { outcome: string; point_id?: string } | null; gc_enabled: boolean; gc: { error: string | null; last: GcResult | null }; restore: { last: { id: string; phase: string } | null }; retained_candidates: number } | null>(null)
   const [status, setStatus] = useState<Status | null>(null), [items, setItems] = useState<Item[]>([]), [busy, setBusy] = useState(false), [error, setError] = useState('')
   const [inspection, setInspection] = useState<any>(null), [inspectionError, setInspectionError] = useState(''), [resourceId, setResourceId] = useState('')
   const currentInspection = useRef<any>(null)
@@ -86,9 +86,10 @@ export function StorageStatus({ close, createRecovery, restoreRecovery, collectS
       {inspectionError && <p role="alert">{inspectionError}</p>}
     </section>
     <section aria-label="一致性恢复点"><h3>一致性恢复点</h3><p>仅创建本机已保存数据的校验快照，不包含 API Key，不是独立灾备。正式资源原文件仍需保留。未发送输入只留在当前窗口。</p>
-      {recovery && <p role="status">维护状态：{recovery.phase} · 保留候选 {recovery.retained_candidates} 个{recovery.active ? ` · 有效点 ${recovery.active.id} · ${new Date(recovery.active.created_at).toLocaleString()} · ${recovery.active.resource_count} 个资源` : ' · 暂无有效恢复点'}</p>}
+      {recovery && <p role="status">维护状态：{recovery.phase} · 保留候选 {recovery.retained_candidates} 个{recovery.active ? ` · 有效点 ${recovery.active.id} · ${new Date(recovery.active.created_at).toLocaleString()} · ${recovery.active.resource_count} 个资源` : recovery.protected_point ? ` · 原点不可恢复，仍保护 ${recovery.protected_point.task_ids.length} 个任务` : ' · 暂无恢复点'}</p>}
+      {recovery?.last?.outcome === 'created' && recovery.last.point_id === recovery.active?.id && <p role="status">恢复点已创建。</p>}
       {recovery?.error && <p className="error" role="alert">{recovery.error}：写入已暂停，文件保留；请检查隔离验证结果后再处理，不能强制继续。</p>}
-      <button disabled={busy || recovery?.phase === 'blocked' || recovery?.phase === 'creating' || recovery?.phase === 'restoring'} onClick={async () => { setBusy(true); setError(''); try { await createRecovery(recovery?.active?.id ?? null) } catch (e) { setError(String(e)) } finally { setBusy(false); try { setRecovery(await hostRequest({ type: 'maintenance.status' })) } catch { /* Keep the original error visible. */ } } }}>{recovery?.active ? '创建新点并替换旧点' : '创建一致性恢复点'}</button>
+      <button disabled={busy || recovery?.phase === 'blocked' || recovery?.phase === 'creating' || recovery?.phase === 'restoring'} onClick={async () => { setBusy(true); setError(''); try { await createRecovery(recovery?.protected_point?.id ?? null) } catch (e) { setError(String(e)) } finally { setBusy(false); try { setRecovery(await hostRequest({ type: 'maintenance.status' })) } catch { /* Keep the original error visible. */ } } }}>{recovery?.protected_point ? '创建新点并替换旧点' : '创建一致性恢复点'}</button>
       <button disabled={busy || !recovery?.restore_enabled || recovery?.phase !== 'idle'} onClick={async () => {
         if (!recovery?.active) return
         setBusy(true); setError('')
@@ -96,7 +97,7 @@ export function StorageStatus({ close, createRecovery, restoreRecovery, collectS
         finally { setBusy(false); try { setRecovery(await hostRequest({ type: 'maintenance.status' })) } catch { /* Original outcome remains visible. */ } }
       }}>恢复此点的旧数据</button>
       {recovery?.restore.last && <p role="status">原恢复操作：{recovery.restore.last.id} · {recovery.restore.last.phase}</p>}
-      <p>仅恢复当前有效点的 v1 数据，不自动续跑。当前连接／安全凭据不回滚。副本回收须另行本人确认，迁移关闭。删除包含任务会先确认并废止整个恢复点；旧点及失败候选文件不自动清理；未知或损坏副本保留。</p>
+      <p>只恢复当前可用的新版恢复点，不自动续跑。当前连接／安全凭据不回滚。副本回收须另行本人确认，迁移关闭。删除包含任务会先确认并废止整个恢复点；旧点及失败候选文件不自动清理；未知或损坏副本保留。</p>
     </section>
     <section aria-label="受限暂存回收"><h3>受限暂存回收</h3><p>只核对每批最多 50 个已登记 staging。正式材料、历史、代际数据库、回退副本及恢复点资源保留。重启只核对原结果，不静默继续删除。文件字节不等于系统实际腾出的磁盘空间。</p>
       {recovery?.gc?.error && <p role="alert" className="error">{recovery.gc.error}：GC 已关闭，不能强制继续。</p>}

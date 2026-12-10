@@ -462,6 +462,7 @@ operation_id: string
 code: ("IMPORT_SOURCE_UNAVAILABLE" | "IMPORT_SOURCE_CHANGED" | "IMPORT_TOO_LARGE" | "IMPORT_UNSAFE_SOURCE" | "IMPORT_TRANSFER_FAILED")
 } | {
 type: "request.submit"
+expected_epoch?: string
 conversation_reference_id?: string
 learning_workspace?: {
 delivery: ("material" | "sidebar")
@@ -1067,6 +1068,10 @@ fetched_at: (string | null)
 manual_override: boolean
 }
 export type HostPluginRequest = ({
+type: "plugin.operation.status"
+task_id: string
+operation_id: string
+} | {
 type: "plugin.list"
 task_id: string
 before?: number

@@ -100,7 +100,20 @@ export class RequestQueue {
   const owner = this.ingress.kernel.byKey(task, key)
   const id = owner?.requestId ?? this.inputEventRequest(task,key) ?? this.alias(task,key)?.request_id
   const row = id && this.find(task,id)
-  return row ? this.public(row) : null
+  return row ? this.public(row) : this.abandoned(task, key)
+ }
+ private abandoned(task: string, key: string) {
+  return this.db.prepare('SELECT 1 FROM harness_abandoned_request_keys WHERE task_id=? AND request_key=?').get(task,key)
+   ? { state: 'abandoned' as const, task_id: task, request_key: key } : null
+ }
+ abandon(task: string, key: string): Row {
+  return this.db.transaction(() => {
+   const existing = this.statusByKey(task,key)
+   if (existing) return existing
+   this.task(task)
+   this.db.prepare('INSERT INTO harness_abandoned_request_keys VALUES (?,?)').run(task,key)
+   return { state: 'abandoned', task_id: task, request_key: key }
+  }).immediate()
  }
  private inputEventRequest(task:string,key:string):string|undefined {
   return this.db.prepare(`SELECT id FROM requests q WHERE task_id=? AND json_extract(input_json,'$.clarification_event_key')=? AND ${visible}`).pluck().get(task,key) as string|undefined
@@ -130,6 +143,7 @@ export class RequestQueue {
      if(input.text!==r.text||input.conversation_reference_id!==r.conversation_reference_id||!isDeepStrictEqual(input.client_selection,original)||!isDeepStrictEqual(input.learning_feedback,r.learning_feedback)||!isDeepStrictEqual(input.guidance_selection,r.learning_guidance)||!isDeepStrictEqual(input.learning_workspace,workspace))fail('HARNESS_REQUEST_CONFLICT')
      return {id:previous,replay:true}
     }
+    if(this.abandoned(r.task_id,key))fail('HARNESS_REQUEST_ABANDONED')
     this.task(r.task_id)
     ingress.preflight()
     const hasGoal=!!r.text.trim()

@@ -2,6 +2,7 @@ import { app, BrowserWindow, ipcMain, Menu, dialog, utilityProcess, type Utility
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { HostResponse } from '../shared/types'
+import { disconnectRuntimeRequests, forwardRuntimeRequest, type PendingRuntimeRequest } from './runtime-request'
 import defaults from '../shared/contracts/development-defaults.json'
 import { validateIpc, assertContract } from '../shared/validation'
 import { diagnosticContext, inputDiagnostic, issue, type InputIssue } from '../shared/input-diagnostic'
@@ -38,7 +39,7 @@ const webOnly = webSetting === '1'
 const webEnabled = webOnly || webSetting === 'desktop'
 let webServer: Awaited<ReturnType<typeof startLocalWebServer>> | undefined
 let webStartupFailed = false
-const pending = new Map<string, { resolve: (value: HostResponse) => void; timer?: ReturnType<typeof setTimeout> }>()
+const pending = new Map<string, PendingRuntimeRequest>()
 function runtimeRequest(request: unknown): Promise<any> {
   if (!runtime) return Promise.reject(Error('OFFLINE'))
   if (pending.size >= defaults.queues.model_pending_app) return Promise.reject(Error('BUSY'))
@@ -65,8 +66,7 @@ function startRuntime(): void {
   })
   runtime.on('exit', () => {
     runtime = undefined
-    for (const p of pending.values()) { clearTimeout(p.timer); p.resolve({ ok: false, error: { code: 'CONNECTION_LOST', message: 'Runtime disconnected; result may be unknown. Do not automatically resend.' } }) }
-    pending.clear()
+    disconnectRuntimeRequests(pending)
     restartTimes = restartTimes.filter(t => Date.now() - t < defaults.runtime.restart_window_ms)
     if (!closing && restartTimes.length < defaults.runtime.restart_max) { restartTimes.push(Date.now()); setTimeout(startRuntime, 1000) }
   })
@@ -167,15 +167,10 @@ app.whenReady().then(() => {
       try { return { ok: true, data: inspections.handle(validateIpc(request)) } }
       catch (error) { const code = (error as Error).message; return { ok: false, error: { code: /^INSPECT_[A-Z_]+$/.test(code) ? code : 'INVALID_REQUEST', message: 'Read-only inspection unavailable; data and protections were not changed' } } }
     }
-    if (!runtime) return { ok: false, error: { code: 'OFFLINE', message: 'Runtime unavailable' } }
     if (pending.size >= defaults.queues.model_pending_app) return { ok: false, error: { code: 'BUSY', message: 'Too many pending requests' } }
-    return new Promise(resolve => {
-      const id = randomUUID()
-      // Model operations own request deadlines; queueing remains cancellable without an extra cap.
-      const modelOperation = ['model.test', 'model.probe', 'model.discover', 'model.channel.discover'].includes((request as any)?.type)
-      const timer = modelOperation ? undefined : setTimeout(() => { pending.delete(id); resolve({ ok: false, error: { code: 'UNKNOWN_RESULT', message: 'Response timeout. Query current state before deciding whether to submit again.' } }) }, defaults.tool.execution_ms)
-      pending.set(id, { resolve, timer }); runtime!.postMessage({ id, request })
-    })
+    // Model operations own their deadlines.
+    const modelOperation = ['model.test', 'model.probe', 'model.discover', 'model.channel.discover'].includes((request as any)?.type)
+    return forwardRuntimeRequest(runtime, pending, request, modelOperation ? undefined : defaults.tool.execution_ms)
   }
   ipcMain.handle('pliuna:request', (event, request: unknown) => {
     if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) return { ok: false, error: { code: 'FORBIDDEN', message: 'Untrusted frame' } }

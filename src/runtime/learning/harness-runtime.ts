@@ -476,12 +476,13 @@ export class LearningHarnessRuntime {
       }
       const row = this.db.prepare(`SELECT json_extract(payload_json,'$.fragment_id') AS id, json_extract(payload_json,'$.sources') AS sources FROM records
         WHERE task_id=? AND id=? AND kind='harness.answer' AND json_extract(payload_json,'$.delivery')='learning-text'`).get(task, selection.message_id) as { id: string; sources?: string } | undefined
-      if (!row?.id) throw new ContractError('CONTENT_ACCESS_DENIED', 'The original message does not contain this learning fragment.')
+      const oldMaterial = row?.id && this.db.prepare('SELECT 1 FROM learning_material_releases WHERE task_id=? AND document_id=?').get(task, row.id)
+      if (!row?.id || oldMaterial) throw new ContractError('CONTENT_ACCESS_DENIED', 'The original message does not contain this learning fragment.')
       for (const source of JSON.parse(row.sources ?? '[]') as SourceRef[]) this.materials.source(task, source, false)
       return row.id
     }
     const documentId = resolve()
-    return { taskId: task, documentId, ...('material_id' in selection ? { readable: (block: BlockMetadata) => this.canReadMaterialBlock(task, documentId, block) } : {}), valid: () => {
+    return { taskId: task, documentId, ...('material_id' in selection ? { material: true as const, readable: (block: BlockMetadata) => this.canReadMaterialBlock(task, documentId, block) } : {}), valid: () => {
       if (documentId !== resolve()) throw new ContractError('CONTENT_ACCESS_DENIED', 'The original learning fragment has changed.')
     } }
   }
@@ -820,6 +821,7 @@ export class LearningHarnessRuntime {
           const { selected_paragraph: _previous, ...data } = deliveryContext
           const status = focusStatus(), explicit = access.resourceIds()
           const currentSnapshot = currentMaterial && this.canReadMaterial(run.taskId, currentMaterial.document_id)
+            && this.presentation.hasConfirmedVersion(run.taskId, currentMaterial.document_id, currentMaterial.version)
             ? this.presentation.snapshot(run.taskId, currentMaterial.document_id) : undefined
           const materialContext = !currentMaterial ? {} : currentSnapshot ? { current_material: currentMaterial, current_material_version: currentSnapshot.version }
             : { current_material_status: 'unavailable' }
@@ -880,13 +882,14 @@ export class LearningHarnessRuntime {
         const validateMaterialEffect = (_input: unknown, output: unknown) => {
           const record = output as { receipt?: string; document?: string; version?: string } | undefined
           if (!record?.receipt) return
-          if (record.document && this.presentation.isMaterial(run.taskId, record.document)) {
-            const snapshot = this.presentation.snapshot(run.taskId, record.document, record.version)
+          const raw = this.db.prepare('SELECT payload_json FROM records WHERE id=? AND task_id=?').pluck().get(record.receipt, run.taskId) as string | undefined
+          const body = raw && JSON.parse(raw)
+          if (record.version || body?.delivery === 'learning-material') {
+            const snapshot = record.document && record.version && this.presentation.hasConfirmedVersion(run.taskId, record.document, record.version, record.receipt)
+              && this.presentation.snapshot(run.taskId, record.document, record.version)
             if (!snapshot || snapshot.blocks.some(block => !this.canReadMaterialBlock(run.taskId, record.document!, block)))
               throw new ContractError('CONTENT_ACCESS_DENIED', 'A protected publication dependency was withdrawn.')
           }
-          const raw = this.db.prepare('SELECT payload_json FROM records WHERE id=? AND task_id=?').pluck().get(record.receipt, run.taskId) as string | undefined
-          const body = raw && JSON.parse(raw)
           validateReplySources(body?.sources ?? [], body?.content_sources ?? [])
         }
         const createPublication = (scope: ToolScope, tool: string, key: string | undefined, title: string, units?: string[]) => {

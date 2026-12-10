@@ -6,6 +6,7 @@ import { ContractError } from '../../src/shared/validation'
 import { HarnessKernel, type HarnessRun } from '../../src/runtime/harness/kernel'
 import { installHarnessSchema } from '../../src/runtime/harness/schema'
 import { authorityLearningVariant } from '../../src/runtime/learning/harness-variant'
+import { LearningPresentation } from '../../src/runtime/learning/presentation'
 import { effectiveRequestMaterials } from '../../src/runtime/learning/request-material-scope'
 
 const coreSql = readFileSync(new URL('../../src/shared/contracts/001-core.sql', import.meta.url), 'utf8')
@@ -26,7 +27,7 @@ function setup(options: {
   canAdmit?: (task: string, request: string, db: Database.Database) => boolean
   feedback?: boolean
 } = {}) {
-  const db = new Database(':memory:'); db.exec(coreSql); db.exec(runnerSql); db.exec(chapterSql); installHarnessSchema(db)
+  const db = new Database(':memory:'); db.exec(coreSql); db.exec(runnerSql); db.exec(chapterSql); installHarnessSchema(db); new LearningPresentation(db)
   db.prepare("INSERT INTO tasks(id,title,state,revision) VALUES ('task','Task','active',1)").run()
   let available = true, revision = 1
   const selection = vi.fn((id: string) => ({ id, revision }))
@@ -337,4 +338,42 @@ it('revisits an earlier wait while new requests keep extending the queue', async
   add(50); await vi.advanceTimersByTimeAsync(250)
   expect(s.db.prepare('SELECT state FROM requests WHERE id=?').get(original)).toEqual({ state: 'started' })
   expect(s.start).toHaveBeenCalledTimes(104)
+})
+
+for (const winner of ['submit', 'abandon'] as const) {
+  it(`settles submission and abandonment at the same key: ${winner} wins`, async () => {
+    const s = setup(), key = 'uncertain-key', gate = deferred()
+    s.db.prepare("INSERT INTO tasks(id,title,state,revision) VALUES ('other','Other','active',1)").run()
+    const send = () => s.submit({ request_key: key })
+    const drop = () => s.queue.abandon('task', key)
+    const second = gate.promise.then(winner === 'submit' ? drop : send)
+    const independent = s.submit({ task_id: 'other', request_key: key, text: 'unrelated task' })
+    expect(s.queue.statusByKey('task', key)).toBeNull()
+    const first = winner === 'submit' ? send() : drop()
+    gate.resolve()
+    if (winner === 'submit') {
+      expect(await second).toMatchObject({ request_id: first.request_id, run_id: first.run_id })
+      expect(await Promise.all([Promise.resolve().then(send), Promise.resolve().then(send)])).toEqual([first, first])
+      expect(() => s.submit({ request_key: key, text: 'new payload' })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_CONFLICT' }))
+    } else {
+      await expect(second).rejects.toMatchObject({ code: 'HARNESS_REQUEST_ABANDONED' })
+      expect(drop()).toEqual(first)
+      expect(() => s.submit({ request_key: key, text: 'new payload' })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_ABANDONED' }))
+    }
+    expect(s.queue.statusByKey('task', key)).toEqual(first)
+    expect(s.queue.statusByKey('other', key)).toEqual(independent)
+    const count = winner === 'submit' ? 1 : 0
+    expect(s.db.prepare(`SELECT (SELECT count(*) FROM requests WHERE task_id='task') requests,
+      (SELECT count(*) FROM records WHERE task_id='task' AND kind='message.user') inputs,
+      (SELECT count(*) FROM harness_runs WHERE task_id='task') runs`).get()).toEqual({ requests: count, inputs: count, runs: count })
+  })
+}
+
+it('returns an accepted feedback alias when abandoning its original key', () => {
+  const s = setup()
+  const original = s.submit({ request_key: 'feedback-original' })
+  s.db.prepare('INSERT INTO harness_request_aliases VALUES (?,?,?,?)').run('task', 'feedback-alias', original.request_id, '{}')
+  expect(s.queue.abandon('task', 'feedback-alias')).toEqual(original)
+  expect(s.queue.statusByKey('task', 'feedback-alias')).toEqual(original)
+  expect(s.db.prepare('SELECT count(*) FROM harness_abandoned_request_keys').pluck().get()).toBe(0)
 })

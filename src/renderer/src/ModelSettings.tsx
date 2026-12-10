@@ -17,7 +17,7 @@ export interface ModelState { models: ModelOption[]; channels?: ChannelOption[];
 export async function hostRequest<T>(input: HostRequest): Promise<T> {
   if (!window.pliuna) throw new Error('桌面桥接不可用：请通过 pnpm dev 启动 Electron 使用本地数据。')
   const response = await window.pliuna.request(input)
-  if (!response.ok) throw Object.assign(new Error(`${response.error.code}: ${response.error.message}`), { code: response.error.code })
+  if (!response.ok) throw Object.assign(new Error(`${response.error.code}: ${response.error.message}`), { code: response.error.code, requestDispatch: response.error.requestDispatch })
   return response.data as T
 }
 export const availableModels = (models: ModelOption[]) => models.filter(model => !model.credential_missing)

@@ -7,6 +7,7 @@ import { ContractError, structuredError } from '../../shared/validation'
 import { diagnosticContext, issue, schemaIssues, type InputIssue } from '../../shared/input-diagnostic'
 import { parseContentMarkup } from '../../shared/formatted-content'
 import { ContentService } from '../harness/content-service'
+import { materialReleaseSql, materialVersionSql } from './material-publication'
 import type { BlockMetadata, ContentAdapter, ContentInlineContext, ContentIntent, ContentLanding, ContentRange, ContentSnapshot } from '../harness/structured-content'
 
 export const learningFragmentAdapter = 'learning-fragment'
@@ -45,7 +46,7 @@ const validBlocks = new Ajv({ strict: false, allErrors: true }).compile<Learning
 const invalid = (code = 'LEARNING_FRAGMENT_INVALID'): never => { throw new ContractError(code, 'Use supported learning blocks and authorized material versions.') }
 const changed = () => invalid('CONTENT_VERSION_UNAVAILABLE')
 const denied = () => invalid('CONTENT_ACCESS_DENIED')
-type Owner = { taskId: string; documentId: string; valid(): void; readable?(block: BlockMetadata): boolean }
+type Owner = { taskId: string; documentId: string; material?: true; valid(): void; readable?(block: BlockMetadata): boolean }
 export type StoredLearningBlock = { body: LearningBlock; resource?: LearningMediaResource; sources?: SourceRef[] }
 type Stored = StoredLearningBlock
 const alternatives = (body: LearningBlock) => {
@@ -123,7 +124,9 @@ export class LearningPresentation {
     checkSources: (task: string, refs: SourceRef[]) => void, receipt: (intent: ContentIntent, request: string, version: string, blockId?: string) => string,
     requestForPrincipal: (task: string, principal: string) => string): ContentAdapter {
     const prepare = (intent: ContentIntent) => {
-      const { current, submission } = intent, { resolve, sources } = inputs(intent)
+      const { current, submission } = intent
+      if (!this.hasConfirmedVersion(current.taskId, current.documentId, current.version)) return denied()
+      const { resolve, sources } = inputs(intent)
       const target = (id: string) => current.blocks.find(block => block.id === id && block.parentId === root) ?? invalid('CONTENT_EDIT_INVALID')
       const plan = this.db.prepare(`SELECT json_extract(body_json,'$.edit') FROM harness_bindings WHERE run_id=? AND binding_key='learning-delivery-route'`)
         .pluck().get(intent.principal) as string | undefined
@@ -251,27 +254,45 @@ export class LearningPresentation {
     }, confirm: ({ address, operationId }) => {
       const row = this.db.prepare(`SELECT version, receipt_id AS businessRef, landings FROM learning_material_revisions
         WHERE task_id=? AND document_id=? AND operation_id=?`).get(address.taskId, address.documentId, operationId) as { version: string; businessRef: string; landings: string | null } | undefined
-      return row ? { version: row.version, businessRef: row.businessRef, ...(row.landings ? { landings: JSON.parse(row.landings) as ContentLanding[] } : {}) } : 'not_applied'
+      return row && this.hasConfirmedVersion(address.taskId, address.documentId, row.version, row.businessRef) ? { version: row.version, businessRef: row.businessRef, ...(row.landings ? { landings: JSON.parse(row.landings) as ContentLanding[] } : {}) } : 'not_applied'
     } }
   }
 
   revision(task: string, request: string) {
-    return this.db.prepare('SELECT document_id, version, receipt_id FROM learning_material_revisions WHERE task_id=? AND request_id=? ORDER BY rowid DESC LIMIT 1')
+    return this.db.prepare(`SELECT rev.document_id,rev.version,rev.receipt_id FROM learning_material_revisions rev
+      JOIN learning_material_releases l ON l.task_id=rev.task_id AND l.document_id=rev.document_id
+      WHERE rev.task_id=? AND rev.request_id=? AND ${materialReleaseSql('l')}
+      AND ${materialVersionSql('rev.task_id', 'rev.document_id', 'rev.version', { receipt: 'rev.receipt_id' })} ORDER BY rev.rowid DESC LIMIT 1`)
       .get(task, request) as { document_id: string; version: string; receipt_id: string } | undefined
   }
 
-  snapshot(taskId: string, documentId: string, version?: string) { return this.content.index.get({ taskId, documentId }, version) }
+  hasConfirmedVersion(task: string, document: string, version?: string, receipt?: string): boolean {
+    const selected = version === undefined ? 'h.version' : '@version'
+    return !!this.db.prepare(`SELECT 1 FROM learning_material_releases l JOIN harness_content_heads h USING(task_id,document_id)
+      WHERE l.task_id=@task AND l.document_id=@document AND ${materialReleaseSql('l')}
+      AND ${materialVersionSql('l.task_id', 'l.document_id', selected, receipt === undefined ? {} : { receipt: '@receipt' })}`)
+      .get({ task, document, version: version ?? null, receipt: receipt ?? null })
+  }
+
+  snapshot(taskId: string, documentId: string, version?: string) {
+    const stored = this.content.index.get({ taskId, documentId }, version)
+    return stored && this.hasConfirmedVersion(taskId, documentId, stored.version) ? stored : null
+  }
+
   isMaterial(task: string, document: string): boolean {
     return !!this.releaseOwner(task, document)
   }
 
   releaseOwner(task: string, document: string) {
-    return this.db.prepare('SELECT request_id, learning_object_id, title, published_units, required_units FROM learning_material_releases WHERE task_id=? AND document_id=?')
+    return this.db.prepare(`SELECT l.request_id,l.learning_object_id,l.title,l.published_units,l.required_units
+      FROM learning_material_releases l JOIN harness_content_heads h USING(task_id,document_id)
+      WHERE l.task_id=? AND l.document_id=? AND ${materialReleaseSql('l')} AND ${materialVersionSql('l.task_id', 'l.document_id', 'h.version')}`)
       .get(task, document) as { request_id: string; learning_object_id: string | null; title: string; published_units: number; required_units: number } | undefined
   }
 
   documentIds(task: string): string[] {
-    return this.db.prepare('SELECT document_id FROM learning_material_releases WHERE task_id=? ORDER BY rowid DESC').pluck().all(task) as string[]
+    return this.db.prepare(`SELECT l.document_id FROM learning_material_releases l JOIN harness_content_heads h USING(task_id,document_id)
+      WHERE l.task_id=? AND ${materialReleaseSql('l')} AND ${materialVersionSql('l.task_id', 'l.document_id', 'h.version')} ORDER BY l.rowid DESC`).pluck().all(task) as string[]
   }
 
   private stored(snapshot: Pick<ContentSnapshot, 'taskId' | 'documentId'>, id: string, revision: number): Stored {
@@ -354,7 +375,8 @@ export class LearningPresentation {
   }
 
   sourceRefs(task: string, document: string): SourceRef[] {
-    const row = this.db.prepare('SELECT sources FROM learning_material_releases WHERE task_id=? AND document_id=?').pluck().get(task, document) as string | undefined
+    const row = this.db.prepare(`SELECT l.sources FROM learning_material_releases l JOIN harness_content_heads h USING(task_id,document_id)
+      WHERE l.task_id=? AND l.document_id=? AND ${materialReleaseSql('l')} AND ${materialVersionSql('l.task_id', 'l.document_id', 'h.version')}`).pluck().get(task, document) as string | undefined
     return JSON.parse(row ?? denied())
   }
 
@@ -364,8 +386,10 @@ export class LearningPresentation {
       (SELECT json_group_array(json_object('key',json_extract(ref.value,'$.key'),'label',r.display_name,'page',json_extract(ref.value,'$.pdf.page')))
        FROM json_each(l.sources) ref JOIN resources r ON r.id=json_extract(ref.value,'$.resource_id')) AS sources
       FROM learning_material_releases l JOIN harness_content_heads h USING(task_id,document_id)
-      WHERE l.task_id=@task AND l.rowid<@before AND (@document IS NULL OR l.document_id=@document) AND (@request IS NULL OR l.request_id=@request OR EXISTS(
-        SELECT 1 FROM learning_material_revisions rev WHERE rev.task_id=l.task_id AND rev.document_id=l.document_id AND rev.request_id=@request)) ORDER BY l.rowid DESC LIMIT 21`)
+      WHERE l.task_id=@task AND l.rowid<@before AND ${materialReleaseSql('l')}
+      AND ${materialVersionSql('l.task_id', 'l.document_id', 'h.version')} AND (@document IS NULL OR l.document_id=@document) AND (@request IS NULL OR l.request_id=@request OR EXISTS(
+        SELECT 1 FROM learning_material_revisions rev WHERE rev.task_id=l.task_id AND rev.document_id=l.document_id AND rev.request_id=@request
+        AND ${materialVersionSql('rev.task_id', 'rev.document_id', 'rev.version', { receipt: 'rev.receipt_id' })})) ORDER BY l.rowid DESC LIMIT 21`)
       .all({ task, before: before ?? Number.MAX_SAFE_INTEGER, request: request ?? null, document: document ?? null }) as Row[]
     return { materials: rows.slice(0, 20).map(({ ordinal: _ordinal, sources, learning_object_id, ...row }) => ({ ...row,
       ...(learning_object_id ? { learning_object_id } : {}), sources: JSON.parse(sources) })), next_before: rows.length === 21 ? rows[19]!.ordinal : null }
@@ -398,13 +422,14 @@ export class LearningPresentation {
   private publishedVersion(owner: Owner, version: string) {
     owner.valid()
     const snapshot = this.content.index.get(owner, version)
-    if (!snapshot || snapshot.adapter !== adapter) return changed()
+    if (!snapshot || snapshot.adapter !== adapter || owner.material && !this.hasConfirmedVersion(owner.taskId, owner.documentId, version)) return changed()
     return snapshot
   }
 
   question(owner: Owner, question: MaterialQuestion) {
     const current = this.current(owner), block = current.blocks.find(item => item.id === question.block_id && item.parentId === root)
-    if (question.document_id !== owner.documentId || block && question.question_revision > block.revision) return changed()
+    if (question.document_id !== owner.documentId || block && question.question_revision > block.revision ||
+      !this.questionVersions(owner, question.block_id).includes(question.question_revision)) return changed()
     const { body, sources } = this.stored(current, question.block_id, question.question_revision)
     const recorded = { id: question.block_id, parentId: root, kind: body.kind, positionRevision: block?.positionRevision ?? 1, revision: question.question_revision }
     if (owner.readable && !owner.readable(recorded)) return denied()
@@ -412,10 +437,12 @@ export class LearningPresentation {
     return { body, sources: sources ?? this.sourceRefs(owner.taskId, owner.documentId), current: block?.revision === question.question_revision, version: current.version }
   }
 
-  questionVersions(owner: Owner, blockId: string, except: number) {
+  questionVersions(owner: Owner, blockId: string, except = 0) {
     owner.valid()
-    return this.db.prepare(`SELECT revision FROM learning_fragment_bodies WHERE task_id=? AND document_id=? AND block_id=? AND revision!=?
-      AND json_extract(body,'$.body.kind')='exercise' ORDER BY revision DESC`).pluck().all(owner.taskId, owner.documentId, blockId, except) as number[]
+    return this.db.prepare(`SELECT DISTINCT json_extract(b.value,'$.revision') AS revision FROM harness_content_versions v, json_each(v.body,'$.blocks') b
+      WHERE v.task_id=? AND v.document_id=? AND json_extract(b.value,'$.id')=? AND json_extract(b.value,'$.kind')='exercise'
+      AND json_extract(b.value,'$.revision')!=? AND ${materialVersionSql('v.task_id', 'v.document_id', 'v.version')}
+      ORDER BY revision DESC`).pluck().all(owner.taskId, owner.documentId, blockId, except) as number[]
   }
 
   manifest(owner: Owner, accessible: (resource: LearningMediaResource) => boolean = () => true, version?: string): LearningFragment {

@@ -23,6 +23,7 @@ export function RecordBrowser({ taskId, kind, label, initialId, initialRevision,
   const [items, setItems] = useState<Item[]>([]), [cursor, setCursor] = useState<string | null>(null)
   const [selection, setSelection] = useState<Item | null>(null), [detail, setDetail] = useState(''), [readCursor, setReadCursor] = useState<string | null>(null)
   const [error, setError] = useState(''), [busy, setBusy] = useState(false)
+  const [receiptNotice, setReceiptNotice] = useState('')
   const [provenance, setProvenance] = useState<Provenance | null>(null), [originalCall, setOriginalCall] = useState<string | null>(null)
   const [derivedResults, setDerivedResults] = useState<DerivedResults | null>(null)
   const [listedTotal, setListedTotal] = useState(0)
@@ -71,7 +72,7 @@ export function RecordBrowser({ taskId, kind, label, initialId, initialRevision,
     } finally { setRemoving(false) }
   }
   function selectItem(item: Item, tab = 'value') {
-    setSelection(item); setDetailTab(tab); textWindow.current = ''; setWindowed(false); setDetail(''); setReadCursor(null); setLinkedTarget(null); setProvenance(null); setOriginalCall(null); setDerivedResults(null)
+    setSelection(item); setDetailTab(tab); textWindow.current = ''; setWindowed(false); setDetail(''); setReadCursor(null); setLinkedTarget(null); setProvenance(null); setOriginalCall(null); setDerivedResults(null); setReceiptNotice('')
   }
   function openItem(item: Item) {
     if (materials && (isPlainTextMaterial(item.media_type) || binaryPreviewType(item.display_name, item.media_type))) { setError(''); selectItem(item) }
@@ -93,6 +94,28 @@ export function RecordBrowser({ taskId, kind, label, initialId, initialRevision,
       if (!result.next_cursor) onComplete?.(item.id)
     } catch (e) { if (current === generation.current) { setError(String(e)); textWindow.current = ''; setDetail(''); setReadCursor(null); setProvenance(null); setDerivedResults(null) } }
     finally { if (current === generation.current) setBusy(false) }
+  }
+  async function checkPluginReceipt(item: Item) {
+    const current = ++generation.current
+    setBusy(true); setError(''); setReceiptNotice('')
+    try {
+      const result = await hostRequest<{ execution?: string; receipt_lookup?: string }>({ type: 'plugin.operation.status', task_id: taskId, operation_id: item.id })
+      if (current !== generation.current) return
+      if (result.execution === 'success' || result.execution === 'not_executed') {
+        const confirmed = result.execution === 'success' ? '已确认原插件操作成功。' : '已确认原插件操作未执行。'
+        const nextRead = read(item), refresh = generation.current
+        await nextRead
+        if (refresh === generation.current) setReceiptNotice(confirmed)
+      } else setReceiptNotice(({ not_registered: '此能力未登记可信回执提供方。', no_receipt: '可信来源尚无原回执，可以稍后核对。',
+        invalid_receipt: '来源回执与原操作不匹配，结果仍未确认。', provider_unavailable: '可信来源暂不可用，可以稍后核对。',
+        receipt_too_large: '原回执超出可保存范围，结果仍未确认。', maintenance: '维护结束后可以再次核对。',
+      } as Record<string, string>)[result.receipt_lookup ?? ''] ?? '原插件操作仍待确认。')
+    } catch (error) {
+      if (current === generation.current) {
+        if ((error as { code?: string }).code === 'PLUGIN_CALL_UNAVAILABLE') { setDetail(''); setReadCursor(null) }
+        setError(String(error))
+      }
+    } finally { if (current === generation.current) setBusy(false) }
   }
   let references: { name: string; target: { kind: string; id: string; expected_revision?: number } }[] = []
   if (!windowed && followReferences && kind === 'task_data' && detail && !readCursor) { try { references = JSON.parse(detail).references ?? [] } catch { /* Incomplete text is not a JSON object. */ } }
@@ -153,6 +176,8 @@ export function RecordBrowser({ taskId, kind, label, initialId, initialRevision,
       </>}
     </> : parsed && kind === 'run' ? <><dl className="run-facts"><div><dt>状态</dt><dd>{stateLabel(String(parsed.state))}</dd></div><div><dt>开始</dt><dd>{formatTime(parsed.created_at)}</dd></div><div><dt>结束</dt><dd>{formatTime(parsed.ended_at) || '尚未结束'}</dd></div></dl><div className="run-reading-outcome"><h4>运行结果</h4><p>{parsed.primary_reason === 'fixture_complete' ? '开发夹具已结束；内容来自本机示例。' : parsed.primary_reason === 'model_stop' ? '模型已交还控制权。具体动作与交付结果可在下方核对。' : modelErrorMessage(parsed.primary_reason ?? parsed.wait_reason ?? '运行中')}</p><small className="mono">{parsed.primary_reason ?? parsed.wait_reason}</small></div><ReadDisclosure title="动作结果与用量"><RunOutcome taskId={taskId} run={{ id: selection.id, state: String(parsed.state ?? ''), primary_reason: parsed.primary_reason, wait_reason: parsed.wait_reason, budget_json: JSON.stringify(parsed.budget ?? {}) }} /></ReadDisclosure><details className="record-raw"><summary>只读原记录</summary>{rawRecord}</details></> : rawRecord}
     {kind === 'answer' && <FormFeedback key={selection.id} taskId={taskId} answerId={selection.id} />}
+    {kind === 'call' && parsed?.execution === 'unknown' && typeof parsed.capability_id === 'string' && parsed.capability_id.startsWith('plugin:') && <button disabled={busy} onClick={() => void checkPluginReceipt(selection)}>核对原插件回执</button>}
+    {receiptNotice && <p role="status">{receiptNotice}</p>}
     {kind === 'answer' && (onReturnToContent || onContinue) && <div className="inline-actions">{onReturnToContent && <button onClick={onReturnToContent}>回到当前内容</button>}{onContinue && <button disabled={continueDisabled} onClick={() => onContinue(selection.id)}>基于已保存作答继续</button>}</div>}
     {!materials && <>{windowed && <p className="notice">为限制内存，仅显示末尾 256K 字符；旧片段已读但不再显示，可重新查询原记录。</p>}
     {readCursor ? <><p className="muted">当前为 JSON 文本片段，不是完整对象。</p><button disabled={busy} onClick={() => void read(selection, true)}>继续读取全文</button></> : detail && <p role="status" className="record-caption">全文读取完成</p>}

@@ -37,9 +37,9 @@ async function materialRequest(page: Page, task_id: string, text: string, import
   await expect.poll(async () => (await call<{ run_state: string }>({ type: 'request.status', task_id, request_id })).run_state).toBe('completed')
 }
 
-test('exports the fixed, authorized version of a new learning material to standalone HTML', async () => {
+test('exports the fixed, authorized version of a new learning material to standalone HTML', async ({}, info) => {
   test.setTimeout(60_000)
-  const title = 'Offline material', first = 'Publish offline material', revise = 'Revise the first paragraph'
+  const title = 'Offline material', first = 'Publish offline material', revise = 'Revise the first paragraph', older = 'Publish the fixture for a v1 record'
   let target: { documentId: string; version: string; blockId: string }
   let imageKey: string, exerciseId: string
   const model = await modelServer(({ body }, response) => {
@@ -70,7 +70,8 @@ test('exports the fixed, authorized version of a new learning material to standa
           { type: 'replace', blockId: exerciseId, body: { kind: 'exercise', label: 'Revised exercise', question: 'Find the value of y.' } }] }, '', 'edit-doc')
       return textStream(response, '')
     }
-    const goal = body.messages.findLast((item: { role: string; content?: string }) => item.role === 'user' && [first, revise].includes(item.content ?? ''))?.content
+    const goal = body.messages.findLast((item: { role: string; content?: string }) => item.role === 'user' && [first, revise, older].includes(item.content ?? ''))?.content
+    if (goal === older) return toolStream(response, 'publish_learning_material', { title: 'V1 forbidden title', text: 'V1_FORBIDDEN_BODY' }, '', 'old-doc')
     if (goal === first) return toolStream(response, 'list_request_materials', {}, '', 'list-inputs')
     if (goal === revise) return toolStream(response, 'content_read', target, '', 'read-before-edit')
     textStream(response, '')
@@ -92,6 +93,20 @@ test('exports the fixed, authorized version of a new learning material to standa
     const import_ids = [pick.items[0]!.operation_id, text.items[0]!.operation_id]
     await expect.poll(async () => (await library()).items.filter(item => import_ids.includes(item.operation_id) && item.state === 'success').length).toBe(2)
     const directory = () => call<LearningMaterialPage>({ type: 'host.learning.materials', task_id })
+    await materialRequest(page, task_id, older, [])
+    const old = (await directory()).materials[0]!
+    await app.evaluate((_electron, { root, request }) => {
+      const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3')
+      const database = new Database(`${root}/pliuna.sqlite`)
+      try { database.prepare('UPDATE harness_runs SET variant_version=1 WHERE request_id=?').run(request) }
+      finally { database.close() }
+    }, { root, request: old.request_id })
+    const oldUnavailable = async () => {
+      expect((await directory()).materials.some(item => item.document_id === old.document_id)).toBe(false)
+      expect(await request({ type: 'host.learning.fragment', task_id, material_id: old.document_id })).toMatchObject({ ok: false, error: { code: 'CONTENT_ACCESS_DENIED' } })
+      expect(await request({ type: 'export.prepare', task_id, answer_ids: [], material_selection: [{ document_id: old.document_id, version: old.version }] })).toMatchObject({ ok: false })
+    }
+    await oldUnavailable()
     await materialRequest(page, task_id, first, import_ids)
     const { document_id, version } = (await directory()).materials[0]!
     const fragment = await call<LearningFragment>({ type: 'host.learning.fragment', task_id, material_id: document_id })
@@ -196,6 +211,8 @@ test('exports the fixed, authorized version of a new learning material to standa
     expect(answersHtml).toContain('PRIVATE_CONFIRMED_FEEDBACK')
     expect(answersHtml).not.toMatch(/PRIVATE_UNSUBMITTED_DRAFT|PRIVATE_RUBRIC|PRIVATE_SOLUTION/)
     await panel().getByRole('button', { name: '关闭导出' }).click()
+    const begin = async () => (await call<{ reservation: { token: string } }>({ type: 'maintenance.begin' })).reservation.token
+    const point = (await call<{ active: { id: string; database_sha256: string } }>({ type: 'maintenance.create', token: await begin(), inputs_saved: true, replace_id: null })).active
 
     await open(); await prepare()
     await expect(preview().getByRole('heading', { name: 'Revised explanation' })).toBeVisible()
@@ -218,6 +235,21 @@ test('exports the fixed, authorized version of a new learning material to standa
     const interrupted = (await jobs())[0]!
     await app.close(); app = await launchExportApp(root); page = await app.firstWindow()
     await expect.poll(jobs).toEqual(expect.arrayContaining([expect.objectContaining({ id: original.id, phase: 'saved' }), expect.objectContaining({ id: interrupted.id, phase: 'interrupted' })]))
+    await call({ type: 'export.cancel', task_id, operation_id: interrupted.id })
+    await oldUnavailable()
+    const later = await call<{ task: { id: string } }>({ type: 'task.create', title: 'Created after the recovery point' })
+    await call({ type: 'maintenance.restore', token: await begin(), point_id: point.id, database_sha256: point.database_sha256, inputs_saved: true, confirm_replace_newer_data: true })
+    expect((await call<{ id: string }[]>({ type: 'host.tasks' })).map(task => task.id)).not.toContain(later.task.id)
+    await oldUnavailable()
+    expect(await call({ type: 'host.learning.practice', task_id, action: 'receipt', question, intent_key })).toMatchObject({ answer_id: receipt.answer_id })
+    expect(await call<LearningFragment>({ type: 'host.learning.fragment', task_id, material_id: document_id, version })).toEqual(fragment)
+    const restoredJob = await call<{ id: string }>({ type: 'export.prepare', task_id, answer_ids: [], material_selection: [{ document_id, version }] })
+    const restoredKey = { task_id, operation_id: restoredJob.id }
+    await expect.poll(async () => (await call<{ phase: string }>({ type: 'export.status', ...restoredKey })).phase).toBe('preview')
+    const restored = await call<{ html: string }>({ type: 'export.preview', ...restoredKey })
+    expect(restored.html).toContain('Original explanation')
+    expect(restored.html).not.toMatch(/V1_FORBIDDEN_BODY|Revised explanation/)
+    await info.attach('material-restore-identities', { contentType: 'application/json', body: JSON.stringify({ point: point.id, old: old.document_id, document_id, version, answer: receipt.answer_id, export: restoredJob.id }) })
   } finally {
     await app?.close().catch(() => {}); await model.close(); await rm(root, { recursive: true, force: true })
   }
