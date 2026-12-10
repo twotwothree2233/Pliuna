@@ -6,11 +6,12 @@ import { createRequire } from 'node:module'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { HostResponse } from '../../src/shared/types'
+import type { HostResponse, Snapshot } from '../../src/shared/types'
+import type { PracticeState } from '../../src/shared/learning-practice'
 import type { LearningMaterialPage, MaterialQuestion } from '../../src/shared/learning-presentation'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { openRequestQueue } from '../helpers/agent-ui'
-import { reflectionModelId, test } from '../helpers/desktop-learning-model'
+import { reflectionBundle, reflectionModelId, test } from '../helpers/desktop-learning-model'
 import { closeSettings, openSettings } from '../helpers/settings-ui'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
@@ -189,13 +190,20 @@ for (const scenario of ['bound', 'partial', 'retry', 'parallel', 'cancel', 'conf
       } else {
         const file = join(root, 'selection.txt')
         await writeFile(file, 'SELECTION'); await bind([file])
+        await input.fill('带材料的未发送草稿')
         await page.getByRole('button', { name: '＋ 新建任务', exact: true }).click()
-        await expect(page.getByRole('dialog', { name: '新建任务' })).toHaveCount(0)
+        const creation = page.getByRole('dialog', { name: '新建任务' })
+        await creation.getByLabel('任务名称').fill('材料草稿之外的任务')
+        await creation.getByRole('button', { name: '创建任务', exact: true }).click()
+        await expect(page.locator('.task-heading h1')).toHaveText('材料草稿之外的任务')
+        await expect(input).toHaveValue('')
+        await expect(page.getByRole('button', { name: '本次请求材料（1/50）', exact: true })).toHaveCount(0)
+        await page.locator('.task-row').filter({ hasText: '请求验收' }).click()
         await openSettings(page, '存储与恢复'); await closeSettings(page)
+        await expect(input).toHaveValue('带材料的未发送草稿')
         await expect(page.getByRole('button', { name: '本次请求材料（1/50）', exact: true })).toBeVisible()
         await page.getByRole('button', { name: '取消绑定 selection.txt', exact: true }).click()
-        await page.getByRole('button', { name: '＋ 新建任务', exact: true }).click()
-        await expect(page.getByRole('dialog', { name: '新建任务' })).toBeVisible()
+        await expect(page.getByRole('button', { name: '本次请求材料（1/50）', exact: true })).toHaveCount(0)
         expect(await list()).toEqual([])
       }
       expect(errors).toEqual([])
@@ -223,7 +231,7 @@ for (const mode of ['submit', 'lookup', 'switch', 'reload'] as const) {
       const submit = async (text: string) => { await input.fill(text); await send.click() }
       const lookup = page.getByRole('button', { name: '核对原请求', exact: true })
       const { workspace_generation } = await call<{ workspace_generation: string }>({ type: 'task.snapshot', task_id })
-      const storageKey = `pliuna.learning.submission.v2:${JSON.stringify([workspace_generation, task_id, 'composer'])}`
+      const storageKey = `pliuna.learning.submission.v3:${JSON.stringify([workspace_generation, task_id, 'composer'])}`
       const pending = () => page.evaluate(key => localStorage.getItem(key), storageKey)
       const state = () => app.evaluate(({ ipcMain }) => (ipcMain as any).receiptTestState)
       const release = () => app.evaluate(({ ipcMain }) => (ipcMain as any).releaseReceiptTest?.())
@@ -318,6 +326,21 @@ for (const mode of ['not-forwarded', 'retry-original', 'accepted-restart', 'aban
       const abandon = () => page.getByRole('button', { name: '放弃原提交', exact: true })
       const state = () => app.evaluate(({ ipcMain }) => (ipcMain as any).composerTest)
       const list = async () => (await call<{ items: RequestRow[] }>({ type: 'request.list', task_id })).items
+      const materials = page.getByRole('dialog', { name: '本次请求材料' })
+      const chooseAttachment = async (name: string) => {
+        await page.getByRole('button', { name: /导入或选择学习资料|本次请求材料（/ }).click()
+        await materials.getByRole('checkbox', { name: new RegExp(`${name}.*字节`) }).check()
+        await materials.getByRole('button', { name: '完成选择' }).click()
+      }
+      if (mode === 'retry-original') {
+        for (const name of ['Original attachment', 'Next attachment']) {
+          const { items: [created] } = await call<{ items: { operation_id: string }[] }>({ type: 'material.text', task_id, display_name: name, text: `Content for ${name}.` })
+          await expect.poll(async () => (await call<{ items: { operation_id: string; state: string }[] }>({ type: 'material.list', task_id })).items.find(item => item.operation_id === created!.operation_id)?.state).toBe('success')
+        }
+        await chooseAttachment('Original attachment')
+        await page.getByRole('button', { name: '开始辅导', exact: true }).click()
+        await page.getByRole('combobox', { name: '新学习问题' }).selectOption('hint')
+      }
       await app.evaluate(({ ipcMain }, mode) => {
         const host = ipcMain as any, handlers = host._invokeHandlers, original = handlers.get('pliuna:request')
         host.composerTest = { attempts: [], abandoned: false }
@@ -355,16 +378,29 @@ for (const mode of ['not-forwarded', 'retry-original', 'accepted-restart', 'aban
       const { attempts: [original] } = await state()
       const request_key = original.request_key
       if (mode === 'retry-original') {
+        expect(original).toMatchObject({ model_config_id: reflectionModelId, learning_guidance: { kind: 'new', mode: 'hint' } })
+        expect(original.resource_ids).toHaveLength(1)
         await open('Independent composer'); await expect(lookup()).toBeHidden()
+        await input().fill('other task draft')
         await open('Recoverable composer'); await expect(retry()).toBeEnabled()
+        await expect(input()).toHaveValue('original payload')
+        await expect(page.getByRole('button', { name: '取消绑定 Original attachment', exact: true })).toBeVisible()
+        await expect(page.getByRole('combobox', { name: '新学习问题' })).toHaveValue('hint')
         await lookup().click(); await expect(page.getByText(/暂未查到原请求/)).toBeVisible()
         expect((await state()).attempts).toHaveLength(1)
-        await input().fill('next draft'); await page.getByRole('button', { name: '开始辅导', exact: true }).click()
+        await input().fill('next draft'); await page.getByRole('combobox', { name: '新学习问题' }).selectOption('example')
+        await page.getByRole('button', { name: '取消绑定 Original attachment', exact: true }).click()
+        await chooseAttachment('Next attachment')
         await retry().click(); await expect(lookup()).toBeHidden(); await expect(input()).toHaveValue('next draft')
+        await expect(page.getByRole('combobox', { name: '新学习问题' })).toHaveValue('example')
+        await expect(page.getByRole('button', { name: '取消绑定 Next attachment', exact: true })).toBeVisible()
         const { attempts } = await state(), saved = await list()
         expect(attempts).toEqual([original, original]); expect(saved).toEqual([expect.objectContaining({ text: 'original payload' })])
+        await open('Independent composer'); await expect(input()).toHaveValue('other task draft')
+        await open('Recoverable composer'); await expect(input()).toHaveValue('next draft')
         await info.attach('composer-retry', { contentType: 'application/json', body: JSON.stringify({ request_key, attempted_sends: attempts.length,
-          accepted_rows: saved.length, retained_draft: await input().inputValue() }) })
+          accepted_rows: saved.length, original_model: original.model_config_id, original_material: original.resource_ids, original_link: original.learning_guidance,
+          retained_draft: await input().inputValue() }) })
         return
       }
       if (mode === 'late-abandon') {
@@ -381,7 +417,7 @@ for (const mode of ['not-forwarded', 'retry-original', 'accepted-restart', 'aban
       }
       await restart(); await expect(lookup()).toBeEnabled(); await expect(retry()).toHaveCount(0)
       const { workspace_generation } = await call<{ workspace_generation: string }>({ type: 'task.snapshot', task_id })
-      expect(await page.evaluate(key => localStorage.getItem(key), `pliuna.learning.submission.v2:${JSON.stringify([workspace_generation, task_id, 'composer'])}`)).toBe(request_key)
+      expect(await page.evaluate(key => localStorage.getItem(key), `pliuna.learning.submission.v3:${JSON.stringify([workspace_generation, task_id, 'composer'])}`)).toBe(request_key)
       const before = await call<RequestRow | { state: 'abandoned'; request_key: string }>({ type: 'host.learning.request', task_id, request_key })
       await input().fill('post-restart draft'); await lookup().click(); await expect(lookup()).toBeHidden(); await expect(input()).toHaveValue('post-restart draft')
       const after = await call<RequestRow | { state: 'abandoned'; request_key: string }>({ type: 'host.learning.request', task_id, request_key })
@@ -420,16 +456,29 @@ test('orders same-key admission and maintenance across desktop and two Web clien
   const provider = await modelServer(({ body }, response) => {
     if (synthetic(body, response)) return
     const messages = body.messages as { role: string; content?: string; tool_call_id?: string }[]
+    if (messages.some(item => item.content === 'Wait for this bound form.' || item.content === 'Competing bound form.')) {
+      if (messages.some(item => item.tool_call_id === 'matrix-exact-feedback')) return textStream(response, '')
+      const checked = messages.find(item => item.tool_call_id === 'matrix-read-exact')
+      if (checked) {
+        expect(JSON.parse(checked.content!).data.submitted_answer).toMatchObject({ response: 'One answer in three clients' })
+        return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: 'Feedback for the one exact answer.', finish: true }, '', 'matrix-exact-feedback')
+      }
+      if (messages.some(item => item.tool_call_id === 'matrix-await-exact')) return toolStream(response, 'read_learning_attempt', {}, '', 'matrix-read-exact')
+      return toolStream(response, 'await_learning_answer', {}, '', 'matrix-await-exact')
+    }
     if (messages.at(-1)?.role === 'tool') return textStream(response, '')
-    if ([...messages].reverse().find(item => item.role === 'user')?.content === 'Publish the matrix exercise.')
+    const prompt = [...messages].reverse().find(item => item.role === 'user')?.content
+    if (prompt === 'Publish the matrix exercise.')
       return toolStream(response, 'publish_learning_material', { title: 'Admission exercise', finish: true, blocks: [{ kind: 'exercise', label: 'Original question', question: 'Which mark is nearer?', choices: ['First', 'Second'] }] }, '', 'practice-seed')
-    return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: 'Check the distance between the original marks.' }, '', 'matrix-feedback')
+    if (prompt === 'Publish the managed matrix question.') return toolStream(response, 'publish_learning_pages', { pages: [{ slot: 'form', bundle: reflectionBundle }] }, '', 'managed-matrix-form')
+    return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: prompt?.startsWith('Parallel material feedback ') ? prompt : 'Check the distance between the original marks.' }, '', 'matrix-feedback')
   })
   const client = async () => {
     const opened = app.waitForEvent('window')
-    await app.evaluate(({ BrowserWindow }, url) => { const window = new BrowserWindow({ show: false }); void window.loadURL(url) }, `http://127.0.0.1:${port}`)
+    await app.evaluate(({ BrowserWindow }, url) => { const window = new BrowserWindow({ show: false, width: 1440, height: 960 }); void window.loadURL(url) }, `http://127.0.0.1:${port}`)
     const page = await opened
     await page.waitForFunction(() => !!window.pliuna)
+    await page.setViewportSize({ width: 1440, height: 960 })
     return page
   }
   const request = (page: Page, input: HostRequest) => page.evaluate(sendTestRequest, input)
@@ -501,6 +550,69 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     }
     const peerWrites = await count(peer)
     expect(peerWrites).toEqual({ requests: 2, inputs: 2, practice_inputs: 0, answers: 0, runs: 2, feedback: 0 })
+    const exactTitle = 'Precise three-client matrix', exactTask = await createTask(exactTitle)
+    const send = (task_id: string, text: string, extra: Partial<Extract<HostRequest, { type: 'request.submit' }>> = {}) => ({
+      type: 'request.submit' as const, task_id, request_key: randomUUID(), text, model_config_id: practiceModel, resource_ids: [], import_ids: [], ...extra,
+    })
+    const runState = (task_id: string, request_id: string) => invoke<RequestRow>(desktop, { type: 'request.status', task_id, request_id })
+    const prepared = await invoke<RequestRow>(desktop, send(exactTask, 'Publish the managed matrix question.'))
+    await expect.poll(() => runState(exactTask, prepared.request_id)).toMatchObject({ run_state: 'completed' })
+    const exactSnapshot = () => invoke<Snapshot>(desktop, { type: 'task.snapshot', task_id: exactTask })
+    const form = (await exactSnapshot()).views[0]!
+    const exactQuestion = { view_id: form.id, view_revision: form.revision, form_id: form.bundle.forms[0]!.id }
+    const binding = { ...exactQuestion, intent_key: randomUUID() }
+    const dualTask = evidence[0]!.task_id, dualMaterial = (await invoke<LearningMaterialPage>(desktop, { type: 'host.learning.materials', task_id: dualTask })).materials[0]!
+    const dualQuestion = { document_id: dualMaterial.document_id, block_id: 'block-1', question_revision: 1 }
+    const dualView = () => invoke<PracticeState>(desktop, { type: 'host.learning.practice', task_id: dualTask, question: dualQuestion, action: 'view' })
+    const dualAnswer = (await dualView()).attempts[0]!
+    const materialInput = { material_question: dualQuestion, intent_key: dualAnswer.intent_key, answer_id: dualAnswer.answer_id! }
+    const exactSends = [send(exactTask, 'Wait for this bound form.', { learning_feedback: binding }), send(exactTask, 'Competing bound form.', { learning_feedback: binding })]
+    const feedbackSends = [send(dualTask, 'Parallel material feedback A', { learning_feedback: materialInput }), send(dualTask, 'Parallel material feedback B', { learning_feedback: materialInput })]
+    const openTask = (page: Page, title: string) => page.locator('.task-row').filter({ hasText: title }).click()
+    await Promise.all([desktop, webA, webB].map(page => page.reload()))
+    await Promise.all([openTask(desktop, exactTitle), openTask(webA, 'Admission matrix submit'), openTask(webB, 'Independent admission matrix')])
+    const [exactA, exactB, feedbackA, feedbackB, independent] = await Promise.all([
+      request(desktop, exactSends[0]!), request(webA, exactSends[1]!), invoke<RequestRow>(webA, feedbackSends[0]!), invoke<RequestRow>(webB, feedbackSends[1]!),
+      invoke<RequestRow>(webB, send(peer, 'Unrelated work in the same race.', { model_config_id: reflectionModelId })),
+    ])
+    expect([exactA, exactB].filter(result => result.ok)).toHaveLength(1)
+    expect([exactA, exactB].find(result => !result.ok)).toMatchObject({ error: { code: 'LEARNING_PRACTICE_INTENT_CONFLICT' } })
+    const winner = (exactA.ok ? exactA : exactB) as { ok: true; data: RequestRow }
+    expect(await invoke(webB, exactSends[exactA.ok ? 0 : 1]!)).toMatchObject({ request_id: winner.data.request_id, run_id: winner.data.run_id })
+    await expect.poll(() => runState(exactTask, winner.data.request_id)).toMatchObject({ run_state: 'waiting' })
+    const { state_revision } = await invoke<{ state_revision: number }>(webB, { type: 'draft.save', task_id: exactTask,
+      view_id: form.id, view_revision: form.revision, expected_state_revision: form.state_revision, fields: [{ path: '/response', value: 'One answer in three clients' }] })
+    const exactAnswer = { type: 'answer.submit', task_id: exactTask, ...binding, expected_state_revision: state_revision, request_key: randomUUID() } as const
+    const submitted = await Promise.all([invoke<{ answer_id: string }>(desktop, exactAnswer), invoke<{ answer_id: string }>(webB, exactAnswer)])
+    expect(submitted[0]).toEqual(submitted[1])
+    await expect.poll(() => runState(exactTask, winner.data.request_id)).toMatchObject({ run_state: 'completed' })
+    for (const [task, id] of [[dualTask, feedbackA.request_id], [dualTask, feedbackB.request_id], [peer, independent.request_id]] as const) {
+      await expect.poll(() => runState(task, id)).toMatchObject({ run_state: 'completed' })
+    }
+    const facts = await app.evaluate((_electron, { root, task }) => {
+      const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3')
+      const db = new Database(`${root}/pliuna.sqlite`, { readonly: true })
+      try { return db.prepare(`SELECT (SELECT count(*) FROM learning_form_practice_owners WHERE task_id=@task) owners,
+        (SELECT count(*) FROM requests WHERE task_id=@task) requests,
+        (SELECT count(*) FROM records WHERE task_id=@task AND kind='message.user') inputs,
+        (SELECT count(*) FROM answers WHERE task_id=@task) answers,
+        (SELECT count(*) FROM harness_input_handoffs i JOIN learning_form_practice_owners o ON o.work_id=i.work_id
+            WHERE o.task_id=@task AND i.kind='learning.form.answer' AND i.accepted_round IS NOT NULL) handoffs,
+        (SELECT count(*) FROM learning_feedback_receipts WHERE task_id=@task) feedback`).get({ task }) }
+      finally { db.close() }
+    }, { root, task: exactTask })
+    expect(facts).toEqual({ owners: 1, requests: 2, inputs: 2, answers: 1, handoffs: 1, feedback: 1 })
+    const dualFeedback = (await dualView()).attempts
+    expect(dualFeedback).toEqual([expect.objectContaining({ answer_id: dualAnswer.answer_id, feedback_request_id: expect.any(String) })])
+    expect([feedbackA.request_id, feedbackB.request_id]).toContain(dualFeedback[0]!.feedback_request_id)
+    expect(dualFeedback[0]!.request_id).toBe(dualFeedback[0]!.feedback_request_id)
+    const postRaceDualWrites = await count(dualTask)
+    expect(postRaceDualWrites).toEqual({ requests: 4, inputs: 1, practice_inputs: 3, answers: 1, runs: 4, feedback: 3 })
+    const selected = await Promise.all([desktop, webA, webB].map(page => page.locator('.task-heading h1').textContent()))
+    expect(selected).toEqual([exactTitle, 'Admission matrix submit', 'Independent admission matrix'])
+    await info.attach('exact-three-client-race', { contentType: 'application/json', body: JSON.stringify({ exactRequest: winner.data.request_id,
+      answer: submitted[0], facts, dualFeedback, feedbackRequests: [feedbackA.request_id, feedbackB.request_id], selected,
+      sends: { competing: exactSends.length, replay: 1, answer: submitted.length, materialFeedback: feedbackSends.length, independent: 1 } }) })
     const stopOrders = []
     for (const first of ['stop', 'answer'] as const) {
       const task_id = await createTask(`Independent answer before ${first}`)
@@ -545,8 +657,9 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     for (const row of evidence) {
       expect(await invoke(desktop, { type: 'host.learning.request', task_id: row.task_id, request_key: row.request_key })).toMatchObject(
         row.winner === 'submit' ? { request_id: (row.result as RequestRow).request_id, run_id: (row.result as RequestRow).run_id } : { state: 'abandoned', request_key: row.request_key })
-      expect(await count(row.task_id)).toEqual(row.writes)
+      expect(await count(row.task_id)).toEqual(row.task_id === dualTask ? postRaceDualWrites : row.writes)
     }
+    expect((await dualView()).attempts).toEqual(dualFeedback)
     for (const { first, lookup, after } of stopOrders) {
       const result = await invoke(desktop, lookup)
       if (first === 'answer') expect(result).toMatchObject({ state: 'answer_accepted', answer: { answer_id: expect.any(String) } })
@@ -555,12 +668,36 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     }
     const staleWeb = await client(), { task_id, question } = retained
     const old = await invoke<{ runtime_epoch: string; workspace_generation: string }>(staleWeb, { type: 'task.snapshot', task_id })
+    await openTask(staleWeb, exactTitle)
+    await staleWeb.getByRole('tab', { name: '内容', exact: true }).click()
+    const afterPointSends: Extract<HostRequest, { type: 'answer.submit' }>[] = []
+    await staleWeb.route('**/_pliuna/request', async route => {
+      const wire = route.request().postDataJSON() as HostRequest
+      if (wire.type !== 'answer.submit') return route.continue()
+      afterPointSends.push(wire)
+      expect((await route.fetch()).ok()).toBe(true)
+      await route.abort('failed')
+    })
+    await staleWeb.getByLabel('你的想法').fill('这份普通作答只存在于恢复点之后')
+    await staleWeb.getByRole('button', { name: '提交答案', exact: true }).click()
+    const oldFormPanel = staleWeb.getByRole('region', { name: '原交卷恢复' })
+    await expect(oldFormPanel.getByRole('button', { name: '查询已保存作答状态' })).toBeEnabled()
+    const managedKey = afterPointSends[0]!.request_key
+    expect(await invoke(staleWeb, { type: 'host.learning.request', task_id: exactTask, request_key: managedKey })).toMatchObject({ state: 'answer_accepted' })
+    const oldSlot = `pliuna.learning.submission.v3:${JSON.stringify([old.workspace_generation, exactTask, ['managed-form', exactQuestion.view_id, exactQuestion.form_id, exactQuestion.view_revision]])}`
+    expect(await staleWeb.evaluate(slot => sessionStorage.getItem(slot), oldSlot)).toBe(managedKey)
     const newReservation = await invoke<{ reservation: { token: string } }>(desktop, { type: 'maintenance.begin' })
     await invoke(desktop, { type: 'maintenance.restore', token: newReservation.reservation.token, point_id: published.active.id,
       database_sha256: published.active.database_sha256, inputs_saved: true, confirm_replace_newer_data: true })
     const fresh = await invoke<typeof old>(desktop, { type: 'task.snapshot', task_id })
     expect(fresh.runtime_epoch).not.toBe(old.runtime_epoch)
     expect(fresh.workspace_generation).not.toBe(old.workspace_generation)
+    await expect(oldFormPanel).toHaveCount(0)
+    await expect(staleWeb.getByRole('button', { name: '提交答案', exact: true })).toBeEnabled()
+    expect(afterPointSends).toHaveLength(1)
+    expect(await staleWeb.evaluate(slot => sessionStorage.getItem(slot), oldSlot)).toBe(managedKey)
+    expect(await invoke(desktop, { type: 'host.learning.request', task_id: exactTask, request_key: managedKey })).toBeNull()
+    expect((await exactSnapshot()).answer_total).toBe(1)
     const request_key = randomUUID(), intent_key = randomUUID(), oldIdentity = { task_id, expected_epoch: old.runtime_epoch, request_key }
     const staleActions: HostRequest[] = [
       { type: 'request.submit', ...oldIdentity, text: 'Stale answer', model_config_id: practiceModel, resource_ids: [], import_ids: [],
@@ -574,6 +711,8 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     expect(await invoke(desktop, { type: 'host.learning.practice', task_id, question, action: 'view' })).toMatchObject({ current: true, attempts: [] })
     expect(await invoke(desktop, { type: 'request.list', task_id })).toMatchObject({ items: [{ text: 'Publish the matrix exercise.' }] })
     await info.attach('three-client-admission', { contentType: 'application/json', body: JSON.stringify({ evidence, stopOrders, peer, peerWrites,
-      reservationResults: attempts.map(result => result.ok ? 'granted' : result.error.code), point: published.active.id, staleResults }, null, 2) })
+      reservationResults: attempts.map(result => result.ok ? 'granted' : result.error.code), point: published.active.id, staleResults,
+      managedAfterPoint: { key: managedKey, sends: afterPointSends.length, hidden: await oldFormPanel.count() === 0,
+        lookupAfterRestore: null, retainedAnswers: (await exactSnapshot()).answer_total } }, null, 2) })
   } finally { await app.close().catch(() => {}); await provider.close(); await rm(root, { recursive: true, force: true }) }
 })

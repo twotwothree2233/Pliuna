@@ -37,7 +37,7 @@ import { authorityLearningVariant } from './learning/harness-variant'
 import { validPractice } from './learning/material-practice'
 import { LearningMaterials } from './learning/materials'
 import type { ExportMaterialBinding } from './learning/material-export'
-import { assertOpenFormIntent,exportLearningFeedback,learningFormFeedback,verifyLearningFeedback,wakeLearningFeedback } from './learning/practice'
+import { assertOpenFormIntent,exportLearningFeedback,learningFormFeedback,retireUnownedFormPractice,verifyLearningFeedback } from './learning/practice'
 import { encodeLearningEditBody,learningBlockInput,learningMaterialEdits } from './learning/presentation'
 import type { LearningPublicationHost,PageCandidate,PublishedLearningPages } from './learning/publication'
 import { StructuredHandouts,handoutOperation } from './learning/structured-handout'
@@ -256,6 +256,7 @@ export class RuntimeStore {
   }
   private recoverLearningRuns(): void {
     if (this.learningStorageReady) {
+      retireUnownedFormPractice(this.db, this.learningHarness.kernel)
       this.learningHarness.kernel.restore(this.epoch, ['approval'], authorityLearningVariant.identity,
         (run, workId, operation, tool) => this.learningHarness.observeRetiredDelegatedEffect(run, workId, operation, tool))
       this.restoreStagedPluginApprovals()
@@ -1546,7 +1547,7 @@ export class RuntimeStore {
       message_requests: this.requests.messageRequests(taskId),
       surface_updates: [...this.surfaceWaiters].filter(([action, w]) => w.taskId === taskId && (this.db.prepare(`SELECT 1 FROM actions a WHERE a.id=? AND a.task_id=? ${this.boardApprovalFilter()}`).get(action, taskId))).map(([action_id, w]) => ({ action_id, run_id: w.runId, request: { input: { operations: (w.request as Row).input.operations.map((op: Row) => ({ type: op.type, ...(op.view_id ? { view_id: op.view_id } : {}) })) } }, request_truncated: true, reset_requires_confirmation: w.reset, expires_at: w.expires })),
       runs: harness?.runs.map(({ preview: _preview, ...run }) => run) ?? [],
-      records: boundedRecent((this.db.prepare(`SELECT id,kind,created_at,CASE WHEN length(CAST(payload_json AS BLOB))<=4096 THEN payload_json ELSE json_object('text',substr(json_extract(payload_json,'$.text'),1,600),'truncated',json('true'),'original_event_id',id) END payload_json FROM records r WHERE task_id=? ${boardRecords} ORDER BY sequence DESC LIMIT 200`).all(taskId) as Row[]).map(r => ({ id: r.id, kind: r.kind, payload: snapshotValue(r.payload_json, { kind: 'event', id: r.id }), created_at: r.created_at })), 96 * 1024).reverse(),
+      records: boundedRecent((this.db.prepare(`SELECT id,kind,created_at,CASE WHEN length(CAST(payload_json AS BLOB))<=4096 THEN payload_json ELSE json_object('text',substr(json_extract(payload_json,'$.text'),1,600),'truncated',json('true'),'original_event_id',id,'feedback_for',json_extract(payload_json,'$.feedback_for')) END payload_json FROM records r WHERE task_id=? ${boardRecords} ORDER BY sequence DESC LIMIT 200`).all(taskId) as Row[]).map(r => ({ id: r.id, kind: r.kind, payload: snapshotValue(r.payload_json, { kind: 'event', id: r.id }), created_at: r.created_at })), 96 * 1024).reverse(),
       answer_total: this.one('SELECT count(*) AS n FROM answers WHERE task_id=?', taskId).n,
       answers: boundedRecent((this.db.prepare("SELECT id,created_at,CASE WHEN length(CAST(raw_json AS BLOB))+length(CAST(value_json AS BLOB))<=4096 THEN raw_json ELSE 'null' END raw_json,CASE WHEN length(CAST(raw_json AS BLOB))+length(CAST(value_json AS BLOB))<=4096 THEN value_json END value_json FROM answers WHERE task_id=? ORDER BY rowid DESC LIMIT 200").all(taskId) as Row[]).map(a => ({ id: a.id, raw: JSON.parse(a.raw_json), value: a.value_json === null ? null : JSON.parse(a.value_json), ...(a.value_json === null ? { truncated: true } : {}), created_at: a.created_at })), 96 * 1024).reverse()
     }
@@ -2650,12 +2651,11 @@ export class RuntimeStore {
     this.task(r.task_id)
     const { task_id, expected_epoch: _epoch, request_key, intent_key: explicitIntent, ...payload } = r
     const intent_key = explicitIntent ?? `submission:${request_key}`
-    let accepted = false
-    const receipt = this.requests.submitIndependent(task_id, request_key, { ...payload, intent_key }, () => {
+    return this.requests.submitIndependent(task_id, request_key, { ...payload, intent_key }, () => {
       const prior = answerReceipt(this.db, r, intent_key)
       const binding = explicitIntent ? { intent_key: explicitIntent } : {}
       if (prior) return { ...prior, ...binding }
-      if (explicitIntent) assertOpenFormIntent(this.db, r, explicitIntent)
+      const practiceWork = explicitIntent ? assertOpenFormIntent(this.db, r, explicitIntent) : undefined
       const v = this.view(r.task_id, r.view_id, r.view_revision, r.expected_state_revision), bundle = this.bundle(v.bundle_resource_id), draft = JSON.parse(v.draft_json)
       const value = answerValues(bundle, draft, r.form_id), raw: Row = {}
       for (const field of bundle.forms.find(f => f.id === r.form_id)!.fields) { const val = getField(draft, field); if (val !== undefined) setField(raw, field, val) }
@@ -2664,13 +2664,10 @@ export class RuntimeStore {
       this.db.prepare('INSERT INTO answers VALUES (?,?,?,?,?,?,?,?)').run(answerId, r.task_id, history.id, r.form_id, json(raw), json(value), eventId, now())
       if (this.learningStorageReady) this.learningHarness.continuity.formal(r, answerId)
       saveAnswerReceipt(this.db, r, intent_key, answerId)
-      wakeLearningFeedback(this.db, this.learningHarness.kernel, r, intent_key, answerId)
+      if (practiceWork) this.learningHarness.matchFormPractice(task_id, practiceWork)
       this.db.prepare('UPDATE views SET auto_edit_valid=0 WHERE id=?').run(v.id)
-      accepted = true
       return { answer_id: answerId, event_id: eventId, ...binding }
     }, 'ANSWER_INTENT_CONFLICT')
-    if (accepted && this.learningStorageReady) this.learningHarness.wakeInputWaits(task_id)
-    return receipt
   }
   private purge(taskId: string): void {
     // Marked deleting before cleanup; a crash can only resume deletion, never restore access.

@@ -6,7 +6,66 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
+import type { Snapshot } from '../../src/shared/types'
 const electronPath: string = createRequire(import.meta.url)('electron')
+
+test('keeps only the managed form identity and original key through restart', async ({ reflectionModel }) => {
+  test.setTimeout(60_000)
+  const directory = await mkdtemp(join(tmpdir(), 'pliuna-form-restart-'))
+  const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '',
+    ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: directory } })
+  let app = await launch(), page = await app.firstWindow()
+  try {
+    await page.getByRole('button', { name: '创建第一个任务' }).click(); await page.getByLabel('任务名称').fill('原交卷重启'); await page.getByRole('button', { name: '创建任务', exact: true }).click()
+    await reflectionModel(page); await page.getByLabel('想从哪里开始？').fill('发布原题')
+    await page.getByRole('button', { name: '发送消息', exact: true }).click(); await openPublishedContent(page)
+    const snapshot = await page.evaluate(async () => {
+      const tasks = await window.pliuna.request({ type: 'host.tasks' })
+      if (!tasks.ok) throw Error(tasks.error.code)
+      const result = await window.pliuna.request({ type: 'task.snapshot', task_id: (tasks.data as { id: string }[])[0]!.id })
+      if (!result.ok) throw Error(result.error.code)
+      return result.data as Snapshot
+    })
+    const task_id = snapshot.task.id, view = snapshot.views[0]!, form = view.bundle.forms[0]!.id
+    const legacy = `pliuna.learning.submission.v2:${JSON.stringify([snapshot.workspace_generation, task_id, `form:${view.id}:${view.revision}`])}`
+    const slot = `pliuna.learning.submission.v3:${JSON.stringify([snapshot.workspace_generation, task_id, ['managed-form', view.id, form, view.revision]])}`
+    await page.evaluate(legacy => localStorage.setItem(legacy, crypto.randomUUID()), legacy)
+    const content = () => page.getByRole('tab', { name: '内容', exact: true }).click()
+    const lookup = () => page.getByRole('button', { name: '查询已保存作答状态' })
+    await page.getByRole('tab', { name: '材料', exact: true }).click(); await content()
+    await expect(lookup()).toHaveCount(0)
+    await app.evaluate(({ ipcMain }) => {
+      const handlers = (ipcMain as any)._invokeHandlers, original = handlers.get('pliuna:request')
+      handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
+        const result = await original(event, input)
+        if (input.type !== 'answer.submit') return result
+        handlers.set('pliuna:request', original)
+        ;(ipcMain as any).formKey = input.request_key
+        return { ok: false, error: { code: 'UNKNOWN_RESULT', requestDispatch: 'unknown', message: 'Injected response loss' } }
+      })
+    })
+    await page.getByLabel('你的想法').fill('正文只入已保存答卷')
+    await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
+    await page.getByRole('button', { name: '提交答案', exact: true }).click()
+    await expect(lookup()).toBeEnabled()
+    const originalKey = await app.evaluate(({ ipcMain }) => (ipcMain as { formKey?: string }).formKey)
+    expect(typeof originalKey).toBe('string')
+    expect(await page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith('pliuna.learning.submission.v3:') && key.includes('managed-form')))).toEqual([[slot, originalKey]])
+    await page.getByRole('tab', { name: '材料', exact: true }).click(); await content()
+    await expect(page.getByRole('button', { name: '用原内容重试' })).toBeEnabled()
+    await page.getByRole('tab', { name: '材料', exact: true }).click()
+    await app.close(); app = await launch(); page = await app.firstWindow()
+    await page.locator('.task-row').filter({ hasText: '原交卷重启' }).click()
+    await expect(lookup()).toBeEnabled(); await expect(page.getByRole('button', { name: '放弃原提交' })).toBeEnabled()
+    await expect(page.getByRole('button', { name: '用原内容重试' })).toHaveCount(0)
+    await lookup().click(); await expect(page.getByRole('region', { name: '原交卷恢复' })).toContainText('已找到原作答')
+    expect(await page.evaluate(slot => localStorage.getItem(slot), slot)).toBeNull()
+    expect(await page.evaluate(legacy => localStorage.getItem(legacy), legacy)).toMatch(/[a-f0-9-]{36}/)
+    const receipt = await page.evaluate(sendTestRequest, { type: 'host.learning.request' as const, task_id, request_key: originalKey! })
+    expect(receipt).toMatchObject({ ok: true, data: { state: 'answer_accepted', request_key: originalKey } })
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
+})
+
 for (const scenario of ['save-cancel-replace-delete', 'input-conflict', 'save-failure', 'unknown-result', 'answer-unknown', 'active-run'] as const) test('isolated recovery desktop: ' + scenario, async ({ reflectionModel }) => {
   test.setTimeout(60000)
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-recovery-desktop-'))

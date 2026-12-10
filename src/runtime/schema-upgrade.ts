@@ -81,7 +81,7 @@ function installBusinessExtensions(db: Database.Database): void {
 
 export function assertLearningPreflight(db: Database.Database): void {
   assertCurrentBusinessFormat(db)
-  for (const table of ['harness_runs', 'harness_work', 'harness_delivery_receipts', 'learning_answer_intents', 'learning_feedback_receipts']) {
+  for (const table of ['harness_runs', 'harness_work', 'harness_delivery_receipts', 'learning_answer_intents', 'learning_feedback_receipts', 'learning_form_practice_owners']) {
     if (db.prepare(`PRAGMA foreign_key_check(${table})`).get()) fail('LEARNING_DB_PREFLIGHT', 'Learning execution references require reconciliation before accepting new work')
   }
   const invalid = db.prepare(`SELECT 1 FROM harness_runs h JOIN requests q ON q.id=h.request_id JOIN records r ON r.id=h.input_record_id
@@ -92,7 +92,14 @@ export function assertLearningPreflight(db: Database.Database): void {
     UNION ALL SELECT 1 FROM learning_answer_intents i JOIN answers a ON a.id=i.answer_id JOIN view_history v ON v.id=a.view_history_id
     WHERE a.task_id<>i.task_id OR v.task_id<>i.task_id OR a.form_id<>i.form_id OR v.view_id<>i.view_id OR v.view_revision<>i.view_revision
     UNION ALL SELECT 1 FROM learning_feedback_receipts f JOIN answers a ON a.id=f.answer_id JOIN records m ON m.id=f.message_id JOIN requests q ON q.id=f.request_id
-    WHERE a.task_id<>f.task_id OR m.task_id<>f.task_id OR q.task_id<>f.task_id OR m.kind<>'harness.answer' LIMIT 1`).get()
+    WHERE a.task_id<>f.task_id OR m.task_id<>f.task_id OR q.task_id<>f.task_id OR m.kind<>'harness.answer'
+    UNION ALL SELECT 1 FROM learning_form_practice_owners o JOIN requests q ON q.id=o.request_id JOIN harness_work w ON w.id=o.work_id
+      JOIN harness_runs h ON h.id=w.run_id
+    WHERE q.task_id<>o.task_id OR h.task_id<>o.task_id OR h.request_id<>o.request_id
+      OR json_extract(q.input_json,'$.learning_feedback.intent_key') IS NOT o.intent_key
+      OR json_extract(q.input_json,'$.learning_feedback.view_id') IS NOT o.view_id
+      OR json_extract(q.input_json,'$.learning_feedback.view_revision') IS NOT o.view_revision
+      OR json_extract(q.input_json,'$.learning_feedback.form_id') IS NOT o.form_id LIMIT 1`).get()
   if (invalid) fail('LEARNING_DB_PREFLIGHT', 'Learning records do not match their task and original version')
 }
 

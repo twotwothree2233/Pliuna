@@ -38,7 +38,7 @@ import { authorityLearningVariant,explicitPreparationWork,learningContext,learni
 import type { ExportLearningBody, ExportLearningMaterial, ExportMaterialBinding, ExportPracticeQuestion, ReadableExportBlock } from './material-export'
 import { MaterialPractice,materialPracticeContext, type QuestionSnapshot } from './material-practice'
 import type { LearningMaterials } from './materials'
-import { confirmLearningFeedback,formalLearningAnswer,formalPracticeContext,learningFormFeedback,type LearningFeedback } from './practice'
+import { confirmLearningFeedback,formAnswerWait,formalLearningAnswer,formalPracticeContext,learningFormFeedback,matchedFormAnswer,type LearningFeedback } from './practice'
 import { LearningPresentation,learningBlockInput,learningPresentationSchema,materialPresentationSchema,presentationText,publicExercise,type StoredLearningBlock } from './presentation'
 import { artifactSlot,deliveryKey,reconcileLearningPublication,workspacePageTools,type LearningPublicationHost } from './publication'
 import { learningDirectReply,learningDirectReplyDefinition } from './reply-tool'
@@ -265,21 +265,23 @@ export class LearningHarnessRuntime {
       AND p.decision='pending' AND p.validity='valid' AND p.expires_at>?`).get(task, key.subject, new Date().toISOString())
     if (key.kind === 'material.import') return this.materials.importStatus(task, key.subject).state !== 'pending'
     if (key.kind === 'learning.material.answer') return this.practice.submitted(task, key.subject)
-    if (key.kind === 'learning.form.answer') {
-      const raw = this.db.prepare("SELECT json_extract(input_json,'$.learning_feedback') FROM requests WHERE task_id=? AND id=?").pluck().get(task, key.subject) as string | undefined
-      return !!raw && !!formalLearningAnswer(this.db, task, JSON.parse(raw) as LearningFeedback)
-    }
     return false
   }
 
   private matchInput(owner: InputOwner, key: WaitKey) {
     if (key.kind === 'material.import' && !this.materialAccess(owner).importIds().includes(key.subject)) return true
+    if (key.kind === formAnswerWait) {
+      const answer = matchedFormAnswer(this.db, owner, key.subject)
+      return answer ? { inputId: answer } : false
+    }
     if (key.kind !== 'learning.clarification') return this.inputReady(owner.taskId, key)
     const result = learningClarificationResult(this.db, owner, key.subject)
     return result ? { inputId: result.answer.message_id } : false
   }
 
   private readInput(owner: InputOwner, reference: InputReference): InputReply | undefined {
+    if (reference.kind === formAnswerWait)
+      return matchedFormAnswer(this.db, owner, reference.subject) === reference.inputId ? { source: 'user', state: 'answered' } : undefined
     if (reference.kind !== 'learning.clarification') return
     const current = learningClarificationResult(this.db, owner, reference.subject)
     if (!current || current.answer.message_id !== reference.inputId || !this.resolveFlowResult(owner.taskId, { kind: 'message', id: reference.subject }, reference.subject))
@@ -349,6 +351,11 @@ export class LearningHarnessRuntime {
       return true
     }, task)
     this.kernel.wakeInputWaits((owner, key) => this.matchInput(owner, key), task)
+    this.pump()
+  }
+
+  matchFormPractice(task: string, workId: string): void {
+    this.kernel.wakeInputWaits((owner, key) => this.matchInput(owner, key), task, workId)
     this.pump()
   }
 
@@ -970,9 +977,10 @@ export class LearningHarnessRuntime {
             refreshResult: true, permitsIndependentReads: true,
             run: (_args, _signal, scope) => workspaceEffect(scope, () => {
               const key = materialBinding ? { kind: 'learning.material.answer', subject: materialBinding.intent_key }
-                : { kind: 'learning.form.answer', subject: run.requestId }
+                : { kind: formAnswerWait, subject: run.requestId }
               this.kernel.declareInputWait(run, work, scope.operationKey, key)
-              return { state: this.inputReady(run.taskId, key) ? 'submitted' : 'waiting' }
+              const ready = materialBinding ? this.inputReady(run.taskId, key) : matchedFormAnswer(this.db, { ...run, workId: work.id }, key.subject)
+              return { state: ready ? 'submitted' : 'waiting' }
             }), reconcile: reconcileEffect })
         }
         const publishReply = (value: ReplyBody, blocks?: StoredLearningBlock[], title?: string, outcome?: WorkspaceReply, pages?: { history_id: string; view_revision: number }[], waits = false, creation?: MaterialPublication) => {

@@ -1,5 +1,5 @@
 import { sendTestRequest } from '../helpers/submission-wire'
-import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
+import { expectLatestLearningRun, openPublishedContent, reflectionBundle, test } from '../helpers/desktop-learning-model'
 import { openTaskRecords } from '../helpers/workspace-ui'
 import { closeSettings, configureModel, openSettings, testRole } from '../helpers/settings-ui'
 import { _electron as electron, expect, type Dialog } from '@playwright/test'
@@ -7,7 +7,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic } from '../helpers/model-server'
+import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { createServer } from 'node:net'
 import { demoProposal, enableDesktopDemoPlugin } from '../helpers/desktop-plugin'
 import type { HostRequest, HostResponse, Snapshot } from '../../src/shared/types'
 const electronPath: string = createRequire(import.meta.url)('electron')
@@ -15,6 +16,112 @@ interface ReplacementEvidence { actionId: string | null; confirmations: number; 
 declare global {
   var replacementEvidence: ReplacementEvidence
 }
+
+test('recovers accepted and unaccepted form keys after another window replaces the question', async ({}, info) => {
+  test.setTimeout(60_000)
+  const directory = await mkdtemp(join(tmpdir(), 'pliuna-form-replacement-recovery-'))
+  const port = await new Promise<number>((resolve, reject) => {
+    const server = createServer().once('error', reject).listen(0, '127.0.0.1', () => {
+      const port = (server.address() as { port: number }).port
+      server.close(error => error ? reject(error) : resolve(port))
+    })
+  })
+  const origin = `http://127.0.0.1:${port}`, model = 'replace-recovery', title = '原交卷换版验收'
+  const bundle = structuredClone(reflectionBundle), others = ['second', 'third']
+  for (const form of others) {
+    bundle.html += `<label for="${form}">${form} input</label><textarea id="${form}"></textarea><button id="${form}-submit" type="button">Submit ${form}</button>`
+    if (typeof bundle.state.schema !== 'object' || bundle.state.schema === null || Array.isArray(bundle.state.schema)) throw Error('fixture schema')
+    Object.assign(bundle.state.schema.properties!, { [form]: { type: 'string', minLength: 1 } })
+    Object.assign(bundle.state.initial!, { [form]: '' })
+    bundle.forms.push({ id: form, fields: [`/${form}`] })
+    bundle.behaviors.push({ type: 'input', element_id: form, field: `/${form}`, control: 'textarea' }, { type: 'submit', element_id: `${form}-submit`, form_id: form })
+  }
+  let source: Snapshot | undefined
+  const server = await modelServer(({ body }, response) => {
+    if (synthetic(body, response)) return
+    if (source) {
+      const view = source.views[0]!, replacement = structuredClone(view.bundle)
+      replacement.html = replacement.html.replace('思考与记录', '改版后的题面')
+      return demoProposal(body, response, { operation: 'preserve', text: '新版题面', replacement: {
+        view_id: view.id, view_revision: view.revision, state_revision: view.state_revision, bundle: replacement,
+      } }, '更换题面完毕')
+    }
+    if (body.messages.at(-1)?.role === 'tool') return textStream(response, '')
+    return toolStream(response, 'publish_learning_pages', { pages: [{ slot: 'reflection', bundle, source_keys: [] }] }, '', 'publish-three-forms')
+  })
+  let app: Awaited<ReturnType<typeof electron.launch>> | undefined
+  try {
+    app = await electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '',
+      PLIUNA_TEST_DATA: directory, PLIUNA_WEB: 'desktop', PLIUNA_WEB_PORT: String(port), PLIUNA_TEST_VIEW_REPLACEMENT: '' } })
+    const desktop = await app.firstWindow()
+    await desktop.getByRole('button', { name: '创建第一个任务', exact: true }).click(); await desktop.getByLabel('任务名称').fill(title)
+    await desktop.getByRole('button', { name: '创建任务', exact: true }).click()
+    await configureModel(desktop, { id: model, url: server.url, key: 'isolated', model, context: 32768 })
+    await enableDesktopDemoPlugin(app, desktop)
+    const call = async <T,>(page: typeof desktop, input: Parameters<typeof sendTestRequest>[0]) => {
+      const result = await page.evaluate(sendTestRequest, input)
+      if (!result.ok) throw Error(`${result.error.code}: ${result.error.message}`)
+      return result.data as T
+    }
+    const task_id = (await call<{ id: string }[]>(desktop, { type: 'host.tasks' }))[0]!.id
+    const snapshot = (page = desktop) => call<Snapshot>(page, { type: 'task.snapshot', task_id })
+    const send = (text: string) => call<{ request_id: string }>(desktop, { type: 'request.submit', task_id, text, model_config_id: model, resource_ids: [], import_ids: [] })
+    const seed = await send('发布三份表单')
+    const status = (request_id: string) => call<{ run_state: string }>(desktop, { type: 'request.status', task_id, request_id })
+    await expect.poll(() => status(seed.request_id)).toMatchObject({ run_state: 'completed' })
+    const opening = app.waitForEvent('window')
+    await app.evaluate(({ BrowserWindow }, url) => { void new BrowserWindow({ width: 1440, height: 960 }).loadURL(url) }, origin)
+    const web = await opening
+    await web.locator('.task-row').filter({ hasText: title }).click()
+    await web.getByRole('tab', { name: '内容', exact: true }).click()
+    const sends: Extract<HostRequest, { type: 'answer.submit' }>[] = []
+    await web.route(`${origin}/_pliuna/request`, async route => {
+      const wire = route.request().postDataJSON() as HostRequest
+      if (wire.type !== 'answer.submit') return route.continue()
+      sends.push(wire)
+      if (wire.form_id === 'reflection') expect((await route.fetch()).ok()).toBe(true)
+      if (wire.form_id === 'third') return route.continue()
+      await route.abort('failed')
+    })
+    const recovery = web.getByRole('region', { name: '原交卷恢复' })
+    const formRecovery = (form: string) => recovery.locator('div.notice').filter({ hasText: new RegExp(`表单 ${form} · v1`) })
+    const first = web.getByRole('button', { name: '提交答案', exact: true }), second = web.getByRole('button', { name: 'Submit second', exact: true })
+    const third = web.getByRole('button', { name: 'Submit third', exact: true })
+    await web.getByLabel('你的想法').fill('宿主已收到第一份')
+    await first.click(); await expect(formRecovery('reflection').getByRole('button', { name: '查询已保存作答状态' })).toBeEnabled()
+    await expect(second).toBeEnabled(); await web.getByLabel('second input').fill('宿主未收到第二份')
+    await second.click(); await expect(formRecovery('second').getByRole('button', { name: '查询已保存作答状态' })).toBeEnabled()
+    expect((await snapshot()).answer_total).toBe(1)
+    expect(sends).toHaveLength(2)
+    await web.getByRole('tab', { name: '材料', exact: true }).click()
+    source = await snapshot()
+    const replacement = await send('换成新版题面')
+    await desktop.locator('#pane-right .approval-card').getByRole('button', { name: '批准', exact: true }).click()
+    await expect.poll(async () => (await snapshot()).approvals.filter(item => item.decision === 'pending').map(item => item.run_id), {
+      message: 'The plugin should stage a separate approval for the view replacement',
+    }).toContain(null)
+    await desktop.locator('#pane-right .approval-card').getByRole('button', { name: '批准', exact: true }).click()
+    await expect.poll(() => status(replacement.request_id)).toMatchObject({ run_state: 'completed' })
+    await web.getByRole('tab', { name: '内容', exact: true }).click()
+    await expect(web.getByRole('heading', { name: '改版后的题面' })).toBeVisible()
+    await expect(recovery.getByRole('button', { name: '用原内容重试' })).toHaveCount(0)
+    await expect(first).toBeDisabled(); await expect(second).toBeDisabled(); await expect(third).toBeEnabled()
+    await web.getByLabel('third input').fill('新版中的独立表单'); await third.click()
+    await expect.poll(async () => (await snapshot()).answer_total).toBe(2)
+    await formRecovery('reflection').getByRole('button', { name: '查询已保存作答状态' }).click()
+    await expect(recovery).toContainText('已找到原作答')
+    await expect(first).toBeEnabled(); await expect(second).toBeDisabled()
+    await formRecovery('second').getByRole('button', { name: '查询已保存作答状态' }).click()
+    await expect(formRecovery('second')).toContainText('暂未查到原请求')
+    await formRecovery('second').getByRole('button', { name: '放弃原提交' }).click()
+    await expect(second).toBeEnabled()
+    expect(sends.map(item => [item.form_id, item.view_revision])).toEqual([['reflection', 1], ['second', 1], ['third', 2]])
+    expect((await snapshot()).answer_total).toBe(2)
+    const receipts = await Promise.all(sends.map(({ request_key }) => call(web, { type: 'host.learning.request', task_id, request_key })))
+    expect(receipts).toMatchObject([{ state: 'answer_accepted' }, { state: 'abandoned' }, { state: 'answer_accepted' }])
+    await info.attach('managed-form-revision-recovery', { contentType: 'application/json', body: JSON.stringify({ task_id, receipts, sends: sends.map(({ request_key, form_id, view_revision }) => ({ request_key, form_id, view_revision })) }) })
+  } finally { await app?.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }
+})
 
 for (const scenario of ['preserve', 'reset-cancel', 'reset-confirm', 'pending-input', 'lost-response', 'query-unavailable', 'unknown-result', 'unknown-focus-moved'] as const) test('isolated View replacement: ' + scenario, async ({ reflectionModel }) => {
   test.setTimeout(60_000)

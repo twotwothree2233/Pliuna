@@ -2949,6 +2949,28 @@ async function practiceForm(s: ReturnType<typeof setup>, question: string = prac
 }
 const feedbackFor = (s: ReturnType<typeof setup>, binding: LearningFeedback, fields: Record<string, unknown> = {}) => s.host('request.submit', { request_key: randomUUID(), model_config_id: config.id, text: '请根据我的正式作答给反馈。', resource_ids: [], import_ids: [], learning_feedback: binding, ...fields }) as Status
 
+it('accepts only one request and one initial work for a contested form practice intent', async () => {
+  const s = setup(), { selection } = await practiceForm(s), peer = await practiceForm(s, 'Another question')
+  const binding = { ...selection, intent_key: randomUUID() }
+  const keys = [randomUUID(), randomUUID()]
+  s.complete.mockResolvedValueOnce(group(tool('unique-wait', '{}', 'await_learning_answer')))
+  const [first, second] = await Promise.allSettled(keys.map(request_key => Promise.resolve().then(() => feedbackFor(s, binding, { request_key }))))
+  expect(second).toMatchObject({ status: 'rejected', reason: { code: 'LEARNING_PRACTICE_INTENT_CONFLICT' } })
+  if (first?.status !== 'fulfilled') throw Error('The first client did not acquire the practice intent')
+  const original = first.value, originalKey = keys[0]!
+  expect(feedbackFor(s, binding, { request_key: originalKey }).request_id).toBe(original.request_id)
+  expect(() => feedbackFor(s, { ...peer.selection, intent_key: binding.intent_key })).toThrow(expect.objectContaining({ code: 'LEARNING_PRACTICE_INTENT_CONFLICT' }))
+  await vi.waitFor(() => expect(s.status(original).run_state).toBe('waiting'))
+  s.act('run.cancel', original.run_id)
+  expect(() => feedbackFor(s, binding)).toThrow(expect.objectContaining({ code: 'LEARNING_PRACTICE_INTENT_CONFLICT' }))
+  expect(feedbackFor(s, binding, { request_key: originalKey }).request_id).toBe(original.request_id)
+  const db = s.db()
+  expect(db.prepare("SELECT id FROM requests WHERE json_extract(input_json,'$.learning_feedback.intent_key')=?").pluck().all(binding.intent_key)).toEqual([original.request_id])
+  expect(db.prepare("SELECT count(*) FROM records WHERE kind='message.user' AND json_extract(payload_json,'$.request_id')=?").pluck().get(original.request_id)).toBe(1)
+  expect(db.prepare('SELECT id FROM harness_work WHERE run_id=?').pluck().all(original.run_id))
+    .toEqual(db.prepare('SELECT work_id FROM learning_form_practice_owners WHERE task_id=? AND intent_key=?').pluck().all(s.task, binding.intent_key))
+})
+
 it('reconciles an exact answer resubmission and keeps distinct answers and optimistic draft versions', async () => {
   const s = setup(), { view, selection, draft } = await practiceForm(s), request_key = randomUUID()
   const first = { ...selection, expected_state_revision: draft('第一个答案', view.state_revision).state_revision, request_key }
@@ -2967,7 +2989,7 @@ it('reconciles an exact answer resubmission and keeps distinct answers and optim
   expect(s.sync().snapshot!.views[0]!.draft).toEqual({ response: '第二个答案' })
 })
 
-it('waits after an explicit tool call and wakes once after the precise legacy form answer arrives following restart', async () => {
+it('waits after an explicit tool call and wakes once after the precise form answer arrives following restart', async () => {
   const s = setup(), { view, selection, draft } = await practiceForm(s)
   const binding = { ...selection, intent_key: randomUUID() }, after = draft('草稿不是正式答案', view.state_revision).state_revision
   const afterPublishing = s.complete.mock.calls.length
@@ -2975,8 +2997,8 @@ it('waits after an explicit tool call and wakes once after the precise legacy fo
   const waiting = feedbackFor(s, binding)
   await vi.waitFor(() => expect(s.status(waiting).run_state).toBe('waiting'))
   expect(s.complete).toHaveBeenCalledTimes(afterPublishing + 1)
-  expect(() => feedbackFor(s, { ...binding, view_revision: binding.view_revision + 1 })).toThrowError(expect.objectContaining({ code: 'LEARNING_ANSWER_UNAVAILABLE' }))
-  expect(() => feedbackFor(s, { ...binding, form_id: 'other-form' })).toThrowError(expect.objectContaining({ code: 'LEARNING_ANSWER_UNAVAILABLE' }))
+  expect(() => feedbackFor(s, { ...binding, view_revision: binding.view_revision + 1 })).toThrowError(expect.objectContaining({ code: 'LEARNING_PRACTICE_INTENT_CONFLICT' }))
+  expect(() => feedbackFor(s, { ...binding, form_id: 'other-form' })).toThrowError(expect.objectContaining({ code: 'LEARNING_PRACTICE_INTENT_CONFLICT' }))
   s.complete.mockResolvedValueOnce(group(tool('wait-cancelled-form', '{}', 'await_learning_answer')))
   const cancelledBinding = { ...selection, intent_key: randomUUID() }, cancelled = feedbackFor(s, cancelledBinding)
   await vi.waitFor(() => expect(s.status(cancelled).run_state).toBe('waiting'))
@@ -3011,6 +3033,8 @@ it('waits after an explicit tool call and wakes once after the precise legacy fo
   expect(s.flow(waiting.run_id).request).toMatchObject({ group: 'ended', todo_count: 0 })
   expect(s.flow(waiting.run_id).delivery.items).toContainEqual(expect.objectContaining({ id: 'practice-feedback', confirmed: true }))
   expect(s.db().prepare("SELECT count(*) AS n FROM harness_events WHERE run_id=? AND kind='wait.resolved'").get(waiting.run_id)).toEqual({ n: 1 })
+  expect(s.db().prepare(`SELECT x.input_id,x.accepted_round FROM harness_input_handoffs x JOIN harness_work w ON w.id=x.work_id
+    WHERE w.run_id=? AND x.kind='learning.form.answer'`).all(waiting.run_id)).toEqual([{ input_id: (original as { answer_id: string }).answer_id, accepted_round: expect.any(Number) }])
   expect(s.db().prepare('SELECT answer_id FROM learning_feedback_receipts').all()).toEqual([{ answer_id: (original as { answer_id: string }).answer_id }])
 })
 
@@ -3033,6 +3057,29 @@ it('consumes the precise form submitted before the Agent registers its wait', as
   expect(JSON.stringify(messages)).toContain('Already submitted')
   expect(s.db().prepare("SELECT count(*) FROM harness_events WHERE run_id=? AND kind='wait.opened'").pluck().get(waiting.run_id)).toBe(0)
   expect(s.db().prepare('SELECT count(*) FROM answers').pluck().get()).toBe(1)
+  expect(s.db().prepare("SELECT accepted_round FROM harness_input_handoffs WHERE subject=? AND kind='learning.form.answer'").pluck().all(waiting.request_id)).toEqual([expect.any(Number)])
+})
+
+it.each(['stop-first', 'submit-first'])('settles precise form submission against task stop: %s', async order => {
+  const s = setup(), { selection, view, draft } = await practiceForm(s)
+  const binding = { ...selection, intent_key: randomUUID() }
+  const fields = { ...binding, expected_state_revision: draft('Original draft', view.state_revision).state_revision, request_key: randomUUID() }
+  s.complete.mockResolvedValueOnce(group(tool('wait-before-stop', '{}', 'await_learning_answer')))
+  const waiting = feedbackFor(s, binding)
+  await vi.waitFor(() => expect(s.status(waiting).run_state).toBe('waiting'))
+  const stop = () => s.host('task.stop', {})
+  if (order === 'stop-first') {
+    stop()
+    expect(() => s.host('answer.submit', fields)).toThrow(expect.objectContaining({ code: 'REQUEST_TASK_INACTIVE' }))
+    expect(s.host('answer.status', { request_key: fields.request_key })).toBeNull()
+  } else {
+    const answer = s.host('answer.submit', fields)
+    stop()
+    expect(s.host('answer.status', { request_key: fields.request_key })).toEqual(answer)
+  }
+  const n = Number(order === 'submit-first')
+  expect(s.db().prepare('SELECT count(*) FROM answers').pluck().get()).toBe(n)
+  expect(s.db().prepare('SELECT count(*) FROM harness_input_handoffs WHERE subject=?').pluck().get(waiting.request_id)).toBe(n)
 })
 
 it.each([4, 8, 32])('runs %s mixed learning requests with a parked practice and no leaked attempts', async size => {

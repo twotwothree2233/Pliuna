@@ -1,16 +1,33 @@
 import type Database from 'better-sqlite3'
 import type { Bundle, IpcRequest } from '../../shared/contracts.generated'
 import { ContractError } from '../../shared/validation'
-import type { HarnessKernel, HarnessRun } from '../harness/kernel'
+import type { HarnessKernel, HarnessRun, InputOwner } from '../harness/kernel'
 import type { ChatMessage } from '../model/adapter'
 import type { AnswerIdentity } from './answer-intents'
 import type { LearningHelpUse } from '../../shared/learning-continuity'
 import { currentLearningRunSql } from './harness-identity'
 
 export type LearningFeedback = NonNullable<Extract<IpcRequest, { type: 'request.submit' }>['learning_feedback']>
-const waitsForAnswer = 'learning.answer'
+export type FormPracticeBinding = Extract<LearningFeedback, { view_id: string }>
+export const formPracticeBinding = (binding?: LearningFeedback): FormPracticeBinding | undefined =>
+  binding && 'view_id' in binding ? binding : undefined
+
+export function assertNewFormPractice(db: Database.Database, task: string, binding: FormPracticeBinding): void {
+  if (db.prepare(`SELECT 1 FROM learning_form_practice_owners WHERE task_id=? AND intent_key=?
+    UNION ALL SELECT 1 FROM learning_answer_intents WHERE task_id=? AND intent_key=?
+    UNION ALL SELECT 1 FROM requests q WHERE q.task_id=? AND json_type(q.input_json,'$.learning_feedback.view_id')='text'
+      AND json_extract(q.input_json,'$.learning_feedback.intent_key')=? LIMIT 1`)
+    .get(task, binding.intent_key, task, binding.intent_key, task, binding.intent_key))
+    throw new ContractError('LEARNING_PRACTICE_INTENT_CONFLICT', 'The practice intent already belongs to an original request or answer. Start a new practice with a new intent.')
+}
+
+export function registerFormPractice(db: Database.Database, run: HarnessRun, workId: string, binding: FormPracticeBinding): void {
+  db.prepare(`INSERT INTO learning_form_practice_owners (task_id,intent_key,request_id,work_id,view_id,view_revision,form_id)
+    VALUES (?,?,?,?,?,?,?)`).run(run.taskId, binding.intent_key, run.requestId, workId, binding.view_id, binding.view_revision, binding.form_id)
+}
+
+export const formAnswerWait = 'learning.form.answer'
 const unavailable = (): never => { throw new ContractError('LEARNING_ANSWER_UNAVAILABLE', 'Select a formal answer from this task, or submit the selected question first.') }
-const keyFor = (run: HarnessRun, binding: Extract<LearningFeedback, { intent_key: string }>) => ({ kind: waitsForAnswer, subject: `${run.generation}:${binding.intent_key}` })
 export type FormalAnswer = { id: string; form_id: string; value_json: string; view_history_id: string; view_revision: number; view_id: string; bundle_resource_id: string }
 const official = `SELECT a.id,a.form_id,a.value_json,a.view_history_id,v.view_revision,v.view_id,v.bundle_resource_id FROM answers a
   JOIN view_history v ON v.id=a.view_history_id AND v.task_id=a.task_id JOIN records e ON e.id=a.event_id AND e.task_id=a.task_id AND e.kind='answer.submitted'`
@@ -40,41 +57,38 @@ export function verifyLearningFeedback(db: Database.Database, task: string, bind
   return unavailable()
 }
 
-export function parkLearningFeedback(kernel: HarnessKernel, run: HarnessRun, work: ReturnType<HarnessKernel['activate']>, binding: LearningFeedback): void {
-  if (!('intent_key' in binding)) unavailable()
-  else kernel.park(run, work, keyFor(run, binding))
+export function assertOpenFormIntent(db: Database.Database, selection: AnswerIdentity, intent: string): string {
+  const work = db.prepare(`SELECT o.work_id FROM learning_form_practice_owners o
+    JOIN requests q ON q.id=o.request_id AND q.task_id=o.task_id
+    JOIN harness_runs h ON h.request_id=q.id AND h.task_id=q.task_id
+    JOIN harness_work w ON w.id=o.work_id AND w.run_id=h.id
+    WHERE o.task_id=? AND o.intent_key=? AND o.view_id=? AND o.view_revision=? AND o.form_id=?
+      AND ${currentLearningRunSql('h')} AND h.state IN ('queued','running','waiting')
+      AND q.state IN ('queued','started','confirmation_required') AND w.state IN ('ready','running','waiting')
+      AND NOT EXISTS (SELECT 1 FROM harness_runs n WHERE n.task_id=h.task_id AND n.target_id=h.target_id AND n.generation>h.generation)`)
+    .pluck().get(selection.task_id, intent, selection.view_id, selection.view_revision, selection.form_id) as string | undefined
+  if (!work) throw new ContractError('LEARNING_ANSWER_UNAVAILABLE', 'The original practice is no longer accepting this answer. You can leave the practice and submit an ordinary answer separately.')
+  return work
 }
 
-export function assertOpenFormIntent(db: Database.Database, selection: AnswerIdentity, intent: string): void {
-  const owners = db.prepare(`SELECT json_extract(q.input_json,'$.learning_feedback') binding,
-    ${currentLearningRunSql('h')} AND h.state IN ('queued','running','waiting') AND q.state IN ('queued','started','confirmation_required')
-      AND NOT EXISTS (SELECT 1 FROM harness_runs n WHERE n.task_id=h.task_id AND n.target_id=h.target_id AND n.generation>h.generation) AS live
-    FROM requests q JOIN harness_runs h ON h.request_id=q.id AND h.task_id=q.task_id
-    WHERE q.task_id=? AND json_extract(q.input_json,'$.learning_feedback.intent_key')=?
-      AND json_type(q.input_json,'$.learning_feedback.view_id')='text'`).all(selection.task_id, intent) as { binding: string; live: number }[]
-  const matches = ({ binding }: { binding: string }) => {
-    const b = JSON.parse(binding)
-    return b.view_id === selection.view_id && b.view_revision === selection.view_revision && b.form_id === selection.form_id
-  }
-  if (owners.some(owner => !matches(owner)) || !owners.some(owner => owner.live)) unavailable()
+export function matchedFormAnswer(db: Database.Database, owner: Pick<InputOwner, 'taskId' | 'requestId' | 'workId'>, subject: string): string | undefined {
+  if (owner.requestId !== subject) return
+  return db.prepare(`SELECT a.answer_id FROM learning_form_practice_owners o
+    JOIN learning_answer_intents a USING(task_id,intent_key,view_id,view_revision,form_id)
+    JOIN answers x ON x.id=a.answer_id AND x.task_id=a.task_id
+    JOIN records e ON e.id=x.event_id AND e.task_id=x.task_id AND e.kind='answer.submitted'
+    WHERE o.task_id=? AND o.request_id=? AND o.work_id=?`).pluck().get(owner.taskId, owner.requestId, owner.workId) as string | undefined
 }
 
-export function wakeLearningFeedback(db: Database.Database, kernel: HarnessKernel, selection: AnswerIdentity, intent: string, answerId: string): void {
-  const runs = db.prepare(`SELECT h.id,q.input_json FROM harness_runs h JOIN requests q ON q.id=h.request_id AND q.task_id=h.task_id
-    WHERE h.task_id=@task AND h.state='waiting' AND h.reason='learning.answer'
-    AND ${currentLearningRunSql('h')}
-    AND json_extract(q.input_json,'$.learning_feedback.intent_key')=@intent
-    AND json_extract(q.input_json,'$.learning_feedback.view_id')=@view
-    AND json_extract(q.input_json,'$.learning_feedback.view_revision')=@revision
-    AND json_extract(q.input_json,'$.learning_feedback.form_id')=@form
-    AND NOT EXISTS (SELECT 1 FROM harness_runs n WHERE n.task_id=h.task_id AND n.target_id=h.target_id AND n.generation>h.generation)`)
-    .all({ task: selection.task_id, intent, view: selection.view_id, revision: selection.view_revision, form: selection.form_id }) as { id: string; input_json: string }[]
-  for (const row of runs) {
-    const run = kernel.run(selection.task_id, row.id), binding = JSON.parse(row.input_json).learning_feedback
-    const key = keyFor(run, binding)
-    const waiting = kernel.work(selection.task_id, run.id).find(work => kernel.waiting(work, key))
-    if (waiting) kernel.receive(run, waiting, key, { answer_id: answerId }, 'queued')
-  }
+export function retireUnownedFormPractice(db: Database.Database, kernel: HarnessKernel): void {
+  db.transaction(() => {
+    const runs = db.prepare(`SELECT h.id,h.task_id FROM harness_runs h JOIN requests q ON q.id=h.request_id AND q.task_id=h.task_id
+      WHERE ${currentLearningRunSql('h')} AND h.state IN ('queued','running','waiting')
+        AND json_type(q.input_json,'$.learning_feedback.view_id')='text'
+        AND NOT EXISTS(SELECT 1 FROM learning_form_practice_owners o WHERE o.task_id=h.task_id AND o.request_id=h.request_id)`)
+      .all() as { id: string; task_id: string }[]
+    for (const run of runs) kernel.cancel(run.task_id, run.id, 'LEARNING_PRACTICE_PROTOCOL_RETIRED')
+  }).immediate()
 }
 
 export function practiceMessages(answer: FormalAnswer, bundle: Bundle, instruction: string, help?: LearningHelpUse[]): ChatMessage[] {

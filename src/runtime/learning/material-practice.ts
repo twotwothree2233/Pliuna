@@ -91,8 +91,9 @@ export class MaterialPractice {
 
   private feedback(task: string, intent: string, request?: string) {
     return this.db.prepare(`SELECT f.id,f.text,f.request_id FROM learning_material_feedback f
+      JOIN requests q ON q.task_id=f.task_id AND q.id=f.request_id
       JOIN harness_runs h USING(task_id,request_id) JOIN harness_delivery_receipts d ON d.run_id=h.id AND d.slot_key='practice-feedback' AND d.business_ref=f.id
-      WHERE f.task_id=? AND f.intent_key=? AND (? IS NULL OR f.request_id=?) ORDER BY f.rowid DESC LIMIT 1`).get(task, intent, request ?? null, request ?? null) as { id: string; text: string; request_id: string } | undefined
+      WHERE f.task_id=? AND f.intent_key=? AND (? IS NULL OR f.request_id=?) ORDER BY q.rowid DESC LIMIT 1`).get(task, intent, request ?? null, request ?? null) as { id: string; text: string; request_id: string } | undefined
   }
 
   exportAttempt(task: string, answerId: string) {
@@ -106,10 +107,11 @@ export class MaterialPractice {
   exportFeedback(task: string, target: { answerId: string } | { feedbackId: string }) {
     return this.db.prepare(`SELECT a.answer_id,f.id AS message_id,f.text FROM learning_material_feedback f
       JOIN learning_material_attempts a ON a.task_id=f.task_id AND a.intent_key=f.intent_key
+      JOIN requests q ON q.task_id=f.task_id AND q.id=f.request_id
       JOIN harness_runs h ON h.task_id=f.task_id AND h.request_id=f.request_id AND h.engine='harness'
       JOIN harness_delivery_receipts d ON d.run_id=h.id AND d.slot_key='practice-feedback' AND d.business_ref=f.id
       WHERE f.task_id=? AND a.kind='formal' AND a.answer_id IS NOT NULL AND a.body IS NOT NULL
-        AND ${'answerId' in target ? 'a.answer_id' : 'f.id'}=? ORDER BY f.rowid DESC LIMIT 1`)
+        AND ${'answerId' in target ? 'a.answer_id' : 'f.id'}=? ORDER BY q.rowid DESC LIMIT 1`)
       .get(task, 'answerId' in target ? target.answerId : target.feedbackId) as { answer_id: string; message_id: string; text: string } | undefined
   }
 
@@ -250,11 +252,11 @@ export class MaterialPractice {
       .all(...identity(task, q)) as (Attempt & { state: string | null })[]
     return { question: publicExercise(target.body), current: target.current, history: this.versions(task, q), help,
       ...(object ? { review_object: object } : {}), draft: this.draft(task, q), attempts: rows.map(row => {
-        const confirmed = row.request_id ? this.feedback(task, row.intent_key, row.request_id) : undefined
+        const confirmed = this.feedback(task, row.intent_key)
         return { kind: row.kind, intent_key: row.intent_key, response: JSON.parse(row.body!), state: row.state ?? 'submitted',
         in_progress: row.state === 'queued' || row.state === 'running' || row.state === 'waiting',
         ...(row.request_id ? { request_id: row.request_id } : {}), ...(row.answer_id ? { answer_id: row.answer_id } : {}),
-        ...(confirmed ? { feedback: confirmed.text } : {}),
+        ...(confirmed ? { feedback: confirmed.text, feedback_request_id: confirmed.request_id } : {}),
         }
       }) }
   }

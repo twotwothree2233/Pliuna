@@ -44,9 +44,11 @@ const practiceFields = {
   view: `json_extract(q.input_json,'$.learning_feedback.view_id')`, revision: `json_extract(q.input_json,'$.learning_feedback.view_revision')`,
   form: `json_extract(q.input_json,'$.learning_feedback.form_id')`, intent: `json_extract(q.input_json,'$.learning_feedback.intent_key')`,
 }
-const practice = `${openWaits} JOIN surfaces ps ON ps.task_id=h.task_id JOIN views pv ON pv.surface_id=ps.id
+const practice = `${openWaits} JOIN learning_form_practice_owners po ON po.work_id=w.id AND po.task_id=h.task_id AND po.request_id=h.request_id
+  AND po.intent_key=${practiceFields.intent} AND po.form_id=${practiceFields.form}
+  JOIN surfaces ps ON ps.task_id=h.task_id JOIN views pv ON pv.surface_id=ps.id
   AND pv.id=${practiceFields.view} AND pv.revision=${practiceFields.revision}
-  WHERE w.run_id=h.id AND x.kind='harness.input' AND h.reason IS NOT 'paused'
+  WHERE w.run_id=h.id AND x.kind='harness.input' AND h.reason IS NOT 'paused' AND po.view_id=pv.id AND po.view_revision=pv.revision
   AND EXISTS (SELECT 1 FROM harness_input_awaits i WHERE i.work_id=w.id AND i.kind='learning.form.answer'
     AND i.subject=h.request_id AND i.operation_key LIKE substr(x.subject,length(w.id)+2)||':%')
   AND json_type(q.input_json,'$.learning_feedback.form_id')='text'

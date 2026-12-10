@@ -21,7 +21,7 @@ type Kind = Extract<ModelRequest, { type: 'list' }>['input']['kind']
 type Item = { id: string; display_name?: string; revision?: number; state?: string; result?: string; decision?: string; kind?: string; created_at?: string; media_type?: string; byte_length?: number }
 type DerivedResults = { items: { resource_id: string; call_id: string; partial: boolean; plugin_version: string }[]; truncated: boolean }
 type ReadResult = { data: unknown; metadata?: { provenance?: Provenance | null; derived_results?: DerivedResults }; representation?: string; next_cursor: string | null; truncated: boolean; content_version?: string }
-export function RecordBrowser({ taskId, kind, label, initialId, initialRevision, followReferences = true, onComplete, onReturnToContent, onContinue, continueDisabled = false, answers, materials, onGuide }: { onGuide?(position: MaterialPosition): void; taskId: string; kind: Kind; label: string; initialId?: string; initialRevision?: number; followReferences?: boolean; onComplete?(id: string): void; onReturnToContent?(): void; onContinue?(id: string): void; continueDisabled?: boolean; answers?: Snapshot['answers']; materials?: { version: number; onRefresh(): void } }) {
+export function RecordBrowser({ taskId, kind, label, initialId, initialRevision, followReferences = true, onComplete, onReturnToContent, answerActions, feedbackRecord, answers, materials, onGuide }: { onGuide?(position: MaterialPosition): void; taskId: string; kind: Kind; label: string; initialId?: string; initialRevision?: number; followReferences?: boolean; onComplete?(id: string): void; onReturnToContent?(): void; answerActions?(id: string): ReactNode; feedbackRecord?(answerId: string): string | undefined; answers?: Snapshot['answers']; materials?: { version: number; onRefresh(): void } }) {
   const [items, setItems] = useState<Item[]>([]), [cursor, setCursor] = useState<string | null>(null)
   const [selection, setSelection] = useState<Item | null>(null), [detail, setDetail] = useState(''), [readCursor, setReadCursor] = useState<string | null>(null)
   const [error, setError] = useState(''), [busy, setBusy] = useState(false)
@@ -192,10 +192,10 @@ export function RecordBrowser({ taskId, kind, label, initialId, initialRevision,
         <details className="record-raw"><summary>只读原记录</summary>{rawRecord}</details>
       </>}
     </> : parsed && kind === 'run' ? <><dl className="run-facts"><div><dt>状态</dt><dd>{stateLabel(String(parsed.state))}</dd></div><div><dt>开始</dt><dd>{formatTime(parsed.created_at)}</dd></div><div><dt>结束</dt><dd>{formatTime(parsed.ended_at) || '尚未结束'}</dd></div></dl><div className="run-reading-outcome"><h4>运行结果</h4><p>{parsed.primary_reason === 'fixture_complete' ? '开发夹具已结束；内容来自本机示例。' : parsed.primary_reason === 'model_stop' ? '模型已交还控制权。具体动作与交付结果可在下方核对。' : modelErrorMessage(parsed.primary_reason ?? parsed.wait_reason ?? '运行中')}</p><small className="mono">{parsed.primary_reason ?? parsed.wait_reason}</small></div><ReadDisclosure title="动作结果与用量"><RunOutcome taskId={taskId} run={{ id: selection.id, state: String(parsed.state ?? ''), primary_reason: parsed.primary_reason, wait_reason: parsed.wait_reason, budget_json: JSON.stringify(parsed.budget ?? {}) }} /></ReadDisclosure><details className="record-raw"><summary>只读原记录</summary>{rawRecord}</details></> : rawRecord}
-    {kind === 'answer' && <FormFeedback key={selection.id} taskId={taskId} answerId={selection.id} />}
+    {kind === 'answer' && <FormFeedback key={selection.id} taskId={taskId} answerId={selection.id} record={feedbackRecord?.(selection.id)} />}
     {kind === 'call' && parsed?.execution === 'unknown' && typeof parsed.capability_id === 'string' && parsed.capability_id.startsWith('plugin:') && <button disabled={busy || receiptBusy} onClick={() => void checkPluginReceipt(selection)}>{receiptBusy ? '正在核对原插件回执…' : '核对原插件回执'}</button>}
     {receiptNotice && <p role="status">{receiptNotice}</p>}
-    {kind === 'answer' && (onReturnToContent || onContinue) && <div className="inline-actions">{onReturnToContent && <button onClick={onReturnToContent}>回到当前内容</button>}{onContinue && <button disabled={continueDisabled} onClick={() => onContinue(selection.id)}>基于已保存作答继续</button>}</div>}
+    {kind === 'answer' && (onReturnToContent || answerActions) && <div className="inline-actions">{onReturnToContent && <button onClick={onReturnToContent}>回到当前内容</button>}{answerActions?.(selection.id)}</div>}
     {!materials && <>{windowed && <p className="notice">为限制内存，仅显示末尾 256K 字符；旧片段已读但不再显示，可重新查询原记录。</p>}
     {readCursor ? <><p className="muted">当前为 JSON 文本片段，不是完整对象。</p><button disabled={busy} onClick={() => void read(selection, true)}>继续读取全文</button></> : detail && <p role="status" className="record-caption">全文读取完成</p>}
     <div className="inline-actions"><button disabled={busy} onClick={() => void read(selection)}>重新查询原记录</button>{!initialId && <button disabled={busy} onClick={() => { leaveReceipt(); generation.current++; setSelection(null); setDetail(''); onComplete?.('') }}>收起详情</button>}{initialRevision !== undefined && <button disabled={busy} onClick={() => void read({ id: selection.id })}>查看当前版本（不更新引用）</button>}</div></>}
@@ -267,7 +267,7 @@ export function TaskData({ snapshot }: { snapshot: Snapshot }) {
   </section>
 }
 
-function FormFeedback({ taskId, answerId }: { taskId: string; answerId: string }) {
+function FormFeedback({ taskId, answerId, record }: { taskId: string; answerId: string; record?: string }) {
   const [page, setPage] = useState<LearningFormFeedbackPage | null>(null)
   const [pending, setPending] = useState(true), [error, setError] = useState(false)
   async function read(cursor?: string) {
@@ -278,7 +278,7 @@ function FormFeedback({ taskId, answerId }: { taskId: string; answerId: string }
     } catch { setError(true) }
     finally { setPending(false) }
   }
-  useEffect(() => { void read() }, [taskId, answerId])
+  useEffect(() => { if (!page) void read() }, [taskId, answerId, record])
   if (!page && !pending && !error) return null
   return <section aria-label="作答反馈">
     <h5>作答反馈</h5>
@@ -290,23 +290,33 @@ function FormFeedback({ taskId, answerId }: { taskId: string; answerId: string }
 }
 
 export function AnswerHistory({ snapshot, modelId, onReturnToContent, onAccepted, continueDisabled, initialId, onCloseTarget }: { snapshot: Snapshot; modelId: string; onReturnToContent(): void; onAccepted(): void; continueDisabled: boolean; initialId?: string; onCloseTarget(): void }) {
-  const submission = useLearningSubmission(snapshot.task.id, 'historical-feedback', { onAccepted })
-  const onContinue = (answerId: string) => {
-    if (!confirm(`将选中的正式作答发送给当前主模型？\n作答 ID：${answerId}`)) return
-    void submission.submit({ type: 'request.submit', task_id: snapshot.task.id, expected_epoch: snapshot.runtime_epoch, request_key: crypto.randomUUID(),
-      text: '请根据原题和正式作答提供反馈。说明理由，并给出下一步练习建议。',
-      model_config_id: modelId, resource_ids: [], import_ids: [], learning_feedback: { answer_id: answerId } })
-  }
   const targetHeading = useRef<HTMLHeadingElement>(null)
   useEffect(() => { if (initialId) targetHeading.current?.focus() }, [initialId])
   return <section className="inspector history task-reading" aria-label="作答记录查看器">
     <header className="task-page-heading"><h2 ref={targetHeading} tabIndex={-1}>作答记录</h2><p>{snapshot.answer_total} 份正式提交 · 保留当时题目与答案</p></header>
     {!snapshot.answer_total && <div className="empty-state"><h3>尚无正式作答</h3><p>完成内容中的练习并明确提交后，可以在这里回看。</p><button onClick={onReturnToContent}>前往内容</button></div>}
     {initialId && <button type="button" onClick={onCloseTarget}>查看全部作答</button>}
-    <SubmissionRecovery submission={submission} />
-    {submission.notice && <p role="status">{submission.notice}</p>}
-    <RecordBrowser key={initialId ?? ''} taskId={snapshot.task.id} kind="answer" label={initialId ? '原作答' : '全部作答'} initialId={initialId} onReturnToContent={onReturnToContent} onContinue={onContinue} continueDisabled={continueDisabled || submission.busy || !!submission.pending} answers={snapshot.answers} />
+    <RecordBrowser key={initialId ?? ''} taskId={snapshot.task.id} kind="answer" label={initialId ? '原作答' : '全部作答'} initialId={initialId} onReturnToContent={onReturnToContent}
+      answerActions={answerId => <HistoricalFeedbackSubmission key={answerId} snapshot={snapshot} answerId={answerId} modelId={modelId} disabled={continueDisabled} onAccepted={onAccepted} />}
+      feedbackRecord={answerId => snapshot.records.find(record => record.kind === 'harness.answer'
+        && (record.payload.feedback_for as { answer_id?: string } | undefined)?.answer_id === answerId)?.id} answers={snapshot.answers} />
   </section>
+}
+
+function HistoricalFeedbackSubmission({ snapshot, answerId, modelId, disabled, onAccepted }: { snapshot: Snapshot; answerId: string; modelId: string; disabled: boolean; onAccepted(): void }) {
+  const [receipt, setReceipt] = useState('')
+  const submission = useLearningSubmission(snapshot.task.id, ['historical-feedback', answerId], { onAccepted: () => { setReceipt('已确认原作答的反馈请求。'); onAccepted() } })
+  function submit() {
+    if (!confirm(`将选中的正式作答发送给当前主模型？\n作答 ID：${answerId}`)) return
+    setReceipt('')
+    void submission.submit({ type: 'request.submit', task_id: snapshot.task.id, expected_epoch: snapshot.runtime_epoch, request_key: crypto.randomUUID(),
+      text: '请根据原题和正式作答提供反馈。说明理由，并给出下一步练习建议。',
+      model_config_id: modelId, resource_ids: [], import_ids: [], learning_feedback: { answer_id: answerId } })
+  }
+  return <><button type="button" disabled={disabled || submission.busy || !!submission.pending} onClick={submit}>基于已保存作答继续</button>
+    <SubmissionRecovery submission={submission} retryDisabled={disabled} />
+    {(submission.notice || receipt) && <p role="status">{submission.notice || receipt}</p>}
+  </>
 }
 
 export function ExecutionHistory({ snapshot }: { snapshot: Snapshot }) {

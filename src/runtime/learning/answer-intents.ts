@@ -5,6 +5,13 @@ export type AnswerIdentity = { task_id: string; view_id: string; view_revision: 
 export type AnswerReceipt = { answer_id: string; event_id: string }
 
 export function installAnswerIntents(db: Database.Database): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS learning_form_practice_owners (
+    task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, intent_key TEXT NOT NULL,
+    request_id TEXT NOT NULL UNIQUE REFERENCES requests(id) ON DELETE CASCADE,
+    work_id TEXT NOT NULL UNIQUE REFERENCES harness_work(id) ON DELETE CASCADE,
+    view_id TEXT NOT NULL, view_revision INTEGER NOT NULL, form_id TEXT NOT NULL,
+    PRIMARY KEY(task_id, intent_key)
+  )`)
   db.exec(`CREATE TABLE IF NOT EXISTS learning_answer_intents (
     task_id TEXT NOT NULL REFERENCES tasks(id), intent_key TEXT NOT NULL,
     view_id TEXT NOT NULL, view_revision INTEGER NOT NULL, state_revision INTEGER NOT NULL, form_id TEXT NOT NULL,

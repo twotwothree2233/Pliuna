@@ -12,13 +12,14 @@ import type { LearningMaterialPage, MaterialQuestion } from '../../src/shared/le
 import type { PracticeState } from '../../src/shared/learning-practice'
 import type { TaskMessagePage } from '../../src/shared/types'
 
-type State = { request_id: string; run_id: string; run_state: string }
+type State = { request_id: string; run_id: string; run_state: string; run_reason?: string }
 const [root, point, task, requestId, crashPoint, peerTask, peerRequest] = process.argv.slice(2)
 const originalPoint = crashPoint ?? point
 const dual = originalPoint === 'parallel-tool-wait'
 const practiceCrash = originalPoint?.startsWith('practice-') ?? false
 const submissionCrash = originalPoint?.startsWith('submission-') ?? false
 const independent = originalPoint?.startsWith('independent-') ?? false
+const preciseForm = originalPoint?.startsWith('precise-form-') ?? false
 const managed = originalPoint?.includes('-form-') ?? false
 const quietCrash = originalPoint === 'default-stop-accepted'
 const handoffCrash = originalPoint?.startsWith('handoff-') ?? false
@@ -40,13 +41,21 @@ let releaseQuiet: ((completion: Completion) => void) | undefined
 const sentHandoffs: string[] = []
 adapter.complete = async (_config, _key, messages, definitions) => {
   calls++
-  if (independent && managed && messages.some(item => item.content === 'Set up recovery practice.')) {
+  if ((preciseForm || independent && managed) && messages.some(item => item.content === 'Set up recovery practice.')) {
     if (messages.some(item => item.tool_call_id === 'publish_learning_pages')) return text()
     return tool('publish_learning_pages', { pages: [{ slot: 'exercise', bundle: { profile: 'managed-v1',
       html: '<section><label for="response">Answer</label><textarea id="response"></textarea><button id="submit" type="button">Submit</button></section>', css: '',
       state: { schema: { type: 'object', properties: { response: { type: 'string' } }, required: ['response'], additionalProperties: false }, initial: { response: '' }, compatibility_version: 'crash-test' },
       forms: [{ id: 'exercise', fields: ['/response'] }], behaviors: [{ type: 'input', element_id: 'response', field: '/response', control: 'textarea' }, { type: 'submit', element_id: 'submit', form_id: 'exercise' }], references: [], export: [],
     } }] })
+  }
+  if (preciseForm && messages.some(item => item.content === 'Wait for the exact form.')) {
+    if (point === 'precise-form-after-commit') return new Promise<Completion>(() => {})
+    if (!messages.some(item => item.tool_call_id === 'await_learning_answer')) return tool('await_learning_answer', {})
+    const resumed = messages.flatMap(message => message.content?.startsWith('{"resumed_input":') ? JSON.parse(message.content).resumed_input : [])
+    if (resumed.filter((item: { phase: string }) => item.phase === 'current').length !== 1 || !JSON.stringify(messages).includes('One interval.'))
+      throw Error('The resumed work must receive exactly its original form answer')
+    return text()
   }
   if ((submissionCrash || independent) && messages.some(item => item.content === 'Set up recovery practice.'))
     return tool('publish_learning_material', { title: 'Recovery practice', finish: true,
@@ -312,7 +321,7 @@ if (originalPoint === 'unknown-after-dispatch') {
   host.extraTools = (...args) => [...extras(...args), external]
 }
 async function run() {
-  if (submissionCrash || quietCrash || independent) {
+  if (submissionCrash || quietCrash || independent || preciseForm) {
     const send = (value: object, hold: boolean) => {
       if (hold) {
         process.send!(value)
@@ -321,6 +330,46 @@ async function run() {
       }
       store.close()
       process.send!(value, () => process.disconnect())
+    }
+    if (preciseForm) {
+      const key = requestId ?? randomUUID()
+      let feedback = peerTask
+      const status = () => invoke<State>('request.status', { request_id: feedback })
+      const evidence = () => ({ task: task_id, request: key, feedback, calls, status: status(),
+        result: invoke<unknown>('host.learning.request', { request_key: key }),
+        handoffs: db.prepare('SELECT input_id,accepted_round FROM harness_input_handoffs WHERE subject=? ORDER BY rowid').all(feedback),
+        answers: db.prepare('SELECT count(*) FROM answers WHERE task_id=?').pluck().get(task_id),
+      })
+      const selection = () => {
+        const view = store.snapshot(task_id).views[0]!
+        return { view_id: view.id, view_revision: view.revision, form_id: 'exercise', expected_state_revision: view.state_revision }
+      }
+      if (point === 'reopen') {
+        if (originalPoint === 'precise-form-before-commit') {
+          const intent_key = db.prepare('SELECT intent_key FROM learning_form_practice_owners WHERE request_id=?').pluck().get(feedback)
+          if (invoke('host.learning.request', { request_key: key })) throw Error('The uncommitted answer survived')
+          invoke('answer.submit', { ...selection(), intent_key, request_key: key })
+        }
+        if (originalPoint !== 'precise-form-unowned') await wait(feedback!, 'completed')
+        send(evidence(), false)
+        return
+      }
+      const lesson = submit('Set up recovery practice.', 'material')
+      await wait(lesson.request_id, 'completed')
+      const { expected_state_revision, ...form } = selection(), intent_key = randomUUID()
+      const draft = invoke<{ state_revision: number }>('draft.save', { view_id: form.view_id, view_revision: form.view_revision,
+        expected_state_revision, fields: [{ path: '/response', value: 'One interval.' }] })
+      feedback = invoke<State>('request.submit', { request_key: randomUUID(), model_config_id: model, text: 'Wait for the exact form.',
+        resource_ids: [], import_ids: [], learning_feedback: { ...form, intent_key } }).request_id
+      await wait(feedback, point === 'precise-form-after-commit' ? 'running' : 'waiting')
+      if (point === 'precise-form-before-commit') {
+        const write = learningHarness.continuity.formal.bind(learningHarness.continuity)
+        learningHarness.continuity.formal = (...args) => { write(...args); send(evidence(), true) }
+      }
+      invoke('answer.submit', { ...form, ...(point === 'precise-form-unowned' ? {} : { intent_key }), request_key: key, expected_state_revision: draft.state_revision })
+      if (point === 'precise-form-unowned') db.prepare('DELETE FROM learning_form_practice_owners WHERE request_id=?').run(feedback)
+      send(evidence(), true)
+      return
     }
     if (independent) {
       const key = requestId ?? randomUUID(), lookup = () => invoke<unknown>('host.learning.request', { request_key: key })

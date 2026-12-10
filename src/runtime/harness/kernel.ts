@@ -666,14 +666,14 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
     }).immediate()
   }
 
-  wakeInputWaits(ready: (owner: InputOwner, key: WaitKey) => InputMatch, task?: string): void {
+  wakeInputWaits(ready: (owner: InputOwner, key: WaitKey) => InputMatch, task?: string, workId?: string): void {
     this.db.transaction(() => {
       const waits = this.db.prepare(`SELECT h.id,h.subject,w.id AS workId,r.id AS runId,r.generation,r.task_id AS taskId,r.request_id AS requestId,r.input_record_id AS inputRecordId
         FROM harness_waits h JOIN harness_work w ON w.id=h.work_id JOIN harness_runs r ON r.id=w.run_id JOIN tasks t ON t.id=r.task_id
         WHERE h.kind='harness.input' AND h.state='open' AND w.state='waiting' AND r.state IN ('queued','running','waiting')
-        AND r.reason IS NOT 'paused' AND t.state='active' AND (? IS NULL OR r.task_id=?)
+        AND r.reason IS NOT 'paused' AND t.state='active' AND (? IS NULL OR r.task_id=?) AND (? IS NULL OR w.id=?)
         AND NOT EXISTS (SELECT 1 FROM harness_runs n WHERE n.task_id=r.task_id AND n.target_id=r.target_id AND n.generation>r.generation)`)
-        .all(task ?? null, task ?? null) as (InputOwner & { id: string; subject: string })[]
+        .all(task ?? null, task ?? null, workId ?? null, workId ?? null) as (InputOwner & { id: string; subject: string })[]
       for (const wait of waits) {
         const round = wait.subject.startsWith(`${wait.workId}:`) ? wait.subject.slice(wait.workId.length + 1) : ''
         const matches = this.matchInputs(wait.workId, round, key => ready(wait, key))

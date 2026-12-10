@@ -16,6 +16,37 @@ beforeAll(async () => {
 }, 30_000)
 afterAll(() => { if (bundle) rmSync(bundle, { recursive: true, force: true }) })
 
+it.each(['before-commit', 'after-commit', 'handoff', 'unowned'])('recovers only the original precise form after SIGKILL at %s', async stage => {
+  const root = mkdtempSync(join(tmpdir(), 'pliuna-precise-form-'))
+  type Evidence = { task: string; request: string; feedback: string; status: { run_id: string; run_state: string; run_reason?: string };
+    calls: number; answers: number; result: { answer: { answer_id: string } } | null; handoffs: { input_id: string; accepted_round: number | null }[] }
+  const point = `precise-form-${stage}`
+  const run = async (prior?: Evidence) => {
+    const child = fork(executable, [root, ...(prior ? ['reopen', prior.task, prior.request, point, prior.feedback] : [point])], { execArgv: [] })
+    const exit = once(child, 'exit')
+    try {
+      const [message] = await Promise.race([once(child, 'message'), exit.then(value => { throw Error(`Exited before evidence: ${value}`) })])
+      if (!prior) expect(child.kill('SIGKILL')).toBe(true)
+      expect(await exit).toEqual(prior ? [0, null] : [null, 'SIGKILL'])
+      return message as Evidence
+    } finally { if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await exit } }
+  }
+  try {
+    const original = await run(), reopened = await run(original)
+    expect(reopened).toMatchObject({ task: original.task, feedback: original.feedback, request: original.request, answers: 1,
+      status: { run_id: original.status.run_id }, result: { answer: { answer_id: expect.any(String) } } })
+    if (stage === 'unowned') {
+      expect(reopened).toMatchObject({ calls: 0, handoffs: [], result: original.result, status: { run_state: 'cancelled', run_reason: 'LEARNING_PRACTICE_PROTOCOL_RETIRED' } })
+    } else {
+      expect(reopened.status.run_state).toBe('completed')
+      expect(reopened.handoffs).toEqual([{ input_id: reopened.result!.answer.answer_id, accepted_round: expect.any(Number) }])
+      expect(original.handoffs).toEqual(stage === 'handoff' ? [{ input_id: reopened.result!.answer.answer_id, accepted_round: null }] : [])
+      if (stage !== 'before-commit') expect(reopened.result).toEqual(original.result)
+      else expect(original.result).toBeNull()
+    }
+  } finally { rmSync(root, { recursive: true, force: true }) }
+}, 22_000)
+
 it.each(['submission-before-commit', 'submission-after-commit', 'default-stop-accepted', 'independent-form-before-commit',
   'independent-form-after-commit', 'independent-material-before-commit', 'independent-material-after-commit'])('preserves the lifecycle facts after SIGKILL at %s', async point => {
   const root = mkdtempSync(join(tmpdir(), 'pliuna-lifecycle-crash-'))

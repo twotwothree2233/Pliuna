@@ -7,7 +7,7 @@ import { isMaterialRemoved, materialRemoved } from './material-removals'
 import { explicitPreparationWork, learningWorkspaceWork } from './learning/harness-variant'
 import { currentLearningRunSql, isCurrentLearningRun } from './learning/harness-identity'
 import type { Admission, HarnessKernel, HarnessRun, VariantIdentity } from './harness/kernel'
-import type { LearningFeedback } from './learning/practice'
+import { assertNewFormPractice, formPracticeBinding, registerFormPractice, type LearningFeedback } from './learning/practice'
 import type { BoundGuidance, Preparation } from './learning/guidance'
 import type { GuidanceSelection } from '../shared/learning-guidance'
 import { learningQuestion, learningQuestionAnswer, matchedReplyFrom } from './learning/clarifications'
@@ -180,6 +180,8 @@ export class RequestQueue {
       ||question.waits&&(!['queued','running','waiting'].includes(question.state)||question.reason==='paused')))fail('LEARNING_CLARIFICATION_UNAVAILABLE')
     const event=question?.waits===1
     if(event&&(workspace.delivery!=='material'||workspace.focus||original.resource_ids.length||original.import_ids.length))fail('LEARNING_CLARIFICATION_SCOPE')
+    const formPractice=formPracticeBinding(r.learning_feedback)
+    if(formPractice)assertNewFormPractice(this.db,r.task_id,formPractice)
     const feedback=r.learning_feedback ? ingress.feedback?.(r.model_config_id,r.task_id,r.learning_feedback,r.text) ?? fail('LEARNING_FEEDBACK_UNAVAILABLE') : undefined
     if(feedback?.delivered&&r.learning_feedback&&!('material_question' in r.learning_feedback)){
      this.row(r.task_id,feedback.delivered)
@@ -204,8 +206,12 @@ export class RequestQueue {
     this.db.prepare('INSERT INTO requests VALUES (?,?,?,?,?,?)').run(id,r.task_id,event?'started':'queued',JSON.stringify(config),JSON.stringify(received),new Date().toISOString())
     if(!event){
      if(typeof received.user_record_id!=='string')fail('HARNESS_INPUT_INVALID')
-     ingress.kernel.accept({taskId:r.task_id,requestId:id,inputRecordId:received.user_record_id,requestKey:key,
+     const run=ingress.kernel.accept({taskId:r.task_id,requestId:id,inputRecordId:received.user_record_id,requestKey:key,
       targetId:id,generation:1,engine:'harness',variant:ingress.variant,turnProtocol:ingress.turnProtocol,entry:learningWorkspaceWork})
+     if(formPractice){
+      const work=ingress.kernel.work(run.taskId,run.id).find(item=>item.key===learningWorkspaceWork) ?? fail('HARNESS_INPUT_INVALID')
+      registerFormPractice(this.db,run,work.id,formPractice)
+     }
     }
     return {id,replay:false}
    }).immediate()

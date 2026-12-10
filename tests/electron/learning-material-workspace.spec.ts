@@ -37,6 +37,8 @@ test('keeps published learning material in the center across desktop and two Web
   let releasePracticeReply!: () => void
   const practiceReplyGate = new Promise<void>(resolve => { releasePracticeReply = resolve })
   const practiceCalls = { sidebar: 0, failed: 0 }
+  const feedbackGates = new Map<string, { entered: boolean; wait: Promise<void>; release(): void }>()
+  let revisedExercise: { documentId: string; version: string; blockId: string } | undefined
   let submittedMaterial: string | undefined
   let cancelStarted = false
   let releaseCancelled!: () => void
@@ -61,6 +63,15 @@ test('keeps published learning material in the center across desktop and two Web
       const answer = JSON.parse(exercise)
       if (lastTurnMessage?.tool_call_id === 'practice-feedback') return textStream(response, '')
       if (answer.submission === 'not_submitted') return toolStream(response, 'await_learning_answer', {}, '', 'wait-exact-answer')
+      const matrix = body.messages.findLast((item: { role: string; content?: string }) => item.role === 'user' && item.content?.startsWith('Feedback matrix: '))?.content?.slice(17)
+      const gate = matrix && feedbackGates.get(matrix)
+      if (gate) {
+        gate.entered = true; await gate.wait
+        if (response.destroyed) return
+        if (matrix === 'quiet') return textStream(response, '')
+        if (matrix === 'sidebar') return textStream(response, 'Sidebar only in the feedback matrix.')
+        return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: `Confirmed matrix feedback: ${matrix}.`, finish: true }, '', 'practice-feedback')
+      }
       const submitted = answer.submitted_answer?.text ?? answer.submitted_answer
       if (submitted === quietAnswer && ++quietRequests === 1) return textStream(response, '')
       if (submitted === sidebarPracticeAnswer) {
@@ -75,6 +86,15 @@ test('keeps published learning material in the center across desktop and two Web
     if (prep && JSON.parse(prep).learning_target === 'hint') return lastTurnMessage?.tool_call_id === 'help-candidate' ? textStream(response, '')
       : toolStream(response, 'deliver_learning_reply', { delivery: 'candidate', text: 'Look at one interval at a time.' }, '', 'help-candidate')
     const goal = body.messages.findLast((message: { role: string; content?: string }) => message.role === 'user' && !message.content?.startsWith('{"resumed_input"'))?.content
+    if (revisedExercise && goal === 'Revise the matrix question') {
+      if (lastTurnMessage?.tool_call_id === 'rewrite-matrix-question') return textStream(response, '')
+      if (lastTurnMessage?.tool_call_id === 'read-matrix-question') return toolStream(response, 'content_submit', {
+        documentId: revisedExercise.documentId, version: revisedExercise.version, readRefs: [JSON.parse(input).data.readRef], edits: [{
+          type: 'replace', blockId: revisedExercise.blockId, body: { kind: 'exercise', label: 'Revised reasoning check', question: 'What changed in this version?' },
+        }],
+      }, '', 'rewrite-matrix-question')
+      return toolStream(response, 'content_read', revisedExercise, '', 'read-matrix-question')
+    }
     if (['First', 'Selected source', '{"learning_goal":null}'].includes(goal) && (lastTurnMessage?.role === 'user' ||
       ['list-learning-library', 'read-learning-library'].includes(lastTurnMessage?.tool_call_id))) {
       const last = lastTurnMessage
@@ -506,6 +526,36 @@ test('keeps published learning material in the center across desktop and two Web
     await expect.poll(async () => (await practice(free)).attempts.filter(item => item.kind === 'formal')).toEqual([
       expect.objectContaining({ answer_id: expect.any(String), response: { text: freeAnswer }, feedback: 'Your interpretation uses the right comparison.' }),
     ])
+    const [matrixAnswer] = (await practice(free)).attempts.filter(item => item.kind === 'formal')
+    const matrixAttempt = async (client = desktop) => (await practice(free, client)).attempts.filter(item => item.answer_id === matrixAnswer!.answer_id)
+    const feedbackRequest = async (name: string, client: typeof webA) => {
+      let release!: () => void
+      const gate = { entered: false, wait: new Promise<void>(done => { release = done }), release: () => release() }
+      feedbackGates.set(name, gate)
+      const receipt = await transport<{ request_id: string; run_id: string }>({ ...make(`Feedback matrix: ${name}`),
+        learning_feedback: { material_question: free, intent_key: matrixAnswer!.intent_key, answer_id: matrixAnswer!.answer_id! } }, client)
+      await expect.poll(() => gate.entered).toBe(true)
+      return { ...receipt, release: gate.release }
+    }
+    const matrixCard = freeRegion.locator('.material-exercise-attempt').filter({ hasText: freeAnswer })
+    const older = await feedbackRequest('older', webA), newer = await feedbackRequest('newer', webB)
+    await expect(matrixCard).toContainText('新的反馈请求仍在处理')
+    await expect(matrixCard).toContainText(matrixAnswer!.feedback!)
+    newer.release(); await expect.poll(async () => (await status(newer.request_id)).run_state).toBe('completed')
+    older.release(); await expect.poll(async () => (await status(older.request_id)).run_state).toBe('completed')
+    for (const mode of ['sidebar', 'quiet', 'cancel'] as const) {
+      const next = await feedbackRequest(mode, webA)
+      await expect.poll(() => matrixAttempt(webB)).toEqual([expect.objectContaining({ request_id: next.request_id, in_progress: true,
+        feedback_request_id: newer.request_id, feedback: 'Confirmed matrix feedback: newer.' })])
+      if (mode === 'cancel') await transport({ type: 'run.cancel', task_id, run_id: next.run_id }, webB)
+      next.release()
+      await expect.poll(() => matrixAttempt(webB)).toEqual([expect.objectContaining({ request_id: next.request_id, in_progress: false,
+        state: mode === 'cancel' ? 'cancelled' : 'completed', feedback_request_id: newer.request_id, feedback: 'Confirmed matrix feedback: newer.' })])
+    }
+    await expect(right.getByText('Sidebar only in the feedback matrix.', { exact: true })).toBeVisible()
+    await expect(freeRegion.getByText('Sidebar only in the feedback matrix.', { exact: true })).toHaveCount(0)
+    expect((await practice(free)).attempts.filter(item => item.kind === 'formal')).toHaveLength(1)
+    await info.attach('parallel-feedback-confirmation', { contentType: 'application/json', body: JSON.stringify({ older: older.request_id, newer: newer.request_id, answer: await matrixAttempt(), sends: feedbackGates.size }) })
     const waitingKey = randomUUID()
     const waitingInput: HostRequest = { ...make('Assess the exact answer'), request_key: randomUUID(), learning_feedback: { intent_key: waitingKey, material_question: free } }
     const waiting = await transport<{ request_id: string }>(waitingInput, webA)
@@ -655,6 +705,13 @@ test('keeps published learning material in the center across desktop and two Web
     await configure(await app.firstWindow())
     const replay = unpack<PracticeState>(await web(confirmed))
     expect(replay.attempts.filter(attempt => attempt.intent_key === waitingKey)).toEqual([expect.objectContaining({ answer_id: receipt.answer_id, request_id: waiting.request_id, feedback: 'Your interpretation uses the right comparison.' })])
+    expect(replay.attempts.filter(attempt => attempt.kind === 'formative')).toEqual([expect.objectContaining({
+      response: { text: freeDraft }, feedback: 'Your interpretation uses the right comparison.',
+    })])
+    expect(replay.attempts.filter(attempt => attempt.answer_id === matrixAnswer!.answer_id)).toEqual([expect.objectContaining({
+      feedback: 'Confirmed matrix feedback: newer.', feedback_request_id: newer.request_id,
+    })])
+    expect(replay.attempts.filter(attempt => attempt.feedback_request_id === newer.request_id)).toHaveLength(1)
     const lastEpoch = (await callWeb<Snapshot>({ type: 'task.snapshot', task_id })).runtime_epoch
     expect(unpack(await web({ ...waitingInput, expected_epoch: lastEpoch }))).toMatchObject({ request_id: waiting.request_id, run_state: 'completed' })
     expect(feedbackCalls).toBe(callsBeforeRestart)
@@ -758,5 +815,15 @@ test('keeps published learning material in the center across desktop and two Web
     ])
     expect(practiceCalls).toEqual({ sidebar: 1, failed: 1 })
     await info.attach('practice-feedback-outcomes', { contentType: 'application/json', body: JSON.stringify({ attempts, practiceCalls, quietRequests, originalQuietAnswer: quietOriginal?.answer_id }) })
-  } finally { release(); releaseSecondUnit(); applyRevision(); releaseCancelled(); releasePrecommit(); releasePracticeReply(); await app?.close(); await upstream.close(); await rm(root, { recursive: true, force: true }) }
+    revisedExercise = { documentId: free.document_id, version: (await callWeb<LearningFragment>(manifest)).version, blockId: free.block_id }
+    const revisionRequest = await callWeb<{ request_id: string }>({ ...make('Revise the matrix question'), expected_epoch: lastEpoch,
+      learning_workspace: { delivery: 'material', focus: { document_id: free.document_id, version: revisedExercise.version, block_id: free.block_id } } })
+    await expect.poll(async () => (await callWeb<{ run_state: string }>({ type: 'request.status', task_id, request_id: revisionRequest.request_id })).run_state).toBe('completed')
+    const revisionTwo = await callWeb<PracticeState>({ ...confirmed, question: { ...free, question_revision: 2 } })
+    expect(revisionTwo).toMatchObject({ current: true, history: [1], attempts: [] })
+    expect(await callWeb<PracticeState>(confirmed)).toMatchObject({ current: false, attempts: expect.arrayContaining([
+      expect.objectContaining({ answer_id: matrixAnswer!.answer_id, feedback_request_id: newer.request_id }),
+      expect.objectContaining({ kind: 'formative', feedback: 'Your interpretation uses the right comparison.' }),
+    ]) })
+  } finally { release(); releaseSecondUnit(); applyRevision(); releaseCancelled(); releasePrecommit(); releasePracticeReply(); for (const gate of feedbackGates.values()) gate.release(); await app?.close(); await upstream.close(); await rm(root, { recursive: true, force: true }) }
 })

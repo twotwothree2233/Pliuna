@@ -151,6 +151,9 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer }
       {attempt.feedback ? <div aria-label={attempt.kind === 'formal' ? '作答反馈' : '提示性反馈'}>{markup(attempt.feedback)}</div>
         : !attempt.request_id && attempt.answer_id ? <p>尚未请求反馈。</p>
         : <p role="status">{attempt.in_progress ? '等待反馈…' : attempt.state === 'completed' ? '已结束，未生成就地反馈。' : attempt.kind === 'formal' ? '反馈未生成，原作答已保存。' : '反馈未生成。'}</p>}
+      {attempt.feedback && attempt.request_id && attempt.request_id !== attempt.feedback_request_id && <p role="status">
+        {attempt.in_progress ? '新的反馈请求仍在处理…' : attempt.state === 'cancelled' ? '新的反馈请求已取消。' : '新的请求已结束，未更新就地反馈。'}
+      </p>}
       {attempt.answer_id && !attempt.feedback && !attempt.in_progress &&
         <button type="button" disabled={locked || !modelId} onClick={() => void submission.submitPractice('previous', undefined, attempt)}>请求原作答反馈</button>}
     </div>)}

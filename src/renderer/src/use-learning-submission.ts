@@ -11,20 +11,64 @@ type Options = {
   draft?: string
   draftVersion?: () => number
   isCurrent?: () => boolean
+  canRetry?: () => boolean
+  verifyRetry?: (payload: SubmissionRequest) => Promise<boolean>
   onAccepted?: (key: string, sameDraft: boolean, receipt: Receipt) => void
+  onAbandoned?: () => void
   explain?: (error: unknown) => string
 }
 type State = { pending?: Pending; busy: boolean; notice: string }
 type Entry = { epoch: string; state: State; listeners: Set<() => void>; draft?: string; version: number;
   deferred?: { original: AcceptedDraft; receipt: Receipt }; recipients: Set<(original: AcceptedDraft, receipt: Receipt) => boolean> }
+export type ManagedFormIdentity = readonly ['managed-form', viewId: string, formId: string, revision: number]
+export type HistoricalFeedbackIdentity = readonly ['historical-feedback', answerId: string]
+type SubmissionScope = string | ManagedFormIdentity | HistoricalFeedbackIdentity
 const empty: State = { busy: false, notice: '' }
 const entries = new Map<string, Entry>()
+const managedFormListeners = new Set<() => void>()
+let managedFormVersion = 0
 let workspace: { generation: string; epoch: string } | undefined
 const storage = () => window.pliuna.transport === 'web' ? sessionStorage : localStorage
-export const submissionStorageKey = (generation: string, task: string, scope: string) => `pliuna.learning.submission.v2:${JSON.stringify([generation, task, scope])}`
+const storagePrefix = 'pliuna.learning.submission.v3:'
+export const submissionStorageKey = (generation: string, task: string, scope: SubmissionScope) => storagePrefix + JSON.stringify([generation, task, scope])
 const readKey = (slot: string) => { try { return storage().getItem(slot) } catch { return null } }
 const writeKey = (slot: string, key: string | null) => {
   try { if (key) storage().setItem(slot, key); else storage().removeItem(slot) } catch { /* Keep the in-window identity. */ }
+}
+const subscribeManagedForms = (update: () => void) => {
+  managedFormListeners.add(update)
+  return () => { managedFormListeners.delete(update) }
+}
+function managedFormChanged() {
+  managedFormVersion++
+  for (const update of managedFormListeners) update()
+}
+function openManagedForms(generation: string, epoch: string, task: string): ManagedFormIdentity[] {
+  if (!generation || !epoch || !task) return []
+  const prefix = storagePrefix + JSON.stringify([generation, task]).slice(0, -1) + ',["managed-form",'
+  const slots = new Set<string>()
+  try {
+    const persisted = storage()
+    for (let i = 0; i < persisted.length; i++) {
+      const key = persisted.key(i)
+      if (key?.startsWith(prefix)) slots.add(key)
+    }
+  } catch { /* The in-memory records remain available. */ }
+  for (const [slot, entry] of entries) if (slot.startsWith(prefix) && entry.epoch === epoch && entry.state.pending) slots.add(slot)
+  return [...slots].flatMap(slot => {
+    if (!(entries.get(slot)?.state.pending || readKey(slot))) return []
+    try {
+      const [, , identity] = JSON.parse(slot.slice(storagePrefix.length))
+      return Array.isArray(identity) && identity.length === 4 && identity[0] === 'managed-form'
+        && typeof identity[1] === 'string' && typeof identity[2] === 'string' && Number.isSafeInteger(identity[3]) && identity[3] > 0
+        ? [['managed-form', identity[1], identity[2], identity[3]] as const] : []
+    } catch { return [] }
+  })
+}
+export function useOpenManagedForms(task: string) {
+  const { generation, epoch } = useSubmissionWorkspace()
+  useSyncExternalStore(subscribeManagedForms, () => managedFormVersion)
+  return openManagedForms(generation, epoch, task)
 }
 
 export function setSubmissionWorkspace(generation: string, epoch: string) {
@@ -42,7 +86,7 @@ function entryFor(slot: string, epoch: string) {
   return entry
 }
 
-export function useLearningSubmission(task: string, scope: string, options: Options = {}) {
+export function useLearningSubmission(task: string, scope: SubmissionScope, options: Options = {}) {
   const { generation, epoch } = useSubmissionWorkspace()
   const slot = submissionStorageKey(generation, task, scope)
   const entry = generation && epoch && task ? entryFor(slot, epoch) : undefined
@@ -74,16 +118,25 @@ export function useLearningSubmission(task: string, scope: string, options: Opti
 
   async function execute(mode: 'submit' | 'retry' | 'check' | 'abandon', payload?: SubmissionRequest) {
     if (!entry || entries.get(slot) !== entry || entry.state.busy || latest.current.isCurrent?.() === false) return false
+    if (mode === 'retry' && latest.current.canRetry?.() === false) return false
     const notify = (update: Partial<State>) => {
       entry.state = { ...entry.state, ...update }
       for (const listener of entry.listeners) listener()
     }
     if (mode === 'submit') {
       if (!payload || payload.task_id !== task || payload.expected_epoch !== epoch || entry.state.pending) return false
+      if (typeof scope !== 'string') {
+        if (scope[0] === 'managed-form') {
+          if (payload.type !== 'answer.submit' || payload.view_id !== scope[1] || payload.form_id !== scope[2] || payload.view_revision !== scope[3]) return false
+          if (openManagedForms(generation, epoch, task).some(([, view, form]) => view === scope[1] && form === scope[2])) return false
+        } else if (payload.type !== 'request.submit' || !payload.learning_feedback || !('answer_id' in payload.learning_feedback)
+          || 'material_question' in payload.learning_feedback || payload.learning_feedback.answer_id !== scope[1]) return false
+      }
       const saved = readKey(slot)
       if (saved) { notify({ pending: { key: saved }, notice: '请先核对原提交。' }); return false }
       entry.state = { ...entry.state, pending: { key: payload.request_key, draftVersion: draftVersion(), payload: structuredClone(payload) } }
       writeKey(slot, payload.request_key)
+      if (typeof scope !== 'string' && scope[0] === 'managed-form') managedFormChanged()
     }
     const original = entry.state.pending
     const sending = mode === 'submit' || mode === 'retry'
@@ -92,17 +145,22 @@ export function useLearningSubmission(task: string, scope: string, options: Opti
     const release = () => {
       entry.state = { ...entry.state, pending: undefined }
       if (readKey(slot) === original.key) writeKey(slot, null)
+      if (typeof scope !== 'string' && scope[0] === 'managed-form') managedFormChanged()
     }
     notify({ busy: true, notice: '' })
     let notice = ''
     try {
+      if (mode === 'retry' && latest.current.verifyRetry && !await latest.current.verifyRetry(original.payload!)) {
+        notice = '原题面已不可提交，请核对或放弃原提交。'; return false
+      }
+      if (!owns() || mode === 'retry' && latest.current.canRetry?.() === false) return false
       const receipt = await hostRequest<Receipt | null>(sending ? original.payload! : {
         type: mode === 'abandon' ? 'host.learning.request.abandon' : 'host.learning.request', task_id: task,
         expected_epoch: epoch, request_key: original.key,
       })
       if (!owns()) return false
       if (receipt?.state === 'abandoned' && receipt.task_id === task && receipt.request_key === original.key) {
-        release(); notice = '已放弃原提交。草稿仍可编辑或重新发送。'; return false
+        release(); notice = '已放弃原提交。草稿仍可编辑或重新发送。'; latest.current.onAbandoned?.(); return false
       }
       if (!receipt) { notice = '暂未查到原请求。已保留原提交键和草稿，请稍后再核对。'; return false }
       if (!(receipt.task_id === task && (receipt.request_id || receipt.state === 'answer_accepted' && receipt.request_key === original.key && receipt.answer?.answer_id)
@@ -124,12 +182,17 @@ export function useLearningSubmission(task: string, scope: string, options: Opti
         release(); notice = '未送出。草稿已保留，连接后可重新发送。'
       } else if (mode === 'submit' && code && requestDispatch !== 'unknown') {
         release(); notice = latest.current.explain?.(error) ?? String(error)
+      } else if (mode === 'retry' && requestDispatch !== 'unknown' && latest.current.verifyRetry
+        && ['LEARNING_ANSWER_UNAVAILABLE', 'VERSION_CONFLICT', 'NOT_FOUND', 'REQUEST_TASK_INACTIVE', 'HARNESS_REQUEST_ABANDONED'].includes(code ?? '')) {
+        // The original key may still have been accepted before this definite retry rejection.
+        notify({ pending: { key: original.key } })
+        notice = '原交卷无法重试。请核对或放弃原提交。'
       } else notice = '提交结果未知，请核对原请求。'
       return false
     } finally {
       if (entries.get(slot) === entry) notify({ busy: false, notice })
     }
   }
-  return { busy: state.busy, pending: state.pending?.key, canRetry: !!state.pending?.payload, notice: state.notice,
+  return { busy: state.busy, pending: state.pending?.key, canRetry: !!state.pending?.payload && options.canRetry?.() !== false, notice: state.notice,
     submit: (payload: SubmissionRequest) => execute('submit', payload), check: () => execute('check'), retry: () => execute('retry'), abandon: () => execute('abandon') }
 }
