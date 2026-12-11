@@ -57,6 +57,7 @@ export function currentWorkspacePageSql(task: string, view: string, revision: st
     SELECT 1 FROM records publication JOIN actions action ON action.id=json_extract(publication.payload_json,'$.action_id')
     JOIN json_each(publication.payload_json,'$.views') AS item
     WHERE publication.task_id=${task} AND publication.kind='surface.published' AND action.task_id=publication.task_id
-    AND action.result='success' AND json_extract(action.source_json,'$.type')='plugin' AND json_extract(item.value,'$.view_id')=${view}
+    AND action.result='success' AND json_extract(action.source_json,'$.type')='plugin' AND ${workspaceActionSql('action')}
+    AND json_extract(item.value,'$.view_id')=${view}
     AND COALESCE(json_extract(item.value,'$.revision'),1)<=${revision}))`
 }

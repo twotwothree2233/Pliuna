@@ -98,7 +98,7 @@ export class ObjectQueries {
   }
 
   accounting(task: string, run: string, cursor?: string): unknown {
-    this.requireRun(task, run)
+    this.requireCurrentLearningRun(task, run)
     const binding = hash(['host-accounting-v1', task, run])
     const previous = cursor ? this.position(cursor, binding) : null
     if (previous && (!Array.isArray(previous) || previous.length !== 3 || !Number.isSafeInteger(previous[0]) || !Number.isSafeInteger(previous[1]) || previous[0] < previous[1] || previous[1] < 0 || typeof previous[2] !== 'string')) fail('INVALID_CURSOR', 'Invalid ledger snapshot')
@@ -111,11 +111,11 @@ export class ObjectQueries {
     return { version: 1, consistency: 'snapshot', through_sequence: through, requests: page.requests, next_cursor: page.next_after === null ? null : this.token(binding, [through, page.next_after, anchor]), complete: page.next_after === null, notice: 'Only this fixed snapshot is covered. Refresh for new requests or late usage. Missing usage is unknown, never zero; no automatic retry.' }
   }
   runUsage(task: string, run: string): RunUsageSummary {
-    this.requireRun(task, run)
+    this.requireCurrentLearningRun(task, run)
     return { ...this.usageFor(task, run), run_id: run }
   }
-  private requireRun(task: string, run: string): void {
-    if (!this.db.prepare("SELECT id FROM runs WHERE task_id=@task AND id=@run UNION ALL SELECT id FROM harness_runs WHERE task_id=@task AND id=@run AND engine='harness'").get({ task, run })) fail('NOT_FOUND', 'Run unavailable within current task')
+  private requireCurrentLearningRun(task: string, run: string): void {
+    if (!this.db.prepare(`SELECT 1 FROM harness_runs h WHERE h.task_id=@task AND h.id=@run AND ${currentLearningRunSql('h')}`).get({ task, run })) fail('NOT_FOUND', 'Run unavailable within current task')
   }
   taskUsage(task: string): TaskUsageSummary { return this.usageFor(task) }
   private usageFor(task: string, run?: string): TaskUsageSummary {

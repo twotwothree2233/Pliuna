@@ -41,6 +41,24 @@ it('does not invent per-request details for old Runs, and rejects corrupted acco
  db.prepare("UPDATE records SET payload_json=json_set(payload_json,'$.version',9) WHERE kind='model.request.accounting'").run()
  expect(()=>read()).toThrow()
 })
+it('only opens per-Run accounting for the current learning variant after restart', () => {
+ const retired = accountingRun(task), legacy = randomUUID()
+ db.prepare('UPDATE harness_runs SET variant_version=? WHERE id=?').run(learningIdentity.version - 1, retired)
+ db.prepare(`INSERT INTO runs (id,task_id,state,commit_valid,runtime_epoch,limits_json,budget_json,created_at)
+   VALUES (?,?,'completed',0,'legacy','{}','{}',?)`).run(legacy, task, new Date().toISOString())
+ for (const [runId, tokens] of [[run, 10], [retired, 20], [legacy, 30]] as const) {
+  const record = requestAccounting(account(task, runId, lease()), [], undefined, 1024, 'main')
+  record('reserved'); record('dispatched'); record('completed', { prompt_tokens: tokens, completion_tokens: 2 })
+ }
+ store.close(); store = new RuntimeStore(root)
+ expect(page().requests).toMatchObject([{ usage: { prompt_tokens: 10 } }])
+ expect(summary()).toMatchObject({ run_id: run, input_tokens: 10 })
+ for (const run_id of [legacy, retired]) {
+  for (const type of ['host.run.accounting', 'host.run.usage']) {
+   expect(() => store.handle({ type, task_id: task, run_id })).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  }
+ }
+})
 it('record persistence failure prevents dispatch and leaves original business data intact',async()=>{
  const adapter=new ChatAdapter(),service=new ModelService(adapter),complete=vi.spyOn(adapter,'complete')
  service.configure({type:'model.configure',configuration:config,api_key:'synthetic',confirm_memory_only:true})

@@ -314,3 +314,32 @@ it('keeps retired executions out of the workspace while preserving original fact
   expect(db.prepare('SELECT result FROM actions WHERE id=?').get(action.operation_id)).toEqual({ result: 'success' })
   expect(() => query({ type: 'read', input: { target: { kind: 'action', id: action.operation_id } } }, other.task.id)).toThrow()
 })
+
+it('only shows and exports plugin pages whose publication belongs to the current workspace', () => {
+  const taskId = task.task.id, run = openStorageFixture(store, taskId), at = new Date().toISOString()
+  const publish = (title: string) => {
+    const result = publishStorageFixtureView(store, taskId, run, { profile: 'managed-v1', html: `<h1 id="lesson">${title}</h1>`, css: '',
+      state: { schema: { type: 'object', properties: {}, additionalProperties: false }, initial: {}, compatibility_version: 'v1' },
+      forms: [], behaviors: [], references: [], export: [{ id: 'lesson', category: 'learning', source: { type: 'element', element_id: 'lesson' } }] }) as { action_id: string; views: { view_id: string }[] }
+    return { action: result.action_id, view: result.views[0]!.view_id }
+  }
+  const independent = publish('Independent plugin'), retired = publish('Runner-owned plugin'), nested = publish('Nested plugin')
+  db.prepare(`INSERT INTO calls (id,task_id,run_id,parent_call_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at)
+    VALUES ('runner-call',?,?,NULL,'plugin:fixture','ended','sent','delivered','{}','{}',0,?),
+           ('nested-call',?,NULL,'runner-call','plugin:fixture','ended','sent','delivered','{}','{}',0,?)`).run(taskId, run, at, taskId, at)
+  db.prepare("UPDATE actions SET call_id='runner-call',source_json=json_set(source_json,'$.owner.run_id',?) WHERE id=?").run(run, retired.action)
+  db.prepare("UPDATE actions SET call_id='nested-call' WHERE id=?").run(nested.action)
+  closeStorageFixture(store, taskId, run)
+  store.close(); store = new RuntimeStore(directory)
+
+  const checkExport = (view: string) => store.handle({ type: 'export.check', task_id: taskId, view_ids: [view], answer_ids: [] })
+  expect(store.snapshot(taskId).views.map(view => view.id)).toEqual([independent.view])
+  expect(list('view').items.map((view: { id: string }) => view.id)).toEqual([independent.view])
+  expect(checkExport(independent.view)).toMatchObject({ complete: true })
+  for (const page of [retired, nested]) {
+    expect(() => read('action', page.action)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+    expect(() => read('view', page.view)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+    expect(() => checkExport(page.view)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  }
+  expect(db.prepare('SELECT count(*) FROM views').pluck().get()).toBe(3)
+})
