@@ -13,7 +13,7 @@ import { readTextSelection } from './plugins/text-selection'
 import { RepresentationPager } from './model/representation'
 import { materialRemoved } from './material-removals'
 import { conversationPage, conversationText, currentConversationRecordSql, formFeedbackText } from './runner/conversation-query'
-import { currentLearningRunSql, currentWorkspacePageSql, workspaceActionSql, workspaceCallSql } from './learning/harness-identity'
+import { currentLearningRunSql, currentWorkspacePageSql, workspaceActionSql, workspaceCallSql, workspaceResourceSql } from './learning/harness-identity'
 import { materialReleaseSql } from './learning/material-publication'
 import { acceptedLearningRequestSql } from './request-queue'
 
@@ -41,6 +41,11 @@ const workspaceEvent = `${currentConversationRecordSql('o')}
       AND NOT ${workspaceActionSql('approved_action')})
   AND NOT EXISTS (SELECT 1 FROM calls event_call WHERE event_call.task_id=o.task_id
     AND event_call.id=json_extract(${eventPayload},'$.call_id') AND NOT ${workspaceCallSql('event_call')})`
+const resourceDirectory = {
+  from: 'resources o JOIN task_resources t ON t.resource_id=o.id',
+  scope: `t.task_id=? AND ${workspaceResourceSql('t.task_id', 'o.id')}`,
+  time: 'o.created_at', name: 'o.display_name',
+}
 const directories: Record<string, { from: string; scope: string; time?: string; status?: string; name?: string; extra?: string }> = {
   task: { from: 'tasks o', scope: 'o.id=?', status: 'o.state', name: 'o.title' },
   surface: { from: 'surfaces o', scope: 'o.task_id=?' },
@@ -53,9 +58,11 @@ const directories: Record<string, { from: string; scope: string; time?: string; 
   run: { from: 'harness_runs o', scope: `o.task_id=? AND ${currentLearningRunSql('o')}`, time: runTime, status: 'o.state' },
   action: { from: 'actions o', scope: `o.task_id=? AND ${workspaceActionSql('o')}`, time: 'o.created_at', status: 'o.state' },
   approval: { from: 'approvals o JOIN actions a ON a.id=o.action_id', scope: `a.task_id=? AND ${workspaceActionSql('a')}`, time: 'a.created_at', status: 'o.decision' },
-  resource: { from: 'resources o JOIN task_resources t ON t.resource_id=o.id', scope: 't.task_id=?', time: 'o.created_at', name: 'o.display_name' },
+  resource: resourceDirectory,
   call: { from: 'calls o', scope: `o.task_id=? AND ${workspaceCallSql('o')}`, time: 'o.created_at', status: 'o.state' }
 }
+const readLiveResource = `SELECT o.* FROM ${resourceDirectory.from} JOIN tasks task ON task.id=t.task_id
+  WHERE ${resourceDirectory.scope} AND o.id=? AND task.state!='deleting'`
 
 export class ObjectQueries {
   private secret = randomBytes(32)
@@ -257,7 +264,7 @@ export class ObjectQueries {
         const database = this.db
         return readPluginResource(this.pluginRoot!, row as Parameters<typeof readPluginResource>[1], previous?.[1] ?? 0, false, options?.max_chars).then(part => {
           if (this.db !== database || !database.open) fail('READ_VERSION_CHANGED', 'Runtime database changed during resource reading')
-          const current = database.prepare("SELECT o.* FROM resources o JOIN task_resources t ON t.resource_id=o.id JOIN tasks task ON task.id=t.task_id WHERE o.id=? AND t.task_id=? AND task.state!='deleting'").get(row.id,taskId)
+          const current = database.prepare(readLiveResource).get(taskId, row.id)
           if (!current || hash(current) !== version) fail('READ_VERSION_CHANGED', 'Task resource association changed during reading')
           this.checkPluginResource?.(row)
           return { metadata: { ...this.metadata(kind,row), provenance: this.provenance?.(taskId, row.id) ?? null, derived_results: this.derivedResults?.(taskId, row.id) }, representation: row.media_type, content_version: version, data: { text: part.text }, truncated: part.truncated, next_cursor: part.next_offset === null ? null : this.token(streamBinding,[version,part.next_offset]) }
@@ -320,7 +327,7 @@ export class ObjectQueries {
     const valid = () => {
       if (signal?.aborted) return fail('MODEL_CANCELLED', 'Read cancelled; no write was performed')
       if (this.db !== database || !database.open) return fail('READ_VERSION_CHANGED', 'Runtime changed during reading')
-      const current = database.prepare("SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id JOIN tasks task ON task.id=t.task_id WHERE t.task_id=? AND r.id=? AND task.state!='deleting'").get(task, row.id)
+      const current = database.prepare(readLiveResource).get(task, row.id)
       if (!current || hash([current, this.provenance?.(task, row.id)]) !== version) return fail('READ_VERSION_CHANGED', 'Resource or source association changed')
       this.checkPluginResource?.(row)
     }
@@ -332,7 +339,7 @@ export class ObjectQueries {
   private async content(task: string, source: string, request: Extract<ModelRequest, { type: 'read' }>): Promise<unknown> {
     const { target, content, cursor } = request.input
     if (target.kind !== 'resource' || target.expected_revision !== undefined || !this.pluginRoot) return fail('RESOURCE_RANGE_INVALID', 'Content selection requires an immutable text resource')
-    const row = this.db.prepare("SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id JOIN tasks task ON task.id=t.task_id WHERE t.task_id=? AND r.id=? AND task.state!='deleting'").get(task, target.id) as Row | undefined
+    const row = this.db.prepare(readLiveResource).get(task, target.id) as Row | undefined
     if (!row) return fail('NOT_FOUND', 'Text resource unavailable in this task')
     if (!['text/plain', 'text/plain; charset=utf-8'].includes(row.media_type)) fail('UNSUPPORTED_REPRESENTATION', 'Content selection supports UTF-8 text only; parsing is explicit')
     const options = modelReadOptions(request)
@@ -352,7 +359,7 @@ export class ObjectQueries {
     const database = this.db
     const valid = () => {
       if (this.db !== database || !database.open) fail('READ_VERSION_CHANGED', 'Runtime changed during reading')
-      const current = database.prepare("SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id JOIN tasks task ON task.id=t.task_id WHERE t.task_id=? AND r.id=? AND task.state!='deleting'").get(task, row.id)
+      const current = database.prepare(readLiveResource).get(task, row.id)
       if (!current || hash([current, this.provenance?.(task, row.id)]).slice(0, 22) !== version) fail('READ_VERSION_CHANGED', 'Resource or source association changed')
       this.checkPluginResource?.(row)
     }

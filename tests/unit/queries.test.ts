@@ -1,4 +1,4 @@
-import { closeStorageFixture, fixtureStorageOperation, openStorageFixture, publishStorageFixtureView } from '../helpers/business-fixture'
+import { closeStorageFixture, fixturePluginStorageAction, fixtureStorageOperation, openStorageFixture, publishStorageFixtureView } from '../helpers/business-fixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 import { learningIdentity } from '../../src/runtime/learning/harness-identity'
+import type { Bundle } from '../../src/shared/contracts.generated'
 import type { Snapshot, TaskListItem, TaskMessagePage, TaskMessageText } from '../../src/shared/types'
 let store: RuntimeStore, db: Database.Database, directory: string, task: Snapshot, other: Snapshot
 beforeEach(() => {
@@ -16,6 +17,10 @@ afterEach(() => { db.close(); store.close(); rmSync(directory, { recursive: true
 const query = (q: unknown, taskId = task.task.id): any => store.handle({ type: 'task.query', task_id: taskId, query: q })
 const list = (kind: string, extra = {}): any => query({ type: 'list', input: { kind, ...extra } })
 const read = (kind: string, id: string, extra = {}): any => query({ type: 'read', input: { target: { kind, id }, ...extra } })
+const pageBundle = (title: string): Bundle => ({ profile: 'managed-v1', html: `<h1 id="lesson">${title}</h1>`, css: '',
+  state: { schema: { type: 'object', properties: {}, additionalProperties: false }, initial: {}, compatibility_version: 'v1' },
+  forms: [], behaviors: [], references: [], export: [{ id: 'lesson', category: 'learning', source: { type: 'element', element_id: 'lesson' } }] })
+const pageHistory = (view: string) => db.prepare('SELECT id,bundle_resource_id FROM view_history WHERE view_id=? ORDER BY view_revision').all(view) as { id: string; bundle_resource_id: string }[]
 function data(id: string, value: unknown) { db.prepare('INSERT INTO task_data (id,task_id,revision,schema_json,value_json,references_json) VALUES (?,?,1,?,?,?)').run(id, task.task.id, '{"type":"string"}', JSON.stringify(value), '[]') }
 
 it('organizes running tasks without changing execution, revision or approval', () => {
@@ -315,15 +320,16 @@ it('keeps retired executions out of the workspace while preserving original fact
   expect(() => query({ type: 'read', input: { target: { kind: 'action', id: action.operation_id } } }, other.task.id)).toThrow()
 })
 
-it('only shows and exports plugin pages whose publication belongs to the current workspace', () => {
+it('only shows and exports plugin pages whose publication belongs to the current workspace', async () => {
   const taskId = task.task.id, run = openStorageFixture(store, taskId), at = new Date().toISOString()
   const publish = (title: string) => {
-    const result = publishStorageFixtureView(store, taskId, run, { profile: 'managed-v1', html: `<h1 id="lesson">${title}</h1>`, css: '',
-      state: { schema: { type: 'object', properties: {}, additionalProperties: false }, initial: {}, compatibility_version: 'v1' },
-      forms: [], behaviors: [], references: [], export: [{ id: 'lesson', category: 'learning', source: { type: 'element', element_id: 'lesson' } }] }) as { action_id: string; views: { view_id: string }[] }
+    const result = publishStorageFixtureView(store, taskId, run, pageBundle(title)) as { action_id: string; views: { view_id: string }[] }
     return { action: result.action_id, view: result.views[0]!.view_id }
   }
   const independent = publish('Independent plugin'), retired = publish('Runner-owned plugin'), nested = publish('Nested plugin')
+  const imported = fixtureStorageOperation(store, taskId, run, { type: 'write', input: {
+    type: 'resource.create', display_name: 'Reference text', content: { type: 'text', text: 'Ordinary reference' },
+  } }) as { data: { id: string } }
   db.prepare(`INSERT INTO calls (id,task_id,run_id,parent_call_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at)
     VALUES ('runner-call',?,?,NULL,'plugin:fixture','ended','sent','delivered','{}','{}',0,?),
            ('nested-call',?,NULL,'runner-call','plugin:fixture','ended','sent','delivered','{}','{}',0,?)`).run(taskId, run, at, taskId, at)
@@ -336,10 +342,61 @@ it('only shows and exports plugin pages whose publication belongs to the current
   expect(store.snapshot(taskId).views.map(view => view.id)).toEqual([independent.view])
   expect(list('view').items.map((view: { id: string }) => view.id)).toEqual([independent.view])
   expect(checkExport(independent.view)).toMatchObject({ complete: true })
+  const currentResource = pageHistory(independent.view)[0]!.bundle_resource_id
+  expect(list('resource').items.map((item: { id: string }) => item.id).sort()).toEqual([currentResource, imported.data.id].sort())
+  expect(read('resource', currentResource).data.content.value.html).toContain('Independent plugin')
+  expect(read('resource', imported.data.id).data.content.text).toBe('Ordinary reference')
+  const activeRun = openStorageFixture(store, taskId)
+  const publishFromResource = (id: string) => fixtureStorageOperation(store, taskId, activeRun, { type: 'write', input: {
+    type: 'surface.update', surface_id: task.surface.id, expected_revision: store.snapshot(taskId).surface.revision,
+    operations: [{ type: 'view.create', client_ref: 'reuse', slot_id: 'main', bundle: { type: 'resource', resource: { kind: 'resource', id } } }],
+  } })
   for (const page of [retired, nested]) {
+    const history = pageHistory(page.view)[0]!
     expect(() => read('action', page.action)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
     expect(() => read('view', page.view)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
     expect(() => checkExport(page.view)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+    expect(() => read('resource', history.bundle_resource_id)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+    await expect(store.handle({ type: 'task.query', task_id: taskId, query: { type: 'read', input: {
+      target: { kind: 'resource', id: history.bundle_resource_id }, content: { max_chars: 10 },
+    } } })).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    expect(() => publishFromResource(history.bundle_resource_id)).toThrow(expect.objectContaining({ code: 'RESOURCE_MISSING' }))
   }
   expect(db.prepare('SELECT count(*) FROM views').pluck().get()).toBe(3)
+})
+
+it('checks each plugin page revision against its own publisher after restart', async () => {
+  const taskId = task.task.id, run = openStorageFixture(store, taskId)
+  publishStorageFixtureView(store, taskId, run, pageBundle('Original plugin page'))
+  const checkExport = (view: string) => store.handle({ type: 'export.check', task_id: taskId, view_ids: [view], answer_ids: [] })
+  const replace = async (title: string) => {
+    const { surface, views: [view] } = store.snapshot(taskId)
+    const replacing = fixturePluginStorageAction(store, taskId, { type: 'write', input: { type: 'surface.update', surface_id: surface.id,
+      expected_revision: surface.revision, operations: [{ type: 'view.replace', view_id: view!.id, expected_view_revision: view!.revision,
+        state_transition: { type: 'preserve', expected_state_revision: view!.state_revision, compatibility_version: 'v1' },
+        bundle: { type: 'inline', bundle: pageBundle(title) } }],
+    } })
+    const approval = store.snapshot(taskId).approvals.find(item => item.decision === 'pending')!
+    store.handle({ type: 'approval.decide', task_id: taskId, approval_id: approval.id, decision: 'approve' })
+    return await replacing as { action_id: string }
+  }
+  const view = store.snapshot(taskId).views[0]!.id
+  await replace('Authorized replacement')
+  expect(read('view', view).data.revision).toBe(2)
+  expect(checkExport(view)).toMatchObject({ complete: true })
+  const retired = await replace('Retired Runner replacement')
+  db.prepare("UPDATE actions SET source_json=json_set(source_json,'$.owner.run_id',?) WHERE id=?").run(run, retired.action_id)
+  closeStorageFixture(store, taskId, run)
+  store.close(); store = new RuntimeStore(directory)
+
+  const [original, authorized, hidden] = pageHistory(view)
+  expect(store.snapshot(taskId).views).toEqual([])
+  expect(list('view').items).toEqual([])
+  expect(() => read('view', view)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  expect(() => checkExport(view)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  expect(list('view_history').items.map((item: { revision: number }) => item.revision)).toEqual([1, 2])
+  expect(read('view_history', original!.id).data.revision).toBe(1)
+  expect(read('resource', authorized!.bundle_resource_id).data.content.value.html).toContain('Authorized replacement')
+  expect(() => read('view_history', hidden!.id)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  expect(() => read('resource', hidden!.bundle_resource_id)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
 })

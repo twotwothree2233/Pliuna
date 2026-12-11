@@ -5,3 +5,4 @@ CREATE INDEX IF NOT EXISTS records_run_accounting ON records(task_id,json_extrac
  WHERE kind='model.request.accounting' AND json_valid(payload_json);
 CREATE UNIQUE INDEX IF NOT EXISTS records_material_removal ON records(task_id,json_extract(payload_json,'$.resource_id'))
  WHERE kind='material.removed';
+CREATE INDEX IF NOT EXISTS view_history_by_bundle ON view_history(task_id,bundle_resource_id);

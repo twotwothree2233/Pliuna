@@ -5,6 +5,7 @@ import { resourceBody } from './resources'
 import defaults from '../shared/contracts/development-defaults.json'
 import { checkExportFragments } from './export-fragments'
 import { isBundleMediaType } from '../shared/branding'
+import { workspaceResourceSql } from './learning/harness-identity'
 
 export interface BundleSource { id: string; storage_key: string; sha256: string; byte_length: number; media_type: string; display_name: string; created_at: string }
 export class BundleSourceMediaTypeError extends ContractError {
@@ -14,7 +15,8 @@ export class BundleSourceMediaTypeError extends ContractError {
 export function loadBundleSource(db: Database.Database, root: string, task: string, input: { type: 'inline'; bundle: Bundle } | { type: 'resource'; resource: { kind: string; id: string; expected_revision?: number } }, assertResource: (resource: BundleSource) => void): { bundle: Bundle; source?: BundleSource } {
   if (input.type === 'inline') { checkExportFragments(input.bundle); return { bundle: input.bundle } }
   if (input.resource.kind !== 'resource' || input.resource.expected_revision !== undefined) throw new ContractError('INVALID_BUNDLE_SOURCE', 'Bundle input requires an immutable same-task resource')
-  const source = db.prepare('SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE t.task_id=? AND r.id=?').get(task, input.resource.id) as BundleSource | undefined
+  const source = db.prepare(`SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id
+    WHERE t.task_id=? AND r.id=? AND ${workspaceResourceSql('t.task_id', 'r.id')}`).get(task, input.resource.id) as BundleSource | undefined
   if (!source) throw new ContractError('RESOURCE_MISSING', 'Bundle source unavailable in this task')
   if (source.media_type !== 'application/json' && !isBundleMediaType(source.media_type)) throw new BundleSourceMediaTypeError(source.media_type)
   if (source.byte_length > defaults.surface.inline_bundle_bytes) throw new ContractError('INVALID_BUNDLE_SOURCE', 'Bundle source must be bounded JSON; resource references do not increase bundle capacity')

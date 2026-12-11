@@ -7,7 +7,48 @@ import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { enableDesktopDemoPlugin, serveMutation, submitDesktopMutation, type FixtureMutation } from '../helpers/desktop-plugin'
+import { desktopPagePublication, staticPageBundle } from '../helpers/desktop-page-publication'
 const electronPath: string = createRequire(import.meta.url)('electron')
+
+test('material list opens current page resources and hides retired page resources after restart', async () => {
+  const workspace = await desktopPagePublication('页面资源来源', {
+    current: [{ slot: 'lesson', bundle: staticPageBundle('<h1 id="lesson">Current page resource</h1>') }],
+    retired: [{ slot: 'lesson', bundle: staticPageBundle('<h1 id="lesson">Retired page resource</h1>') }],
+  })
+  const { root, task_id, call } = workspace
+  const materials = () => workspace.page.getByRole('region', { name: '全部资源分页浏览' })
+  const openMaterials = () => workspace.page.getByRole('tab', { name: '材料', exact: true }).click()
+  try {
+    await workspace.submit('current')
+    const current = (await workspace.snapshot()).views[0]!.id
+    await workspace.submit('retired')
+    const retired = (await workspace.snapshot()).views.find(view => view.id !== current)!.id
+    await openMaterials()
+    await expect(materials().getByRole('group', { name: 'managed-v1 bundle', exact: true })).toHaveCount(2)
+    const retiredResource = await workspace.app.evaluate((_electron, { root, task_id, retired }) => {
+      const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3')
+      const db = new Database(root + '/pliuna.sqlite')
+      try {
+        const row = db.prepare(`SELECT h.bundle_resource_id, r.run_id FROM view_history h
+          JOIN harness_delivery_receipts r ON r.business_ref=h.id WHERE h.task_id=? AND h.view_id=?`).get(task_id, retired)
+        db.prepare('UPDATE harness_runs SET variant_version=1 WHERE id=?').run(row.run_id)
+        return row.bundle_resource_id as string
+      } finally { db.close() }
+    }, { root, task_id, retired })
+    await workspace.restart()
+
+    expect((await workspace.snapshot()).views.map(view => view.id)).toEqual([current])
+    await openMaterials()
+    const rows = materials().getByRole('group', { name: 'managed-v1 bundle', exact: true })
+    await expect(rows).toHaveCount(1)
+    await rows.getByRole('button', { name: /managed-v1 bundle/ }).click()
+    await expect(materials().getByRole('article', { name: '材料详情' })).toContainText('Current page resource')
+    await expect(call({ type: 'task.query', task_id, query: { type: 'read', input: {
+      target: { kind: 'resource', id: retiredResource },
+    } } })).rejects.toThrow('NOT_FOUND')
+  } finally { await workspace.clean() }
+})
+
 test('immutable resources: HTTP Agent, desktop continuation/reference/approval, restart and corruption', async () => {
   test.setTimeout(60000)
   const text = '<script>globalThis.RESOURCE_EXECUTED=true</script>\n' + '资料中文😀\\"\n'.repeat(1500) + '资源全文末尾'
