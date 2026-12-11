@@ -4,13 +4,21 @@ import { basename } from 'node:path'
 import { isTextMaterialName } from '../shared/material-formats'
 import { setImmediate } from 'node:timers/promises'
 import defaults from '../shared/contracts/development-defaults.json'
+import type { MaterialRegistration } from '../shared/types'
 type Row=Record<string,any>
 export class MaterialSources {
   private active=false
+  private admitting?: { task: string; registration: MaterialRegistration }
   constructor(private call:(r:Row)=>Promise<any>,private choose:()=>Promise<string[]>){}
+  isAdmitting(task: string, registration: MaterialRegistration): boolean {
+    const admission = this.admitting, pending = admission?.registration
+    return admission?.task === task && pending?.batch_id === registration.batch_id &&
+      pending.expected_epoch === registration.expected_epoch && pending.workspace_generation === registration.workspace_generation
+  }
   async start(r:Row):Promise<any>{
     if(this.active)throw Error('IMPORT_BUSY')
     this.active=true
+    this.admitting = { task: r.task_id, registration: r.registration }
     try{
       const files=r.type==='material.pick'?await this.choose():[]
       if(r.type==='material.pick'&&!files.length){this.active=false;return {cancelled:true,items:[]}}
@@ -20,6 +28,7 @@ export class MaterialSources {
       void this.transfer(r.task_id,sources,registered.items).catch(()=>{}).finally(()=>{this.active=false})
       return registered
     }catch(e){this.active=false;throw e}
+    finally { this.admitting = undefined }
   }
   private async transfer(task:string,sources:{name:string;path:string|null;text:string|null}[],items:Row[]):Promise<void>{
     for(let i=0;i<sources.length;i++){

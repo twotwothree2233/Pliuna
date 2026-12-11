@@ -7,6 +7,7 @@ type Owner = 'composer' | 'library'
 type StartRequest = Extract<HostRequest, { type: 'material.pick' | 'material.text' }>
 type Entry = { task: string; registration: MaterialRegistration; owner?: Owner; uncertain?: boolean }
 type Scope = { generation: string; epoch: string; entries: Map<string, Entry>; ended: Set<string>; inFlight: Map<string, Promise<void>> }
+type WorkspaceIdentity = { workspace_generation: string; runtime_epoch: string }
 const live = (item: MaterialImportFact) => item.state === 'waiting' || item.state === 'importing'
 const batchKey = (task: string, registration: MaterialRegistration) => JSON.stringify([task, registration.expected_epoch, registration.batch_id])
 const slot = (generation: string) => `pliuna.material-registration.v2:${generation}`
@@ -25,17 +26,20 @@ function openScope(generation: string, epoch: string): Scope {
 const definitiveRejection = (error: unknown) => {
   const e = error as { code?: string; requestDispatch?: string }
   return e?.requestDispatch === 'not_dispatched' || ['OFFLINE', 'BUSY', 'SHUTTING_DOWN', 'INPUT_TOO_LARGE', 'WEB_REQUEST_TOO_LARGE', 'WEB_REQUEST_INVALID',
-    'IMPORT_BUSY', 'IMPORT_BATCH_LIMIT', 'IMPORT_QUEUE_FULL', 'IMPORT_RETRY_INVALID',
+    'IMPORT_BUSY', 'IMPORT_BATCH_LIMIT', 'IMPORT_BATCH_CLOSED', 'IMPORT_QUEUE_FULL', 'IMPORT_RETRY_INVALID',
     'IMPORT_TASK_INACTIVE', 'IMPORT_PROTOCOL_RETIRED', 'INVALID_REQUEST', 'WORKSPACE_CHANGED', 'NOT_FOUND', 'MAINTENANCE_BUSY', 'MAINTENANCE_BLOCKED'].includes(e?.code ?? '')
 }
 
 export function useMaterialWrites(generation?: string, epoch?: string) {
   const scope = useRef<Scope | undefined>(undefined)
   const listeners = useRef(new Set<() => void>()), revision = useRef(0)
-  if (generation && epoch && scope.current?.generation !== generation) scope.current = openScope(generation, epoch)
-  else if (generation && epoch && scope.current && scope.current.epoch !== epoch) {
-    scope.current = { ...scope.current, epoch, inFlight: new Map() }
+  const selectScope = (nextGeneration: string, nextEpoch: string) => {
+    const previous = scope.current
+    if (previous?.generation !== nextGeneration) scope.current = openScope(nextGeneration, nextEpoch)
+    else if (previous.epoch !== nextEpoch) scope.current = { ...previous, epoch: nextEpoch, inFlight: new Map() }
+    return scope.current!
   }
+  if (generation && epoch) selectScope(generation, epoch)
   const current = scope.current
   const change = (target: Scope) => {
     if (scope.current !== target) return
@@ -57,9 +61,15 @@ export function useMaterialWrites(generation?: string, epoch?: string) {
     if (ongoing) return ongoing
     const operation = (async () => {
       try {
-        const result = await hostRequest<MaterialActivity>({ type: 'material.activity', task_id: entry.task, registration: entry.registration })
-        if (scope.current !== target || target.entries.get(key) !== entry || result.task_id !== entry.task || result.runtime_epoch !== target.epoch ||
-          result.registration?.workspace_generation !== target.generation || batchKey(result.task_id, result.registration) !== key) return
+        const input = { task_id: entry.task, registration: entry.registration }
+        const matches = (result: MaterialActivity) => scope.current === target && target.entries.get(key) === entry && result.task_id === entry.task &&
+          result.runtime_epoch === target.epoch && result.registration?.workspace_generation === target.generation && batchKey(result.task_id, result.registration) === key
+        let result = await hostRequest<MaterialActivity>({ type: 'material.activity', ...input })
+        if (!matches(result)) return
+        if (result.state === 'unknown' && entry.uncertain) {
+          result = await hostRequest<MaterialActivity>({ type: 'material.reconcile', ...input })
+          if (!matches(result)) return
+        }
         if (['settled', 'missing', 'task_gone'].includes(result.state)) settle(target, key)
       } catch { /* A transport error or stale scope cannot settle a write. */ }
     })().finally(() => target.inFlight.delete(key))
@@ -121,8 +131,15 @@ export function useMaterialWrites(generation?: string, epoch?: string) {
       const hasLocalWrite = () => Object.values(materialWrite).some(key => dirty.has(key))
       const error = () => new Error('请先保存材料文本，或等待原材料写入结算。维护尚未开始。')
       if (hasLocalWrite()) throw error()
-      if (current?.entries.size) await refresh(current)
-      if (scope.current !== current || current?.entries.size || hasLocalWrite()) throw error()
+      const before = scope.current
+      const identity = await hostRequest<Partial<WorkspaceIdentity>>({ type: 'maintenance.status' })
+      const { workspace_generation, runtime_epoch } = identity
+      if (scope.current !== before || !workspace_generation || !runtime_epoch) throw error()
+      if (generation && epoch && (workspace_generation !== generation || runtime_epoch !== epoch)) throw error()
+      const target = selectScope(workspace_generation, runtime_epoch)
+      if (target.entries.size) await refresh(target)
+      if (scope.current !== target || target.entries.size || hasLocalWrite()) throw error()
+      return { workspace_generation, runtime_epoch }
     },
   }
 }

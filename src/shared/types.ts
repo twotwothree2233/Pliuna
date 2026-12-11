@@ -35,6 +35,7 @@ export interface TaskMessage {
   learning_fragment?: true
   learning_document_id?: string
   learning_document_title?: string
+  learning_document_block_id?: string
   learning_page?: { history_id: string; revision: number }
 }
 export interface MessageRequestState { id: string; state: string; code: string | null; format_blocked?: boolean; missing_requirement_ids?: string[] }

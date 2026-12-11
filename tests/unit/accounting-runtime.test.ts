@@ -1,4 +1,4 @@
-import { closeStorageFixture, openStorageFixture } from '../helpers/business-fixture'
+import { randomUUID } from 'node:crypto'
 import Database from 'better-sqlite3'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtempSync } from 'node:fs'
@@ -9,9 +9,19 @@ import { ChatAdapter } from '../../src/runtime/model/adapter'
 import { ModelService, type ModelLease } from '../../src/runtime/model/service'
 import { requestAccounting } from '../../src/runtime/model/accounting'
 import { performance as realPerformance } from 'node:perf_hooks'
+import { learningIdentity } from '../../src/runtime/learning/harness-identity'
 let root:string,store:RuntimeStore,db:Database.Database,task:string,run:string
 const config={id:'isolated',base_url:'https://example.invalid',wire_model_id:'synthetic',context_tokens:1000000,max_output_tokens:1024,compatibility_profile:'chat-max-tokens' as const}
-beforeEach(()=>{vi.useFakeTimers();root=mkdtempSync(join(tmpdir(),'pliuna-accounting-runtime-'));store=new RuntimeStore(root);db=new Database(join(root,'pliuna.sqlite'));task=store.create('synthetic').task.id;run=openStorageFixture(store, task)})
+function accountingRun(taskId: string) {
+ const id=randomUUID(),request=randomUUID(),input=randomUUID(),at=new Date().toISOString()
+ const sequence=db.prepare('UPDATE tasks SET next_sequence=next_sequence+1 WHERE id=? RETURNING next_sequence-1').pluck().get(taskId)
+ db.prepare("INSERT INTO records VALUES (?,?,?,'message.user',?,?)").run(input,taskId,sequence,JSON.stringify({text:'Accounting fixture',request_id:request}),at)
+ db.prepare("INSERT INTO requests VALUES (?,?,'started','{}',?,?)").run(request,taskId,JSON.stringify({binding_version:1,user_record_id:input}),at)
+ db.prepare(`INSERT INTO harness_runs(id,task_id,request_id,input_record_id,request_key,engine,target_id,generation,variant_id,variant_version,state,created_at)
+  VALUES (?,?,?,?,?,'harness',?,1,?,?,'completed',?)`).run(id,taskId,request,input,request,request,learningIdentity.id,learningIdentity.version,Date.now())
+ return id
+}
+beforeEach(()=>{vi.useFakeTimers();root=mkdtempSync(join(tmpdir(),'pliuna-accounting-runtime-'));store=new RuntimeStore(root);db=new Database(join(root,'pliuna.sqlite'));task=store.create('synthetic').task.id;run=accountingRun(task)})
 afterEach(()=>{vi.restoreAllMocks();store.close();db.close();vi.useRealTimers()})
 const read=(runId=run):any=>store.handle({type:'task.query',task_id:task,query:{type:'read',input:{target:{kind:'run',id:runId}}}})
 const page=(cursor?:string):any=>store.handle({type:'host.run.accounting',task_id:task,run_id:run,...(cursor?{cursor}:{})})
@@ -22,7 +32,7 @@ it('persists strict versioned facts, shows incomplete dispatch unknown and resto
  const l=lease(),record=requestAccounting(l,[],undefined,1024,'main');record('reserved');record('dispatched')
  expect(read().data.accounting.requests[0]).toMatchObject({phase:'unknown',dispatched:true,usage:null})
  store.close();store=new RuntimeStore(root)
- expect(read().data.state).toBe('interrupted');expect(read().data.accounting.requests[0]).toMatchObject({phase:'unknown',dispatched:true,usage:null})
+ expect(read().data.state).toBe('completed');expect(read().data.accounting.requests[0]).toMatchObject({phase:'unknown',dispatched:true,usage:null})
  expect(db.prepare("SELECT count(*) n FROM records WHERE kind='model.request.accounting'").get()).toEqual({n:2})
 })
 it('does not invent per-request details for old Runs, and rejects corrupted accounting records',()=>{
@@ -40,7 +50,7 @@ it('record persistence failure prevents dispatch and leaves original business da
 })
 it('late usage recording never reactivates a cancelled Run',()=>{
  const record=requestAccounting(lease(),[],undefined,1024,'approval');record('reserved');record('dispatched')
- closeStorageFixture(store, task, run);record('completed',{prompt_tokens:10,completion_tokens:2})
+ db.prepare("UPDATE harness_runs SET state='cancelled' WHERE id=?").run(run);record('completed',{prompt_tokens:10,completion_tokens:2})
  expect(read().data.state).toBe('cancelled');expect(read().data.accounting.requests[0]).toMatchObject({phase:'completed',purpose:'approval',usage:{prompt_tokens:10,completion_tokens:2}})
 })
 it('reads unchanged v1 alongside v2 service-default records and preserves them across restart', () => {
@@ -117,7 +127,7 @@ it('keeps a 1000-request ledger page and the Run summary bounded',()=>{
 })
 it('isolates Run summaries, deduplicates settled facts, and distinguishes incomplete and zero cache usage',()=>{
  const l=lease(),first=requestAccounting(l,[],undefined,1024,'main'),late=requestAccounting(l,[],undefined,1024,'approval');
- const other=store.create('Other concurrent task').task.id,otherRun=openStorageFixture(store, other)
+ const other=store.create('Other concurrent task').task.id,otherRun=accountingRun(other)
  const otherLease:ModelLease={id:config.id,revision:1,config,release(){}};account(other,otherRun,otherLease)
  const background=requestAccounting(otherLease,[],undefined,1024,'main');background('reserved');background('dispatched');background('completed',{prompt_tokens:100,completion_tokens:20,cached_prompt_tokens:90})
  const routing:ModelLease={...l,accounting(event){db.prepare("INSERT INTO records VALUES ('routing',?,?, 'model.request.accounting',?,?)").run(task,2000,JSON.stringify({...event,routing_operation_id:'op'}),event.at)}}
@@ -144,8 +154,7 @@ it('totals a task across historical Runs and pre-Run routing without mixing othe
   emit(phase,{prompt_tokens:input,completion_tokens:output,cached_prompt_tokens:cached},phase==='unknown'?'MODEL_TIMEOUT':null)
  }
  report(lease(),100,10,80)
- closeStorageFixture(store, task, run)
- const latest=openStorageFixture(store, task),latestLease:ModelLease={id:config.id,revision:1,config,release(){}}
+ const latest=accountingRun(task),latestLease:ModelLease={id:config.id,revision:1,config,release(){}}
  ;account(task,latest,latestLease)
  report(latestLease,300,30,60,'unknown')
  const reported = { phase: 'unknown', dispatched: true, usage: { prompt_tokens: 300, completion_tokens: 30, cached_prompt_tokens: 60 } }

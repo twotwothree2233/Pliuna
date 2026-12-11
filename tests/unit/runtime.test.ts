@@ -88,13 +88,17 @@ describe('runtime persistence and transaction invariants', () => {
     expect(store.snapshot(t.task.id).answers).toHaveLength(0)
     expect(store.snapshot(t.task.id).records.some(r => r.kind === 'answer.submitted')).toBe(false)
   })
-  it('allows input and answers while stopped but does not start inference', async () => {
+  it('keeps draft input while stopped and allows submission only after resuming', async () => {
     vi.useFakeTimers(); const { store } = open(), t = task(store), s = await surface(store, t.task.id), v = s.views[0]!
     store.handle({ type: 'task.stop', task_id: t.task.id })
     store.handle({ type: 'draft.save', task_id: t.task.id, view_id: v.id, view_revision: 1, expected_state_revision: 1, fields: [{ path: '/response', value: 'stopped answer' }] })
-    store.handle({ type: 'answer.submit', task_id: t.task.id, view_id: v.id, view_revision: 1, expected_state_revision: 2, form_id: 'reflection' })
+    const answer = { type: 'answer.submit', task_id: t.task.id, view_id: v.id, view_revision: 1, expected_state_revision: 2, form_id: 'reflection' }
+    expect(() => store.handle(answer)).toThrow(expect.objectContaining({ code: 'REQUEST_TASK_INACTIVE' }))
     expect(() => store.handle({ type: 'request.submit', task_id: t.task.id, text: 'again', model_config_id: 'fixture', resource_ids: [], import_ids: [] })).toThrow(expect.objectContaining({ code: 'REQUEST_TASK_INACTIVE' }))
+    expect(store.snapshot(t.task.id).answers).toHaveLength(0)
     store.handle({ type: 'task.resume', task_id: t.task.id })
+    store.handle(answer)
+    expect(store.snapshot(t.task.id).answers).toHaveLength(1)
     expect(store.snapshot(t.task.id).runs).toHaveLength(0)
   })
   it('restarts with data only and marks unfinished Runs interrupted', async () => {

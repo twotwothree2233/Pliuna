@@ -159,7 +159,7 @@ test('keeps published learning material in the center across desktop and two Web
       const { data } = JSON.parse(input), section = JSON.parse(data.body).sections[0]
       expect(section.title).toBe('Continue reading')
       return toolStream(response, 'content_submit', { documentId: insertTarget.documentId, version: insertTarget.version,
-        readRefs: [data.readRef], edits: [{ type: 'insert', blockId: insertTarget.blockId, boundaryId: section.id, position: 'end', body: 'Worked note: $3/8$.' }] }, '', 'commit-insertion')
+        readRefs: [data.readRef], edits: [{ type: 'insert', blockId: insertTarget.blockId, boundaryId: section.id, position: 'end', body: '## Inserted checkpoint\n\nWorked note: $3/8$.' }] }, '', 'commit-insertion')
     }
     if (lastTurnMessage?.tool_call_id === 'commit-insertion') {
       insertReceipt = JSON.parse(input)
@@ -298,10 +298,33 @@ test('keeps published learning material in the center across desktop and two Web
     const partial = confirmedPages[0]!.materials[0]!
     expect(partial).toMatchObject({ title: 'Second', request_id: accepted.request_id, published_units: 1, required_units: 2 })
     for (const page of confirmedPages) expect(page).toEqual({ materials: [partial], next_before: null })
+    const materialLink = (title: string) => right.getByRole('article', { name: '学习材料回执' }).getByRole('button', { name: title, exact: true })
+    await materialLink('Second').click()
+    const partialReceipt = await materialLink('Second').elementHandle()
+    if (!partialReceipt) throw new Error('The partial material receipt was not rendered')
+    const secondArticle = main.locator(`[data-material-id="${partial.document_id}"]`)
+    const firstUnit = secondArticle.locator('[data-learning-block="unit-1-block-1"]')
+    const secondUnit = secondArticle.locator('[data-learning-block="unit-2-block-1"]')
+    await expect(secondUnit).toBeFocused()
+    await app.evaluate(({ ipcMain }, document) => {
+      const host = ipcMain as any, handlers = host._invokeHandlers, invoke = handlers.get('pliuna:request')
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      host.releaseNewMaterialFragment = release
+      handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
+        if (input.type === 'host.learning.fragment' && 'material_id' in input && input.material_id === document) await gate
+        return invoke(event, input)
+      })
+    }, partial.document_id)
     releaseSecondUnit()
     await expect.poll(async () => (await status(accepted.request_id)).run_state).toBe('completed')
     await expect.poll(async () => (await status(failed.request_id)).run_state).toBe('failed')
-    const materialLink = (title: string) => right.getByRole('article', { name: '学习材料回执' }).getByRole('button', { name: title, exact: true })
+    await expect.poll(() => partialReceipt.evaluate(button => button.isConnected)).toBe(false)
+    await expect(materialLink('Second')).toHaveCount(1)
+    await materialLink('Second').click()
+    await expect(firstUnit).toHaveCount(0)
+    await app.evaluate(({ ipcMain }) => (ipcMain as any).releaseNewMaterialFragment())
+    await expect(firstUnit).toBeFocused()
     await expect(right.getByRole('article', { name: '学习材料回执' })).toHaveCount(2)
     await expect(materialLink('Second')).toHaveCount(1)
     await expect(materialLink('Companion')).toHaveCount(1)
@@ -311,10 +334,12 @@ test('keeps published learning material in the center across desktop and two Web
     for (const title of ['Second', 'Companion']) {
       const document = receipts.find(item => item.title === title)!
       await materialLink(title).click()
-      await expect(main.locator(`[data-material-id="${document.document_id}"]`)).toBeFocused()
+      const opened = main.locator(`[data-material-id="${document.document_id}"]`)
+      await expect(title === 'Second' ? opened.locator('[data-learning-block="unit-1-block-1"]') : opened).toBeFocused()
       await expect(main.locator('[data-material-id]')).toHaveCount(1)
       if (title === 'Second') {
         await expect(main.getByRole('heading', { name: 'Published Second' })).toBeVisible()
+        await expect(main.getByText('Read the origin first.', { exact: true })).toBeVisible()
         const fragment = await transport<LearningFragment>({ type: 'host.learning.fragment', task_id, material_id: document.document_id }, webB)
         expect(fragment.blocks.map(block => [block.title, block.fallback])).toEqual([
           ['Start', 'Read the origin first.'], ['Continue', '## Published Second\n\nThe word failed is part of this lesson.'],
@@ -358,6 +383,8 @@ test('keeps published learning material in the center across desktop and two Web
     const article = main.locator(`[data-material-id="${revision.document_id}"]`), block = article.locator('[data-learning-block="block-1"]')
     await expect(article.getByRole('heading', { name: 'Continue reading' })).toBeVisible()
     const directory = main.getByRole('navigation', { name: '学习材料目录' })
+    const currentFirst = directory.getByRole('button', { name: 'First', exact: true })
+    await materialLink('First').click()
     const continueReading = directory.getByRole('button', { name: 'Continue reading', exact: true })
     const nestedChapter = directory.getByRole('button', { name: 'Compare two scales', exact: true })
     const expandChapter = directory.getByRole('button', { name: '展开：Continue reading', exact: true })
@@ -437,7 +464,8 @@ test('keeps published learning material in the center across desktop and two Web
     await field.fill('Draft stays in the Agent panel')
     await expect(materialLink('First')).toHaveCount(1)
     await materialLink('First').click()
-    await expect(unchanged).toBeFocused()
+    await expect(block).toBeFocused()
+    await expect(block.getByRole('heading', { name: 'Clarified in place' })).toBeVisible()
     await desktop.setViewportSize({ width: 500, height: 760 })
     const toggle = main.getByRole('button', { name: '目录', exact: true })
     await expect(toggle).toBeVisible(); await expect(directory).toBeHidden()
@@ -468,7 +496,7 @@ test('keeps published learning material in the center across desktop and two Web
     await right.getByRole('button', { name: '从资料开始' }).click()
     await materialLink('From sources').click()
     await expect(main.getByRole('heading', { name: 'Published From sources' })).toBeVisible()
-    await materialLink('First').click()
+    await currentFirst.click()
     expect(observedScopes.get('{"learning_goal":null}')).toEqual(['Scale notes'])
     const choice: MaterialQuestion = { document_id: firstDocument.document_id, block_id: 'block-3', question_revision: 1 }
     const free = { ...choice, block_id: 'block-4' }
@@ -480,7 +508,7 @@ test('keeps published learning material in the center across desktop and two Web
     await expect.poll(async () => (await practice(choice, webA)).draft?.response).toEqual({ choice: 1 })
     expect((await practice(choice, webA)).attempts).toHaveLength(0)
     await choiceRegion.getByRole('radio', { name: 'The first' }).check()
-    await materialLink('From sources').click(); await materialLink('First').click()
+    await materialLink('From sources').click(); await currentFirst.click()
     await expect(choiceRegion.getByRole('radio', { name: 'The first' })).toBeChecked()
     await choiceRegion.getByRole('radio', { name: 'The second' }).check()
     await choiceRegion.getByText('题目帮助').click()
@@ -639,7 +667,7 @@ test('keeps published learning material in the center across desktop and two Web
       expect(insertedFragment.blocks.map(block => block.id)).toEqual(baseline.blocks.map(block => block.id))
       expect(insertedFragment.blocks.filter(block => block.id !== 'block-2')).toEqual(baseline.blocks.filter(block => block.id !== 'block-2'))
       const source = baseline.blocks[1]!.fallback, boundary = source.indexOf('## Again')
-      expect(insertedFragment.blocks[1]!.fallback).toBe(source.slice(0, boundary) + '\n\nWorked note: $3/8$.\n\n' + source.slice(boundary))
+      expect(insertedFragment.blocks[1]!.fallback).toBe(source.slice(0, boundary) + '\n\n## Inserted checkpoint\n\nWorked note: $3/8$.\n\n' + source.slice(boundary))
       expect(insertReceipt).toMatchObject({ status: 'ok', data: { state: 'committed', document: { documentId: baseline.document_id }, edits: ['insert'] } })
       insertionFlow = await transport<FlowDetail>({ type: 'host.execution.flow', mode: 'locate', task_id, target: { kind: 'request', id: inserted!.request_id } }, webB)
       expect(insertionFlow.delivery.items.filter(item => item.confirmed)).toHaveLength(1)
@@ -650,18 +678,43 @@ test('keeps published learning material in the center across desktop and two Web
     } finally { loseReply() }
     expect((await lost)?.ok ?? false).toBe(false)
     await webA.unroute('**/_pliuna/request')
+    const checkpoint = directory.getByRole('button', { name: 'Inserted checkpoint', exact: true })
+    await checkpoint.click()
+    await expect(checkpoint).toHaveAttribute('aria-current', 'location')
+    const reading = () => transport<{ document_id: string; block_id?: string; section_key?: string }>({ type: 'host.learning.reading', task_id, action: 'view' })
+    const checkpointAnchor = { document_id: baseline.document_id, block_id: 'block-2',
+      section_key: await article.getByRole('heading', { name: 'Inserted checkpoint' }).getAttribute('data-learning-section') }
+    await expect.poll(reading).toMatchObject(checkpointAnchor)
     const oldReceipt = await flowRow(desktop, firstDocument.request_id)
     await oldReceipt.getByRole('button', { name: '查看材料版本' }).click()
     const receiptArticle = desktop.locator(`[data-material-id="${baseline.document_id}"]`)
     await expect(receiptArticle.getByRole('heading', { name: 'Published First' })).toBeVisible()
     await expect(receiptArticle.getByText('Worked note:', { exact: false })).toHaveCount(0)
+    await directory.getByRole('button', { name: 'Continue reading', exact: true }).click()
+    await expect(receiptArticle.getByRole('heading', { name: 'Continue reading' })).toBeFocused()
+    await expect(receiptArticle.getByText('Worked note:', { exact: false })).toHaveCount(0)
+    expect(await reading()).toMatchObject(checkpointAnchor)
+    await currentFirst.click()
+    await expect(receiptArticle.getByText('Worked note:', { exact: false })).toBeVisible()
+    await expect(receiptArticle.getByRole('heading', { name: 'Inserted checkpoint' })).toBeFocused()
     const historicalBlock = await transport<{ text: string }>({ type: 'host.learning.block', task_id, material_id: baseline.document_id,
       document_id: baseline.document_id, version: baseline.version, block_id: 'block-2' }, webB)
     expect(historicalBlock.text).not.toContain('Worked note:')
+    await expect(materialLink('First')).toHaveCount(1)
+    await materialLink('First').click()
+    await expect(receiptArticle.locator('[data-learning-block="block-2"]')).toBeFocused()
+    await expect(receiptArticle.getByText('Worked note:', { exact: false })).toBeVisible()
     const revisedReceipt = await flowRow(desktop, inserted!.request_id)
     await revisedReceipt.getByRole('button', { name: '查看材料版本' }).click()
     await expect(receiptArticle.getByText('Worked note:', { exact: false })).toBeVisible()
     await expect(desktop.locator(`[data-material-entry="${baseline.document_id}"]`)).toHaveCount(1)
+    const secondInDirectory = directory.getByRole('button', { name: 'Second', exact: true })
+    await secondInDirectory.click()
+    await expect(main.getByRole('heading', { name: 'Published Second' })).toBeVisible()
+    await expect.poll(reading).toMatchObject({ document_id: await secondInDirectory.getAttribute('data-material-entry') })
+    await desktop.getByRole('button', { name: 'Other material library' }).first().click()
+    await desktop.getByRole('button', { name: 'Formal material acceptance' }).first().click()
+    await expect(main.getByRole('heading', { name: 'Published Second' })).toBeVisible()
     insertTarget = { ...insertTarget, version: insertedFragment.version }
     const precommitInput = make('Restart before this edit')
     const precommit = await transport<{ request_id: string }>(precommitInput, webB)

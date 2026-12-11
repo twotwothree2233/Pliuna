@@ -56,7 +56,9 @@ function setup(options: {
     },
   })
   fixtures.push({ db, queue })
-  const submit = (extra: Record<string, unknown> = {}) => queue.handle({ type: 'request.submit', task_id: 'task', text: 'original request', model_config_id: 'model', resource_ids: [], import_ids: [], ...(options.feedback ? { learning_feedback: { answer_id: 'formal-answer' } } : {}), ...extra })
+  let nextKey = 0
+  const submit = (extra: Record<string, unknown> = {}) => queue.handle({ type: 'request.submit', task_id: 'task', text: 'original request', model_config_id: 'model', resource_ids: [], import_ids: [],
+    expected_epoch: 'epoch', request_key: `fixture-request-${++nextKey}`, ...(options.feedback ? { learning_feedback: { answer_id: 'formal-answer' } } : {}), ...extra })
   const status = (request: string) => queue.handle({ type: 'request.status', task_id: 'task', request_id: request })
   const resource = (id = 'large', bytes = 262145) => {
     db.prepare('INSERT INTO resources VALUES (?,?,?,?,?,?,?)').run(id, id, '0'.repeat(64), bytes, 'text/plain', id, 'time')
@@ -71,14 +73,15 @@ function setup(options: {
   return { db, queue, submit, status, start, selection, validate, resource, materialImport, finish, admit, kernel, available: (value: boolean) => { available = value }, changeConfiguration: () => { revision++ } }
 }
 
-it('binds keyed and unkeyed sends to the same current protocol and replays only the original request', async () => {
+it('rejects unkeyed sends and replays only the original keyed request', async () => {
   const s = setup()
   s.available(false)
   const first = s.submit({ request_key: 'client-a' })
   expect(s.submit({ request_key: 'client-a' })).toEqual(first)
   expect(() => s.submit({ request_key: 'client-a', text: 'different' })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_CONFLICT' }))
   expect(() => s.submit({ request_key: 'client-a', model_config_id: 'different' })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_CONFLICT' }))
-  const second = s.submit({ text: 'client without a key' })
+  expect(() => s.submit({ request_key: undefined })).toThrow(expect.objectContaining({ code: 'HARNESS_ADMISSION_INVALID' }))
+  const second = s.submit({ request_key: 'client-b', text: 'another request' })
   for (const request of [first, second]) expect(s.kernel.byRequest('task', request.request_id)).toMatchObject({
     engine: 'harness', variantVersion: 2, targetId: request.request_id, inputRecordId: `message-${request.request_id}`,
   })

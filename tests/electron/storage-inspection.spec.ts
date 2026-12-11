@@ -1,6 +1,7 @@
 import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
 import { openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect } from '@playwright/test'
+import { closeIsolatedDesktop } from '../helpers/desktop-lifecycle'
 import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -12,11 +13,7 @@ for(const scenario of ['growth','damaged-resource','cancel','blocked-control','p
   const launch=()=>electron.launch({executablePath:electronPath,args:['.'],env:{...process.env,ELECTRON_RUN_AS_NODE:'',PLIUNA_TEST_DATA:directory,PLIUNA_ENABLE_VIEW_REPLACEMENT:'1'}})
   let app=await launch(),page=await app.firstWindow();const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message))
   const call=async(request:any):Promise<any>=>{const r=await page.evaluate(request=>window.pliuna.request(request),request);if(!r.ok)throw Error(r.error.code);return r.data}
-  const close=async()=>{
-    // Renderer teardown is outside this read-only storage test. Let the host drain normally.
-    await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().forEach(window=>window.destroy())).catch(()=>{})
-    await app.close()
-  }
+  const close=()=>closeIsolatedDesktop(app)
   const inspect=()=>app.evaluate((_electron,root)=>{const Database=process.getBuiltinModule('module').createRequire(process.cwd()+'/package.json')('better-sqlite3'),files=['pliuna.sqlite','restore-control.sqlite','recovery-control.sqlite','gc-control.sqlite'];return JSON.stringify(files.map(file=>{const db=new Database(root+'/'+file,{readonly:true});try{return db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r:any)=>[r.name,db.prepare('SELECT * FROM '+r.name).all()])}finally{db.close()}}))},directory)
   try{
     await page.getByRole('button',{name:'创建第一个任务'}).click();await page.getByLabel('任务名称').fill('只读诊断保留任务');await page.getByRole('button',{name:'创建任务',exact:true}).click();await reflectionModel(page);await page.getByLabel('想从哪里开始？').fill('正常发布');await page.getByRole('button',{name:/发送消息/}).click();await openPublishedContent(page); await expect(page.locator('.managed')).toHaveCount(1);await expectLatestLearningRun(page, 'completed');await page.getByLabel('你的想法').fill('诊断不能改动的草稿');await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')

@@ -18,7 +18,7 @@ function setup() {
   const task = store.create('Flow contract').task.id
   function run(id: string, state = 'completed', owner = task, engine = 'harness', stamp = 1) {
     const date = new Date(stamp).toISOString(), request = `request-${id}`, message = `message-${id}`
-    db.prepare('INSERT INTO requests VALUES(?,?,?,?,?,?)').run(request, owner, state === 'queued' ? 'queued' : 'started', '{}', JSON.stringify({ text: `Ask ${id}`, epoch: store.epoch }), date)
+    db.prepare('INSERT INTO requests VALUES(?,?,?,?,?,?)').run(request, owner, state === 'queued' ? 'queued' : 'started', '{}', JSON.stringify({ binding_version: 1, text: `Ask ${id}`, epoch: store.epoch, user_record_id: message }), date)
     db.prepare('INSERT INTO records VALUES(?,?,?,?,?,?)').run(message, owner, (db.prepare('SELECT COALESCE(max(sequence),0)+1 FROM records WHERE task_id=?').pluck().get(owner) as number), 'message.user', JSON.stringify({ request_id: request }), date)
     db.prepare('INSERT INTO harness_runs VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(id, owner, request, message, id, engine, id, 1, 'learning', 2, state, null, stamp)
     return { id, request, message }

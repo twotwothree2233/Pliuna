@@ -179,5 +179,6 @@ it('uses the same integrity gate for View publication and preserves the old Surf
   const snapshot = store.snapshot(task.task.id)
   expect(snapshot.views).toEqual([]); expect(snapshot.surface.revision).toBe(1)
   expect(status().items[0].assessment).toBe('candidate')
-  expect(db.prepare("SELECT result FROM actions WHERE run_id=?").pluck().get(run)).toBe('not_executed')
+  expect(db.prepare(`SELECT result FROM actions WHERE task_id=? AND json_extract(source_json,'$.type')='plugin'
+    AND json_extract(request_json,'$.type')='surface.update'`).pluck().get(task.task.id)).toBe('not_executed')
 })

@@ -17,7 +17,7 @@ function reopen(runner:ExportRunner){store.close();store=new RuntimeStore(root,u
 it('bounds long events and answers while retaining exact original continuation',()=>{
  publish();const history=(db.prepare('SELECT id FROM view_history LIMIT 1').get() as any).id
  const text='中😀\\"'.repeat(20000);const insert=db.prepare('INSERT INTO records VALUES(?,?,?,?,?,?)'),answers=db.prepare('INSERT INTO answers VALUES(?,?,?,?,?,?,?,?)')
- for(let n=0;n<200;n++){insert.run('long-'+n,task,n+100,'message.assistant',JSON.stringify({text}),new Date().toISOString());answers.run('answer-'+n,task,history,'test',JSON.stringify({text}),JSON.stringify({text}),'long-'+n,new Date().toISOString())}
+ for(let n=0;n<200;n++){insert.run('long-'+n,task,n+100,'answer.submitted',JSON.stringify({text}),new Date().toISOString());answers.run('answer-'+n,task,history,'test',JSON.stringify({text}),JSON.stringify({text}),'long-'+n,new Date().toISOString())}
  const snapshot=store.snapshot(task);expect(Buffer.byteLength(JSON.stringify(snapshot.records))).toBeLessThanOrEqual(96*1024);expect(Buffer.byteLength(JSON.stringify(snapshot.answers))).toBeLessThanOrEqual(96*1024);expect(snapshot.answers.every(a=>a.truncated)).toBe(true)
  expect(JSON.stringify(snapshot.records)).not.toContain('undefined');expect(snapshot.records.every(r=>r.payload.truncated)).toBe(true)
  let cursor:string|undefined,content='';do{const page=call('task.query',{query:{type:'read',input:{target:{kind:'event',id:'long-0'},...(cursor?{cursor}:{})}}});content+=page.representation?page.data.text:JSON.stringify(page.data);cursor=page.next_cursor??undefined}while(cursor)

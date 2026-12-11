@@ -5,7 +5,7 @@ import type { HarnessKernel, HarnessRun, InputOwner } from '../harness/kernel'
 import type { ChatMessage } from '../model/adapter'
 import type { AnswerIdentity } from './answer-intents'
 import type { LearningHelpUse } from '../../shared/learning-continuity'
-import { currentLearningRunSql } from './harness-identity'
+import { currentLearningRunSql, learningIdentity } from './harness-identity'
 
 export type LearningFeedback = NonNullable<Extract<IpcRequest, { type: 'request.submit' }>['learning_feedback']>
 export type FormPracticeBinding = Extract<LearningFeedback, { view_id: string }>
@@ -119,7 +119,7 @@ const formFeedbackQuery = `
     JOIN records submitted ON submitted.id=a.event_id AND submitted.task_id=a.task_id AND submitted.kind='answer.submitted'
     JOIN view_history v ON v.id=a.view_history_id AND v.task_id=a.task_id
     JOIN requests q ON q.id=f.request_id AND q.task_id=f.task_id
-    JOIN harness_runs h ON h.request_id=q.id AND h.task_id=f.task_id AND h.engine='harness'
+    JOIN harness_runs h ON h.request_id=q.id AND h.task_id=f.task_id AND h.engine='harness' AND h.variant_id='${learningIdentity.id}'
     JOIN harness_delivery_receipts d ON d.run_id=h.id AND d.business_ref=m.id AND d.slot_key='practice-feedback'
     WHERE f.task_id=?
       AND json_extract(m.payload_json,'$.delivery')='learning-feedback' AND json_type(m.payload_json,'$.text')='text'
@@ -130,8 +130,8 @@ const formFeedbackQuery = `
       AND json_extract(m.payload_json,'$.request_id')=q.id AND json_extract(m.payload_json,'$.run_id')=h.id
       AND json_extract(m.payload_json,'$.reply_to')=h.input_record_id
 `
-export function learningFormFeedback(db: Database.Database, task: string, target: { answerId: string } | { messageId: string }) {
-  return db.prepare(`SELECT f.answer_id, f.message_id, f.request_id, json_extract(m.payload_json,'$.text') AS text ${formFeedbackQuery}
+export function learningFormFeedback(db: Database.Database, task: string, target: { answerId: string } | { messageId: string }, includeText = true) {
+  return db.prepare(`SELECT f.answer_id, f.message_id, f.request_id, ${includeText ? "json_extract(m.payload_json,'$.text')" : "''"} AS text ${formFeedbackQuery}
     AND ${'messageId' in target ? 'f.message_id' : 'f.answer_id'}=? ORDER BY q.rowid DESC LIMIT 1`)
     .get(task, 'messageId' in target ? target.messageId : target.answerId) as { answer_id: string; message_id: string; request_id: string; text: string } | undefined
 }

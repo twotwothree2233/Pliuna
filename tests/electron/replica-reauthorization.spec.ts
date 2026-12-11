@@ -1,4 +1,5 @@
 import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
+import { answerDesktopConfirmation } from '../helpers/desktop-confirmation'
 import { openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
@@ -121,13 +122,10 @@ for (const scenario of ['confirm', 'cancel', 'response-lost', 'input-conflict', 
       await expect(panel.getByRole('alert').last()).toContainText('VERSION_CONFLICT')
       await expect(page.getByLabel('你的想法')).toHaveValue('冲突输入保留')
       await panel.getByRole('button', { name: /^返回工作台/ }).click()
-      page.once('dialog', dialog => dialog.accept())
-      await page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }).click()
+      await answerDesktopConfirmation(page, page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }))
     } else {
       await expect(renew).toBeEnabled()
-      let message = ''
-      page.once('dialog', async dialog => { message = dialog.message(); if (scenario === 'cancel') await dialog.dismiss(); else await dialog.accept() })
-      await renew.click()
+      const message = await answerDesktopConfirmation(page, renew, scenario !== 'cancel')
       await expect(panel.getByRole('button', { name: /^返回工作台/ })).toBeEnabled()
       expect(message).toContain('副本清理重新授权')
       expect(message).toContain(`本次剩余 ${remainingPaths.length} 个数据库文件`)

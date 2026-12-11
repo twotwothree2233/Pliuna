@@ -275,6 +275,10 @@ job_id: string
 type: "maintenance.status"
 } | {
 type: "maintenance.begin"
+expected_workspace?: {
+runtime_epoch: string
+workspace_generation: string
+}
 /**
  * @maxItems 256
  */
@@ -406,6 +410,10 @@ text: string
 retry_of?: string
 } | {
 type: "material.activity"
+task_id: string
+registration: IpcRequestMaterialRegistration
+} | {
+type: "material.reconcile"
 task_id: string
 registration: IpcRequestMaterialRegistration
 } | {

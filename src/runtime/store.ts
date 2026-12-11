@@ -30,8 +30,7 @@ import type { HarnessTool,ReviewRequest,ToolScope,ToolWaitScope } from './harnes
 import { harnessCursor,harnessEvents,harnessTaskProjection } from './harness/projection'
 import type { ContentAdapter,ContentAuthority } from './harness/structured-content'
 import { answerReceipt,saveAnswerReceipt } from './learning/answer-intents'
-import { currentLearningPageSql,currentLearningRunSql,currentWorkspacePageSql,isCurrentLearningRun } from './learning/harness-identity'
-import { materialMessageSql } from './learning/material-publication'
+import { currentLearningPageSql,currentLearningRunSql,currentWorkspacePageSql,isCurrentLearningRun,workspaceActionSql,workspaceCallSql } from './learning/harness-identity'
 import { LearningToolGrant } from './learning/harness-permissions'
 import { LearningHarnessRuntime } from './learning/harness-runtime'
 import { authorityLearningVariant } from './learning/harness-variant'
@@ -84,8 +83,8 @@ import { runActivity } from './run-activity'
 import { ChapterState } from './runner/chapter-state'
 import { applyContentOperations } from './runner/content-tree'
 import { treeChapters } from './runner/tree-chapters'
-import { captureConversation,confirmedHarnessAnswer } from './runner/conversation'
-import { learningSourceReference } from './runner/conversation-query'
+import { captureConversation } from './runner/conversation'
+import { currentConversationMessage,latestConversationMessages,learningSourceReference } from './runner/conversation-query'
 import { freezeExportComposition } from './runner/export-selection'
 import { validateManagedBundleInput } from './managed-bundle-input'
 import { assertLearningPreflight,openBusinessDatabase,prepareBusinessDatabase,purgeRunnerTask } from './schema-upgrade'
@@ -1562,7 +1561,7 @@ export class RuntimeStore {
       return { id: v.id, revision: v.revision, state_revision: v.state_revision, draft: JSON.parse(v.draft_json), bundle: checked.bundle, presentation: { html: checked.html, css: checked.css, ...(error ? { error } : {}) }, ...(manifest && manifest.view_revision === v.revision ? { chapter_manifest: manifest } : {}) }
     })
     const harness = harnessTaskProjection(this.db, taskId, run => this.learningHarness.preview(run), authorityLearningVariant.identity)
-    const boardRecords = `AND (r.kind IN ('message.user','answer.submitted','material.imported','material.removed') OR ${confirmedHarnessAnswer}) AND ${materialMessageSql('r')}`
+    const boardRecords = `AND (r.kind IN ('answer.submitted','material.imported','material.removed') OR (r.kind!='conversation.delivery' AND ${currentConversationMessage}))`
     return {
       runtime_epoch: this.epoch, workspace_generation: this.journal.workspaceIdentity(), task, task_archived: this.taskArchived(taskId), surface: { id: surface.id, revision: surface.revision, layout }, view_page: { offset, limit: 10, total },
       ...(harness ? { harness } : {}),
@@ -1673,10 +1672,7 @@ export class RuntimeStore {
     }
   }
   private boardApprovalFilter(): string {
-    return `AND (EXISTS (SELECT 1 FROM harness_runs owner WHERE owner.task_id=a.task_id AND ${currentLearningRunSql('owner')}
-      AND owner.id=json_extract(a.source_json,'$.harness.run_id') AND owner.request_id=json_extract(a.source_json,'$.harness.request_id'))
-      OR a.run_id IS NULL AND json_extract(a.source_json,'$.harness.run_id') IS NULL
-      AND json_extract(a.source_json,'$.type') IS NOT 'run' AND json_extract(a.source_json,'$.owner.run_id') IS NULL)`
+    return `AND ${workspaceActionSql('a')}`
   }
   private approvals(taskId: string): Snapshot['approvals'] {
     return boundedRecent((this.db.prepare(`SELECT p.id,p.action_id,p.decision,p.validity,p.handling,p.mode,p.expires_at,CASE WHEN length(CAST(p.evaluation_json AS BLOB))<=4096 THEN p.evaluation_json ELSE NULL END evaluation_json,CASE WHEN length(CAST(CASE WHEN json_extract(p.binding_json,'$.version')=2 THEN json_extract(p.binding_json,'$.resolved') ELSE a.request_json END AS BLOB))<=4096 THEN CASE WHEN json_extract(p.binding_json,'$.version')=2 THEN json_extract(p.binding_json,'$.resolved') ELSE a.request_json END END request_json,json_extract(a.request_json,'$.type') request_type,substr(json_extract(a.request_json,'$.capability'),1,160) capability,substr(COALESCE(json_extract(a.source_json,'$.edit_target_label'),json_extract(a.request_json,'$.id')),1,160) target_id,COALESCE(json_extract(a.source_json,'$.approval_operations'),CASE WHEN json_extract(a.request_json,'$.type')='surface.update' THEN (SELECT json_group_array(DISTINCT json_extract(value,'$.type')) FROM json_each(a.request_json,'$.operations')) END) operation_types,a.run_id,json_extract(a.source_json,'$.harness.run_id') harness_run,h.input_record_id harness_message,a.result FROM approvals p JOIN actions a ON a.id=p.action_id LEFT JOIN harness_runs h ON h.task_id=a.task_id AND h.id=json_extract(a.source_json,'$.harness.run_id') WHERE a.task_id=? ${this.boardApprovalFilter()} ORDER BY CASE WHEN p.decision='pending' AND p.validity='valid' THEN 0 ELSE 1 END,a.rowid DESC LIMIT 100`).all(taskId) as Row[]).map(p => ({ id: p.id, action_id: p.action_id, run_id: p.run_id ?? p.harness_run, ...(p.decision === 'pending' && p.validity === 'valid' && p.harness_message ? { message_ids: [p.harness_message] } : {}), decision: p.decision, validity: p.validity, handling: p.handling, mode: p.mode, expires_at: p.expires_at, summary: { type: p.request_type, ...(p.capability || p.target_id ? { target: p.capability || p.target_id } : {}), ...(p.operation_types ? { operations: JSON.parse(p.operation_types) } : {}) }, request: p.request_json ? JSON.parse(p.request_json) : { type: 'long_request', source: { kind: 'action', id: p.action_id } }, ...(p.request_json ? {} : { request_truncated: true }), evaluation: p.evaluation_json ? snapshotValue(p.evaluation_json, { kind: 'approval', id: p.id }) : null, result: p.result })), 96 * 1024)
@@ -1694,6 +1690,7 @@ export class RuntimeStore {
       const from = kind === 'call' ? 'calls c' : 'actions a JOIN calls c ON c.id=a.call_id AND c.task_id=a.task_id'
       const target = kind === 'call' ? 'c' : 'a'
       const operation = this.db.prepare(`SELECT c.id FROM ${from} WHERE ${target}.id=? AND ${target}.task_id=?
+        AND ${kind === 'call' ? workspaceCallSql('c') : workspaceActionSql('a')}
         AND c.capability_id LIKE 'plugin:%' AND json_extract(c.limits_json,'$.harness.run_id') IS NOT NULL
         AND json_extract(c.limits_json,'$.effect') IN ('task-write','external-write')`).pluck().get(request.input.target.id, taskId) as string | undefined
       if (operation) this.authorizedPluginOriginal(taskId, operation)
@@ -2486,14 +2483,13 @@ export class RuntimeStore {
         || r.message_id !== undefined && !ident(r.message_id) || r.cursor !== undefined && !r.message_id
         || r.cursor !== undefined && (typeof r.cursor !== 'string' || !r.cursor || r.cursor.length > 4096)) fail('INVALID_REQUEST', 'Invalid form feedback lookup')
       this.task(r.task_id)
-      const feedback = learningFormFeedback(this.db, r.task_id, r.message_id ? { messageId: r.message_id } : { answerId: r.answer_id })
       if (status) {
         if (!this.db.prepare('SELECT 1 FROM answers WHERE task_id=? AND id=?').get(r.task_id, r.answer_id)) return null
+        const feedback = learningFormFeedback(this.db, r.task_id, { answerId: r.answer_id }, false)
         return { answer_id: r.answer_id, feedback: feedback ? { message_id: feedback.message_id, request_id: feedback.request_id } : null,
           latest_request: feedbackProgress(this.db, r.task_id, { answerId: r.answer_id }) }
       }
-      if (!feedback || feedback.answer_id !== r.answer_id) return null
-      return { message_id: feedback.message_id, ...this.queries.messageText(r.task_id, feedback.message_id, r.cursor) }
+      return this.queries.formFeedbackText(r.task_id, r.answer_id, r.message_id, r.cursor)
     }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.run.activity') {
       const r = raw as Row
@@ -2505,8 +2501,7 @@ export class RuntimeStore {
       const r = raw as Row
       if (Object.keys(r).sort().join(',') !== 'task_id,type' || typeof r.task_id !== 'string') fail('INVALID_REQUEST', 'Invalid latest message lookup')
       this.task(r.task_id)
-      const latest = (condition: string) => this.db.prepare(`SELECT id,kind,created_at FROM records r WHERE task_id=? AND (${condition}) ORDER BY sequence DESC LIMIT 1`).get(r.task_id) ?? null
-      return { request: latest("kind='message.user'"), reply: latest(`(kind IN ('message.assistant','message.assistant.partial') OR ${confirmedHarnessAnswer}) AND ${materialMessageSql('r')}`) }
+      return latestConversationMessages(this.db, r.task_id)
     }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.harness.events') {
       const r = raw as Row
@@ -2521,7 +2516,7 @@ export class RuntimeStore {
       if (Object.keys(r).some(key => !fields.includes(key)) || typeof r.task_id !== 'string' || !r.task_id || r.task_id.length > 200
         || [r.before, r.after, r.cursor].some(value => value !== undefined && (typeof value !== 'string' || !value || value.length > 4096))
         || (page ? r.before !== undefined && r.after !== undefined : typeof r.message_id !== 'string' || !r.message_id || r.message_id.length > 200)) fail('INVALID_REQUEST', 'Invalid task message lookup')
-      return page ? this.queries.messages(r.task_id, r.before, r.after, authorityLearningVariant.identity) : this.queries.messageText(r.task_id, r.message_id, r.cursor)
+      return page ? this.queries.messages(r.task_id, r.before, r.after) : this.queries.messageText(r.task_id, r.message_id, r.cursor)
     }
     if (raw && typeof raw === 'object' && (raw as Row).type === 'host.learning.source') {
       const r = raw as Row
@@ -2573,7 +2568,7 @@ export class RuntimeStore {
     }
     if (raw && typeof raw === 'object' && typeof (raw as Row).type === 'string' && (raw as Row).type.startsWith('plugin.')) return this.pluginConfiguration(raw, readSignal)
     if (raw && typeof raw === 'object' && ['answer.submit', 'answer.status'].includes((raw as Row).type)) this.assertAnswerProtocol(raw)
-    if (raw && typeof raw === 'object' && ['material.activity', 'material.internal.register'].includes((raw as Row).type) &&
+    if (raw && typeof raw === 'object' && ['material.activity', 'material.reconcile', 'material.internal.register'].includes((raw as Row).type) &&
         !String((raw as Row).registration?.batch_id ?? '').startsWith('material-v2:'))
       fail('IMPORT_PROTOCOL_RETIRED', 'This material batch protocol is no longer supported.')
     const r = validateIpc(raw)
@@ -2587,6 +2582,7 @@ export class RuntimeStore {
       return result
     }
     if (r.type === 'material.activity') return this.materials.activity(r.task_id, r.registration)
+    if (r.type === 'material.reconcile') return this.materials.reconcile(r.task_id, r.registration)
     if (r.type.startsWith('material.')) {
       const task = (r as Row).task_id
       this.task(task)
@@ -2599,8 +2595,11 @@ export class RuntimeStore {
       return result
     }
     switch (r.type) {
-      case 'maintenance.status': return { ...(this.recovery.status() as Row), gc: this.gc.status(), gc_enabled: (this.gc.status() as Row).enabled && (this.recovery.status() as Row).phase !== 'blocked', gc_scope: 'registered_staging_verified_replicas_and_deleted_task_resources' }
-      case 'maintenance.begin': return this.recovery.begin(r.inputs)
+      case 'maintenance.status': return { ...(this.recovery.status() as Row), runtime_epoch: this.epoch, workspace_generation: this.journal.workspaceIdentity(), gc: this.gc.status(), gc_enabled: (this.gc.status() as Row).enabled && (this.recovery.status() as Row).phase !== 'blocked', gc_scope: 'registered_staging_verified_replicas_and_deleted_task_resources' }
+      case 'maintenance.begin':
+        if (r.expected_workspace && (r.expected_workspace.runtime_epoch !== this.epoch || r.expected_workspace.workspace_generation !== this.journal.workspaceIdentity()))
+          return fail('WORKSPACE_CHANGED', 'The workspace changed after checking for pending writes.')
+        return this.recovery.begin(r.inputs)
       case 'maintenance.cancel': return this.recovery.cancel(r.token)
       case 'maintenance.restore': return this.recovery.restore(r.token, r.point_id, r.database_sha256)
       case 'maintenance.create': return this.recovery.create(r.token, r.replace_id)
@@ -2679,7 +2678,7 @@ export class RuntimeStore {
       case 'task.delete': this.task(r.task_id); void this.exportChecks.stop(r.task_id).catch(() => {}); if (this.monty.busy(r.task_id)) fail('MONTY_EXECUTION_ACTIVE', 'Stop calculation and wait for confirmed cleanup before deleting the task'); if ([...this.exportReaders.keys()].some(id => this.exports.get(id).task_id === r.task_id)) return Promise.all([...this.exportReaders.keys()].filter(id => this.exports.get(id).task_id === r.task_id).map(id => this.cancelExport(id))).then(() => this.handle(r)); this.exports.cancelTask(r.task_id); if (this.pluginProcesses.ownsTask(r.task_id) || this.pluginCalls.busy(r.task_id) || this.pluginActions.busy(r.task_id) || this.pluginUploads.busy(r.task_id)) fail('PLUGIN_EXECUTION_ACTIVE', 'Stop plugin work and wait for its recorded result before deleting the task'); this.recovery.invalidateForDelete(r.task_id, r.invalidate_recovery_id); this.handle({ type: 'task.stop', task_id: r.task_id }); this.db.prepare("UPDATE tasks SET state='deleting' WHERE id=?").run(r.task_id); if (!this.db.prepare("SELECT id FROM runs WHERE task_id=? AND state IN ('running','waiting')").get(r.task_id)) this.purge(r.task_id); return { deleted: true, resource_cleanup: 'retained_pending_explicit_confirmation' }
       case 'approval.decide': return this.decide(r.task_id, r.approval_id, r.decision, 'human')
       case 'surface.respond': return this.respondSurface(r)
-      case 'operation.list': this.task(r.task_id); return boundedRecent((this.db.prepare("SELECT id,state,result,created_at,CASE WHEN length(CAST(result_json AS BLOB))<=4096 THEN result_json END result_json FROM actions WHERE task_id=? ORDER BY rowid DESC LIMIT ?").all(r.task_id, r.limit) as Row[]).map(row => ({ ...row, ...(row.result_json === null ? { detail_notice: '详情请按原动作 ID 读取；未重新执行' } : {}) })), 96 * 1024)
+      case 'operation.list': this.task(r.task_id); return boundedRecent((this.db.prepare(`SELECT id,state,result,created_at,CASE WHEN length(CAST(result_json AS BLOB))<=4096 THEN result_json END result_json FROM actions a WHERE task_id=? AND ${workspaceActionSql('a')} ORDER BY rowid DESC LIMIT ?`).all(r.task_id, r.limit) as Row[]).map(row => ({ ...row, ...(row.result_json === null ? { detail_notice: '详情请按原动作 ID 读取；未重新执行' } : {}) })), 96 * 1024)
       default: return fail('UNSUPPORTED_OPERATION', 'This IPC method is not enabled in the development slice')
     }
   }

@@ -7,6 +7,7 @@ import { helpModes, type HelpMode } from '../../shared/learning-guidance'
 import type { LearningAttemptKind, LearningContinuityCommand, LearningContinuityReceipt, LearningContinuityRequest, LearningContinuityView, LearningFact, LearningHelpUse, LearningReview } from '../../shared/learning-continuity'
 import type { LearningGuidance, BoundGuidance } from './guidance'
 import type { AnswerIdentity } from './answer-intents'
+import { confirmedHarnessAnswerSql } from '../runner/conversation'
 
 type PlanRow = Omit<LearningReview, 'available' | 'status'> & { state: Exclude<LearningReview['status'], 'due'> | 'removed' }
 const fail = (code: string, message: string): never => { throw new ContractError(code, message) }
@@ -198,7 +199,7 @@ export class LearningContinuity {
     const viewed = this.db.prepare(`SELECT purpose,provided_at AS at FROM learning_help WHERE object_id=? AND provided_at IS NOT NULL AND provided_at<=? AND purpose!='transfer' ORDER BY provided_at`).all(object, at) as Omit<LearningHelpUse, 'object_id'>[]
     const delivered = this.db.prepare(`SELECT r.created_at AS date FROM learning_objects o JOIN records r ON r.task_id=o.task_id
       JOIN requests q ON q.task_id=r.task_id AND q.id=json_extract(r.payload_json,'$.request_id')
-      WHERE o.id=? AND r.kind='harness.answer' AND json_extract(r.payload_json,'$.delivery') IN ('learning-text','learning-sidebar') AND json_extract(q.input_json,'$.learning_guidance.object_id')=o.id`).all(object) as { date: string }[]
+      WHERE o.id=? AND ${confirmedHarnessAnswerSql('r')} AND json_extract(r.payload_json,'$.delivery') IN ('learning-text','learning-sidebar') AND json_extract(q.input_json,'$.learning_guidance.object_id')=o.id`).all(object) as { date: string }[]
     return [...viewed, ...delivered.map(item => Date.parse(item.date)).filter(value => value <= at).map(at => ({ purpose: 'reply' as const, at }))].map(item => ({ object_id: object, ...item }))
   }
 

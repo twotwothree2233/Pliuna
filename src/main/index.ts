@@ -40,14 +40,14 @@ const webEnabled = webOnly || webSetting === 'desktop'
 let webServer: Awaited<ReturnType<typeof startLocalWebServer>> | undefined
 let webStartupFailed = false
 const pending = new Map<string, PendingRuntimeRequest>()
-function runtimeRequest(request: unknown): Promise<any> {
-  if (!runtime) return Promise.reject(Error('OFFLINE'))
-  if (pending.size >= defaults.queues.model_pending_app) return Promise.reject(Error('BUSY'))
-  return new Promise((resolve, reject) => {
-    const id=randomUUID(), timer=setTimeout(()=>{pending.delete(id);reject(Error('UNKNOWN_RESULT'))},defaults.tool.execution_ms)
-    pending.set(id,{timer,resolve:response=>response.ok?resolve(response.data):reject(Error(response.error.code))})
-    runtime!.postMessage({id,request})
-  })
+async function runtimeRequest(request: Record<string, unknown>): Promise<any> {
+  if (pending.size >= defaults.queues.model_pending_app) throw Error('BUSY')
+  // Registration can commit before its reply arrives. Keep the sources until the
+  // host gets the operation IDs or the worker exits and recovers the batch.
+  const timeout = request.type === 'material.internal.register' ? undefined : defaults.tool.execution_ms
+  const response = await forwardRuntimeRequest(runtime, pending, request, timeout)
+  if (!response.ok) throw Error(response.error.code)
+  return response.data
 }
 function startRuntime(): void {
   const child = utilityProcess.fork(join(__dirname, 'runtime.js'), [app.getPath('userData'), process.execPath], { serviceName: 'Pliuna Runtime', stdio: 'pipe' })
@@ -160,11 +160,12 @@ app.whenReady().then(() => {
       try {
         const type = (request as { type: string }).type
         if (type.startsWith('material.internal.')) return { ok: false, error: { code: 'FORBIDDEN', message: 'Host-only transfer' } }
-        if (['material.pick', 'material.text', 'material.activity'].includes(type) &&
+        if (['material.pick', 'material.text', 'material.activity', 'material.reconcile'].includes(type) &&
             !String((request as any).registration?.batch_id ?? '').startsWith('material-v2:'))
           return { ok: false, error: { code: 'IMPORT_PROTOCOL_RETIRED', message: 'This material batch protocol is no longer supported.' } }
         const r=validateIpc(request)
         if(r.type==='material.pick'||r.type==='material.text')return materials.start(r).then(data=>({ok:true as const,data})).catch(error=>({ok:false as const,error:{code:/^IMPORT_[A-Z_]+$/.test(error.message)||['UNKNOWN_RESULT','CONNECTION_LOST','OFFLINE','WORKSPACE_CHANGED','NOT_FOUND','MAINTENANCE_BUSY','MAINTENANCE_BLOCKED'].includes(error.message)?error.message:'IMPORT_UNAVAILABLE',message:'Material import unavailable; query original operations'}}))
+        if (r.type === 'material.reconcile' && materials.isAdmitting(r.task_id, r.registration)) request = { ...r, type: 'material.activity' }
       }catch{return {ok:false,error:{code:'INVALID_REQUEST',message:'Invalid material request'}}}
     }
     if (request && typeof request === 'object' && typeof (request as any).type === 'string' && (request as any).type.startsWith('storage.inspect.')) {

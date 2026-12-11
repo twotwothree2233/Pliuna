@@ -338,7 +338,7 @@ function HistoricalFeedbackSubmission({ snapshot, answerId, messageId, modelId, 
     <SubmissionRecovery submission={submission} retryDisabled={disabled} />
     {submission.notice && <p role="status">{submission.notice}</p>}
     {read.phase === 'loading' && <p role="status">正在核对反馈请求状态…</p>}
-    {read.phase === 'ready' && read.value?.latest_request === null && <p role="status">尚未请求反馈</p>}
+    {read.phase === 'ready' && read.value?.latest_request === null && !read.value.feedback && <p role="status">尚未请求反馈</p>}
     {read.phase === 'failed' && <p role="status">暂时无法核对反馈请求状态。</p>}
     {read.phase === 'unavailable' && <p role="status">反馈请求状态暂不可用。</p>}
     {progress && <FeedbackProgress progress={progress} confirmed={progress.request_id === read.value?.feedback?.request_id} locate={locateRequest} />}

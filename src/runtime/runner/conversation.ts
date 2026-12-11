@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3'
 import type { ContentPlan } from '../../shared/contracts.generated'
 import { ContractError } from '../../shared/validation'
 import type { ChatMessage } from '../model/adapter'
+import { currentLearningRunSql } from '../learning/harness-identity'
 import { captureExecutionScope, type ConversationSource } from '../model/request-evidence'
 import { containsProducerResult } from './production-result'
 
@@ -64,10 +65,14 @@ const tailBytes = 256 * 1024, tailCount = 64, navigationBytes = 64 * 1024
 interface ConversationRow { id: string; sequence: number; kind: string; bytes: number; payload_json: string | null; request_id: string | null }
 const safePayload = (alias: string) => `CASE WHEN json_valid(${alias}.payload_json) THEN ${alias}.payload_json ELSE '{}' END`
 const payload = safePayload('r')
-export const confirmedHarnessAnswer = `(r.kind='harness.answer' AND json_type(${payload},'$.text')='text'
+export function confirmedHarnessAnswerSql(record: string): string {
+  const body = safePayload(record)
+  return `(${record}.kind='harness.answer' AND json_type(${body},'$.text')='text'
       AND EXISTS (SELECT 1 FROM harness_runs h JOIN harness_events e ON e.run_id=h.id
-        WHERE h.task_id=r.task_id AND h.id=json_extract(${payload},'$.run_id') AND h.request_id=json_extract(${payload},'$.request_id')
-          AND h.input_record_id=json_extract(${payload},'$.reply_to') AND e.kind='delivery.confirmed' AND e.ref_id=r.id))`
+        WHERE h.task_id=${record}.task_id AND ${currentLearningRunSql('h')} AND h.id=json_extract(${body},'$.run_id')
+          AND h.request_id=json_extract(${body},'$.request_id') AND h.input_record_id=json_extract(${body},'$.reply_to')
+          AND e.kind='delivery.confirmed' AND e.ref_id=${record}.id))`
+}
 const legacyRecordKinds = `
   (r.kind='message.user' AND json_type(${payload},'$.text')='text')
   OR (r.kind='runner.answer' AND json_extract(${payload},'$.purpose')='final_answer'
@@ -132,11 +137,9 @@ export function precedingDelivery(db: Database.Database, task: string, binding: 
   const required_outputs = [...new Set(requirements.filter(item => item.required && item.kind !== 'content_check').map(item => item.kind))]
   return { request_id, intent_revision, state: row.state, required_outputs }
 }
-export const conversationRecordKinds = `${legacyRecordKinds} OR ${confirmedHarnessAnswer}`
-
 function rows(db: Database.Database, task: string, through: number): ConversationRow[] {
   const kinds = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='harness_runs'").get()
-    ? conversationRecordKinds : legacyRecordKinds
+    ? `${legacyRecordKinds} OR ${confirmedHarnessAnswerSql('r')}` : legacyRecordKinds
   return db.prepare(`SELECT r.id,r.sequence,r.kind,length(CAST(r.payload_json AS BLOB)) AS bytes,
     CASE WHEN length(CAST(r.payload_json AS BLOB))<=${recordBytes} THEN r.payload_json END AS payload_json,
     COALESCE(json_extract(${payload},'$.request_id'),json_extract(${payload},'$.runner_input.request_id'),

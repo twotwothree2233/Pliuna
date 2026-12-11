@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
+import { learningIdentity } from '../../src/runtime/learning/harness-identity'
 import type { Snapshot, TaskListItem, TaskMessagePage, TaskMessageText } from '../../src/shared/types'
 let store: RuntimeStore, db: Database.Database, directory: string, task: Snapshot, other: Snapshot
 beforeEach(() => {
@@ -140,13 +141,15 @@ it('filters only documented metadata and enforces limits', () => {
 })
 it('queries original successful, rejected and interrupted operations without replay or private bindings', async () => {
   const run = openStorageFixture(store, task.task.id)
-  fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: 'fixture', content: { type: 'text', text: 'fixture' } } })
+  publishStorageFixtureView(store, task.task.id, run, { profile: 'managed-v1', html: '<h1>Fixture</h1>', css: '',
+    state: { schema: { type: 'object', properties: {}, additionalProperties: false }, initial: {}, compatibility_version: 'v1' },
+    forms: [], behaviors: [], references: [], export: [] })
   const actions = list('action').items; expect(actions).toHaveLength(1)
   const action = read('action', actions[0].id).data
-  expect(action.result).toBe('success'); expect(action.source.id).toBe(run)
-  const insert = db.prepare("INSERT INTO actions (id,task_id,run_id,kind,state,source_json,request_json,commit_valid,result,result_json,created_at) VALUES (?,?,?,'mutation','ended','{}','{}',0,?,?,?)")
-  insert.run('denied', task.task.id, run, 'not_executed', '{"code":"APPROVAL_DENIED"}', '2026-01-02T00:00:00Z')
-  insert.run('interrupted', task.task.id, run, 'cancelled', '{"code":"CANCELLED"}', '2026-01-03T00:00:00Z')
+  expect(action.result).toBe('success'); expect(action.source.type).toBe('plugin')
+  const insert = db.prepare("INSERT INTO actions (id,task_id,kind,state,source_json,request_json,commit_valid,result,result_json,created_at) VALUES (?,?,'mutation','ended','{\"type\":\"plugin\"}','{}',0,?,?,?)")
+  insert.run('denied', task.task.id, 'not_executed', '{"code":"APPROVAL_DENIED"}', '2026-01-02T00:00:00Z')
+  insert.run('interrupted', task.task.id, 'cancelled', '{"code":"CANCELLED"}', '2026-01-03T00:00:00Z')
   db.prepare("INSERT INTO approvals VALUES ('approval','denied','deny','revoked','manual','resolved',?,'{}',?)").run('2026-01-04', '{"private":"PRIVATE_BINDING_SENTINEL"}')
   const before = db.prepare('SELECT count(*) n FROM actions').get()
   for (let i = 0; i < 3; i++) expect(read('action', 'denied').data.result_data.code).toBe('APPROVAL_DENIED')
@@ -161,13 +164,17 @@ it('keeps fixed-page results live after insertion without claiming a long-lived 
   const next = list('task_data', { cursor: first.next_cursor }); expect(next.consistency).toBe('live'); expect(next.items.map((x: any) => x.id)).toEqual(['two', 'three'])
 })
 it('pages runs, actions and approvals and detects state changes without a numeric revision', () => {
-  const run = db.prepare("INSERT INTO runs (id,task_id,state,runtime_epoch,limits_json,budget_json,created_at) VALUES (?,?,'completed','test','{}','{}',?)")
-  const action = db.prepare("INSERT INTO actions (id,task_id,run_id,kind,state,source_json,request_json,result_json,commit_valid,created_at) VALUES (?,?,?,'mutation','ended','{}',?,?,0,?)")
+  const record = db.prepare("INSERT INTO records VALUES (?,?,?,'message.user',?,?)")
+  const request = db.prepare("INSERT INTO requests VALUES (?,?,'started','{}',?,?)")
+  const run = db.prepare("INSERT INTO harness_runs VALUES (?,?,?,?,?,'harness',?,1,?,?,'completed',NULL,?)")
+  const action = db.prepare("INSERT INTO actions (id,task_id,kind,state,source_json,request_json,result_json,commit_valid,created_at) VALUES (?,?,'mutation','ended',?,?,?,0,?)")
   const approval = db.prepare("INSERT INTO approvals VALUES (?,?, 'deny','revoked','manual','resolved','2026-01-04',NULL,'{}')")
   for (let i = 0; i < 201; i++) {
-    const time = '2026-01-01T00:00:00.000Z'
-    run.run('run-' + i, task.task.id, time)
-    action.run('action-' + i, task.task.id, 'run-' + i, JSON.stringify({ text: '中'.repeat(20000) }), '{}', time)
+    const time = '2026-01-01T00:00:00.000Z', requestId = 'request-' + i, runId = 'run-' + i, recordId = 'input-' + i, taskId = task.task.id
+    record.run(recordId, taskId, i + 1, JSON.stringify({ text: 'Fixture', request_id: requestId }), time)
+    request.run(requestId, taskId, JSON.stringify({ binding_version: 1, user_record_id: recordId }), time)
+    run.run(runId, taskId, requestId, recordId, requestId, requestId, learningIdentity.id, learningIdentity.version, Date.parse(time))
+    action.run('action-' + i, taskId, JSON.stringify({ harness: { run_id: runId, request_id: requestId } }), JSON.stringify({ text: '中'.repeat(20000) }), '{}', time)
     approval.run('approval-' + i, 'action-' + i)
   }
   for (const kind of ['run', 'action', 'approval']) {
@@ -226,17 +233,21 @@ it('keeps cursors within the wire limit for long IDs and refuses deleted anchors
 
 it('locates recent saved messages outside mixed-event windows without reading their payload', () => {
   const insert = db.prepare('INSERT INTO records VALUES (?,?,?,?,?,?)')
-  const time = '2026-01-01T00:00:00.000Z'
-  insert.run('user-latest', task.task.id, 1, 'message.user', JSON.stringify({ text: 'latest request' }), time)
-  insert.run('reply-latest', task.task.id, 2, 'message.assistant', JSON.stringify({ text: '中文'.repeat(30000) }), time)
-  for (let i = 3; i < 250; i++) insert.run('event-latest-' + i, task.task.id, i, 'test.event', '{}', time)
+  const time = '2026-01-01T00:00:00.000Z', taskId = task.task.id
+  db.prepare("INSERT INTO requests VALUES ('request-latest',?,'started','{}','{}',?)").run(taskId, time)
+  insert.run('user-latest', taskId, 1, 'message.user', JSON.stringify({ text: 'latest request', request_id: 'request-latest' }), time)
+  db.prepare("INSERT INTO harness_runs VALUES ('run-latest',?,'request-latest','user-latest','key','harness','target',1,?,?,'completed',NULL,0)")
+    .run(taskId, learningIdentity.id, learningIdentity.version)
+  insert.run('reply-latest', taskId, 2, 'harness.answer', JSON.stringify({ text: '中文'.repeat(30000), run_id: 'run-latest', request_id: 'request-latest', reply_to: 'user-latest' }), time)
+  db.prepare("INSERT INTO harness_events(run_id,kind,ref_id,created_at) VALUES ('run-latest','delivery.confirmed','reply-latest',0)").run()
+  for (let i = 3; i < 450; i++) insert.run('event-latest-' + i, taskId, i, i % 2 ? 'material.imported' : 'test.event', '{}', time)
   expect(store.snapshot(task.task.id).records.some(row => row.id === 'reply-latest')).toBe(false)
   const latest = () => store.handle({ type: 'host.messages.latest', task_id: task.task.id }) as any
-  expect(latest()).toEqual({ request: { id: 'user-latest', kind: 'message.user', created_at: time }, reply: { id: 'reply-latest', kind: 'message.assistant', created_at: time } })
+  expect(latest()).toEqual({ request: { id: 'user-latest', kind: 'message.user', created_at: time }, reply: { id: 'reply-latest', kind: 'harness.answer', created_at: time } })
   expect(JSON.stringify(latest())).not.toContain('latest request')
   expect(store.handle({ type: 'host.messages.latest', task_id: other.task.id })).toEqual({ request: null, reply: null })
-  insert.run('partial-latest', task.task.id, 250, 'message.assistant.partial', '{"text":"partial"}', time)
-  expect(latest().reply.id).toBe('partial-latest')
+  insert.run('partial-latest', taskId, 450, 'message.assistant.partial', '{"text":"partial"}', time)
+  expect(latest().reply.id).toBe('reply-latest')
   expect(() => store.handle({ type: 'host.messages.latest', task_id: task.task.id, extra: true })).toThrow()
   expect(() => store.handle({ type: 'host.messages.latest', task_id: 'missing-task' })).toThrow()
 })
@@ -291,7 +302,7 @@ it('pages old and new conversation messages independently and reads long origina
 })
 
 
-it('keeps retired executions off the live activity panel while preserving original facts', () => {
+it('keeps retired executions out of the workspace while preserving original facts', () => {
   const run = openStorageFixture(store, task.task.id)
   const action = fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: {
     type: 'resource.create', display_name: 'fixture', content: { type: 'text', text: 'fixture' },
@@ -299,6 +310,7 @@ it('keeps retired executions off the live activity panel while preserving origin
   closeStorageFixture(store, task.task.id, run)
   expect(() => store.handle({ type: 'host.run.activity', task_id: task.task.id, run_id: run }))
     .toThrow(expect.objectContaining({ code: 'HARNESS_RUN_NOT_FOUND' }))
-  expect(read('action', action.operation_id).data).toMatchObject({ result: 'success' })
+  expect(() => read('action', action.operation_id)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  expect(db.prepare('SELECT result FROM actions WHERE id=?').get(action.operation_id)).toEqual({ result: 'success' })
   expect(() => query({ type: 'read', input: { target: { kind: 'action', id: action.operation_id } } }, other.task.id)).toThrow()
 })

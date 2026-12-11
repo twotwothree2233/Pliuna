@@ -12,6 +12,7 @@ import type { RequestQueueState } from './task-status'
 import { TaskReply } from './TaskReply'
 import { LearningContinuityPanel } from './LearningContinuity'
 import type { LearningResume } from '../../shared/learning-continuity'
+import type { MaterialLocation } from './LearningMaterialWorkspace'
 import { useAgentVisible } from './WorkspaceLayout'
 import { formatDeliveryNotice, harnessBlockedNotice, modelErrorMessage } from './model-errors'
 
@@ -38,7 +39,7 @@ export function AgentPanel({ snapshot, run, locate, busy, queue, openQueue, act,
   act(request: HostRequest): Promise<void>; onShowFlow(): void
   onConfirmSurface(update: SurfaceUpdate): void
   onOpenContent(): void
-  onOpenMaterial(requestId: string, documentId?: string): void
+  onOpenMaterial(target: MaterialLocation): void
   onOpenPage?(page: NonNullable<TaskMessage['learning_page']>): void
   onReplyToQuestion?(id: string): void
   modelId: string

@@ -7,6 +7,7 @@ import type { SourceRef } from '../../shared/types'
 import { ContractError } from '../../shared/validation'
 import { ContentService } from '../harness/content-service'
 import type { ContentAuthority } from '../harness/structured-content'
+import { confirmedHarnessAnswerSql } from '../runner/conversation'
 import type { LearningMaterials } from './materials'
 
 type Question = NonNullable<Extract<GuidanceSelection, { kind: 'new' }>['question']>
@@ -186,8 +187,8 @@ export class LearningGuidance {
     if (!this.permitted(row, 'solution')) return undefined
     if (row.state === 'material') return this.view(task, object)?.help.solution?.text
     // Do not turn a prepared answer into a visible review answer. Only confirmed text is eligible.
-    return this.db.prepare(`SELECT json_extract(payload_json,'$.text') FROM records WHERE task_id=? AND kind='harness.answer' AND
-      json_extract(payload_json,'$.request_id')=? AND json_extract(payload_json,'$.delivery') IN ('learning-text','learning-sidebar') ORDER BY sequence DESC LIMIT 1`)
+    return this.db.prepare(`SELECT json_extract(r.payload_json,'$.text') FROM records r WHERE r.task_id=? AND ${confirmedHarnessAnswerSql('r')} AND
+      json_extract(r.payload_json,'$.request_id')=? AND json_extract(r.payload_json,'$.delivery') IN ('learning-text','learning-sidebar') ORDER BY r.sequence DESC LIMIT 1`)
       .pluck().get(task, row.origin_request_id) as string | undefined
   }
 
@@ -333,8 +334,8 @@ export class LearningGuidance {
       } else help[purpose] = { state, ...(showCandidateIds && saved ? { candidate_id: saved.id } : {}) }
     }
     const source = valid && row.source ? JSON.parse(row.source) as SourceRef : undefined
-    const reply = source && this.db.prepare(`SELECT id,payload_json FROM records WHERE task_id=? AND kind='harness.answer'
-      AND json_extract(payload_json,'$.request_id')=? AND json_extract(payload_json,'$.delivery') IN ('learning-text','learning-sidebar') ORDER BY sequence DESC LIMIT 1`)
+    const reply = source && this.db.prepare(`SELECT r.id,r.payload_json FROM records r WHERE r.task_id=? AND ${confirmedHarnessAnswerSql('r')}
+      AND json_extract(r.payload_json,'$.request_id')=? AND json_extract(r.payload_json,'$.delivery') IN ('learning-text','learning-sidebar') ORDER BY r.sequence DESC LIMIT 1`)
       .get(task, row.origin_request_id) as { id: string; payload_json: string } | undefined
     const data = reply && JSON.parse(reply.payload_json) as { text: string; fragment_id?: string; sources?: SourceRef[] } | undefined
     return { id: row.id, mode: row.mode, origin_request_id: row.origin_request_id, generation: row.generation, help,

@@ -12,7 +12,7 @@ import { MaterialExerciseBlock, type SelectedExercise } from './MaterialExercise
 import { MaterialBinaryPreview } from './MaterialBinaryPreview'
 import { WorkspaceIcon } from './WorkspaceIcon'
 
-export type MaterialLocation = { requestId?: string; documentId?: string; version?: string; blockId?: string; sectionKey?: string; questionRevision?: number; passive?: boolean }
+export type MaterialLocation = { requestId?: string; documentId?: string; version?: string; blockId?: string; sectionKey?: string; questionRevision?: number; passive?: boolean; receiptId?: string }
 type OutlineHeading = { id: string; blockId: string; key: string; title: string; depth: number }
 type OutlineNode = OutlineHeading & { children: OutlineNode[] }
 
@@ -41,9 +41,11 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
   const material = targetKey ? located?.key === targetKey ? pageMaterial && located.material ? pageMaterial : located.material : pageMaterial : catalog?.materials[0]
   const materials = [...new Map([...(catalog?.materials ?? []), ...(material && !pageMaterial && targetKey ? [material] : [])].map(entry => [entry.document_id, entry])).values()]
   const documentId = ready ? material?.document_id : undefined
-  const fragment = useLearningFragment(taskId, { material_id: documentId ?? '' }, !!documentId, cursor, location.version)
+  // Each new receipt waits for a fresh current fragment before locating the block it published.
+  const fragment = useLearningFragment(taskId, { material_id: documentId ?? '' }, !!documentId, cursor, location.version, location.receiptId)
   const historical = !!(location.version && material && location.version !== material.version)
   const parsed = useMemo(() => projectMaterial(fragment, material?.sources), [fragment, material?.sources])
+  useLayoutEffect(() => () => clearTimeout(positionTimer.current), [historical, visible])
 
   useEffect(() => {
     let live = true
@@ -63,7 +65,7 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
   useEffect(() => {
     if (documentId && !targetKey) setLocation(current => current.documentId || current.requestId ? current : { documentId, passive: true })
   }, [documentId, targetKey])
-  const selectedVersion = documentId && (fragment?.version ?? material?.version)
+  const selectedVersion = documentId && (location.version ?? fragment?.version ?? material?.version)
   useLayoutEffect(() => {
     onMaterial?.(documentId && selectedVersion ? { document_id: documentId, version: selectedVersion } : undefined)
     return () => onMaterial?.()
@@ -108,8 +110,9 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
 
   function savePosition(next: MaterialLocation) {
     if (!next.documentId) return
-    reading.current.set(next.documentId, next)
     setReadingLocation(previous => previous?.documentId === next.documentId && previous?.blockId === next.blockId && previous?.sectionKey === next.sectionKey ? previous : next)
+    if (historical) return
+    reading.current.set(next.documentId, next)
     if (!writable) return
     const anchor: ReadingAnchor = { document_id: next.documentId, ...(next.blockId ? { block_id: next.blockId } : {}),
       ...(next.blockId && next.sectionKey && next.sectionKey.length <= 1000 ? { section_key: next.sectionKey } : {}) }
@@ -140,7 +143,7 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
   useLayoutEffect(() => {
     if (!visible || !documentId || !fragment || lastTarget.current === location) return
     const area = scroll.current
-    const { blockId, sectionKey, questionRevision } = location.blockId ? location : reading.current.get(documentId) ?? location
+    const { blockId, sectionKey, questionRevision } = location.blockId || historical ? location : reading.current.get(documentId) ?? location
     const block = blockId && document.getElementById(learningBlockAnchor(taskId, documentId, blockId))
     const heading = blockId && sectionKey && document.getElementById(learningSectionAnchor(taskId, documentId, blockId, sectionKey))
     const article = area?.querySelector<HTMLElement>('[data-material-id]')
@@ -154,7 +157,7 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
       savePosition({ documentId, blockId: block ? blockId : undefined, sectionKey: heading ? sectionKey : undefined, questionRevision: block ? questionRevision : undefined })
     }
     else if (area) area.scrollTop = 0
-  }, [visible, documentId, fragment, taskId, location])
+  }, [visible, documentId, fragment, taskId, location, historical])
   const toggle = useRef<HTMLButtonElement>(null)
   const hasDirectory = materials.length > 0 || catalog?.next_before != null || failed
   const outlineLocation = readingLocation?.documentId === documentId ? readingLocation : location.documentId === documentId ? location : undefined
@@ -179,7 +182,7 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
         {catalog?.next_before != null && <button type="button" className="material-directory-action" disabled={loadingOlder} onClick={() => { setLoadingOlder(true); setPages(value => value + 1) }}>{loadingOlder ? '正在读取…' : '更早的学习材料'}</button>}
         {failed && <button type="button" className="material-directory-action" onClick={() => setRetry(x => x + 1)}>重新读取学习材料</button>}
         {documentId && parsed.outline.length > 0 && <MaterialOutline key={documentId} nodes={parsed.outline} current={outlineLocation}
-          onJump={section => choose({ documentId, blockId: section.blockId, sectionKey: section.key })} />}
+          onJump={section => choose({ documentId, version: location.version, receiptId: location.receiptId, blockId: section.blockId, sectionKey: section.key })} />}
       </nav></>}
       <div className="workspace-scroll learning-scroll" ref={scroll} onScroll={rememberReading}>
         <div className="learning-reading material-reading" aria-label="学习材料">

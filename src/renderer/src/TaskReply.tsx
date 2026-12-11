@@ -8,6 +8,7 @@ import { WorkspaceIcon } from './WorkspaceIcon'
 import type { FlowApproval } from './ExecutionFlow'
 import { LearningPresentation, useLearningFragment } from './LearningPresentation'
 import { LearningHelp } from './LearningHelp'
+import type { MaterialLocation } from './LearningMaterialWorkspace'
 
 export function isPublicationReceipt(message: TaskMessage) {
   return message.delivery === 'learning-artifact' || message.kind === 'conversation.delivery'
@@ -45,7 +46,7 @@ export function TaskReply({ snapshot, scroll, visible, locate, execution, tutori
     underMessage(message: TaskMessage, visible: ReadonlyMap<string, TaskMessage>): ReactNode
     unplaced(visible: ReadonlyMap<string, TaskMessage>): ReactNode
     openContent(): void
-    openMaterial(requestId: string, documentId?: string): void
+    openMaterial(target: MaterialLocation): void
     openPage?(page: NonNullable<TaskMessage['learning_page']>): void
     replyToQuestion?(id: string): void
   }
@@ -64,11 +65,11 @@ export function TaskReply({ snapshot, scroll, visible, locate, execution, tutori
   useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
 
   const materialEntries = new Map<string, string>(), receiptAliases = new Map<string, string>()
+  for (const item of items) if (materialReceipt(item) && item.learning_document_id) materialEntries.set(item.learning_document_id, item.id)
   const visibleItems = items.filter(item => {
     if (materialReceipt(item) && item.learning_document_id) {
       const entry = materialEntries.get(item.learning_document_id)
-      if (entry) { receiptAliases.set(item.id, entry); return false }
-      materialEntries.set(item.learning_document_id, item.id)
+      if (entry && entry !== item.id) { receiptAliases.set(item.id, entry); return false }
     }
     return isAgentMessage(item)
   })
@@ -180,7 +181,7 @@ export function TaskReply({ snapshot, scroll, visible, locate, execution, tutori
       if (showHelp) helpPlaced.add(objectId)
       const label = message.role === 'user' ? '学习请求' : message.delivery === 'learning-clarification' ? 'Agent 需要确认' : message.delivery === 'learning-action' ? '操作结果' : message.delivery === 'learning-material' ? '学习材料回执' : isPublicationReceipt(message) ? '发布回执' : 'Agent 消息'
       return <article key={message.id} ref={node => { if (node) shown.current.set(message.id, node); else shown.current.delete(message.id) }} tabIndex={-1} className="agent-message" data-author={message.role} data-delivery={message.delivery} aria-label={label}>
-          {learningReceipt ? <button type="button" className="agent-receipt-link" onClick={() => execution.openMaterial(learningReceipt, message.learning_document_id)}><WorkspaceIcon name="doc" /><span>{message.learning_document_title || '查看学习材料'}</span></button> :
+          {learningReceipt ? <button type="button" className="agent-receipt-link" onClick={() => execution.openMaterial({ requestId: learningReceipt, documentId: message.learning_document_id, blockId: message.learning_document_block_id, receiptId: message.id })}><WorkspaceIcon name="doc" /><span>{message.learning_document_title || '查看学习材料'}</span></button> :
             message.text.trim() ? <LearningMessageText taskId={taskId} message={message} /> : message.role === 'user' && <p className="task-reply-text">从资料开始</p>}
           {isPublicationReceipt(message) && <button type="button" className="conversation-reference" onClick={() => message.learning_page && execution.openPage ? execution.openPage(message.learning_page) : execution.openContent()}>查看已发布内容</button>}
           {message.delivery === 'learning-clarification' && execution.replyToQuestion && snapshot.task.state === 'active' &&

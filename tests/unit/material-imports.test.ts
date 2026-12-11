@@ -80,15 +80,34 @@ it('reconciles the exact batch outside recent history without registering or tra
  expect(() => read({ ...otherReg, batch_id: randomUUID() }, other)).toThrow(expect.objectContaining({ code: 'IMPORT_PROTOCOL_RETIRED' }))
 })
 
+it('settles only absent registrations and rejects late writes for that exact batch', () => {
+ const late = materialRegistration(store, task), accepted = materialRegistration(store, task), other = store.create('other scope').task.id
+ const registerBatch = (registration: typeof late, task_id = task) => call('material.internal.register', { task_id, registration, items: [{ display_name: 'exact.txt', source: 'file' }] })
+ const status = (type: 'material.activity' | 'material.reconcile', registration: typeof late) => call(type, { registration })
+ expect(status('material.activity', late)).toMatchObject({ state: 'unknown' })
+ expect(status('material.reconcile', late)).toMatchObject({ state: 'missing', items: [] })
+ expect(status('material.activity', late)).toMatchObject({ state: 'missing' })
+ expect(() => registerBatch(late)).toThrow(expect.objectContaining({ code: 'IMPORT_BATCH_CLOSED' }))
+ expect(facts().actions).toEqual([])
+ expect(registerBatch(late, other).items).toHaveLength(1)
+ const { items } = registerBatch(accepted)
+ expect(status('material.reconcile', accepted)).toMatchObject({ state: 'active', items })
+ call('material.cancel', { operation_id: items[0].operation_id })
+ expect(status('material.reconcile', accepted)).toMatchObject({ state: 'settled', items: [{ state: 'cancelled' }] })
+})
+
 it('host schema forbids paths, oversized batches and model importing',()=>{expect(()=>validateIpc({type:'material.pick',task_id:task,path:'/private'})).toThrow();expect(()=>validateIpc({type:'material.internal.register',task_id:task,items:Array(51).fill({display_name:'x',source:'file'})})).toThrow();expect(()=>validateModel({type:'material.pick',task_id:task,registration:materialRegistration(store,task)})).toThrow()})
 it('committed import is protected by recovery and remains readable after controlled restore',async()=>{
  const r=save(),token=(store.handle({type:'maintenance.begin'}) as any).reservation.token
+ const { workspace_generation, runtime_epoch } = store.snapshot(task)
  const point=(await store.handle({type:'maintenance.create',token,inputs_saved:true,replace_id:null}) as any).active
  expect(point.resource_count).toBe(1)
  const gcToken=(store.handle({type:'maintenance.begin'}) as any).reservation.token,preview=store.handle({type:'maintenance.gc.preview',token:gcToken,inputs_saved:true}) as any
  expect(preview.items).toEqual([]);expect(preview.protected).toBeGreaterThan(0);store.handle({type:'maintenance.cancel',token:gcToken})
  save(Buffer.from('newer'));const restoreToken=(store.handle({type:'maintenance.begin'}) as any).reservation.token
  await store.handle({type:'maintenance.restore',token:restoreToken,point_id:point.id,database_sha256:point.database_sha256,inputs_saved:true,confirm_replace_newer_data:true})
+ expect(() => store.handle({ type: 'maintenance.begin', expected_workspace: { workspace_generation, runtime_epoch } })).toThrow(expect.objectContaining({ code: 'WORKSPACE_CHANGED' }))
+ expect(store.handle({ type: 'maintenance.status' })).toMatchObject({ phase: 'idle', reservation: null })
  expect(call('material.read',{resource_id:r.resource.id})).toMatchObject({text:'material'});expect(call('material.list').items).toHaveLength(1)
 })
 it.each(['chunk','finish'])('lost %s response never replays or downgrades committed success',async phase=>{

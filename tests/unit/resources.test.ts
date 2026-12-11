@@ -40,8 +40,9 @@ it('enforces byte boundary before action registration and never converts malform
   expect(create({ type: 'text', text: 'a'.repeat(262144) }).data.byte_length).toBe(262144)
   expect(create({ type: 'text', text: '' }).data.byte_length).toBe(0)
 })
-it('treats duplicate valid submissions as independent immutable resources and read-only original actions', () => {
-  const a = create({ type: 'text', text: 'same' }), b = create({ type: 'text', text: 'same' })
+it('treats duplicate valid submissions as independent immutable resources and read-only original actions', async () => {
+  const submit = () => fixturePluginStorageAction(store, task.task.id, { type: 'write', input: { type: 'resource.create', display_name: '资源', content: { type: 'text', text: 'same' } } })
+  const a = await submit(), b = await submit()
   expect(a.data.id).not.toBe(b.data.id); expect(a.operation_id).not.toBe(b.operation_id)
   expect(a.data.sha256).toBe(b.data.sha256)
   const original = store.handle({ type: 'task.query', task_id: task.task.id, query: { type: 'read', input: { target: { kind: 'action', id: a.operation_id } } } }) as any

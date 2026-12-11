@@ -28,7 +28,7 @@ import { ModelError,type ChatMessage,type ToolCall } from '../model/adapter'
 import { capacityPlan,rejectedContext } from '../model/capacity'
 import { normalizeToolInputJson } from '../model/json-normalization'
 import type { ModelLease,ModelService } from '../model/service'
-import { confirmedHarnessAnswer,type ConversationBinding } from '../runner/conversation'
+import { confirmedHarnessAnswerSql,type ConversationBinding } from '../runner/conversation'
 import { exportImageByteLimit } from '../view-resources'
 import { learningClarificationResult,learningQuestion,learningQuestionAnswer } from './clarifications'
 import { LearningContinuity } from './continuity'
@@ -297,7 +297,7 @@ export class LearningHarnessRuntime {
     try {
       if (ref.kind === 'message' && ref.id === receipt) {
         const raw = this.db.prepare(`SELECT r.payload_json FROM records r JOIN tasks t ON t.id=r.task_id
-          WHERE r.task_id=? AND r.id=? AND t.state NOT IN ('deleting','stopping') AND ${confirmedHarnessAnswer}`).pluck().get(task, ref.id) as string | undefined
+          WHERE r.task_id=? AND r.id=? AND t.state NOT IN ('deleting','stopping') AND ${confirmedHarnessAnswerSql('r')}`).pluck().get(task, ref.id) as string | undefined
         if (!raw) return
         const body = JSON.parse(raw)
         this.assertSources(task, body.sources ?? [])
@@ -484,8 +484,8 @@ export class LearningHarnessRuntime {
           throw new ContractError('LEARNING_SOURCE_UNAVAILABLE', 'The material no longer has an accessible block.')
         return selection.material_id
       }
-      const row = this.db.prepare(`SELECT json_extract(payload_json,'$.fragment_id') AS id, json_extract(payload_json,'$.sources') AS sources FROM records
-        WHERE task_id=? AND id=? AND kind='harness.answer' AND json_extract(payload_json,'$.delivery')='learning-text'`).get(task, selection.message_id) as { id: string; sources?: string } | undefined
+      const row = this.db.prepare(`SELECT json_extract(r.payload_json,'$.fragment_id') AS id, json_extract(r.payload_json,'$.sources') AS sources FROM records r
+        WHERE r.task_id=? AND r.id=? AND ${confirmedHarnessAnswerSql('r')} AND json_extract(r.payload_json,'$.delivery')='learning-text'`).get(task, selection.message_id) as { id: string; sources?: string } | undefined
       const oldMaterial = row?.id && this.db.prepare('SELECT 1 FROM learning_material_releases WHERE task_id=? AND document_id=?').get(task, row.id)
       if (!row?.id || oldMaterial) throw new ContractError('CONTENT_ACCESS_DENIED', 'The original message does not contain this learning fragment.')
       for (const source of JSON.parse(row.sources ?? '[]') as SourceRef[]) this.materials.source(task, source, false)

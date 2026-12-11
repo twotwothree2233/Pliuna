@@ -19,11 +19,11 @@ function save(id: string, next: ReturnType<typeof restored>) {
   try { localStorage.setItem(positionKey(id), JSON.stringify({ ...restored(id), ...next })) } catch { /* Local UI state is optional. */ }
 }
 
-export function useLearningFragment(taskId: string, owner: LearningFragmentOwner, enabled: boolean, cursor?: number, version?: string) {
+export function useLearningFragment(taskId: string, owner: LearningFragmentOwner, enabled: boolean, cursor?: number, version?: string, receiptId?: string) {
   const [loaded, setLoaded] = useState<{ key: string; fragment: LearningFragment } | null>(null)
   const message = 'message_id' in owner ? owner.message_id : undefined, object = 'object_id' in owner ? owner.object_id : undefined, material = 'material_id' in owner ? owner.material_id : undefined
   const candidate_id = 'candidate_id' in owner ? owner.candidate_id : undefined
-  const key = `${taskId}:${message ?? object ?? material}:${candidate_id ?? ''}:${version ?? ''}`
+  const key = `${taskId}:${message ?? object ?? material}:${candidate_id ?? ''}:${version ?? ''}:${receiptId ?? ''}`
   useEffect(() => {
     if (!enabled) { setLoaded(null); return }
     let current = true, timer: ReturnType<typeof setTimeout>

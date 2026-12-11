@@ -16,13 +16,13 @@ import { requestMaterialScope, selectedRequestMaterials, type RequestMaterialSco
 type Row=Record<string,any>
 type Ingress = { kernel: HarnessKernel; variant: VariantIdentity; turnProtocol?: Admission['turnProtocol']; preflight(): void; feedback?(model: string, task: string, feedback: LearningFeedback, text: string): { target: string }; guidance?(task: string, request: string, text: string, selection?: GuidanceSelection, independent?: boolean): BoundGuidance | undefined; start(run: HarnessRun, config: string, attachments: Row[]): string | Promise<string> }
 const pending="state IN ('queued','confirmation_required')"
-function accepted(alias: string): string {
+export function acceptedLearningRequestSql(alias: string): string {
  return `json_extract(${alias}.input_json,'$.binding_version')=1 AND (EXISTS (SELECT 1 FROM harness_runs h
    JOIN records m ON m.id=h.input_record_id AND m.task_id=h.task_id AND json_extract(m.payload_json,'$.request_id')=h.request_id
    WHERE h.task_id=${alias}.task_id AND h.request_id=${alias}.id AND ${currentLearningRunSql('h')})
    OR (json_type(${alias}.input_json,'$.clarification_event_key')='text' AND EXISTS (SELECT 1 ${matchedReplyFrom(alias)})))`
 }
-const visible=accepted('q')
+const visible=acceptedLearningRequestSql('q')
 const fail=(code:string):never=>{throw new ContractError(code,'Request not started. Query the original request and explicitly resolve its state; no automatic replay.')}
 export class RequestQueue {
  private timer:ReturnType<typeof setTimeout>|undefined

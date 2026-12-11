@@ -437,6 +437,14 @@ for (const entry of ['composer', 'library'] as const) test(`checks material writ
     if (entry === 'composer') await page.getByRole('button', { name: '确认已核对' }).click()
     await app.evaluate(({ ipcMain }) => { (ipcMain as any).materialPreflight.disconnect = true })
     await checkAll()
+    await page.reload()
+    await expect(page.locator('.task-heading h1')).toHaveCount(0)
+    await checkAll()
+    await page.locator('.task-row').filter({ hasText: 'Material maintenance preflight' }).click()
+    if (entry === 'library') {
+      await page.getByRole('tab', { name: '材料', exact: true }).click()
+      await page.getByRole('button', { name: /^导入记录/ }).click()
+    }
     if (entry === 'library') await expect.poll(async () => (await tracked()).oldList).toBe(true)
     await app.evaluate(({ ipcMain }) => { (ipcMain as any).materialPreflight.disconnect = false })
     await release('releaseTransfer')
@@ -469,8 +477,80 @@ for (const entry of ['composer', 'library'] as const) test(`checks material writ
     await expect.poll(() => confirmations).toBe(1)
     await expect.poll(() => call({ type: 'maintenance.status' })).toMatchObject({ phase: 'idle', reservation: null })
     expect((await tracked()).sends).toBe(1)
-    await info.attach('material-maintenance-preflight', { contentType: 'application/json', body: JSON.stringify({ entry, blocked: buttons.map(button => ({ button, sends: 0 })), cases: ['writing', 'confirmed active with lost receipt and disconnected check', 'unsaved'], zeroReservationCalls: 15, afterClear: await tracked(), confirmations }) })
+    await info.attach('material-maintenance-preflight', { contentType: 'application/json', body: JSON.stringify({ entry, blocked: buttons.map(button => ({ button, sends: 0 })), cases: ['writing', 'confirmed active with lost receipt and disconnected check', 'reload without selected task', 'unsaved'], zeroReservationCalls: 20, afterClear: await tracked(), confirmations }) })
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
+})
+
+for (const transport of ['desktop', 'web'] as const) test(`settles an unregistered material batch without replay: ${transport}`, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'pliuna-material-unregistered-'))
+  const app = await electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: directory,
+    PLIUNA_WEB: transport === 'web' ? '1' : '', PLIUNA_WEB_PORT: '0' } })
+  const page = await app.firstWindow()
+  const call = async <T,>(input: HostRequest) => {
+    const result = await page.evaluate(sendTestRequest, input)
+    if (!result.ok) throw Error(`${input.type}: ${result.error.code}`)
+    return result.data as T
+  }
+  const releasePicker = () => app.evaluate(({ ipcMain }) => (ipcMain as any).unregisteredMaterial?.cancel?.())
+  try {
+    if (transport === 'web') await page.waitForURL(/^http:\/\/127\.0\.0\.1:/)
+    await expect(page.getByRole('button', { name: '创建第一个任务', exact: true })).toBeVisible()
+    const { task, workspace_generation } = await call<Snapshot>({ type: 'task.create', title: 'Material transport check' })
+    const slot = `pliuna.material-registration.v2:${workspace_generation}`
+    const stored = () => page.evaluate(slot => (window.pliuna.transport === 'web' ? sessionStorage : localStorage).getItem(slot), slot)
+    let registration: MaterialRegistration | undefined, webSends = 0
+    if (transport === 'web') {
+      await page.route('**/_pliuna/request', async route => {
+        const input = route.request().postDataJSON() as HostRequest
+        if (input.type !== 'material.pick') return route.continue()
+        registration = input.registration; webSends++
+        await route.abort('failed')
+      })
+    } else {
+      await app.evaluate(({ ipcMain, dialog }) => {
+        const host = ipcMain as any, handlers = host._invokeHandlers, original = handlers.get('pliuna:request')
+        const facts = host.unregisteredMaterial = { sends: 0 } as any
+        dialog.showOpenDialog = () => new Promise(resolve => { facts.cancel = () => resolve({ canceled: true, filePaths: [] }) })
+        handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
+          if (input.type !== 'material.pick') return original(event, input)
+          facts.sends++; facts.registration = input.registration
+          const result = await original(event, input)
+          if (!result.ok || !result.data.cancelled) return result
+          return { ok: false, error: { code: 'UNKNOWN_RESULT', requestDispatch: 'unknown', message: 'Lost selection cancellation' } }
+        })
+      })
+    }
+    const sends = () => transport === 'web' ? webSends : app.evaluate(({ ipcMain }) => (ipcMain as any).unregisteredMaterial.sends as number)
+    await page.locator('.task-row').filter({ hasText: task.title }).click()
+    await page.getByRole('tab', { name: '材料', exact: true }).click()
+    await page.getByRole('button', { name: '选择文件导入', exact: true }).click()
+    await expect.poll(sends).toBe(1)
+    if (transport === 'desktop') {
+      const trace = () => app.evaluate(({ ipcMain }) => {
+        const { cancel, registration } = (ipcMain as any).unregisteredMaterial
+        return { selecting: !!cancel, registration } as { selecting: boolean; registration: MaterialRegistration }
+      })
+      await expect.poll(async () => (await trace()).selecting).toBe(true)
+      registration = (await trace()).registration
+      expect(await call<MaterialActivity>({ type: 'material.reconcile', task_id: task.id, registration })).toMatchObject({ state: 'unknown' })
+      expect(await stored()).not.toBeNull()
+      await releasePicker()
+    }
+    if (!registration) throw Error('The original batch was not captured')
+    const activity = { type: 'material.activity', task_id: task.id, registration } as const
+    await expect.poll(() => call<MaterialActivity>(activity)).toMatchObject({ state: 'missing', items: [] })
+    await expect.poll(stored).toBeNull()
+    const late: HostRequest = { ...activity, type: 'material.text', display_name: 'Late original write', text: 'Must not be saved.' }
+    expect(await page.evaluate(sendTestRequest, late))
+      .toMatchObject({ ok: false, error: { code: 'IMPORT_BATCH_CLOSED' } })
+    expect(await call({ type: 'material.list', task_id: task.id })).toMatchObject({ items: [] })
+    expect(await sends()).toBe(1)
+    await openSettings(page, '存储与恢复')
+    const confirmation = page.waitForEvent('dialog')
+    await page.getByRole('button', { name: '创建一致性恢复点', exact: true }).click()
+    await (await confirmation).dismiss()
+    await expect.poll(() => call({ type: 'maintenance.status' })).toMatchObject({ phase: 'idle', reservation: null })
+  } finally { await releasePicker().catch(() => {}); await app.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
 test('keeps current material tracking when a previous workspace activity reply arrives', async ({}, info) => {

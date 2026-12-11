@@ -502,14 +502,14 @@ function App() {
     }
   }
   async function restoreRecovery(point: { id: string; created_at: string; database_sha256: string; task_ids: string[]; schema_version: number; app_version: string }) {
-    await materialWrites.assertSettled(dirty.current)
+    const expected_workspace = await materialWrites.assertSettled(dirty.current)
     if (maintenance.current || replacing.current || submissions.current.size || busy || (settingsOpen && settingsPage !== 'storage')) throw new Error('正在提交、替换或配置，不能恢复旧数据')
     maintenance.current = { token: null, releases: [], restore: true, epoch: snapshot?.runtime_epoch }; setBusy(true)
     let submitted = false
     try {
       const entries = [...editors.current.entries()]
       for (const [, editor] of entries) maintenance.current.releases.push(editor.hold())
-      const state = await request<{ reservation: { token: string } }>({ type: 'maintenance.begin', inputs: entries.map(([view_id, editor]) => ({ task_id: editor.taskId, view_id })) })
+      const state = await request<{ reservation: { token: string } }>({ type: 'maintenance.begin', expected_workspace, inputs: entries.map(([view_id, editor]) => ({ task_id: editor.taskId, view_id })) })
       const token = state.reservation.token; maintenance.current.token = token
       for (const [, editor] of entries) await editor.save(token)
       if (dirty.current.size) throw new Error('仍有未保存或冲突输入，恢复已阻止')
@@ -525,14 +525,14 @@ function App() {
     }
   }
   async function createRecovery(replace: string | null) {
-    await materialWrites.assertSettled(dirty.current)
+    const expected_workspace = await materialWrites.assertSettled(dirty.current)
     if (maintenance.current || replacing.current || submissions.current.size || busy || (settingsOpen && settingsPage !== 'storage')) throw new Error('正在提交、替换或配置，请等待结束后再创建恢复点')
     maintenance.current = { token: null, releases: [] }; setBusy(true)
     let submitted = false
     try {
       const entries = [...editors.current.entries()], active = entries.map(([, editor]) => editor)
       for (const editor of active) maintenance.current.releases.push(editor.hold())
-      const state = await request<{ reservation: { token: string } }>({ type: 'maintenance.begin', inputs: entries.map(([view_id, editor]) => ({ task_id: editor.taskId, view_id })) })
+      const state = await request<{ reservation: { token: string } }>({ type: 'maintenance.begin', expected_workspace, inputs: entries.map(([view_id, editor]) => ({ task_id: editor.taskId, view_id })) })
       const token = state.reservation.token; maintenance.current.token = token
       for (const editor of active) await editor.save(token)
       if (dirty.current.size) throw new Error('仍有未保存或冲突输入，未创建恢复点；本地输入保留')
@@ -549,14 +549,14 @@ function App() {
     }
   }
   async function collectStaging(operationId?: string, after = 0) {
-    await materialWrites.assertSettled(dirty.current)
+    const expected_workspace = await materialWrites.assertSettled(dirty.current)
     if (maintenance.current || replacing.current || submissions.current.size || busy || (settingsOpen && settingsPage !== 'storage')) throw new Error('正在提交、替换或配置，不能回收暂存')
     maintenance.current = { token: null, releases: [] }; setBusy(true)
     let submitted = false, original = operationId
     try {
       const entries = [...editors.current.entries()]
       for (const [, editor] of entries) maintenance.current.releases.push(editor.hold())
-      const state = await request<{ reservation: { token: string } }>({ type: 'maintenance.begin', inputs: entries.map(([view_id, editor]) => ({ task_id: editor.taskId, view_id })) })
+      const state = await request<{ reservation: { token: string } }>({ type: 'maintenance.begin', expected_workspace, inputs: entries.map(([view_id, editor]) => ({ task_id: editor.taskId, view_id })) })
       const token = state.reservation.token; maintenance.current.token = token
       for (const [, editor] of entries) await editor.save(token)
       if (dirty.current.size) throw new Error('仍有未保存或冲突输入，暂存回收已阻止')
@@ -579,14 +579,14 @@ function App() {
   }
   async function retireReplica(replicaId: string, operationId?: string, mode: 'retry' | 'reauthorize' = 'retry') {
     if (mode === 'reauthorize' && !operationId) throw new Error('重新授权须关联原副本操作')
-    await materialWrites.assertSettled(dirty.current)
+    const expected_workspace = await materialWrites.assertSettled(dirty.current)
     if (maintenance.current || replacing.current || submissions.current.size || busy || (settingsOpen && settingsPage !== 'storage')) throw new Error('正在提交、替换或配置，不能退役副本')
     maintenance.current = { token: null, releases: [] }; setBusy(true)
     let submitted = false, original = operationId, originalAuthorization: string | undefined
     try {
       const entries = [...editors.current.entries()]
       for (const [, editor] of entries) maintenance.current.releases.push(editor.hold())
-      const state = await request<{ reservation: { token: string } }>({ type: 'maintenance.begin', inputs: entries.map(([view_id, editor]) => ({ task_id: editor.taskId, view_id })) })
+      const state = await request<{ reservation: { token: string } }>({ type: 'maintenance.begin', expected_workspace, inputs: entries.map(([view_id, editor]) => ({ task_id: editor.taskId, view_id })) })
       const token = state.reservation.token; maintenance.current.token = token
       for (const [, editor] of entries) await editor.save(token)
       if (dirty.current.size) throw new Error('仍有未保存或冲突输入，副本退役已阻止')
@@ -616,14 +616,14 @@ function App() {
     }
   }
   async function collectResource(operationId: string, retry = false) {
-    await materialWrites.assertSettled(dirty.current)
+    const expected_workspace = await materialWrites.assertSettled(dirty.current)
     if (maintenance.current || replacing.current || submissions.current.size || busy || (settingsOpen && settingsPage !== 'storage')) throw new Error('正在提交、替换或配置，不能回收正式资源')
     maintenance.current = { token: null, releases: [] }; setBusy(true)
     let submitted = false, original = operationId
     try {
       const entries = [...editors.current.entries()]
       for (const [, editor] of entries) maintenance.current.releases.push(editor.hold())
-      const state = await request<{ reservation: { token: string } }>({ type: 'maintenance.begin', inputs: entries.map(([view_id, editor]) => ({ task_id: editor.taskId, view_id })) })
+      const state = await request<{ reservation: { token: string } }>({ type: 'maintenance.begin', expected_workspace, inputs: entries.map(([view_id, editor]) => ({ task_id: editor.taskId, view_id })) })
       const token = state.reservation.token; maintenance.current.token = token
       for (const [, editor] of entries) await editor.save(token)
       if (dirty.current.size) throw new Error('仍有未保存或冲突输入，正式资源回收已阻止')
@@ -728,6 +728,8 @@ function App() {
       if (previous.task.revision > next.task.revision || previous.surface.revision > next.surface.revision) return
       if (previous.views.some(view => { const other = next.views.find(v => v.id === view.id); return other && (view.revision > other.revision || view.state_revision > other.state_revision) })) return
     }
+    if (previous && (!next || previous.task.id !== next.task.id || previous.runtime_epoch !== next.runtime_epoch
+      || previous.workspace_generation !== next.workspace_generation)) setMaterialTarget(undefined)
     const offset = next?.view_page?.offset ?? 0
     if (viewOffset.current !== offset) resetViewPage(offset)
     if (next && (!previous || draftKey(previous) !== draftKey(next))) {
@@ -1015,9 +1017,9 @@ function App() {
         navigateTab('learning', undefined, false)
       }} />
     </div>
-  function openMaterial(requestId: string, documentId?: string) {
+  function openMaterial(location: MaterialLocation) {
     if (!snapshot || !canLeave()) return
-    setMaterialTarget({ task: snapshot.task.id, location: { requestId, documentId } }); navigateTab('learning')
+    setMaterialTarget({ task: snapshot.task.id, location }); navigateTab('learning')
   }
   async function locateLearningPoint(point: LearningResume) {
     if (!snapshot) return

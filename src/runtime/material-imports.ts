@@ -27,6 +27,7 @@ export class MaterialImports {
   private closed = false
   private transfers=new Map<string,Transfer>()
   private previews = new Map<string, VerifiedPreview>()
+  private fencedBatches = new Set<string>()
   constructor(private db:Database.Database,private root:string,private epoch:string,private storage:StorageLifecycle,private journal:RestoreJournal,private record:(task:string,kind:string,data:unknown)=>void){
     db.exec(`CREATE INDEX IF NOT EXISTS material_registration_v2 ON actions(task_id,json_extract(request_json,'$.batch_id')) WHERE ${materialBatch}`)
   }
@@ -38,6 +39,9 @@ export class MaterialImports {
     if (source.workspace_generation && batch_id?.startsWith('material-v2:'))
       return { batch_id, expected_epoch: source.epoch, workspace_generation: source.workspace_generation }
   }
+  private batchKey(task: string, registration: MaterialRegistration) {
+    return JSON.stringify([task, registration.workspace_generation, registration.expected_epoch, registration.batch_id])
+  }
   activity(task_id: string, registration: MaterialRegistration): MaterialActivity {
     const runtime_epoch = this.epoch, result = { task_id, registration, runtime_epoch, items: [] as MaterialImportFact[] }
     if (registration.workspace_generation !== this.journal.workspaceIdentity()) fail('WORKSPACE_CHANGED')
@@ -47,8 +51,15 @@ export class MaterialImports {
       const saved = this.registration(row)
       return saved?.workspace_generation === registration.workspace_generation && saved.expected_epoch === registration.expected_epoch
     })
-    if (!rows.length) return { ...result, state: registration.expected_epoch === this.epoch ? 'unknown' : 'missing' }
+    if (!rows.length) return { ...result, state: registration.expected_epoch === this.epoch && !this.fencedBatches.has(this.batchKey(task_id, registration)) ? 'unknown' : 'missing' }
     return { ...result, state: rows.some(row => row.state !== 'ended') ? 'active' : 'settled', items: rows.map(row => this.public(row)) }
+  }
+  reconcile(task: string, registration: MaterialRegistration): MaterialActivity {
+    const activity = this.activity(task, registration)
+    if (activity.state !== 'unknown') return activity
+    // The runtime handles the fence and registration synchronously in the same epoch.
+    this.fencedBatches.add(this.batchKey(task, registration))
+    return { ...activity, state: 'missing' }
   }
   private row(task:string,id:string):Row {
     const row=this.db.prepare("SELECT * FROM actions WHERE id=? AND task_id=? AND json_extract(request_json,'$.type')='material.import'").get(id,task) as Row|undefined
@@ -89,6 +100,7 @@ export class MaterialImports {
     if(r.type==='material.internal.register'){
       const registration: MaterialRegistration = r.registration, batch = registration.batch_id, ids: string[] = []
       if (registration.workspace_generation !== this.journal.workspaceIdentity() || registration.expected_epoch !== this.epoch) fail('WORKSPACE_CHANGED')
+      if (this.fencedBatches.has(this.batchKey(r.task_id, registration))) fail('IMPORT_BATCH_CLOSED')
       return this.db.transaction(() => {
       if (this.batch(r.task_id, batch).length) fail('IMPORT_BATCH_CONFLICT')
       const task=this.db.prepare('SELECT state FROM tasks WHERE id=?').get(r.task_id) as Row|undefined

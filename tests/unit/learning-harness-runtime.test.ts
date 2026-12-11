@@ -397,6 +397,8 @@ it('reopens compatible work, fences incompatible work, and keeps formal data rea
   candidate.mockImplementationOnce(() => new Promise(() => {}))
   const active = s.submit('Resume this compatible turn')
   await vi.waitFor(() => expect(candidate).toHaveBeenCalledOnce())
+  const directory = (status: string) => store.handle({ type: 'host.tasks.page', archived: false, input: { kind: 'task', filters: { status } } })
+  expect(directory('workspace_running')).toMatchObject({ items: [expect.objectContaining({ id: s.task, phase: 'running' })] })
   const restarted = s.reopen(true, candidateFeatures)
   restarted.mockResolvedValueOnce(candidatePublish('Recovered from compatible checkpoint.'))
   await vi.waitFor(() => expect(s.status(active)).toMatchObject({ run_id: active.run_id, run_state: 'completed' }))
@@ -3384,12 +3386,32 @@ it('reads original formal history and exports selected feedback while hiding leg
   }
   const newer = await practiceForm(s, '后来的新版题目')
   const approvalTotal = s.sync().snapshot!.approval_total
-  const db = s.db(), oldRun = randomUUID(), oldAction = randomUUID(), oldApproval = randomUUID(), oldRecord = randomUUID(), at = new Date().toISOString()
+  const retiredFeedback = s.host('host.learning.form-feedback', { answer_id: chosen.answer_id }) as { message_id: string }
+  const fullFeedback = '<b>SELECTED_FEEDBACK</b>' + '字🙂'.repeat(1700)
+  const db = s.db(), oldRun = randomUUID(), oldAction = randomUUID(), oldApproval = randomUUID(), oldRecord = randomUUID(), oldCall = randomUUID(), at = new Date().toISOString()
+  const retiredRun = db.prepare("SELECT json_extract(payload_json,'$.run_id') FROM records WHERE id=?").pluck().get(retiredFeedback.message_id)
+  const retiredInput = db.prepare('SELECT input_record_id FROM harness_runs WHERE id=?').pluck().get(retiredRun)
+  const currentRun = s.messages().find(message => message.delivery === 'learning-feedback' && message.id !== retiredFeedback.message_id)!
+  db.prepare('UPDATE harness_runs SET variant_version=1 WHERE id=?').run(retiredRun)
+  db.prepare("UPDATE records SET payload_json=json_set(payload_json,'$.text',?) WHERE id=?").run(fullFeedback, retiredFeedback.message_id)
   const sequence = db.prepare('UPDATE tasks SET next_sequence=next_sequence+1 WHERE id=? RETURNING next_sequence-1 AS sequence').pluck().get(s.task)
   db.prepare("INSERT INTO runs(id,task_id,state,commit_valid,runtime_epoch,limits_json,budget_json,created_at) VALUES (?,?,'completed',0,'legacy','{}','{}',?)").run(oldRun, s.task, at)
-  db.prepare("INSERT INTO actions(id,task_id,run_id,kind,state,result,source_json,request_json,commit_valid,created_at) VALUES (?,?,?,'mutation','ended','not_executed','{}','{}',0,?)").run(oldAction, s.task, oldRun, at)
+  db.prepare("INSERT INTO calls(id,task_id,run_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES (?,?,?,'local-fixture','ended','not_sent','failed','{}','{}',0,?)").run(oldCall, s.task, oldRun, at)
+  db.prepare("INSERT INTO actions(id,task_id,run_id,call_id,kind,state,result,source_json,request_json,commit_valid,created_at) VALUES (?,?,?,?,'mutation','ended','not_executed','{}','{}',0,?)").run(oldAction, s.task, oldRun, oldCall, at)
   db.prepare("INSERT INTO approvals VALUES (?,?,'deny','revoked','manual','resolved',?,NULL,'{}')").run(oldApproval, oldAction, at)
   db.prepare("INSERT INTO records VALUES (?,?,?,'runner.production.started',?,?)").run(oldRecord, s.task, sequence, JSON.stringify({ run_id: oldRun }), at)
+  const nestedCall = (owner: object) => {
+    const parent = randomUUID(), child = randomUUID()
+    const insert = db.prepare(`INSERT INTO calls(id,task_id,parent_call_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at)
+      VALUES (?,?,?,'plugin:fixture','ended','sent','delivered','{}',?,0,?)`)
+    insert.run(parent, s.task, null, JSON.stringify(owner), at)
+    insert.run(child, s.task, parent, '{}', at)
+    return child
+  }
+  const retiredRequest = db.prepare('SELECT request_id FROM harness_runs WHERE id=?').pluck().get(retiredRun)
+  const retiredChild = nestedCall({ harness: { run_id: retiredRun, request_id: retiredRequest } })
+  const currentChild = nestedCall({ harness: { run_id: currentRun.run_id, request_id: currentRun.request_id } })
+  const independentChild = nestedCall({})
   s.reopen(true)
   const reopened = s.sync().snapshot!
   expect(reopened.runs.some(run => run.id === oldRun)).toBe(false)
@@ -3402,8 +3424,26 @@ it('reads original formal history and exports selected feedback while hiding leg
   const directory = s.host('export.feedback', { answer_id: chosen.answer_id }) as import('../../src/shared/types').ExportFeedbackPage
   const feedbackId = directory.items[0]!.feedback_id
   const query = (type: 'list' | 'read', input: unknown) => s.host('task.query', { query: { type, input } })
-  expect(query('list', { kind: 'message', limit: 50 })).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ id: feedbackId, kind: 'harness.answer' })]) })
-  expect(s.host('host.run.activity', { run_id: s.messages().find(message => message.id === feedbackId)!.run_id })).toBeTruthy()
+  for (const [kind, id] of [['run', oldRun], ['run', retiredRun], ['action', oldAction], ['approval', oldApproval], ['call', oldCall], ['call', retiredChild], ['event', oldRecord], ['event', retiredInput], ['message', feedbackId], ['event', feedbackId]]) {
+    expect(query('list', { kind, limit: 50 })).toMatchObject({ items: expect.not.arrayContaining([expect.objectContaining({ id })]) })
+    expect(() => query('read', { target: { kind, id } })).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  }
+  for (const id of [currentChild, independentChild]) {
+    expect(query('list', { kind: 'call', limit: 50 })).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ id })]) })
+    expect(query('read', { target: { kind: 'call', id } })).toMatchObject({ data: { id, capability_id: 'plugin:fixture' } })
+  }
+  expect(s.host('operation.list', { limit: 50 })).not.toContainEqual(expect.objectContaining({ id: oldAction }))
+  expect(() => s.host('host.messages.read', { message_id: feedbackId })).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  const currentFeedback = s.messages().find(message => message.delivery === 'learning-feedback')!
+  expect(query('list', { kind: 'message', limit: 50 })).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ id: currentFeedback.id, kind: 'harness.answer' })]) })
+  expect(query('list', { kind: 'run', limit: 50 })).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ id: currentFeedback.run_id, state: 'completed' })]) })
+  expect(query('read', { target: { kind: 'run', id: currentFeedback.run_id } })).toMatchObject({ data: { state: 'completed' } })
+  expect(s.host('host.run.activity', { run_id: currentFeedback.run_id })).toBeTruthy()
+  const feedbackPage = (fields = {}) => s.host('host.learning.form-feedback', { answer_id: chosen.answer_id, message_id: feedbackId, ...fields }) as import('../../src/shared/types').LearningFormFeedbackPage
+  const firstPage = feedbackPage()
+  expect(firstPage).toMatchObject({ message_id: feedbackId, next_cursor: expect.any(String) })
+  expect(firstPage.text + feedbackPage({ cursor: firstPage.next_cursor }).text).toBe(fullFeedback)
+  expect(feedbackPage({ answer_id: other.answer_id })).toBeNull()
   const prepare = (answer_ids: string[], feedback_ids?: string[]) => s.host('export.prepare', {
     view_ids: [newer.view.id], answer_ids, ...(feedback_ids ? { feedback_ids } : {})
   }) as { id: string; html: string; issues: string[] }
@@ -3435,6 +3475,60 @@ it('reads original formal history and exports selected feedback while hiding leg
   expect(() => readFileSync(blocked)).toThrow(expect.objectContaining({ code: 'ENOENT' }))
   expect(s.host('host.learning.form-feedback', { answer_id: chosen.answer_id, message_id: feedbackId })).toBeNull()
   expect(() => prepare([chosen.answer_id], [feedbackId])).toThrow(expect.objectContaining({ code: 'EXPORT_FEEDBACK_UNAVAILABLE' }))
+})
+
+it('keeps retired replies out of the current timeline and Agent history after reopening', async () => {
+  const s = setup()
+  const wait = (request: Status) => vi.waitFor(() => expect(s.status(request).run_state).toBe('completed'))
+  s.complete.mockResolvedValueOnce(text('Current reply.')).mockResolvedValueOnce(text('Retired reply.'))
+  const current = s.submit('Current question'); await wait(current)
+  const retired = s.submit('Retired question'); await wait(retired)
+  const reply = (request: Status) => s.messages().find(item => item.request_id === request.request_id && item.role === 'assistant')!
+  const valid = reply(current), old = reply(retired)
+  const db = s.db(), legacy = randomUUID(), legacyModel = randomUUID(), at = new Date().toISOString()
+  const append = (id: string, kind: string, body: object) => {
+    const sequence = db.prepare('UPDATE tasks SET next_sequence=next_sequence+1 WHERE id=? RETURNING next_sequence-1').pluck().get(s.task)
+    db.prepare('INSERT INTO records VALUES (?,?,?,?,?,?)').run(id, s.task, sequence, kind, JSON.stringify(body), at)
+  }
+  append(legacy, 'message.assistant', { text: 'Legacy Runner text.' })
+  append(legacyModel, 'model.response', { message: { role: 'assistant', content: 'Legacy Runner model text.' }, finish: 'stop' })
+  db.prepare('UPDATE harness_runs SET variant_version=1 WHERE id=?').run(retired.run_id)
+  const model = s.reopen()
+  expect(s.messages().filter(item => item.role === 'assistant').map(item => item.id)).toEqual([valid.id])
+  expect(s.messages().some(item => item.request_id === retired.request_id)).toBe(false)
+  expect(s.host('host.messages.latest', {})).toMatchObject({ reply: { id: valid.id } })
+  expect(s.host('host.messages.read', { message_id: valid.id })).toMatchObject({ text: 'Current reply.' })
+  for (const id of [old.id, legacy]) {
+    expect(() => s.host('host.messages.read', { message_id: id })).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+    expect(() => captureHarnessConversation(s.db(), s.task, id)).toThrow(expect.objectContaining({ code: 'CONVERSATION_REFERENCE_INVALID' }))
+  }
+  for (const kind of ['message', 'event']) for (const id of [old.id, legacy, legacyModel])
+    expect(() => s.host('task.query', { query: { type: 'read', input: { target: { kind, id } } } })).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  expect(s.sync().snapshot!.records.some(record => record.id === old.id || record.id === old.reply_to || record.id === legacy)).toBe(false)
+  model.mockImplementationOnce(async (_config, _key, messages) => {
+    expect(JSON.stringify(messages)).not.toMatch(/Retired (question|reply)|Legacy Runner text/)
+    return group(tool('retired', JSON.stringify({ message_id: old.id }), 'recall_learning_history'),
+      tool('current', JSON.stringify({ message_id: valid.id }), 'recall_learning_history'))
+  }).mockImplementationOnce(async (_config, _key, messages) => {
+    expect(result(messages, 'retired')).toMatchObject({ status: 'failed', code: 'LEARNING_HISTORY_UNAVAILABLE' })
+    expect(result(messages, 'current')).toMatchObject({ status: 'ok', data: { text: 'Current reply.' } })
+    return text('History checked.')
+  })
+  await wait(s.submit('Check the original conversation.'))
+  for (const { value } of model.mock.results) await value
+  expect(model).toHaveBeenCalledTimes(2)
+
+  const fragment = s.runtime().presentation.register(s.task, current.run_id, [{ body: { kind: 'markdown', text: 'Structured reply.' } }])
+  const owner = { message_id: valid.id }
+  s.db().prepare("UPDATE records SET payload_json=json_set(payload_json,'$.delivery','learning-text','$.fragment_id',?) WHERE id=?")
+    .run(fragment.document_id, valid.id)
+  expect(s.host('host.learning.fragment', owner)).toMatchObject({ ...fragment, blocks: [{ fallback: 'Structured reply.' }] })
+  s.db().prepare('UPDATE harness_runs SET variant_version=1 WHERE id=?').run(current.run_id)
+  s.reopen()
+  const unavailable = expect.objectContaining({ code: 'CONTENT_ACCESS_DENIED' })
+  expect(() => s.host('host.learning.fragment', owner)).toThrow(unavailable)
+  expect(() => s.host('host.learning.block', { ...owner, ...fragment, block_id: 'block-1' })).toThrow(unavailable)
+  expect(() => s.host('host.learning.fragment.export', { ...owner, ...fragment })).toThrow(unavailable)
 })
 
 it('isolates unknown writes before restore and revokes the wait and old lease in the selected backup', async () => {

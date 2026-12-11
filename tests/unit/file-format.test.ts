@@ -24,8 +24,8 @@ function edit(r: string, update: (value: any) => void): void { const db = new Da
 beforeEach(() => { vi.stubEnv('PLIUNA_TEST_FILE_IDENTITIES', 'decimal-v2') })
 afterEach(() => { opened.splice(0).reverse().forEach(c => c.close()); vi.restoreAllMocks(); vi.unstubAllEnvs(); roots.splice(0).forEach(r => fs.rmSync(r, { recursive: true, force: true })) })
 function largeNativeIds(): void {
-  // Business format fixtures use a virtual identity namespace. A real Win32
-  // handle must still receive its real lstat identity, never the synthetic ID.
+  // Only regular files in the business fixture use virtual IDs. Directories
+  // and native permission checks continue to use their actual identity.
   let permissionBoundary = false
   const protect = permissions.protectPrivatePath
   vi.spyOn(permissions, 'protectPrivatePath').mockImplementation((...args) => {
@@ -36,7 +36,7 @@ function largeNativeIds(): void {
     const original = fs[name]
     vi.spyOn(fs, name).mockImplementation(((...args: unknown[]) => {
       const stat = Reflect.apply(original, fs, args) as fs.Stats | fs.BigIntStats
-      return !permissionBoundary && typeof stat.ino === 'bigint' ? Object.assign(Object.create(stat), { ino: stat.ino + 9007199254740992n }) : stat
+      return !permissionBoundary && stat.isFile() && typeof stat.ino === 'bigint' ? Object.assign(Object.create(stat), { ino: stat.ino + 9007199254740992n }) : stat
     }))
   }
 }

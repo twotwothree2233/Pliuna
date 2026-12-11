@@ -2848,6 +2848,15 @@
             "type": {
               "const": "maintenance.begin"
             },
+            "expected_workspace": {
+              "type": "object",
+              "properties": {
+                "runtime_epoch": { "type": "string", "minLength": 1 },
+                "workspace_generation": { "type": "string", "minLength": 1 }
+              },
+              "required": ["runtime_epoch", "workspace_generation"],
+              "additionalProperties": false
+            },
             "inputs": {
               "type": "array",
               "maxItems": 256,
@@ -3505,6 +3514,16 @@
           "type": "object",
           "properties": {
             "type": { "const": "material.activity" },
+            "task_id": { "type": "string", "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+            "registration": { "$ref": "#/$defs/material_registration" }
+          },
+          "required": ["type", "task_id", "registration"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "const": "material.reconcile" },
             "task_id": { "type": "string", "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
             "registration": { "$ref": "#/$defs/material_registration" }
           },

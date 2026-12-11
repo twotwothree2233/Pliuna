@@ -102,6 +102,23 @@ it('detects replacement between lstat and open without reading the replacement',
   expect(() => openRegularFileSync(target)).toThrow('FILE_CHANGED')
   expect(fs.readFileSync(target, 'utf8')).toBe('foreign')
 })
+it('rejects a different directory appearing during identity sampling', () => {
+  const { root } = scene(), folder = join(root, 'folder')
+  fs.mkdirSync(folder)
+  const sample = fs.statSync
+  let replaced = false
+  vi.spyOn(fs, 'statSync').mockImplementation(((...args: Parameters<typeof sample>) => {
+    const observed = Reflect.apply(sample, fs, args)
+    if (args[0] === folder && !replaced) {
+      replaced = true
+      fs.renameSync(folder, join(root, 'previous'))
+      fs.mkdirSync(folder)
+    }
+    return observed
+  }) as typeof sample)
+  expect(() => fileStatSync(folder)).toThrow('FILE_CHANGED')
+  expect(replaced).toBe(true)
+})
 it('checks asynchronous readers through the same file identity contract', async () => {
   const { target } = scene(); fs.writeFileSync(target, 'async')
   const handle = await openRegularFile(target)
