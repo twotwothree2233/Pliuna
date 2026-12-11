@@ -30,7 +30,8 @@ import type { HarnessTool,ReviewRequest,ToolScope,ToolWaitScope } from './harnes
 import { harnessCursor,harnessEvents,harnessTaskProjection } from './harness/projection'
 import type { ContentAdapter,ContentAuthority } from './harness/structured-content'
 import { answerReceipt,saveAnswerReceipt } from './learning/answer-intents'
-import { currentLearningPageSql,currentLearningRunSql,currentWorkspacePageSql,isCurrentLearningRun,workspaceActionSql,workspaceCallSql } from './learning/harness-identity'
+import { currentLearningPageSql,currentLearningRunSql,currentWorkspacePageSql,isCurrentLearningRun,workspaceActionSql,workspaceAnswerEventSql,workspaceCallSql,workspaceResourceRowSql } from './learning/harness-identity'
+import { filterWorkspaceLayout,workspaceViewIds } from './workspace-layout'
 import { LearningToolGrant } from './learning/harness-permissions'
 import { LearningHarnessRuntime } from './learning/harness-runtime'
 import { authorityLearningVariant } from './learning/harness-variant'
@@ -371,11 +372,13 @@ export class RuntimeStore {
       valid()
       if (method === 'materials.derive') return this.derivations.propose(call, params)
       const database = this.db, epoch = this.epoch
-      const resource = this.one('SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE t.task_id=? AND r.id=?', target, params.resource_id)
+      const readResource = database.prepare(workspaceResourceRowSql)
+      const resource = readResource.get(target, params.resource_id) as Row | undefined
+      if (!resource) return fail('NOT_FOUND', 'Resource is not available in this task')
       const check = () => {
         if (this.db !== database || this.epoch !== epoch) fail('PLUGIN_SOURCE_INVALID', 'Runtime changed during binary read')
         valid(); this.journal.assertResource(resource)
-        const current = database.prepare('SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE t.task_id=? AND r.id=?').get(target, resource.id)
+        const current = readResource.get(target, resource.id)
         if (!current || json(current) !== json(resource)) fail('PLUGIN_SOURCE_INVALID', 'Resource association changed during read')
       }
       return readPluginBytes(this.root, resource as any, params.offset as number, params.length as number, check).then(result => { check(); this.derivations.read(call, resource); return result })
@@ -575,11 +578,11 @@ export class RuntimeStore {
     this.requests = new RequestQueue(this.db, this.epoch, config => this.requestSelection(config), (task, resource) => this.requestMaterial(task, resource), () => !this.closing && !this.closed && (this.recovery.status() as Row).phase === 'idle', async (task, resources) => {
       for (const resource of resources) {
         this.acceptWork()
-        const row = this.one('SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE t.task_id=? AND r.id=?', task, resource.id)
+        const row = this.one(workspaceResourceRowSql, task, resource.id)
         await readPluginResource(this.root, row as any, 0, true)
         this.acceptWork()
         this.journal.assertResource(row)
-        const current = this.one('SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE t.task_id=? AND r.id=?', task, resource.id)
+        const current = this.one(workspaceResourceRowSql, task, resource.id)
         if (json(current) !== json(row)) fail('REQUEST_MATERIAL_UNAVAILABLE', 'Material changed during final verification')
       }
     }, (task, request) => this.requestAdmissionAvailable(task, request), (task, request, input) => {
@@ -1106,7 +1109,7 @@ export class RuntimeStore {
     return { id: config, revision: main?.revision ?? 1, ...(main ? { base_url: main.base_url, wire_model_id: main.wire_model_id, compatibility_profile: main.compatibility_profile } : {}), approval_mode: this.approvalMode, ...(approval ? { approval_id: approval.id, approval_revision: approval.revision } : {}) }
   }
   private requestMaterial(task: string, id: string): Row {
-    const row = this.one('SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE r.id=? AND t.task_id=?', id, task)
+    const row = this.one(workspaceResourceRowSql, task, id)
     this.journal.assertResource(row)
     if (row.byte_length <= 262144) this.materials.readText(row, 0)
     return { id: row.id, display_name: row.display_name, byte_length: row.byte_length, media_type: row.media_type, sha256: row.sha256 }
@@ -1537,13 +1540,12 @@ export class RuntimeStore {
     const task: Task = { id: row.id, title: row.title, state: row.state, revision: row.revision }
     const surface = this.one('SELECT * FROM surfaces WHERE task_id=?', taskId)
     const totalStored = this.one('SELECT count(*) n FROM views WHERE surface_id=?', surface.id).n
-    const layout = JSON.parse(surface.layout_json), stored = layout.slots.flatMap((slot: Row) => slot.groups.flatMap((group: Row) => group.views)) as string[]
+    const layout = JSON.parse(surface.layout_json) as NonNullable<Snapshot['surface']['layout']>, stored = layout.slots.flatMap(slot => slot.groups.flatMap(group => group.views))
     if (new Set(stored).size !== totalStored || stored.length !== totalStored) fail('INVALID_LAYOUT', 'Persisted layout does not match current Views')
     const ordered = this.visibleViewOrder(taskId, surface.id, stored), total = ordered.length
     const offset = Math.min(viewOffset, Math.max(0, Math.floor((total - 1) / 10) * 10))
     const rows = ordered.slice(offset, offset + 10).map(viewId => this.one('SELECT * FROM views WHERE surface_id=? AND id=?', surface.id, viewId))
-    const pageIds = new Set(rows.map(v => v.id))
-    for (const slot of layout.slots) slot.groups = slot.groups.map((group: Row) => ({ ...group, views: group.views.filter((v: string) => pageIds.has(v)), ...(group.column_weights ? { column_weights: group.column_weights.filter((_: number, index: number) => pageIds.has(group.views[index])) } : {}) })).filter((group: Row) => group.views.length)
+    const pageLayout = filterWorkspaceLayout(layout, new Set(rows.map(v => v.id)))
     let renderedBytes = 0
     const views = rows.map(v => {
       const bundle = this.bundle(v.bundle_resource_id)
@@ -1561,9 +1563,10 @@ export class RuntimeStore {
       return { id: v.id, revision: v.revision, state_revision: v.state_revision, draft: JSON.parse(v.draft_json), bundle: checked.bundle, presentation: { html: checked.html, css: checked.css, ...(error ? { error } : {}) }, ...(manifest && manifest.view_revision === v.revision ? { chapter_manifest: manifest } : {}) }
     })
     const harness = harnessTaskProjection(this.db, taskId, run => this.learningHarness.preview(run), authorityLearningVariant.identity)
-    const boardRecords = `AND (r.kind IN ('answer.submitted','material.imported','material.removed') OR (r.kind!='conversation.delivery' AND ${currentConversationMessage}))`
+    const boardRecords = `AND (r.kind IN ('answer.submitted','material.imported','material.removed') OR (r.kind!='conversation.delivery' AND ${currentConversationMessage}))
+      AND ${workspaceAnswerEventSql('r')}`
     return {
-      runtime_epoch: this.epoch, workspace_generation: this.journal.workspaceIdentity(), task, task_archived: this.taskArchived(taskId), surface: { id: surface.id, revision: surface.revision, layout }, view_page: { offset, limit: 10, total },
+      runtime_epoch: this.epoch, workspace_generation: this.journal.workspaceIdentity(), task, task_archived: this.taskArchived(taskId), surface: { id: surface.id, revision: surface.revision, layout: pageLayout }, view_page: { offset, limit: 10, total },
       ...(harness ? { harness } : {}),
       task_data: { items: this.db.prepare('SELECT id,revision FROM task_data WHERE task_id=? ORDER BY rowid DESC LIMIT 200').all(taskId) as { id: string; revision: number }[], total: this.one('SELECT count(*) AS total FROM task_data WHERE task_id=?', taskId).total },
       views,
@@ -1579,7 +1582,7 @@ export class RuntimeStore {
     }
   }
   private visibleViewOrder(task: string, surface: string, stored: string[]): string[] {
-    const available = new Set(this.db.prepare(`SELECT v.id FROM views v WHERE v.surface_id=@surface AND ${currentWorkspacePageSql('@task', 'v.id', 'v.revision')}`).pluck().all({ surface, task }))
+    const available = workspaceViewIds(this.db, task, surface)
     return stored.filter(view => available.has(view))
   }
   private taskArchived(task: string): boolean {
@@ -1730,7 +1733,7 @@ export class RuntimeStore {
       }
       if (reference.target.kind !== 'resource') throw structuredError('UNSUPPORTED_REFERENCES', format, [issue('INVALID_VALUE', `${targetPath}/kind`, 'resource or task_data', 'Use an authorized same-task resource or task_data reference.')], 'Only same-task resource and task_data references are enabled')
       if (reference.target.expected_revision !== undefined) throw structuredError('INVALID_REFERENCES', format, [issue('FIELD_COMBINATION', `${targetPath}/expected_revision`, 'No revision on a resource reference', 'Remove expected_revision and keep the exact immutable resource ID.')], 'Immutable resources use exact resource IDs, not mutable revision numbers')
-      const resource = this.db.prepare('SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE r.id=? AND t.task_id=?').get(reference.target.id, taskId) as Row | undefined
+      const resource = this.db.prepare(workspaceResourceRowSql).get(taskId, reference.target.id) as Row | undefined
       if (!resource) fail('REFERENCE_UNAVAILABLE', 'Referenced resource is unavailable within this task')
       this.journal.assertResource(resource)
       resourceBody(this.root, resource as Parameters<typeof resourceBody>[1])

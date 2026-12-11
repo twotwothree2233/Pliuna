@@ -52,17 +52,15 @@ function learningPageReceiptSql(task: string, view: string, revision: string): s
 }
 
 function pagePublicationSql(task: string, view: string, revision: string, includePlugins: boolean): string {
-  const source = "json_extract(action.source_json,'$.type')", publishedRevision = "json_extract(item.value,'$.revision')"
-  // Create publications may omit the initial revision. Replacements always record it.
-  const plugin = includePlugins ? `OR (${source}='plugin' AND COALESCE(${publishedRevision},1)=${revision})` : ''
+  const source = "json_extract(action.source_json,'$.type')"
+  const plugin = includePlugins ? `OR ${source}='plugin'` : ''
   return `EXISTS (
-    SELECT 1 FROM records publication JOIN actions action ON action.id=json_extract(publication.payload_json,'$.action_id')
-    JOIN json_each(publication.payload_json,'$.views') AS item
-    WHERE publication.task_id=${task} AND publication.kind='surface.published' AND action.task_id=publication.task_id
+    SELECT 1 FROM workspace_page_publications page JOIN records publication ON publication.id=page.publication_id
+    JOIN actions action ON action.id=json_extract(publication.payload_json,'$.action_id')
+    WHERE page.task_id=${task} AND page.view_id=${view} AND page.view_revision=${revision}
+    AND publication.task_id=page.task_id AND publication.kind='surface.published' AND action.task_id=page.task_id
     AND action.result='success' AND ${workspaceActionSql('action')}
-    AND json_extract(item.value,'$.view_id')=${view} AND json_extract(item.value,'$.removed') IS NOT 1
-    AND ((${source}='learning.content' AND json_extract(action.source_json,'$.harness.run_id') IS NOT NULL
-      AND ${publishedRevision}=${revision}) ${plugin}))`
+    AND ((${source}='learning.content' AND page.revision_explicit=1 AND json_extract(action.source_json,'$.harness.run_id') IS NOT NULL) ${plugin}))`
 }
 
 export function currentLearningPageSql(task: string, view: string, revision: string): string {
@@ -75,7 +73,33 @@ export function currentWorkspacePageSql(task: string, view: string, revision: st
 }
 
 export function workspaceResourceSql(task: string, resource: string): string {
-  return `NOT EXISTS (SELECT 1 FROM view_history page_bundle
+  return `(NOT EXISTS (SELECT 1 FROM view_history page_bundle
     WHERE page_bundle.task_id=${task} AND page_bundle.bundle_resource_id=${resource}
-    AND NOT ${currentWorkspacePageSql('page_bundle.task_id', 'page_bundle.view_id', 'page_bundle.view_revision')})`
+    AND NOT ${currentWorkspacePageSql('page_bundle.task_id', 'page_bundle.view_id', 'page_bundle.view_revision')})
+    AND NOT EXISTS (SELECT 1 FROM runner_chapter_proposals proposal
+      WHERE proposal.task_id=${task} AND proposal.bundle_resource_id=${resource})
+    AND NOT EXISTS (SELECT 1 FROM records candidate WHERE candidate.task_id=${task}
+      AND candidate.kind='content.operations.submitted' AND json_valid(candidate.payload_json)
+      AND json_extract(candidate.payload_json,'$.bundle_resource_id')=${resource})
+    AND NOT EXISTS (SELECT 1 FROM records creation JOIN actions author
+      ON author.id=json_extract(creation.payload_json,'$.action_id') AND author.task_id=creation.task_id
+      WHERE creation.task_id=${task} AND creation.kind='resource.created' AND json_valid(creation.payload_json)
+      AND json_extract(creation.payload_json,'$.resource_id')=${resource}
+      AND json_extract(author.source_json,'$.type')='worker' AND NOT ${workspaceActionSql('author')}
+      AND json_extract(author.request_json,'$.type')='resource.create'
+      AND json_extract(author.request_json,'$.content.value.profile')='managed-v1'))`
+}
+
+export const workspaceResourceRowSql = `SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id
+  JOIN tasks task ON task.id=t.task_id WHERE t.task_id=? AND r.id=? AND task.state!='deleting'
+  AND ${workspaceResourceSql('t.task_id', 'r.id')}`
+
+export function workspaceAnswerPageSql(answer: string): string {
+  return `EXISTS (SELECT 1 FROM view_history h WHERE h.task_id=${answer}.task_id AND h.id=${answer}.view_history_id
+    AND ${currentWorkspacePageSql('h.task_id', 'h.view_id', 'h.view_revision')})`
+}
+
+export function workspaceAnswerEventSql(record: string): string {
+  return `(${record}.kind!='answer.submitted' OR EXISTS (SELECT 1 FROM answers saved
+    WHERE saved.task_id=${record}.task_id AND saved.event_id=${record}.id AND ${workspaceAnswerPageSql('saved')}))`
 }

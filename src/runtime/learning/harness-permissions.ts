@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3'
 import { ContractError } from '../../shared/validation'
 import type { ModelRequest } from '../../shared/contracts.generated'
 import { materialRemoved } from '../material-removals'
+import { workspaceResourceSql } from './harness-identity'
 
 export class LearningToolGrant {
   private readonly capabilities: Set<string>
@@ -12,7 +13,8 @@ export class LearningToolGrant {
 
   material(task: string, id: string): void {
     if (task !== this.task || !(typeof this.materials === 'function' ? this.materials() : this.materials).includes(id) || !this.db.prepare(`SELECT 1 FROM task_resources t JOIN tasks k ON k.id=t.task_id
-      WHERE t.task_id=? AND t.resource_id=? AND k.state='active' AND NOT ${materialRemoved('t.task_id', 't.resource_id')}`).get(task, id))
+      WHERE t.task_id=? AND t.resource_id=? AND k.state='active' AND NOT ${materialRemoved('t.task_id', 't.resource_id')}
+      AND ${workspaceResourceSql('t.task_id', 't.resource_id')}`).get(task, id))
       throw new ContractError('HARNESS_SCOPE_DENIED', 'Use a currently authorized material bound to this request')
   }
 

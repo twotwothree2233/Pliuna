@@ -12,6 +12,7 @@ import { effectiveRequestMaterials } from '../../src/runtime/learning/request-ma
 const coreSql = readFileSync(new URL('../../src/shared/contracts/001-core.sql', import.meta.url), 'utf8')
 const runnerSql = readFileSync(new URL('../../src/shared/contracts/002-runner.sql', import.meta.url), 'utf8')
 const chapterSql = readFileSync(new URL('../../src/shared/contracts/003-chapters.sql', import.meta.url), 'utf8')
+const workspaceQuerySql = readFileSync(new URL('../../src/shared/contracts/007-workspace-query-indexes.sql', import.meta.url), 'utf8')
 const fixtures: { queue: RequestQueue; db: Database.Database }[] = []
 beforeEach(() => vi.useFakeTimers())
 afterEach(() => { for (const s of fixtures.splice(0)) { s.queue.close(); s.db.close() }; vi.useRealTimers() })
@@ -27,7 +28,7 @@ function setup(options: {
   canAdmit?: (task: string, request: string, db: Database.Database) => boolean
   feedback?: boolean
 } = {}) {
-  const db = new Database(':memory:'); db.exec(coreSql); db.exec(runnerSql); db.exec(chapterSql); installHarnessSchema(db); new LearningPresentation(db)
+  const db = new Database(':memory:'); db.exec(coreSql); db.exec(runnerSql); db.exec(chapterSql); db.exec(workspaceQuerySql); installHarnessSchema(db); new LearningPresentation(db)
   db.prepare("INSERT INTO tasks(id,title,state,revision) VALUES ('task','Task','active',1)").run()
   let available = true, revision = 1
   const selection = vi.fn((id: string) => ({ id, revision }))

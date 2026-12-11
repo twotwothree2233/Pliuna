@@ -3292,6 +3292,35 @@ it('grades against the frozen question and preserves confirmed references when m
   expect(read()).toMatchObject({ text: feedback[0]!.text, message_id: feedback[0]!.id })
 })
 
+it('preserves a formal answer and confirmed feedback when its original question is retired', async () => {
+  const s = setup(), { view, selection, draft } = await practiceForm(s, 'RETIRED_QUESTION_MARKER')
+  const { answer_id } = s.host('answer.submit', { ...selection, expected_state_revision: draft('Saved answer', view.state_revision).state_revision }) as { answer_id: string }
+  const detail = () => s.host('task.query', { query: { type: 'read', input: { target: { kind: 'answer', id: answer_id } } } })
+  const readFeedback = () => s.host('host.learning.form-feedback', { answer_id })
+  expect(detail()).toMatchObject({ data: { view_history: { view_id: view.id }, form_id: selection.form_id } })
+  s.complete.mockResolvedValueOnce(group(tool('original-feedback', '{"delivery":"practice_feedback","text":"Confirmed feedback."}', 'deliver_learning_reply'))).mockResolvedValueOnce(text(''))
+  const feedback = feedbackFor(s, { answer_id })
+  await vi.waitFor(() => expect(s.status(feedback).run_state).toBe('completed'))
+  const confirmed = readFeedback()
+  expect(confirmed).toMatchObject({ text: 'Confirmed feedback.' })
+  const stored = s.db().prepare('SELECT event_id,view_history_id FROM answers WHERE id=?').get(answer_id) as { event_id: string; view_history_id: string }
+  s.db().prepare('UPDATE harness_runs SET variant_version=1 WHERE id IN (SELECT run_id FROM harness_delivery_receipts WHERE business_ref=?)').run(stored.view_history_id)
+  const model = s.reopen()
+
+  const snapshot = s.sync().snapshot!
+  expect(snapshot.views).toEqual([])
+  expect(snapshot.answer_total).toBe(1)
+  expect(snapshot.records.map(record => record.id)).not.toContain(stored.event_id)
+  const answer = detail() as { data: Record<string, unknown> }
+  expect(answer.data).toMatchObject({ value: { response: 'Saved answer' } })
+  expect(answer.data).toHaveProperty('raw')
+  for (const key of ['view_history', 'view_history_id', 'form_id']) expect(answer.data).not.toHaveProperty(key)
+  expect(() => s.host('task.query', { query: { type: 'read', input: { target: { kind: 'event', id: stored.event_id } } } })).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  expect(readFeedback()).toEqual(confirmed)
+  expect(() => feedbackFor(s, { answer_id })).toThrow(expect.objectContaining({ code: 'LEARNING_ANSWER_UNAVAILABLE' }))
+  expect(model).not.toHaveBeenCalled()
+})
+
 it.each(['older first', 'newer first'] as const)('keeps separate feedback on one answer and orders it by admission: %s', async order => {
   const s = setup(), { view, selection, draft } = await practiceForm(s)
   const save = (value: string, revision: number) => {

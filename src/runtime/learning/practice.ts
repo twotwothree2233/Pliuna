@@ -5,7 +5,7 @@ import type { HarnessKernel, HarnessRun, InputOwner } from '../harness/kernel'
 import type { ChatMessage } from '../model/adapter'
 import type { AnswerIdentity } from './answer-intents'
 import type { LearningHelpUse } from '../../shared/learning-continuity'
-import { currentLearningRunSql, learningIdentity } from './harness-identity'
+import { currentLearningRunSql, currentWorkspacePageSql, learningIdentity } from './harness-identity'
 
 export type LearningFeedback = NonNullable<Extract<IpcRequest, { type: 'request.submit' }>['learning_feedback']>
 export type FormPracticeBinding = Extract<LearningFeedback, { view_id: string }>
@@ -30,15 +30,19 @@ export const formAnswerWait = 'learning.form.answer'
 export const formFeedbackProtocol = 2
 const unavailable = (): never => { throw new ContractError('LEARNING_ANSWER_UNAVAILABLE', 'Select a formal answer from this task, or submit the selected question first.') }
 export type FormalAnswer = { id: string; form_id: string; value_json: string; view_history_id: string; view_revision: number; view_id: string; bundle_resource_id: string }
-const official = `SELECT a.id,a.form_id,a.value_json,a.view_history_id,v.view_revision,v.view_id,v.bundle_resource_id FROM answers a
+const official = `SELECT a.id,a.form_id,a.value_json,a.view_history_id,v.view_revision,v.view_id,v.bundle_resource_id,
+  ${currentWorkspacePageSql('v.task_id', 'v.view_id', 'v.view_revision')} AS page_available FROM answers a
   JOIN view_history v ON v.id=a.view_history_id AND v.task_id=a.task_id JOIN records e ON e.id=a.event_id AND e.task_id=a.task_id AND e.kind='answer.submitted'`
 
 export function formalLearningAnswer(db: Database.Database, task: string, binding: LearningFeedback): FormalAnswer | undefined {
   if ('material_question' in binding) return unavailable()
-  if ('answer_id' in binding) return (db.prepare(`${official} WHERE a.task_id=? AND a.id=?`).get(task, binding.answer_id) as FormalAnswer | undefined) ?? unavailable()
+  if ('answer_id' in binding) {
+    const row = db.prepare(`${official} WHERE a.task_id=? AND a.id=?`).get(task, binding.answer_id) as (FormalAnswer & { page_available: number }) | undefined
+    return row?.page_available ? row : unavailable()
+  }
   const row = db.prepare(`${official} JOIN learning_answer_intents i ON i.answer_id=a.id AND i.task_id=a.task_id WHERE a.task_id=? AND i.intent_key=?`)
-    .get(task, binding.intent_key) as FormalAnswer | undefined
-  if (row && (row.view_id !== binding.view_id || row.view_revision !== binding.view_revision || row.form_id !== binding.form_id)) unavailable()
+    .get(task, binding.intent_key) as (FormalAnswer & { page_available: number }) | undefined
+  if (row && (!row.page_available || row.view_id !== binding.view_id || row.view_revision !== binding.view_revision || row.form_id !== binding.form_id)) unavailable()
   return row
 }
 
@@ -49,7 +53,8 @@ export function verifyLearningFeedback(db: Database.Database, task: string, bind
     return { target: `practice:${intent?.intent_key ?? answer.id}` }
   }
   if ('view_id' in binding) {
-    const current = db.prepare('SELECT v.bundle_resource_id FROM views v JOIN surfaces s ON s.id=v.surface_id WHERE s.task_id=? AND v.id=? AND v.revision=?')
+    const current = db.prepare(`SELECT v.bundle_resource_id FROM views v JOIN surfaces s ON s.id=v.surface_id WHERE s.task_id=? AND v.id=? AND v.revision=?
+      AND ${currentWorkspacePageSql('s.task_id', 'v.id', 'v.revision')}`)
       .get(task, binding.view_id, binding.view_revision) as { bundle_resource_id: string } | undefined
     if (!current || !bundle(current.bundle_resource_id).forms.some(form => form.id === binding.form_id)) unavailable()
     return { target: `practice:${binding.intent_key}` }

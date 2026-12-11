@@ -5,7 +5,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
-import { learningIdentity } from '../../src/runtime/learning/harness-identity'
+import { currentWorkspacePageSql, learningIdentity } from '../../src/runtime/learning/harness-identity'
+import type { PluginCalls } from '../../src/runtime/plugins/calls'
+import type { PluginControl } from '../../src/runtime/plugins/control'
+import type { PluginProcesses } from '../../src/runtime/plugins/process'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import type { Snapshot, TaskListItem, TaskMessagePage, TaskMessageText } from '../../src/shared/types'
 let store: RuntimeStore, db: Database.Database, directory: string, task: Snapshot, other: Snapshot
@@ -320,6 +323,31 @@ it('keeps retired executions out of the workspace while preserving original fact
   expect(() => query({ type: 'read', input: { target: { kind: 'action', id: action.operation_id } } }, other.task.id)).toThrow()
 })
 
+it('hides retired editing records and candidate Bundles without hiding ordinary resources', () => {
+  const taskId = task.task.id, run = openStorageFixture(store, taskId), at = new Date().toISOString()
+  const create = (title: string, value: unknown) => fixtureStorageOperation(store, taskId, run, { type: 'write', input: {
+    type: 'resource.create', display_name: title, content: { type: 'json', value },
+  } }) as { operation_id: string; data: { id: string } }
+  const candidate = create('Neutral filename', pageBundle('Retired candidate')), abandoned = create('Another filename', pageBundle('Abandoned assembly'))
+  const ordinary = create('Content candidate', { data: 'Ordinary notes' })
+  db.prepare(`UPDATE actions SET source_json=json_object('type','worker','owner',json_object('run_id',?)) WHERE id=?`).run(run, abandoned.operation_id)
+  const event = db.prepare('INSERT INTO records VALUES (?,?,(SELECT max(sequence)+1 FROM records WHERE task_id=?),?,?,?)')
+  event.run('retired-edit', taskId, taskId, 'content.operations.submitted', JSON.stringify({ source: { run_id: run }, bundle_resource_id: candidate.data.id }), at)
+  event.run('nested-owner', taskId, taskId, 'fixture.event', JSON.stringify({ source: { run_id: run } }), at)
+  event.run('ordinary-event', taskId, taskId, 'fixture.event', '{}', at)
+  expect(list('event').items.map((item: { id: string }) => item.id)).toContain('ordinary-event')
+  for (const id of ['retired-edit', 'nested-owner']) {
+    expect(list('event').items.map((item: { id: string }) => item.id)).not.toContain(id)
+    expect(() => read('event', id)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  }
+  expect(list('resource').items.map((item: { id: string }) => item.id)).toEqual([ordinary.data.id])
+  expect(read('resource', ordinary.data.id).data.content.value).toEqual({ data: 'Ordinary notes' })
+  for (const { data: { id } } of [candidate, abandoned]) {
+    expect(() => read('resource', id)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+    expect(db.prepare('SELECT id FROM resources WHERE id=?').pluck().get(id)).toBe(id)
+  }
+})
+
 it('only shows and exports plugin pages whose publication belongs to the current workspace', async () => {
   const taskId = task.task.id, run = openStorageFixture(store, taskId), at = new Date().toISOString()
   const publish = (title: string) => {
@@ -327,6 +355,9 @@ it('only shows and exports plugin pages whose publication belongs to the current
     return { action: result.action_id, view: result.views[0]!.view_id }
   }
   const independent = publish('Independent plugin'), retired = publish('Runner-owned plugin'), nested = publish('Nested plugin')
+  db.prepare('UPDATE surfaces SET layout_json=? WHERE id=?').run(JSON.stringify({ slots: [{ id: 'main', groups: [{
+    id: 'columns', type: 'responsive_columns', views: [retired.view, independent.view, nested.view], column_weights: [1, 3, 2],
+  }] }] }), task.surface.id)
   const imported = fixtureStorageOperation(store, taskId, run, { type: 'write', input: {
     type: 'resource.create', display_name: 'Reference text', content: { type: 'text', text: 'Ordinary reference' },
   } }) as { data: { id: string } }
@@ -336,16 +367,37 @@ it('only shows and exports plugin pages whose publication belongs to the current
   db.prepare("UPDATE actions SET call_id='runner-call',source_json=json_set(source_json,'$.owner.run_id',?) WHERE id=?").run(run, retired.action)
   db.prepare("UPDATE actions SET call_id='nested-call' WHERE id=?").run(nested.action)
   closeStorageFixture(store, taskId, run)
-  store.close(); store = new RuntimeStore(directory)
+  store.close()
+  // Simulate an existing current-format database from before the index was added.
+  db.exec('DROP TRIGGER workspace_page_publication_insert; DROP TRIGGER workspace_page_publication_update; DROP TABLE workspace_page_publications')
+  store = new RuntimeStore(directory)
 
   const checkExport = (view: string) => store.handle({ type: 'export.check', task_id: taskId, view_ids: [view], answer_ids: [] })
   expect(store.snapshot(taskId).views.map(view => view.id)).toEqual([independent.view])
+  const layout = store.snapshot(taskId).surface.layout
+  expect(layout?.slots[0]?.groups[0]).toMatchObject({ views: [independent.view], column_weights: [3] })
+  expect(read('surface', task.surface.id).data.layout).toEqual(layout)
   expect(list('view').items.map((view: { id: string }) => view.id)).toEqual([independent.view])
   expect(checkExport(independent.view)).toMatchObject({ complete: true })
+  expect(db.prepare('SELECT count(*) FROM workspace_page_publications WHERE task_id=?').pluck().get(taskId)).toBe(3)
+  const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT ${currentWorkspacePageSql('?', '?', '1')}`).all(taskId, independent.view, taskId, independent.view) as { detail: string }[]
+  expect(plan.map(step => step.detail)).toContainEqual(expect.stringMatching(/SEARCH page USING PRIMARY KEY \(task_id=\? AND view_id=\? AND view_revision=\?\)/))
   const currentResource = pageHistory(independent.view)[0]!.bundle_resource_id
   expect(list('resource').items.map((item: { id: string }) => item.id).sort()).toEqual([currentResource, imported.data.id].sort())
   expect(read('resource', currentResource).data.content.value.html).toContain('Independent plugin')
   expect(read('resource', imported.data.id).data.content.text).toBe('Ordinary reference')
+  const callback = store as unknown as { pluginProcesses: PluginProcesses; plugins: PluginControl; pluginCalls: PluginCalls;
+    pluginCallback(identity: { task_id: string; instance_id: string; digest: string; call_id: string }, method: string, params: Record<string, unknown>): Promise<{ base64: string }> }
+  const identity = { task_id: taskId, instance_id: 'plugin-instance', digest: 'fixture', call_id: 'live-plugin-call' }
+  const controller = new AbortController()
+  vi.spyOn(callback.pluginProcesses, 'live').mockReturnValue(true)
+  vi.spyOn(callback.plugins, 'available').mockReturnValue(true)
+  vi.spyOn(callback.pluginCalls, 'source').mockReturnValue({ task: taskId, instance: identity.instance_id, digest: identity.digest,
+    controller, settled: Promise.resolve(), source: { run_id: null, chain: [], signal: controller.signal, valid() {}, async approve() {}, checkApproval() {} } })
+  db.prepare(`INSERT INTO calls (id,task_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at)
+    VALUES (?,?, 'plugin:fixture','executing','sent','pending','{}','{}',1,?)`).run(identity.call_id, taskId, at)
+  const readBytes = (resource_id: string) => callback.pluginCallback(identity, 'resources.read_bytes', { task_id: taskId, resource_id, offset: 0, length: 256 })
+  expect(Buffer.from((await readBytes(imported.data.id)).base64, 'base64').toString()).toBe('Ordinary reference')
   const activeRun = openStorageFixture(store, taskId)
   const publishFromResource = (id: string) => fixtureStorageOperation(store, taskId, activeRun, { type: 'write', input: {
     type: 'surface.update', surface_id: task.surface.id, expected_revision: store.snapshot(taskId).surface.revision,
@@ -357,11 +409,15 @@ it('only shows and exports plugin pages whose publication belongs to the current
     expect(() => read('view', page.view)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
     expect(() => checkExport(page.view)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
     expect(() => read('resource', history.bundle_resource_id)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+    expect(() => readBytes(history.bundle_resource_id)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
     await expect(store.handle({ type: 'task.query', task_id: taskId, query: { type: 'read', input: {
       target: { kind: 'resource', id: history.bundle_resource_id }, content: { max_chars: 10 },
     } } })).rejects.toMatchObject({ code: 'NOT_FOUND' })
     expect(() => publishFromResource(history.bundle_resource_id)).toThrow(expect.objectContaining({ code: 'RESOURCE_MISSING' }))
   }
+  const inFlight = readBytes(currentResource)
+  db.prepare("UPDATE actions SET source_json=json_set(source_json,'$.owner.run_id',?) WHERE id=?").run(run, independent.action)
+  await expect(inFlight).rejects.toMatchObject({ code: 'PLUGIN_SOURCE_INVALID' })
   expect(db.prepare('SELECT count(*) FROM views').pluck().get()).toBe(3)
 })
 

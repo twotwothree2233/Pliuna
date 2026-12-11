@@ -9,6 +9,7 @@ import type { MaterialPosition } from '../../shared/learning-guidance'
 import { materialRemoved } from '../material-removals'
 import { readPluginBytes, readResourceContent, type Resource } from '../plugins/resource-reader'
 import type { QueryCursors } from '../harness/query-cursors'
+import { workspaceResourceSql } from './harness-identity'
 
 type Material = Resource & { display_name: string; media_type: string }
 type Index = { input: { id: string; sha256: string }; output: { id: string; sha256: string }; pages: { page: number; start: number; end: number }[]; partial: boolean }
@@ -37,7 +38,8 @@ const importFailureMessages: Record<string, string> = {
   IMPORT_TASK_STOPPED: 'The task was stopped while importing. It did not make a material available.',
   IMPORT_INTERRUPTED: 'The original import was interrupted. It did not make a material available.',
 }
-const live = `t.task_id=? AND k.state='active' AND NOT ${materialRemoved('t.task_id', 'r.id')}`
+const live = `t.task_id=? AND k.state='active' AND NOT ${materialRemoved('t.task_id', 'r.id')}
+  AND ${workspaceResourceSql('t.task_id', 'r.id')}`
 const materialRows = 'FROM resources r JOIN task_resources t ON t.resource_id=r.id JOIN tasks k ON k.id=t.task_id'
 type MaterialEntry = { id: string; display_name: string; media_type: string; byte_length: number; version: string }
 type MaterialCursor = { name: string; refs: Pick<MaterialEntry, 'id' | 'version'>[]; offset: number }

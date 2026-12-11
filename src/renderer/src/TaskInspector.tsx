@@ -180,9 +180,9 @@ export function RecordBrowser({ taskId, kind, label, initialId, initialRevision,
       {detailTab === 'value' ? <><RecordValue value={parsed.value} /><details className="record-raw"><summary>只读原记录</summary>{rawRecord}</details></> : detailTab === 'schema' ? <pre>{JSON.stringify(parsed.schema, null, 2)}</pre> : rawRecord}
       <p className="muted">当前读取版本 r{parsed.revision} · 修改数据仍需授权。</p>
     </> : parsed && kind === 'answer' ? <>
-      <p className="record-caption">已提交 · 只读 · {formatTime(selection.created_at)} · 原题版本 v{parsed.view_history?.view_revision ?? parsed.view_history?.revision ?? '—'}</p>
+      <p className="record-caption">已提交 · 只读 · {formatTime(selection.created_at)}{parsed.view_history && ` · 原题版本 v${parsed.view_history.revision}`}</p>
       <RecordValue value={parsed.value} />
-      <details><summary>当时的题目与保存依据</summary><p>表单 {parsed.form_id} · 保留提交时版本，不运行旧界面。</p>{parsed.view_history?.bundle?.html && <p>{plainMarkup(parsed.view_history.bundle.html).slice(0, 4000)}</p>}<p className="mono">{parsed.view_history_id}</p></details>
+      {parsed.view_history && <details><summary>当时的题目与保存依据</summary><p>表单 {parsed.form_id} · 保留提交时版本，不运行旧界面。</p>{parsed.view_history.bundle?.html && <p>{plainMarkup(parsed.view_history.bundle.html).slice(0, 4000)}</p>}<p className="mono">{parsed.view_history_id}</p></details>}
       {parsed.view_history?.bundle_resource_id && <ReadDisclosure title="原题定义"><p className="muted">只读查看提交时保存的界面定义，不执行其中的表单。</p><RecordBrowser key={parsed.view_history.bundle_resource_id} taskId={taskId} kind="resource" label="提交时原题" initialId={parsed.view_history.bundle_resource_id} followReferences={false} /></ReadDisclosure>}
       {previousAnswer && <ReadDisclosure title="与上一次作答对照"><p className="record-caption">{formatTime(previousAnswer.created_at)}</p>{previousAnswer.truncated ? <RecordBrowser taskId={taskId} kind="answer" label="上一次完整作答" initialId={previousAnswer.id} followReferences={false} /> : <RecordValue value={previousAnswer.value} />}</ReadDisclosure>}
       <details className="record-raw"><summary>只读原记录</summary>{rawRecord}</details>

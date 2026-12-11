@@ -12,6 +12,7 @@ import type { RestoreJournal } from './restore-journal'
 import type { StorageLifecycle } from './storage-lifecycle'
 import type { MaterialActivity, MaterialImportFact, MaterialRegistration } from '../shared/types'
 import { isMaterialRemoved } from './material-removals'
+import { workspaceResourceRowSql } from './learning/harness-identity'
 
 type Row = Record<string, any>
 type Transfer = { fd: number; key: string; stage: string; received: number; expected: number; hash: ReturnType<typeof createHash>; text: TextDecoder | null; media: string }
@@ -170,7 +171,7 @@ export class MaterialImports {
   cancelTask(task:string):void {for(const r of this.db.prepare("SELECT id FROM actions WHERE task_id=? AND state!='ended' AND json_extract(request_json,'$.type')='material.import'").all(task) as Row[])this.end(task,r.id,'cancelled','IMPORT_TASK_STOPPED')}
   close():void {this.closed=true;for(const t of this.transfers.values())if(t.fd>=0)fs.closeSync(t.fd);this.transfers.clear();this.previews.clear()}
   private async preview(task: string, id: string, offset: number) {
-    const resource = () => this.db.prepare("SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id JOIN tasks task ON task.id=t.task_id WHERE t.task_id=? AND r.id=? AND task.state!='deleting'").get(task, id) as (Resource & { display_name: string; media_type: string }) | undefined
+    const resource = () => this.db.prepare(workspaceResourceRowSql).get(task, id) as (Resource & { display_name: string; media_type: string }) | undefined
     const r = resource()
     if (!r) throw new ContractError('IMPORT_NOT_FOUND', 'Material is not available in this task')
     const mime = binaryPreviewType(r.display_name, r.media_type)
@@ -210,7 +211,7 @@ export class MaterialImports {
     return { base64: bytes.toString('base64'), mime, offset, byte_length: r.byte_length, content_version: r.sha256, next_offset: end < r.byte_length ? end : null }
   }
   private read(task:string,id:string,offset:number):unknown {
-    const r=this.db.prepare('SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE t.task_id=? AND r.id=?').get(task,id) as Row|undefined
+    const r=this.db.prepare(workspaceResourceRowSql).get(task,id) as Row|undefined
     if(!r)fail('IMPORT_NOT_FOUND');this.journal.assertResource(r!)
     if(r!.media_type!=='text/plain; charset=utf-8')return {id,content_available:false,reason:'UNSUPPORTED_REPRESENTATION'}
     if(!Number.isSafeInteger(offset)||offset<0||offset>r!.byte_length)fail('INVALID_RANGE')
@@ -218,7 +219,7 @@ export class MaterialImports {
       const frozen = JSON.stringify(r)
       return readPluginResource(this.root, r as any, offset).then(part => {
         if (this.closed || !this.db.open) fail('IMPORT_SOURCE_INVALID')
-        const current = this.db.prepare("SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id JOIN tasks task ON task.id=t.task_id WHERE t.task_id=? AND r.id=? AND task.state!='deleting'").get(task,id)
+        const current = this.db.prepare(workspaceResourceRowSql).get(task,id)
         if (!current || JSON.stringify(current)!==frozen) fail('RESOURCE_CORRUPT')
         this.journal.assertResource(r!); return { id,sha256:r!.sha256,offset,content_available:true,...part }
       })

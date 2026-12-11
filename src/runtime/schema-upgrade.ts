@@ -61,6 +61,12 @@ function installTaskOrganization(db: Database.Database): void {
   })()
 }
 
+function installWorkspaceQueries(db: Database.Database): void {
+  const indexed = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_page_publications'").get()
+  db.exec(workspaceQuerySql)
+  if (!indexed) db.exec('INSERT OR IGNORE INTO workspace_page_publications SELECT * FROM workspace_page_publication_items')
+}
+
 export function assertCurrentBusinessFormat(db: Database.Database): void {
   if (readBusinessSchema(db) !== 2 || !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runner_content_removals'").get())
     fail('SCHEMA_VERSION', 'This workspace uses a pre-release format. Open a workspace created with the current format.')
@@ -75,7 +81,7 @@ function installBusinessExtensions(db: Database.Database): void {
     installHarnessSchema(db)
     installAnswerIntents(db)
     installTaskOrganization(db)
-    db.exec(workspaceQuerySql)
+    installWorkspaceQueries(db)
   }).immediate()
 }
 
@@ -118,7 +124,7 @@ export function upgradeCandidate(db: Database.Database, previous: BusinessSchema
     db.prepare('UPDATE schema_version SET version=2,applied_at=? WHERE version=1').run(new Date().toISOString())
     installWriteEvidence(db, previous)
     installTaskOrganization(db)
-    db.exec(workspaceQuerySql)
+    installWorkspaceQueries(db)
   })()
   if (readBusinessSchema(db) !== 2 || (db.pragma('foreign_key_check') as unknown[]).length) fail('SCHEMA_UPGRADE_INVALID', 'Upgraded business database is inconsistent')
 }

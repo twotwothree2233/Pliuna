@@ -1,4 +1,4 @@
-import { fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
+import { fixturePluginStorageAction, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -80,9 +80,17 @@ it('paginates all diagnostics and invalidates a continuation after View revision
   expect(pages).toBeGreaterThan(1)
   expect(JSON.parse(text).issues).toHaveLength(75)
   expect(new Set(JSON.parse(text).issues.map((issue: any) => issue.element_id)).size).toBe(75)
-  db.prepare('UPDATE views SET revision=revision+1 WHERE id=?').run(view.id)
+  const { surface } = store.snapshot(task)
+  const replacing = fixturePluginStorageAction(store, task, { type: 'write', input: { type: 'surface.update',
+    surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.replace', view_id: view.id,
+      expected_view_revision: view.revision, state_transition: { type: 'preserve', expected_state_revision: view.state_revision,
+        compatibility_version: b.state.compatibility_version }, bundle: { type: 'inline', bundle: b } }],
+  } })
+  const approval = store.snapshot(task).approvals.find(item => item.decision === 'pending')!
+  store.handle({ type: 'approval.decide', task_id: task, approval_id: approval.id, decision: 'approve' })
+  await replacing
   await expect(read(view.id, { selection: { view: 'export_check', revision: 1 } })).rejects.toMatchObject({ code: 'READ_VERSION_CHANGED' })
-  await expect(read(view.id, { selection: undefined, cursor: first })).rejects.toBeDefined()
+  await expect(read(view.id, { selection: undefined, cursor: first })).rejects.toMatchObject({ code: 'READ_VERSION_CHANGED' })
 })
 
 it('refuses foreign Views, changed historical resource identity, and corrupted bundles', async () => {

@@ -5,7 +5,7 @@ import defaults from '../shared/contracts/development-defaults.json'
 import { ContractError } from '../shared/validation'
 import { isMaterialRemoved, materialRemoved } from './material-removals'
 import { explicitPreparationWork, learningWorkspaceWork } from './learning/harness-variant'
-import { currentLearningRunSql, isCurrentLearningRun } from './learning/harness-identity'
+import { currentLearningRunSql, isCurrentLearningRun, workspaceResourceRowSql, workspaceResourceSql } from './learning/harness-identity'
 import type { Admission, HarnessKernel, HarnessRun, VariantIdentity } from './harness/kernel'
 import { assertNewFormPractice, formFeedbackProtocol, formPracticeBinding, registerFormPractice, type LearningFeedback } from './learning/practice'
 import type { BoundGuidance, Preparation } from './learning/guidance'
@@ -81,7 +81,8 @@ export class RequestQueue {
    items.push({...resource,...(operation_id?{operation_id}:{}),state:removed?'removed':'success'})
   }
   if(scope.mode==='task-library')return {items,waiting,failed}
-  for(const id of scope.resource_ids){const r=this.db.prepare('SELECT r.id,r.display_name,r.byte_length,r.media_type,r.sha256 FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE t.task_id=? AND r.id=?').get(row.task_id,id) as Row|undefined;if(r)add(r);else{items.push({id,state:'unavailable'});failed=true}}
+  const selected = this.db.prepare(`SELECT id,display_name,byte_length,media_type,sha256 FROM (${workspaceResourceRowSql})`)
+  for(const id of scope.resource_ids){const r=selected.get(row.task_id,id) as Row|undefined;if(r)add(r);else{items.push({id,state:'unavailable'});failed=true}}
   for(const id of scope.import_ids){
    const a=this.db.prepare("SELECT * FROM actions WHERE id=? AND task_id=? AND json_extract(request_json,'$.type')='material.import'").get(id,row.task_id) as Row|undefined
    if(!a){items.push({operation_id:id,state:'unavailable'});failed=true;continue}
@@ -194,6 +195,9 @@ export class RequestQueue {
     const guidance=!feedback&&hasGoal&&r.learning_guidance?ingress.guidance?.(r.task_id,id,r.text,r.learning_guidance,true):undefined
     const {resource_ids:resourceIds,import_ids:importIds}=original
     if(resourceIds.length+importIds.length>50||new Set(resourceIds).size!==resourceIds.length||new Set(importIds).size!==importIds.length)fail('REQUEST_MATERIAL_LIMIT')
+    if(resourceIds.length&&this.db.prepare(`SELECT 1 FROM task_resources t WHERE t.task_id=?
+      AND t.resource_id IN (SELECT value FROM json_each(?)) AND NOT ${workspaceResourceSql('t.task_id', 't.resource_id')}`)
+      .get(r.task_id,JSON.stringify(resourceIds)))fail('REQUEST_MATERIAL_UNAVAILABLE')
     const count=this.db.prepare(`SELECT count(*) n FROM requests q WHERE task_id=? AND ${visible} AND ${pending}`).get(r.task_id) as Row;if(count.n>=defaults.queues.task_pending)fail('REQUEST_QUEUE_FULL')
     const effective:RequestMaterialScope=resourceIds.length||importIds.length ? selectedRequestMaterials(resourceIds,importIds) : {mode:'task-library'}
     if(!hasGoal){
