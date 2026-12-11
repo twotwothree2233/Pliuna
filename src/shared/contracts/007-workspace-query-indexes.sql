@@ -11,6 +11,8 @@ CREATE INDEX IF NOT EXISTS records_retired_candidate ON records(task_id,json_ext
  WHERE kind='content.operations.submitted' AND json_valid(payload_json);
 CREATE INDEX IF NOT EXISTS records_resource_creation ON records(task_id,json_extract(payload_json,'$.resource_id'))
  WHERE kind='resource.created' AND json_valid(payload_json);
+CREATE INDEX IF NOT EXISTS records_derivation_output ON records(task_id,CAST(json_extract(payload_json,'$.output.id') AS TEXT))
+ WHERE kind='material.derived' AND json_valid(payload_json);
 
 -- An index over the exact page revisions recorded by successful publication actions.
 -- The action's current ownership and result are still checked when reading.

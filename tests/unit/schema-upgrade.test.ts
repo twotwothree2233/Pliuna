@@ -168,11 +168,11 @@ it('creates complete v2 databases atomically and reopens without changing identi
   expect(db.prepare('SELECT * FROM runner_chapter_assemblies').all()).toEqual([])
   expect(hasV2Writes(db)).toBe(false)
   const file = journal.selected(); db.close()
-  const reopened = prepareBusinessDatabase(root, journal); connections.push(reopened)
+  const reopened = openBusinessDatabase(root, file); connections.push(reopened)
   expect(readBusinessSchema(reopened)).toBe(2); expect(journal.selected()).toBe(file)
   expect(control(root).operations).toEqual([])
 })
-it.each(['prepare', 'open', 'candidate'] as const)('installs chapter metadata on an existing v2 database through %s without attributing old runs', path => {
+it.each(['prepare', 'candidate'] as const)('installs chapter metadata on an existing v2 database through %s without attributing old runs', path => {
   const { root, journal } = profile(), prior = legacy(root, journal.selected())
   prior.db.exec(runnerSql)
   prior.db.exec('UPDATE schema_version SET version=2; CREATE TABLE business_upgrade_state(id INTEGER PRIMARY KEY,previous_schema INTEGER,v2_writes INTEGER); INSERT INTO business_upgrade_state VALUES (1,1,0)')
@@ -181,7 +181,7 @@ it.each(['prepare', 'open', 'candidate'] as const)('installs chapter metadata on
   if (path === 'candidate') upgradeCandidate(db)
   else {
     db.close()
-    db = path === 'open' ? openBusinessDatabase(root, selected) : prepareBusinessDatabase(root, journal)
+    db = prepareBusinessDatabase(root, journal)
     connections.push(db)
   }
   expect(journal.selected()).toBe(selected)
@@ -337,6 +337,19 @@ it('rejects a pre-release workspace in the default runtime without upgrading it'
   const db = currentDatabase(root)
   expect(readBusinessSchema(db)).toBe(1)
   expect(db.prepare('SELECT * FROM records').all()).toEqual([prior.record])
+  expect(control(root).operations).toEqual([])
+})
+
+it('rejects a Runner v2 database at startup and rebind before modifying the business file', () => {
+  const root = runtimeRoot(), file = 'pliuna.sqlite', path = join(root, file), prior = legacy(root, file)
+  prior.db.exec(runnerSql)
+  prior.db.exec('UPDATE schema_version SET version=2; CREATE TABLE business_upgrade_state(id INTEGER PRIMARY KEY,previous_schema INTEGER,v2_writes INTEGER); INSERT INTO business_upgrade_state VALUES (1,1,0)')
+  prior.db.close()
+  const before = readFileSync(path)
+  for (const open of [() => runtime(root), () => openBusinessDatabase(root, file)]) {
+    expect(open).toThrow(expect.objectContaining({ code: 'SCHEMA_VERSION' }))
+    expect(readFileSync(path)).toEqual(before)
+  }
   expect(control(root).operations).toEqual([])
 })
 

@@ -89,17 +89,26 @@ for (const scenario of ['confirm', 'cancel', 'response-lost', 'input-conflict', 
     expect(status.authorization_count).toBe(0)
     const remainingPaths = original.members.filter((member: any) => !['deleted', 'absent'].includes(member.state)).map((member: any) => join(directory, original.file + member.suffix)) as string[]
     const remainingBytes = await Promise.all(remainingPaths.map(file => readFile(file)))
-    await app.evaluate(({ ipcMain }, loseResponse) => {
+    await app.evaluate(({ ipcMain }, { root, loseResponse, conflict }) => {
       const handler = (ipcMain as any)._invokeHandlers.get('pliuna:request')
       ;(globalThis as any).__reauthorizationRequests = []
       ipcMain.removeHandler('pliuna:request')
       ipcMain.handle('pliuna:request', async (event, request) => {
         ;(globalThis as any).__reauthorizationRequests.push(request)
+        if (conflict && request?.type === 'draft.save' && request.maintenance_token) {
+          // Create the competing revision after the editor has captured its expected revision.
+          const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3')
+          const control = new Database(root + '/restore-control.sqlite')
+          const manifest = JSON.parse(control.prepare('SELECT manifest FROM restore_control').get().manifest); control.close()
+          const database = new Database(root + '/' + manifest.selected)
+          try { database.prepare('UPDATE views SET state_revision=state_revision+1 WHERE id=?').run(request.view_id) }
+          finally { database.close() }
+        }
         const response = await handler(event, request)
         if (loseResponse && request?.type === 'maintenance.replica.reauthorize.confirm' && response.ok) return { ok: false, error: { code: 'UNKNOWN_RESULT', message: 'Isolated confirmation response loss' } }
         return response
       })
-    }, scenario === 'response-lost')
+    }, { root: directory, loseResponse: scenario === 'response-lost', conflict: scenario === 'input-conflict' })
     await openSettings(page, '存储与恢复')
     const panel = page.getByRole('dialog', { name: '应用设置', exact: true }), section = panel.getByRole('region', { name: '副本退役与回收' })
     const article = section.getByRole('article').filter({ hasText: preview.id })
@@ -110,11 +119,6 @@ for (const scenario of ['confirm', 'cancel', 'response-lost', 'input-conflict', 
       await expect(article).toContainText(scenario === 'exhausted' ? '累计尝试 4 次' : '可重试时间')
     } else if (scenario === 'input-conflict') {
       await expect(renew).toBeEnabled()
-      await app.evaluate((_electron, root) => {
-        const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3'), control = new Database(root + '/restore-control.sqlite')
-        const manifest = JSON.parse(control.prepare('SELECT manifest FROM restore_control').get().manifest); control.close()
-        const database = new Database(root + '/' + manifest.selected); database.exec('UPDATE views SET state_revision=state_revision+1'); database.close()
-      }, directory)
       await page.getByLabel('你的想法').evaluate(element => {
         const input = element as HTMLTextAreaElement; input.value = '冲突输入保留'; input.dispatchEvent(new Event('input', { bubbles: true }))
         Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent === '重新授权并续办原清理' && !button.disabled)!.click()

@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
-import { currentWorkspacePageSql, learningIdentity } from '../../src/runtime/learning/harness-identity'
+import { currentWorkspacePageSql, learningIdentity, workspaceResourceSql } from '../../src/runtime/learning/harness-identity'
 import type { PluginCalls } from '../../src/runtime/plugins/calls'
 import type { PluginControl } from '../../src/runtime/plugins/control'
 import type { PluginProcesses } from '../../src/runtime/plugins/process'
@@ -356,6 +356,16 @@ it('hides retired editing records and candidate Bundles without hiding ordinary 
     expect(() => read('resource', id)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
     expect(db.prepare('SELECT id FROM resources WHERE id=?').pluck().get(id)).toBe(id)
   }
+})
+
+it('installs the derivation lookup on reopen and probes by output ID', () => {
+  const taskId = task.task.id
+  store.close()
+  db.exec('DROP INDEX records_derivation_output')
+  store = new RuntimeStore(directory)
+  const plan = db.prepare(`EXPLAIN QUERY PLAN SELECT r.id FROM task_resources t JOIN resources r ON r.id=t.resource_id
+    WHERE t.task_id=? AND ${workspaceResourceSql('t.task_id', 'r.id')}`).all(taskId) as { detail: string }[]
+  expect(plan.map(step => step.detail)).toContainEqual(expect.stringMatching(/SEARCH derivation USING INDEX records_derivation_output \(task_id=\? AND <expr>=\?\)/))
 })
 
 it('only shows and exports plugin pages whose publication belongs to the current workspace', async () => {

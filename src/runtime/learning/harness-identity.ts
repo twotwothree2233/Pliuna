@@ -32,6 +32,10 @@ export function workspaceCallSql(call: string): string {
     ))))`
 }
 
+export function workspacePluginWriteSql(call: string): string {
+  return `(${workspaceCallSql(call)} AND json_extract(${call}.limits_json,'$.effect') IN ('task-write','external-write'))`
+}
+
 export function workspaceActionSql(action: string): string {
   const harness = `json_extract(${action}.source_json,'$.harness.run_id')`
   return `(${action}.run_id IS NULL AND (EXISTS (SELECT 1 FROM harness_runs owner
@@ -43,10 +47,14 @@ export function workspaceActionSql(action: string): string {
       AND call_owner.task_id=${action}.task_id AND ${workspaceCallSql('call_owner')})))`
 }
 
+export function learningPageReceiptBindingSql(receipt: string, history: string): string {
+  return `${receipt}.business_ref=${history}.id AND ${receipt}.business_version=${history}.view_revision
+    AND json_extract(${receipt}.result_ref,'$.kind')='content-page' AND json_extract(${receipt}.result_ref,'$.locator')=${history}.view_id`
+}
+
 function learningPageReceiptSql(task: string, view: string, revision: string): string {
   return `EXISTS (SELECT 1 FROM view_history source
-    JOIN harness_delivery_receipts receipt ON receipt.business_ref=source.id AND receipt.business_version=source.view_revision
-      AND json_extract(receipt.result_ref,'$.kind')='content-page' AND json_extract(receipt.result_ref,'$.locator')=source.view_id
+    JOIN harness_delivery_receipts receipt ON ${learningPageReceiptBindingSql('receipt', 'source')}
     JOIN harness_runs owner ON owner.id=receipt.run_id AND owner.task_id=source.task_id AND ${currentLearningRunSql('owner')}
     WHERE source.task_id=${task} AND source.view_id=${view} AND source.view_revision=${revision})`
 }
@@ -72,6 +80,11 @@ export function currentWorkspacePageSql(task: string, view: string, revision: st
   return `(${learningPageReceiptSql(task, view, revision)} OR ${pagePublicationSql(task, view, revision, true)})`
 }
 
+// Match the text affinity of resource IDs so SQLite can seek on both index keys.
+export function derivationOutputIdSql(record: string): string {
+  return `CAST(json_extract(${record}.payload_json,'$.output.id') AS TEXT)`
+}
+
 export function workspaceResourceSql(task: string, resource: string): string {
   return `(NOT EXISTS (SELECT 1 FROM view_history page_bundle
     WHERE page_bundle.task_id=${task} AND page_bundle.bundle_resource_id=${resource}
@@ -81,10 +94,11 @@ export function workspaceResourceSql(task: string, resource: string): string {
     AND NOT EXISTS (SELECT 1 FROM records candidate WHERE candidate.task_id=${task}
       AND candidate.kind='content.operations.submitted' AND json_valid(candidate.payload_json)
       AND json_extract(candidate.payload_json,'$.bundle_resource_id')=${resource})
-    AND NOT EXISTS (SELECT 1 FROM records derivation JOIN calls origin
+    AND NOT EXISTS (SELECT 1 FROM records derivation INDEXED BY records_derivation_output JOIN calls origin
       ON origin.id=json_extract(derivation.payload_json,'$.call_id') AND origin.task_id=derivation.task_id
       WHERE derivation.task_id=${task} AND derivation.kind='material.derived'
-      AND json_extract(derivation.payload_json,'$.output.id')=${resource} AND NOT ${workspaceCallSql('origin')})
+      AND json_valid(derivation.payload_json)
+      AND ${derivationOutputIdSql('derivation')}=${resource} AND NOT ${workspaceCallSql('origin')})
     AND NOT EXISTS (SELECT 1 FROM records creation JOIN actions author
       ON author.id=json_extract(creation.payload_json,'$.action_id') AND author.task_id=creation.task_id
       WHERE creation.task_id=${task} AND creation.kind='resource.created' AND json_valid(creation.payload_json)

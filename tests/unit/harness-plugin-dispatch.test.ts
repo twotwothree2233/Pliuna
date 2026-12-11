@@ -110,3 +110,34 @@ it.each(['harness', 'independent'] as const)('keeps a %s write unknown after res
     } finally { reopened.close(); await reopened.drain() }
   } finally { transport.resolve(); firstHost.close(); await firstHost.drain(); s.db.close() }
 })
+
+it.each(['independent', 'nested'] as const)('reconciles a sent %s write after the caller stops waiting', async owner => {
+  const s = fixture(), calls = s.open(), sent = deferred(), controller = new AbortController()
+  const write = 'plugin:shared/write', read = 'plugin:shared/read', source = s.source('a')
+  delete source.harness
+  source.signal = controller.signal
+  if (owner === 'nested') {
+    source.parent_call_id = 'parent'
+    s.db.prepare(`INSERT INTO calls(id,task_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at)
+      VALUES ('parent','a','plugin:parent/read','executing','sent','pending','{}','{}',1,'now')`).run()
+  }
+  let original = ''
+  s.execute.mockImplementationOnce(async (_copy, task, call) => {
+    call.beforeDispatch?.(); call.dispatch('sent'); s.sent(task, call.capability, call.call_id)
+    await new Promise<void>(resolve => { call.signal.addEventListener('abort', () => resolve(), { once: true }); sent.resolve() })
+    throw Error('transport stopped before a reply arrived')
+  })
+  const first = calls.call('a', write, {}, [], source, id => { original = id })
+  try {
+    await sent.promise
+    controller.abort()
+    expect(await first).toMatchObject({ execution: 'unknown', operation_id: original, dispatch: 'sent' })
+    expect(calls.original('a', original)).toMatchObject({ execution: 'unknown', may_have_dispatched: 1 })
+    await expect(calls.call('b', write, {}, [], s.source('b'))).rejects.toMatchObject({ code: 'PLUGIN_OPERATION_PENDING' })
+    expect(await calls.call('b', read, {}, [], s.source('b'))).toMatchObject({ execution: 'success' })
+    expect(s.sent.mock.calls.filter(([, capability]) => capability === write)).toEqual([['a', write, original]])
+    expect(calls.confirmOriginal({ operationId: original, task: 'a', packageDigest: 'plugin:shared', capability: write,
+      execution: 'success', data: { original: true } })).toMatchObject({ execution: 'success', operation_id: original })
+    expect(await calls.call('b', write, {}, [], s.source('b'))).toMatchObject({ execution: 'success' })
+  } finally { controller.abort(); calls.close(); await calls.drain(); s.db.close() }
+})

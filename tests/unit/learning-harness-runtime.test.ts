@@ -5,9 +5,10 @@ import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
-import { closeStorageFixture, openStorageFixture } from '../helpers/business-fixture'
+import { closeStorageFixture, fixturePluginStorageAction, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import { ModelService } from '../../src/runtime/model/service'
 import { ChatAdapter, ModelError, type ChatMessage, type Completion, type ToolCall } from '../../src/runtime/model/adapter'
+import { modelToolRequest } from '../../src/runtime/model/tool-input'
 import type { HarnessTaskProjection, TaskMessagePage } from '../../src/shared/types'
 import type { SyncCursor, SyncReply } from '../../src/runtime/sync'
 import { applySync } from '../../src/renderer/src/sync'
@@ -18,6 +19,7 @@ import { practice, publication } from '../fixtures/learning-harness/baseline-cas
 import type { Bundle } from '../../src/shared/contracts.generated'
 import type Database from 'better-sqlite3'
 import type { LearningHarnessRuntime } from '../../src/runtime/learning/harness-runtime'
+import type { PluginCalls } from '../../src/runtime/plugins/calls'
 import type { LearningFeedback } from '../../src/runtime/learning/practice'
 import { saveExport } from '../../src/main/export-save'
 import { HarnessKernel } from '../../src/runtime/harness/kernel'
@@ -1708,6 +1710,47 @@ it.each([false, true])('publishes managed pages atomically outside the learning 
   const facts = s.db().prepare(`SELECT json_extract(payload_json,'$.published_pages') FROM records WHERE task_id=?
     AND kind='harness.answer' AND json_extract(payload_json,'$.published_pages') IS NOT NULL`).pluck().all(s.task)
   expect(facts.map(value => JSON.parse(value as string))).toEqual([originals!.map(({ history_id, view_revision }) => ({ history_id, view_revision }))])
+})
+
+it('requires partial export confirmation when a published page is missing a required companion', async () => {
+  const s = setup({ viewReplacement: true }), step = (id: string, name: string, args: object) => tool(id, JSON.stringify(args), name)
+  const bundle = (title: string, notes: string): Bundle => ({ ...staticPage(title),
+    html: `<article id="notes"><h1>${title}</h1><p>${notes}</p></article>`,
+    export: [{ id: 'notes', category: 'learning', source: { type: 'element', element_id: 'notes' } }] })
+  s.complete.mockResolvedValueOnce(group(step('declare', 'declare_learning_deliveries', { items: [
+    { key: 'notes', required: true }, { key: 'examples', required: true },
+  ] }))).mockResolvedValueOnce(group(publishPages('publish-notes', { slot: 'notes', source_keys: [],
+    bundle: bundle('Notes for export', 'Only the notes are ready.') }))).mockResolvedValueOnce(text(''))
+  const request = s.host('request.submit', { request_key: randomUUID(), text: 'Publish notes and examples.',
+    model_config_id: config.id, resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material' } }) as Status
+  await vi.waitFor(() => expect(s.status(request).run_state).toBe('partial'))
+  const { surface, views: [view] } = s.sync().snapshot!, original = view!
+  const selection = { view_ids: [original.id], answer_ids: [] }, code = 'LEARNING_PUBLICATION_PARTIAL'
+  const check = s.host('export.check', selection) as { complete: boolean; issues: { code: string; history_id: string }[] }
+  expect(check).toMatchObject({ complete: false, issues: [{ code, view_id: original.id }] })
+  const preview = s.host('export.prepare', selection) as { id: string; phase: string; issues: string[]; html: string }
+  expect(preview).toMatchObject({ phase: 'preview', issues: [code], html: expect.stringContaining('Only the notes are ready.') })
+  expect(() => s.host('export.internal.begin', { operation_id: preview.id, partial: false,
+    target: 'should-not-save.html', temporary: 'should-not-save.tmp' })).toThrow(expect.objectContaining({ code: 'EXPORT_CONFIRMATION_REQUIRED' }))
+  expect(s.host('export.preview', { operation_id: preview.id })).toMatchObject({ phase: 'preview', issues: [code] })
+  s.host('export.cancel', { operation_id: preview.id })
+
+  const replacement = fixturePluginStorageAction(roots.at(-1)!.store, s.task, { type: 'write', input: { type: 'surface.update', surface_id: surface.id,
+    expected_revision: surface.revision, operations: [{ type: 'view.replace', view_id: original.id, expected_view_revision: original.revision,
+      state_transition: { type: 'preserve', expected_state_revision: original.state_revision, compatibility_version: 'static' },
+      bundle: { type: 'inline', bundle: bundle('Complete replacement', 'The replacement is self-contained.') } }],
+  } })
+  const approval = s.sync().snapshot!.approvals.find(item => item.decision === 'pending')!
+  s.host('approval.decide', { approval_id: approval.id, decision: 'approve' })
+  await replacement
+  expect(s.sync().snapshot!.views[0]).toMatchObject({ id: original.id, revision: original.revision + 1 })
+  expect(s.host('export.check', selection)).toMatchObject({ complete: true, issues: [] })
+  const store = roots.at(-1)!.store, run = openStorageFixture(store, s.task)
+  const historical = await fixtureStorageOperation(store, s.task, run, modelToolRequest('read', {
+    kind: 'view_history', id: check.issues[0]!.history_id, selection: { view: 'export_check', revision: original.revision },
+  }))
+  expect(historical).toMatchObject({ data: { complete: false, issue_codes: [code] } })
+  closeStorageFixture(store, s.task, run)
 })
 
 it('can publish and explicitly finish in a single model response', async () => {
@@ -3584,9 +3627,19 @@ it('isolates unknown writes before restore and revokes the wait and old lease in
     .run(unknown, s.task, JSON.stringify({ harness: { run_id: waiting.run_id, operation_key: 'external-write' } }), new Date().toISOString())
   const restore = (token: string) => store.handle({ type: 'maintenance.restore', token, point_id: active.id, database_sha256: active.database_sha256, inputs_saved: true, confirm_replace_newer_data: true })
   const token = begin()
-  expect(() => restore(token)).toThrow(expect.objectContaining({ code: 'HARNESS_RESTORE_UNSETTLED' }))
+  const unsettled = expect.objectContaining({ code: 'HARNESS_RESTORE_UNSETTLED' })
+  expect(() => restore(token)).toThrow(unsettled)
   expect(db.prepare('SELECT result FROM actions WHERE id=?').pluck().get(unknown)).toBe('unknown')
   db.prepare("UPDATE actions SET result='not_executed' WHERE id=?").run(unknown)
+  const independent = randomUUID(), capability = 'plugin:independent/write', digest = 'independent'
+  db.prepare(`INSERT INTO calls(id,task_id,capability_id,state,dispatch,execution,delivery,input_json,limits_json,commit_valid,created_at)
+    VALUES (?,?,?,'ended','sent','unknown','failed','{}',?,0,?)`)
+    .run(independent, s.task, capability, JSON.stringify({ effect: 'task-write', package_digest: digest, dispatch_claim: 1 }), new Date().toISOString())
+  expect(() => restore(token)).toThrow(unsettled)
+  expect(db.prepare('SELECT execution FROM calls WHERE id=?').pluck().get(independent)).toBe('unknown')
+  const { pluginCalls } = store as unknown as { pluginCalls: PluginCalls }
+  expect(pluginCalls.confirmOriginal({ operationId: independent, task: s.task, packageDigest: digest, capability,
+    execution: 'not_executed' })).toMatchObject({ execution: 'not_executed', operation_id: independent })
   expect(await restore(token)).toMatchObject({ phase: 'idle', restore: { last: { phase: 'completed' } } })
   expect(s.status(waiting).run_state).toBe('cancelled')
   expect(s.sync().snapshot!.views[0]!.draft).toEqual({ response: 'FROZEN_DRAFT' })

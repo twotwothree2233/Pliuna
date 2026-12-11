@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3'
 import { assertContract, ContractError } from '../../shared/validation'
 import { fileLstatSync as lstatSync } from '../../platform/files'
 import { join } from 'node:path'
-import { workspaceCallSql } from '../learning/harness-identity'
+import { derivationOutputIdSql, workspaceCallSql } from '../learning/harness-identity'
 import { verifyPluginFile, pluginFileIdentity } from './resource-reader'
 
 type Row = Record<string, any>
@@ -12,7 +12,8 @@ const fail = (): never => { throw new ContractError('DERIVATION_INVALID', 'Deriv
 const identity = (row: Row): Identity => ({ id: row.id, sha256: row.sha256, byte_length: row.byte_length })
 const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
 const workspaceDerivations = `FROM records d JOIN calls c ON c.id=json_extract(d.payload_json,'$.call_id')
-  AND c.task_id=d.task_id WHERE d.task_id=? AND d.kind='material.derived' AND ${workspaceCallSql('c')}`
+  AND c.task_id=d.task_id WHERE d.task_id=? AND d.kind='material.derived'
+  AND json_valid(d.payload_json) AND ${workspaceCallSql('c')}`
 
 export class PluginDerivations {
   private reads = new Map<string, Map<string, Identity>>()
@@ -83,13 +84,13 @@ export class PluginDerivations {
   }
   forOutput(task: string, output: string): Row | null {
     const rows = this.db.prepare(`SELECT d.payload_json ${workspaceDerivations}
-      AND json_extract(d.payload_json,'$.output.id')=? ORDER BY d.sequence DESC LIMIT 2`).all(task, output) as Row[]
+      AND ${derivationOutputIdSql('d')}=? ORDER BY d.sequence DESC LIMIT 2`).all(task, output) as Row[]
     if (rows.length > 1) fail()
     return rows.length ? this.validate(task, JSON.parse(rows[0]!.payload_json)) : null
   }
   pdfIndex(task: string, input: string, output?: string) {
     const row = this.db.prepare(`SELECT d.payload_json ${workspaceDerivations}
-      AND json_extract(d.payload_json,'$.input.id')=? AND (? IS NULL OR json_extract(d.payload_json,'$.output.id')=?)
+      AND json_extract(d.payload_json,'$.input.id')=? AND (? IS NULL OR ${derivationOutputIdSql('d')}=?)
       ORDER BY d.sequence DESC LIMIT 1`).get(task, input, output ?? null, output ?? null) as { payload_json: string } | undefined
     if (!row) return null
     const value = this.validate(task, JSON.parse(row.payload_json))

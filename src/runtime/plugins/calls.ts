@@ -5,7 +5,7 @@ import { ContractError, validateModel } from '../../shared/validation'
 import type { ExecutionScope, ModelRequest } from '../../shared/contracts.generated'
 import { captureExecutionScope } from '../model/request-evidence'
 import { ToolOutcomeError } from '../harness/tool-feedback'
-import { workspaceCallSql } from '../learning/harness-identity'
+import { workspaceCallSql, workspacePluginWriteSql } from '../learning/harness-identity'
 import { readOnlyToolResult } from '../model/tool-input'
 import type { ToolAccountingPhase } from '../runner/budget-accounting'
 import type { PluginControl } from './control'
@@ -54,9 +54,8 @@ export class PluginCalls {
       if (effect === 'read') return
       const conflict = this.db.prepare(`SELECT c.id FROM calls c
         WHERE c.id<>? AND json_extract(c.limits_json,'$.instance_key')=?
-        AND json_extract(c.limits_json,'$.effect') IN ('task-write','external-write')
         AND (c.execution='unknown' OR c.state<>'ended' AND (c.dispatch<>'not_sent' OR json_extract(c.limits_json,'$.dispatch_claim')=1))
-        AND ${workspaceCallSql('c')}
+        AND ${workspacePluginWriteSql('c')}
         ORDER BY c.rowid LIMIT 1`).pluck().get(excluding, instanceKey) as string | undefined
       if (!conflict) return
       const shared = copy.manifest.access_level === 'global'
@@ -165,7 +164,8 @@ export class PluginCalls {
       if (this.closed) throw error
       const row = this.db.prepare("SELECT dispatch,state,result_json,json_extract(limits_json,'$.dispatch_claim') AS claimed FROM calls WHERE id=?").get(id) as Row
       if (row.state === 'ended' && row.result_json) return JSON.parse(row.result_json)
-      const uncertainDispatch = row.claimed && (source.harness || row.dispatch === 'not_sent')
+      // Cancelling the transport does not settle the effect of a claimed write.
+      const uncertainDispatch = row.claimed && (controller.signal.aborted || source.harness || row.dispatch === 'not_sent')
       const execution = returned ? 'success' : uncertainDispatch ? 'unknown' : row.dispatch === 'not_sent' ? 'not_executed' : controller.signal.aborted && (!entry.ended_reason || ['PLUGIN_PROCESS_REVOKED', 'PLUGIN_TASK_STOPPED', 'PLUGIN_HOST_CLOSED'].includes(entry.ended_reason)) ? 'cancelled' : error instanceof RpcError ? 'failure' : 'unknown'
       const delivery = returned || (error instanceof ContractError && error.code === 'PLUGIN_OUTPUT_INVALID') ? 'failed' : 'delivered'
       const declaredCode = error instanceof RpcError && /^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(error.message) && resolved.capability.errors.includes(error.message) ? error.message : undefined
@@ -247,8 +247,7 @@ export class PluginCalls {
       const row = this.db.prepare(`SELECT c.execution,c.dispatch,c.result_json FROM calls c
         WHERE c.id=? AND c.task_id=? AND c.capability_id=? AND json_extract(c.limits_json,'$.package_digest')=?
         AND c.state='ended' AND (c.dispatch<>'not_sent' OR json_extract(c.limits_json,'$.dispatch_claim')=1)
-        AND json_extract(c.limits_json,'$.effect') IN ('task-write','external-write')
-        AND ${workspaceCallSql('c')}`).get(receipt.operationId, receipt.task, receipt.capability, receipt.packageDigest) as Row | undefined
+        AND ${workspacePluginWriteSql('c')}`).get(receipt.operationId, receipt.task, receipt.capability, receipt.packageDigest) as Row | undefined
       if (!row) return unavailable()
       if (row.execution !== 'unknown') { if (row.result_json) return JSON.parse(row.result_json); return unavailable() }
       const result = { request_type: 'call', operation_id: receipt.operationId, execution: receipt.execution, delivery: 'delivered',

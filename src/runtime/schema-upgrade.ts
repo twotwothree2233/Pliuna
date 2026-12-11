@@ -67,13 +67,19 @@ function installWorkspaceQueries(db: Database.Database): void {
   if (!indexed) db.exec('INSERT OR IGNORE INTO workspace_page_publications SELECT * FROM workspace_page_publication_items')
 }
 
-export function assertCurrentBusinessFormat(db: Database.Database): void {
-  if (readBusinessSchema(db) !== 2 || !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runner_content_removals'").get())
+function assertBusinessV2(db: Database.Database): void {
+  if (readBusinessSchema(db) !== 2 || !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runner_content_removals'").get())
     fail('SCHEMA_VERSION', 'This workspace uses a pre-release format. Open a workspace created with the current format.')
 }
 
+export function assertCurrentBusinessFormat(db: Database.Database): void {
+  assertBusinessV2(db)
+  const tables = db.prepare("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('harness_runs','harness_delivery_receipts')").pluck().get()
+  if (tables !== 2) fail('SCHEMA_VERSION', 'This workspace uses a pre-release format. Open a workspace created with the current format.')
+}
+
 function installBusinessExtensions(db: Database.Database): void {
-  assertCurrentBusinessFormat(db)
+  assertBusinessV2(db)
   db.transaction(() => {
     installChapterSchema(db)
     installContentTreeSchema(db)
@@ -134,10 +140,13 @@ function configure(db: Database.Database): void {
 }
 
 export function openBusinessDatabase(root: string, file: string): Database.Database {
-  const path = managedRegularFile(root, file), db = new Database(path, { fileMustExist: true })
+  const path = managedRegularFile(root, file)
+  const probe = new Database(path, { fileMustExist: true, readonly: true })
+  try { assertCurrentBusinessFormat(probe) } finally { probe.close() }
+  // Closing the raw permission-check descriptor can release SQLite's process locks.
+  protectPrivatePath(path, 'file')
+  const db = new Database(path, { fileMustExist: true })
   try {
-    protectPrivatePath(path, 'file')
-    if (readBusinessSchema(db) !== 2) fail('SCHEMA_VERSION', 'Current runtime requires business schema v2')
     hasV2Writes(db)
     configure(db)
     installBusinessExtensions(db)
@@ -148,18 +157,22 @@ export function openBusinessDatabase(root: string, file: string): Database.Datab
 // The caller holds ownDirectory for this entire operation and runtime lifetime.
 export function prepareBusinessDatabase(root: string, journal: RestoreJournal, plugins: () => PluginCopy[] = () => [], currentFormatOnly = false): Database.Database {
   const path = managedRegularFile(root, journal.selected()), present = entryExistsSync(path)
-  let db = new Database(path, { fileMustExist: present })
+  let db = new Database(path, { fileMustExist: present, readonly: present })
   let switched = false, prepared = false
   try {
+    const schema = present && db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'").get()
+    if (present) {
+      if (!schema && (db.prepare('SELECT count(*) AS n FROM sqlite_master').get() as { n: number }).n) fail('SCHEMA_VERSION', 'Existing database has no supported business schema')
+      if (schema && currentFormatOnly) assertCurrentBusinessFormat(db)
+      db.close()
+    }
     protectPrivatePath(path, 'file')
-    const schema = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'").get()
+    if (present) db = new Database(path, { fileMustExist: true })
     if (!schema) {
-      if ((db.prepare('SELECT count(*) AS n FROM sqlite_master').get() as { n: number }).n) fail('SCHEMA_VERSION', 'Existing database has no supported business schema')
       configure(db)
       db.transaction(() => { db.exec(coreSql); upgradeCandidate(db, null) })()
       return db
     }
-    if (currentFormatOnly) assertCurrentBusinessFormat(db)
     if (readBusinessSchema(db) === 2) { hasV2Writes(db); configure(db); installBusinessExtensions(db); return db }
 
     db.exec('BEGIN EXCLUSIVE')

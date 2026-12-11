@@ -30,7 +30,7 @@ import type { HarnessTool,ReviewRequest,ToolScope,ToolWaitScope } from './harnes
 import { harnessCursor,harnessEvents,harnessTaskProjection } from './harness/projection'
 import type { ContentAdapter,ContentAuthority } from './harness/structured-content'
 import { answerReceipt,saveAnswerReceipt } from './learning/answer-intents'
-import { currentLearningPageSql,currentLearningRunSql,currentWorkspacePageSql,isCurrentLearningRun,workspaceActionSql,workspaceAnswerEventSql,workspaceCallSql,workspaceResourceRowSql } from './learning/harness-identity'
+import { currentLearningPageSql,currentLearningRunSql,currentWorkspacePageSql,isCurrentLearningRun,learningPageReceiptBindingSql,workspaceActionSql,workspaceAnswerEventSql,workspaceCallSql,workspaceResourceRowSql } from './learning/harness-identity'
 import { filterWorkspaceLayout,workspaceViewIds } from './workspace-layout'
 import { LearningToolGrant } from './learning/harness-permissions'
 import { LearningHarnessRuntime } from './learning/harness-runtime'
@@ -1258,12 +1258,13 @@ export class RuntimeStore {
     const saved = JSON.parse(this.one('SELECT evidence_snapshot_json FROM view_history WHERE id=? AND task_id=?', history, task).evidence_snapshot_json)
     return (saved.learning_sources ?? []).map((ref: import('../shared/types').SourceRef) => this.learningHarness.exportCitation(task, ref))
   }
-  private learningPublicationPending(task: string, view: string): boolean {
-    return !!this.db.prepare(`SELECT 1 FROM view_history h JOIN harness_delivery_receipts published ON published.business_ref=h.id AND published.slot_key LIKE 'page/%'
-      JOIN harness_runs r ON r.id=published.run_id AND r.task_id=h.task_id
+  private learningPublicationPending(task: string, history: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM view_history h
+      JOIN harness_delivery_receipts published ON ${learningPageReceiptBindingSql('published', 'h')}
+      JOIN harness_runs r ON r.id=published.run_id AND r.task_id=h.task_id AND ${currentLearningRunSql('r')}
       JOIN harness_slots s ON s.run_id=r.id AND s.required=1
       LEFT JOIN harness_delivery_receipts confirmed ON confirmed.run_id=s.run_id AND confirmed.slot_key=s.slot_key
-      WHERE h.task_id=? AND h.view_id=? AND confirmed.run_id IS NULL LIMIT 1`).get(task, view)
+      WHERE h.task_id=? AND h.id=? AND confirmed.run_id IS NULL LIMIT 1`).get(task, history)
   }
   private checkViewExport(task: string, view: Row): Row {
     const historical = view.view_id !== undefined
@@ -1274,7 +1275,7 @@ export class RuntimeStore {
     const bundle = this.bundle(view.bundle_resource_id)
     checkPersonalBindings(this.db, task, bundle)
     const diagnostics: import('./static-export').ExportIssue[] = []
-    const generated = generateExport({ root: this.root, title: this.task(task).title, resources: [...resources.values()], views: [{ bundle_id: view.bundle_resource_id, resource_ids: resourceIds, fragment_ids: bundle.export.filter(f => f.category === 'learning').map(f => f.id), citations: this.exportCitations(task, history.id), publication_pending: this.learningPublicationPending(task, historical ? view.view_id : view.id) }], answers: [] }, issue => diagnostics.push(issue))
+    const generated = generateExport({ root: this.root, title: this.task(task).title, resources: [...resources.values()], views: [{ bundle_id: view.bundle_resource_id, resource_ids: resourceIds, fragment_ids: bundle.export.filter(f => f.category === 'learning').map(f => f.id), citations: this.exportCitations(task, history.id), publication_pending: this.learningPublicationPending(task, history.id) }], answers: [] }, issue => diagnostics.push(issue))
     return { id: view.id, revision, view_id: historical ? view.view_id : view.id, history_id: history.id, selection: 'default-learning-only', complete: generated.issues.length === 0, issues: diagnostics, issue_codes: generated.issues, excluded_personal_fragments: bundle.export.filter(f => ['answer', 'feedback', 'mixed_personal'].includes(f.category)).map(f => f.id), notice: 'Checks this View revision only, not a saved file or semantic classification. No export job was created.' }
   }
   private resolveExportSelection(r: Row): { rows: Row[]; selected: SelectedExportAnswer[]; materials: ExportMaterialBinding[]; resources: Map<string, any>; input: ExportInput } {
@@ -1343,7 +1344,7 @@ export class RuntimeStore {
     const input: ExportInput = {
       root: this.root, title: task.title, resources: [...resources.values()], ...(documents.length ? { materials: documents.map(document => document.material) } : {}),
       views: rows.map(v => ({ bundle_id: v.bundle_resource_id, resource_ids: v.resource_ids, fragment_ids: v.fragments.map((f: Row) => f.id),
-        citations: v.fragments.length ? this.exportCitations(r.task_id, v.history_id) : [], publication_pending: this.learningPublicationPending(r.task_id, v.id) })),
+        citations: v.fragments.length ? this.exportCitations(r.task_id, v.history_id) : [], publication_pending: this.learningPublicationPending(r.task_id, v.history_id) })),
       answers: selected.map(answer => answer.input)
     }
     return { rows, selected, materials: documents.map(document => document.binding), resources, input }

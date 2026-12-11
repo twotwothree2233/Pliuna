@@ -104,7 +104,7 @@ export class RecoveryManager {
     try {
       try { assertCurrentBusinessFormat(copy) }
       catch (error) { if (error instanceof ContractError && error.code === 'SCHEMA_VERSION') return false; throw error }
-      return currentFormFeedbackLayout(copy) && currentMaterialRegistration(copy) && !!copy.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='harness_runs'").get()
+      return currentFormFeedbackLayout(copy) && currentMaterialRegistration(copy)
     } finally { copy.close() }
   }
   private verify(point: Point): void {
