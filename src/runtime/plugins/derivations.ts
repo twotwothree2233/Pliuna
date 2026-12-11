@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3'
 import { assertContract, ContractError } from '../../shared/validation'
 import { fileLstatSync as lstatSync } from '../../platform/files'
 import { join } from 'node:path'
+import { workspaceCallSql } from '../learning/harness-identity'
 import { verifyPluginFile, pluginFileIdentity } from './resource-reader'
 
 type Row = Record<string, any>
@@ -10,6 +11,8 @@ type Proposal = { task_id: string; input_resource_id: string; output_resource_id
 const fail = (): never => { throw new ContractError('DERIVATION_INVALID', 'Derived material provenance is unavailable or changed; no repair or recursive protection was applied') }
 const identity = (row: Row): Identity => ({ id: row.id, sha256: row.sha256, byte_length: row.byte_length })
 const equal = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+const workspaceDerivations = `FROM records d JOIN calls c ON c.id=json_extract(d.payload_json,'$.call_id')
+  AND c.task_id=d.task_id WHERE d.task_id=? AND d.kind='material.derived' AND ${workspaceCallSql('c')}`
 
 export class PluginDerivations {
   private reads = new Map<string, Map<string, Identity>>()
@@ -79,14 +82,15 @@ export class PluginDerivations {
     }
   }
   forOutput(task: string, output: string): Row | null {
-    const rows = this.db.prepare("SELECT payload_json FROM records WHERE task_id=? AND kind='material.derived' AND json_extract(payload_json,'$.output.id')=? ORDER BY sequence DESC LIMIT 2").all(task, output) as Row[]
+    const rows = this.db.prepare(`SELECT d.payload_json ${workspaceDerivations}
+      AND json_extract(d.payload_json,'$.output.id')=? ORDER BY d.sequence DESC LIMIT 2`).all(task, output) as Row[]
     if (rows.length > 1) fail()
     return rows.length ? this.validate(task, JSON.parse(rows[0]!.payload_json)) : null
   }
   pdfIndex(task: string, input: string, output?: string) {
-    const row = this.db.prepare(`SELECT payload_json FROM records WHERE task_id=? AND kind='material.derived'
-      AND json_extract(payload_json,'$.input.id')=? AND (? IS NULL OR json_extract(payload_json,'$.output.id')=?)
-      ORDER BY sequence DESC LIMIT 1`).get(task, input, output ?? null, output ?? null) as { payload_json: string } | undefined
+    const row = this.db.prepare(`SELECT d.payload_json ${workspaceDerivations}
+      AND json_extract(d.payload_json,'$.input.id')=? AND (? IS NULL OR json_extract(d.payload_json,'$.output.id')=?)
+      ORDER BY d.sequence DESC LIMIT 1`).get(task, input, output ?? null, output ?? null) as { payload_json: string } | undefined
     if (!row) return null
     const value = this.validate(task, JSON.parse(row.payload_json))
     return { input: value.input as Identity, output: value.output as Identity, pages: value.pages as Proposal['pages'], partial: value.partial as boolean }
@@ -98,7 +102,8 @@ export class PluginDerivations {
     return navigation
   }
   fromInput(task: string, input: string): Row {
-    const rows = this.db.prepare("SELECT id,sequence,payload_json FROM records WHERE task_id=? AND kind='material.derived' AND json_extract(payload_json,'$.input.id')=? ORDER BY sequence DESC LIMIT 21").all(task, input) as Row[]
+    const rows = this.db.prepare(`SELECT d.id,d.payload_json ${workspaceDerivations}
+      AND json_extract(d.payload_json,'$.input.id')=? ORDER BY d.sequence DESC LIMIT 21`).all(task, input) as Row[]
     return { items: rows.slice(0, 20).map(row => { const value = this.validate(task, JSON.parse(row.payload_json)); return { event_id: row.id, resource_id: value.output.id, call_id: value.call_id, partial: value.partial, plugin_version: value.plugin_version } }), truncated: rows.length > 20, notice: 'Only the latest 20 derived results are listed. Older provenance remains in the original event records. No automatic reuse or parsing.' }
   }
 }

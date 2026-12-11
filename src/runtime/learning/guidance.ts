@@ -8,6 +8,7 @@ import { ContractError } from '../../shared/validation'
 import { ContentService } from '../harness/content-service'
 import type { ContentAuthority } from '../harness/structured-content'
 import { confirmedHarnessAnswerSql } from '../runner/conversation'
+import { currentWorkspacePageSql } from './harness-identity'
 import type { LearningMaterials } from './materials'
 
 type Question = NonNullable<Extract<GuidanceSelection, { kind: 'new' }>['question']>
@@ -87,7 +88,8 @@ export class LearningGuidance {
 
   private question(task: string, question: Question) {
     const saved = this.db.prepare(`SELECT v.bundle_resource_id FROM views v JOIN surfaces s ON s.id=v.surface_id
-      WHERE s.task_id=? AND v.id=? AND v.revision=?`).pluck().get(task, question.view_id, question.revision) as string | undefined
+      WHERE s.task_id=? AND v.id=? AND v.revision=?
+      AND ${currentWorkspacePageSql('s.task_id', 'v.id', 'v.revision')}`).pluck().get(task, question.view_id, question.revision) as string | undefined
     const bundle = saved ? this.readBundle(saved) : unavailable('LEARNING_QUESTION_CHANGED')
     if (!bundle.forms.some(form => form.id === question.form_id)) return unavailable('LEARNING_QUESTION_CHANGED')
     return { html: bundle.html, form: question.form_id }

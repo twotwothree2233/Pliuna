@@ -11,6 +11,7 @@ import type { PluginControl } from '../../src/runtime/plugins/control'
 import type { PluginProcesses } from '../../src/runtime/plugins/process'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import type { Snapshot, TaskListItem, TaskMessagePage, TaskMessageText } from '../../src/shared/types'
+import installedSummary from '../fixtures/contracts/13-installed-summary.json'
 let store: RuntimeStore, db: Database.Database, directory: string, task: Snapshot, other: Snapshot
 beforeEach(() => {
   vi.useFakeTimers(); directory = mkdtempSync(join(tmpdir(), 'pliuna-query-')); store = new RuntimeStore(directory)
@@ -321,6 +322,15 @@ it('keeps retired executions out of the workspace while preserving original fact
   expect(() => read('action', action.operation_id)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
   expect(db.prepare('SELECT result FROM actions WHERE id=?').get(action.operation_id)).toEqual({ result: 'success' })
   expect(() => query({ type: 'read', input: { target: { kind: 'action', id: action.operation_id } } }, other.task.id)).toThrow()
+})
+
+it('does not expose a retired summary through either query route', () => {
+  const taskId = task.task.id, insert = db.prepare('INSERT INTO records VALUES (?,?,?,?,?,?)')
+  insert.run('legacy-summary', taskId, 9, 'context.summary.installed', JSON.stringify(installedSummary), installedSummary.installed_at)
+  expect(list('summary')).toEqual({ items: [], next_cursor: null })
+  expect(list('event').items).not.toContainEqual(expect.objectContaining({ id: 'legacy-summary' }))
+  for (const kind of ['summary', 'event']) expect(() => read(kind, 'legacy-summary')).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  expect(db.prepare('SELECT kind FROM records WHERE id=?').pluck().get('legacy-summary')).toBe('context.summary.installed')
 })
 
 it('hides retired editing records and candidate Bundles without hiding ordinary resources', () => {

@@ -5,7 +5,7 @@ import { ContractError, validateModel } from '../../shared/validation'
 import type { ExecutionScope, ModelRequest } from '../../shared/contracts.generated'
 import { captureExecutionScope } from '../model/request-evidence'
 import { ToolOutcomeError } from '../harness/tool-feedback'
-import { currentLearningRunSql } from '../learning/harness-identity'
+import { workspaceCallSql } from '../learning/harness-identity'
 import { readOnlyToolResult } from '../model/tool-input'
 import type { ToolAccountingPhase } from '../runner/budget-accounting'
 import type { PluginControl } from './control'
@@ -48,17 +48,15 @@ export class PluginCalls {
     // Lost plugin effects must not stall unrelated model or document work.
     const effect = resolved.capability.effect
     const checkScope = (excluding = '') => {
-      if (!source.harness) return
       if (this.db.prepare(`SELECT 1 FROM cleanup_jobs WHERE owner_kind='plugin_instance' AND state!='done'
         AND json_extract(detail_json,'$.instance_key')=? LIMIT 1`).get(instanceKey))
         throw new ContractError('PLUGIN_CLEANUP_PENDING', 'Wait for cleanup of this plugin instance.')
       if (effect === 'read') return
       const conflict = this.db.prepare(`SELECT c.id FROM calls c
-        JOIN harness_runs h ON h.id=json_extract(c.limits_json,'$.harness.run_id') AND h.task_id=c.task_id
-          AND h.request_id=json_extract(c.limits_json,'$.harness.request_id') AND ${currentLearningRunSql('h')}
         WHERE c.id<>? AND json_extract(c.limits_json,'$.instance_key')=?
         AND json_extract(c.limits_json,'$.effect') IN ('task-write','external-write')
         AND (c.execution='unknown' OR c.state<>'ended' AND (c.dispatch<>'not_sent' OR json_extract(c.limits_json,'$.dispatch_claim')=1))
+        AND ${workspaceCallSql('c')}
         ORDER BY c.rowid LIMIT 1`).pluck().get(excluding, instanceKey) as string | undefined
       if (!conflict) return
       const shared = copy.manifest.access_level === 'global'
@@ -75,7 +73,7 @@ export class PluginCalls {
     this.db.transaction(() => {
       source.accountTool?.(id, 'reserved')
       const input = JSON.stringify({ arguments: args, references })
-      if (!resume) this.db.prepare("INSERT INTO calls (id,task_id,run_id,parent_call_id,instance_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES (?,?,?,?,?,?,'registered','not_sent','pending',?,?,1,?)").run(id, task, source.run_id, source.parent_call_id ?? null, source.instance_id ?? null, capabilityId, input, JSON.stringify({ ...defaults, package_digest: resolved.digest, plugin_version: copy.manifest.version, runtime_epoch: this.epoch, chain: entry.source.chain, instance_key: instanceKey, ...(owner ? { owner } : {}), ...(source.harness ? { harness: source.harness, effect, dispatch_guard: 1 } : {}), ...(prepared && 'approval' in prepared && effect !== 'read' ? { staged_approval: true } : {}) }), now())
+      if (!resume) this.db.prepare("INSERT INTO calls (id,task_id,run_id,parent_call_id,instance_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES (?,?,?,?,?,?,'registered','not_sent','pending',?,?,1,?)").run(id, task, source.run_id, source.parent_call_id ?? null, source.instance_id ?? null, capabilityId, input, JSON.stringify({ ...defaults, package_digest: resolved.digest, plugin_version: copy.manifest.version, runtime_epoch: this.epoch, chain: entry.source.chain, instance_key: instanceKey, effect, dispatch_guard: 1, ...(owner ? { owner } : {}), ...(source.harness ? { harness: source.harness } : {}), ...(prepared && 'approval' in prepared && effect !== 'read' ? { staged_approval: true } : {}) }), now())
       else {
         const original = this.db.prepare(`SELECT a.id,a.request_json FROM calls c JOIN actions a ON a.call_id=c.id AND a.task_id=c.task_id
           WHERE c.id=? AND c.task_id=? AND c.capability_id=? AND c.input_json=? AND c.state='waiting' AND c.dispatch='not_sent' AND c.commit_valid=1
@@ -122,7 +120,7 @@ export class PluginCalls {
       this.db.prepare("UPDATE calls SET state='executing',wait_reason=NULL WHERE id=?").run(id)
       const beforeDispatch = this.db.transaction(() => {
         valid(); checkScope(id); this.references(task, references)
-        if (source.harness && effect !== 'read') {
+        if (effect !== 'read') {
           const claim = this.db.prepare(`UPDATE calls SET limits_json=json_set(limits_json,'$.dispatch_claim',1,'$.dispatch_guard',1) WHERE id=? AND state='executing' AND dispatch='not_sent' AND commit_valid=1 AND json_type(limits_json,'$.dispatch_claim') IS NULL`).run(id)
           if (!claim.changes) throw new ContractError('PLUGIN_SOURCE_INVALID', 'The original operation cannot dispatch again.')
         }
@@ -167,7 +165,8 @@ export class PluginCalls {
       if (this.closed) throw error
       const row = this.db.prepare("SELECT dispatch,state,result_json,json_extract(limits_json,'$.dispatch_claim') AS claimed FROM calls WHERE id=?").get(id) as Row
       if (row.state === 'ended' && row.result_json) return JSON.parse(row.result_json)
-      const execution = returned ? 'success' : row.claimed ? 'unknown' : row.dispatch === 'not_sent' ? 'not_executed' : controller.signal.aborted && (!entry.ended_reason || ['PLUGIN_PROCESS_REVOKED', 'PLUGIN_TASK_STOPPED', 'PLUGIN_HOST_CLOSED'].includes(entry.ended_reason)) ? 'cancelled' : error instanceof RpcError ? 'failure' : 'unknown'
+      const uncertainDispatch = row.claimed && (source.harness || row.dispatch === 'not_sent')
+      const execution = returned ? 'success' : uncertainDispatch ? 'unknown' : row.dispatch === 'not_sent' ? 'not_executed' : controller.signal.aborted && (!entry.ended_reason || ['PLUGIN_PROCESS_REVOKED', 'PLUGIN_TASK_STOPPED', 'PLUGIN_HOST_CLOSED'].includes(entry.ended_reason)) ? 'cancelled' : error instanceof RpcError ? 'failure' : 'unknown'
       const delivery = returned || (error instanceof ContractError && error.code === 'PLUGIN_OUTPUT_INVALID') ? 'failed' : 'delivered'
       const declaredCode = error instanceof RpcError && /^[A-Za-z][A-Za-z0-9_.-]{0,99}$/.test(error.message) && resolved.capability.errors.includes(error.message) ? error.message : undefined
       const contract = error instanceof ContractError ? error : undefined
@@ -238,10 +237,7 @@ export class PluginCalls {
     return this.db.prepare(`SELECT c.id,c.task_id,c.capability_id,c.state,c.execution,
       json_extract(c.limits_json,'$.package_digest') AS package_digest,json_extract(c.limits_json,'$.effect') AS effect,
       (c.dispatch<>'not_sent' OR COALESCE(json_extract(c.limits_json,'$.dispatch_claim'),0)=1) AS may_have_dispatched
-      FROM calls c JOIN harness_runs h ON h.id=json_extract(c.limits_json,'$.harness.run_id') AND h.task_id=c.task_id
-      AND h.request_id=json_extract(c.limits_json,'$.harness.request_id') AND ${currentLearningRunSql('h')}
-      JOIN requests q ON q.id=h.request_id AND q.task_id=h.task_id
-      WHERE c.id=? AND c.task_id=?`).get(operationId, task) as OriginalPluginCall | undefined
+      FROM calls c WHERE c.id=? AND c.task_id=? AND ${workspaceCallSql('c')}`).get(operationId, task) as OriginalPluginCall | undefined
   }
   /** Called only by a host adapter that has independently verified the original effect. This never sends a plugin request. */
   confirmOriginal(receipt: VerifiedPluginReceipt, authorize: () => void = () => {}): unknown {
@@ -249,11 +245,10 @@ export class PluginCalls {
     return this.db.transaction(() => {
       authorize()
       const row = this.db.prepare(`SELECT c.execution,c.dispatch,c.result_json FROM calls c
-        JOIN harness_runs h ON h.id=json_extract(c.limits_json,'$.harness.run_id') AND h.task_id=c.task_id
-          AND h.request_id=json_extract(c.limits_json,'$.harness.request_id') AND ${currentLearningRunSql('h')}
         WHERE c.id=? AND c.task_id=? AND c.capability_id=? AND json_extract(c.limits_json,'$.package_digest')=?
         AND c.state='ended' AND (c.dispatch<>'not_sent' OR json_extract(c.limits_json,'$.dispatch_claim')=1)
-        AND json_extract(c.limits_json,'$.effect') IN ('task-write','external-write')`).get(receipt.operationId, receipt.task, receipt.capability, receipt.packageDigest) as Row | undefined
+        AND json_extract(c.limits_json,'$.effect') IN ('task-write','external-write')
+        AND ${workspaceCallSql('c')}`).get(receipt.operationId, receipt.task, receipt.capability, receipt.packageDigest) as Row | undefined
       if (!row) return unavailable()
       if (row.execution !== 'unknown') { if (row.result_json) return JSON.parse(row.result_json); return unavailable() }
       const result = { request_type: 'call', operation_id: receipt.operationId, execution: receipt.execution, delivery: 'delivered',

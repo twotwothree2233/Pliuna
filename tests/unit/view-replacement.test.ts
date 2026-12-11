@@ -1,4 +1,4 @@
-import { closeStorageFixture, fixturePluginStorageAction, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
+import { closeStorageFixture, fixturePluginStorageAction, fixtureStorageOperation, openStorageFixture, publishStorageFixtureView } from '../helpers/business-fixture'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -254,6 +254,31 @@ describe('Surface removal and layout', () => {
     ] } }); await tick(); approve(store, task); await tick(); await respond(store, task)
     expect((await result).error).toBeUndefined(); const next = store.snapshot(task.task.id)
     expect(next.surface.layout!.slots[0]!.groups[0]).toMatchObject({ type: 'responsive_columns', views: [next.views[0]!.id, current.views[0]!.id] })
+  })
+  it('reorders the current pages without requiring or accepting retired page locators', async () => {
+    const { store, task, run, path } = setup(), current = store.snapshot(task.task.id).views[0]!.id
+    const prior = publishStorageFixtureView(store, task.task.id, run, bundle('Retired material')) as { action_id: string; views: { view_id: string }[] }
+    const retired = prior.views[0]!.view_id, db = new Database(join(path, 'pliuna.sqlite'))
+    try {
+      db.prepare("UPDATE actions SET source_json=json_set(source_json,'$.owner.run_id',?) WHERE id=?").run(run, prior.action_id)
+      db.prepare('UPDATE surfaces SET layout_json=? WHERE id=?').run(JSON.stringify({ slots: [{ id: 'main', groups: [{
+        id: 'columns', type: 'responsive_columns', views: [retired, current], column_weights: [3, 1],
+      }] }] }), task.surface.id)
+      const snapshot = store.snapshot(task.task.id)
+      const change = (ids: string[]) => invoke(store, task, { type: 'write', input: { type: 'surface.update', surface_id: snapshot.surface.id,
+        expected_revision: snapshot.surface.revision, operations: [{ type: 'layout.set', layout: { slots: [{ slot_id: 'main', groups: [{
+          id: 'columns', mode: 'responsive_columns', gap: 'medium', align: 'stretch', column_weights: ids.map(() => 2),
+          views: ids.map(view_id => ({ type: 'existing', view_id })),
+        }] }] } }],
+      } })
+      expect((await change([current, retired])).error).toMatchObject({ code: 'INVALID_LAYOUT' })
+      const update = change([current]); await tick(); approve(store, task); await tick(); await respond(store, task)
+      expect((await update).error).toBeUndefined()
+      expect(store.snapshot(task.task.id).surface.layout!.slots[0]!.groups).toMatchObject([{ id: 'columns', views: [current], column_weights: [2] }])
+      const stored = JSON.parse(db.prepare('SELECT layout_json FROM surfaces WHERE id=?').pluck().get(task.surface.id) as string)
+      expect(stored.slots[0].groups[1]).toMatchObject({ id: expect.not.stringMatching(/^columns$/), views: [retired], column_weights: [3] })
+      expect(db.prepare('SELECT id FROM views WHERE id=?').pluck().get(retired)).toBe(retired)
+    } finally { db.close() }
   })
   it('rejects omitted, cross-task, duplicate and removed layout references before registration', async () => {
     for (const mode of ['omitted', 'foreign', 'duplicate', 'removed']) {

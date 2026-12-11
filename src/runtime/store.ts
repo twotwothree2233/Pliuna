@@ -17,7 +17,6 @@ import { checkPersonalBindings,loadBundleSource,type BundleSource } from './bund
 import { captureEvidence,checkEvidence,historyValue,saveHistory } from './evidence'
 import { ExportChecks,captureCheck,type CheckRunner } from './export-check'
 import { backgroundCheck } from './export-check-runner'
-import { exportCompositionIssue,exportCompositionSummary,type FrozenExportComposition } from './export-composition'
 import { ExportControl,type ExportAnswerBinding,type ExportJob,type ExportSelectionBindings } from './export-control'
 import { generateExport,type ExportGeneration,type ExportInput,type ExportRunner } from './export-generation'
 import { runtimeFeatures,type RuntimeFeatures } from './features'
@@ -25,6 +24,7 @@ import { newTestIdentityEncoding } from './file-format'
 import { RestrictedGc } from './gc'
 import { contentBlocks } from './harness/content-index'
 import { executionFlow,parseExecutionFlow } from './harness/execution-flow'
+import { ToolOutcomeError } from './harness/tool-feedback'
 import type { HarnessRun } from './harness/kernel'
 import type { HarnessTool,ReviewRequest,ToolScope,ToolWaitScope } from './harness/model-turn'
 import { harnessCursor,harnessEvents,harnessTaskProjection } from './harness/projection'
@@ -48,10 +48,8 @@ import { MaterialImports } from './material-imports'
 import { ModelError,type ChatMessage } from './model/adapter'
 import { correctionMessage } from './model/approval-correction'
 import { approvalFormatFailure,approvalInput,approvalToolsDiagnostic,type ApprovalEvaluation } from './model/approval-input'
-import { interactions,recordedMessage,type HistoryRecord,type InstalledSummary } from './model/recorded-history'
 import approvalTemplate from './model/prompts/approval-v0.1.txt?raw'
 import { ReadCursors } from './model/read-cursor'
-import { RepresentationPager } from './model/representation'
 import type { RequestLink } from './model/request-evidence'
 import { captureExecutionScope } from './model/request-evidence'
 import { rejectedTools } from './model/result-input'
@@ -86,7 +84,6 @@ import { applyContentOperations } from './runner/content-tree'
 import { treeChapters } from './runner/tree-chapters'
 import { captureConversation } from './runner/conversation'
 import { currentConversationMessage,latestConversationMessages,learningSourceReference } from './runner/conversation-query'
-import { freezeExportComposition } from './runner/export-selection'
 import { validateManagedBundleInput } from './managed-bundle-input'
 import { assertLearningPreflight,openBusinessDatabase,prepareBusinessDatabase,purgeRunnerTask } from './schema-upgrade'
 import { boundedRecent,snapshotValue } from './snapshot-summary'
@@ -150,7 +147,6 @@ function approvalOperation(policy: string, input: unknown, effective?: unknown):
 }
 
 export class RuntimeStore {
-  private summaryPager = new RepresentationPager()
   private readCursors = new ReadCursors()
   private db!: Database.Database
   private owner: Database.Database
@@ -466,7 +462,8 @@ export class RuntimeStore {
         },
         checkApproval: (owner, request) => this.checkApproval(owner, request, task, null, 'plugin-invoke-v1')
       }, call => { if (this.pluginChildOwners.size >= 1000) this.pluginChildOwners.delete(this.pluginChildOwners.keys().next().value!); this.pluginChildOwners.set(call, identity.instance_id) }).catch(error => {
-        if (!this.closed) this.db.prepare("UPDATE actions SET state='ended',result='not_executed',commit_valid=0,result_json=?,ended_at=? WHERE id=? AND state!='ended'").run(json({ code: error instanceof ContractError ? error.code : 'PLUGIN_CALL_FAILED' }), now(), action)
+        if (!this.closed) this.db.prepare("UPDATE actions SET state='ended',result='not_executed',commit_valid=0,result_json=?,ended_at=? WHERE id=? AND state!='ended'").run(json({ code: error instanceof ContractError ? error.code : 'PLUGIN_CALL_FAILED',
+          ...(error instanceof ToolOutcomeError ? { message: error.message, suggestion: error.suggestion, details: error.details } : {}) }), now(), action)
       }).finally(() => {
         controller.abort(); this.pluginIndependentCalls.delete(action)
         if (!this.closed) { const row = this.one('SELECT result FROM actions WHERE id=?', action); this.pluginProcesses.changed(identity, action, row.result ?? 'unknown') }
@@ -1130,7 +1127,6 @@ export class RuntimeStore {
     this.materials = new MaterialImports(this.db, this.root, this.epoch, this.storage, this.journal, (task, kind, data) => { this.record(task, kind, data) })
     this.storage.pause(true)
     this.queries.rebind(this.db)
-    this.summaryPager.reset()
     this.readCursors.reset()
     this.initializePlugins()
     this.initializeRequests()
@@ -1281,7 +1277,7 @@ export class RuntimeStore {
     const generated = generateExport({ root: this.root, title: this.task(task).title, resources: [...resources.values()], views: [{ bundle_id: view.bundle_resource_id, resource_ids: resourceIds, fragment_ids: bundle.export.filter(f => f.category === 'learning').map(f => f.id), citations: this.exportCitations(task, history.id), publication_pending: this.learningPublicationPending(task, historical ? view.view_id : view.id) }], answers: [] }, issue => diagnostics.push(issue))
     return { id: view.id, revision, view_id: historical ? view.view_id : view.id, history_id: history.id, selection: 'default-learning-only', complete: generated.issues.length === 0, issues: diagnostics, issue_codes: generated.issues, excluded_personal_fragments: bundle.export.filter(f => ['answer', 'feedback', 'mixed_personal'].includes(f.category)).map(f => f.id), notice: 'Checks this View revision only, not a saved file or semantic classification. No export job was created.' }
   }
-  private resolveExportSelection(r: Row): { rows: Row[]; selected: SelectedExportAnswer[]; materials: ExportMaterialBinding[]; resources: Map<string, any>; input: ExportInput; composition?: FrozenExportComposition } {
+  private resolveExportSelection(r: Row): { rows: Row[]; selected: SelectedExportAnswer[]; materials: ExportMaterialBinding[]; resources: Map<string, any>; input: ExportInput } {
     const hasMaterials = Object.hasOwn(r, 'material_selection'), uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
     const fields = Object.keys(r).filter(key => !['offset', 'feedback_ids', 'material_selection'].includes(key)).sort().join(',')
     if (!['answer_ids,task_id,type', 'answer_ids,task_id,type,view_ids', 'answer_ids,expected_revision,task_id,type,view_ids', 'answer_ids,expected_revision,fragment_selection,task_id,type,view_ids'].includes(fields) || (r.view_ids !== undefined && (!Array.isArray(r.view_ids) || !hasMaterials && !r.view_ids.length || r.view_ids.length > 50 || new Set(r.view_ids).size !== r.view_ids.length || r.view_ids.some((value: unknown) => typeof value !== 'string'))) || !Array.isArray(r.answer_ids) || r.answer_ids.length > 50 || new Set(r.answer_ids).size !== r.answer_ids.length || r.answer_ids.some((x: unknown) => typeof x !== 'string')) fail('INVALID_REQUEST', 'Invalid export selection')
@@ -1310,7 +1306,6 @@ export class RuntimeStore {
         if (fragment.category !== 'learning' && (!fragment.personal_binding || !r.answer_ids.includes(fragment.personal_binding.answer_id))) fail('EXPORT_PERSONAL_SELECTION_REQUIRED', 'Explicitly select the matching answer and original question for each personal fragment')
         return fragment
       }) : bundle.export.filter(f => f.category === 'learning')).map((f: Bundle['export'][number]) => ({ id: f.id, category: f.category, ...(f.personal_binding ? { personal_binding: f.personal_binding } : {}) }))
-      v.learning_complete = v.fragments.length > 0 && bundle.export.filter(f => f.category === 'learning').every(fragment => v.fragments.some((selected: Row) => selected.id === fragment.id))
     })
     let answerBytes = 0
     const countAnswerBytes = (bytes: number) => {
@@ -1351,9 +1346,7 @@ export class RuntimeStore {
         citations: v.fragments.length ? this.exportCitations(r.task_id, v.history_id) : [], publication_pending: this.learningPublicationPending(r.task_id, v.id) })),
       answers: selected.map(answer => answer.input)
     }
-    const composition = rows.length ? freezeExportComposition(this.db, this.epoch, r.task_id, rows.map(view => ({ id: view.id, revision: view.revision, bundle_resource_id: view.bundle_resource_id, learning_complete: view.learning_complete }))) : undefined
-    if (composition) input.composition = composition
-    return { rows, selected, materials: documents.map(document => document.binding), resources, input, ...(composition ? { composition } : {}) }
+    return { rows, selected, materials: documents.map(document => document.binding), resources, input }
   }
   private assertExportSelectionReadable(job: ExportJob): void {
     const fixed = job.snapshot as ExportSelectionBindings | null
@@ -1451,25 +1444,24 @@ export class RuntimeStore {
     }
     if (r.type === 'export.check') {
       if (r.offset !== undefined && (!Number.isSafeInteger(r.offset) || r.offset < 0)) fail('INVALID_REQUEST', 'Invalid export diagnosis offset')
-      const resolved = this.resolveExportSelection(r), { input, composition } = resolved
+      const resolved = this.resolveExportSelection(r), { input } = resolved
       const issues: Row[] = []
       const generated = generateExport(input, issue => issues.push(this.exportDiagnostic(issue, resolved)))
-      for (const code of exportCompositionIssue(composition)) issues.push({ code, source: 'composition' })
       const offset = r.offset ?? 0
-      return { complete: generated.issues.length === 0 && !exportCompositionIssue(composition).length, selection_hash: createHash('sha256').update(json([input, issues, generated.issues, composition])).digest('hex'), issues: issues.slice(offset, offset + 50), issue_count: issues.length, offset, next_offset: offset + 50 < issues.length ? offset + 50 : null, ...(composition ? { selection: exportCompositionSummary(composition) } : {}), notice: 'Read-only check of this exact selection, including frozen original questions. No job or pin was created. Actual export validates again.' }
+      return { complete: generated.issues.length === 0, selection_hash: createHash('sha256').update(json([input, issues, generated.issues])).digest('hex'), issues: issues.slice(offset, offset + 50), issue_count: issues.length, offset, next_offset: offset + 50 < issues.length ? offset + 50 : null, notice: 'Read-only check of this exact selection, including frozen original questions. No job or pin was created. Actual export validates again.' }
     }
     if (r.type === 'export.check.start') {
       if (Object.hasOwn(r, 'offset')) fail('INVALID_REQUEST', 'Start does not accept a diagnosis offset')
       if (this.exportChecks.busy()) fail('EXPORT_CHECK_BUSY', 'Cancel the active check and wait for worker exit before starting another')
       const request = JSON.parse(json(r)), resolved = this.resolveExportSelection(request)
-      const identity = (value: typeof resolved) => json([value.rows.map(v => [v.id, v.revision, v.history_id, v.fragments]), value.selected.map(answer => answer.binding), value.input, value.composition])
+      const identity = (value: typeof resolved) => json([value.rows.map(v => [v.id, v.revision, v.history_id, v.fragments]), value.selected.map(answer => answer.binding), value.input])
       const source = identity(resolved), captured = captureCheck(resolved.input), fingerprint = captured.fingerprint, epoch = this.epoch
       return this.exportChecks.start(r.task_id, captured, () => {
         if (this.closed || this.epoch !== epoch) fail('EXPORT_SOURCE_CHANGED', 'Runtime generation changed')
         this.task(request.task_id)
         const next = this.resolveExportSelection(request)
         if (identity(next) !== source || captureCheck(next.input).fingerprint !== fingerprint) fail('EXPORT_SOURCE_CHANGED', 'Selection or verified resource source changed')
-      }, result => ({ ...result, complete: result.complete && !exportCompositionIssue(resolved.composition).length, issue_codes: [...result.issue_codes, ...exportCompositionIssue(resolved.composition)], ...(resolved.composition ? { selection: exportCompositionSummary(resolved.composition) } : {}), issues: [...result.issues.map(issue => this.exportDiagnostic(issue, resolved)), ...exportCompositionIssue(resolved.composition).map(code => ({ code, view_index: -1, source: 'composition' }))] }))
+      }, result => ({ ...result, issues: result.issues.map(issue => this.exportDiagnostic(issue, resolved)) }))
     }
     if (r.type === 'export.check.status' || r.type === 'export.check.cancel') {
       if (Object.keys(r).filter(key => key !== 'offset').sort().join(',') !== 'check_id,task_id,type' || typeof r.check_id !== 'string' || (r.offset !== undefined && (r.type !== 'export.check.status' || !Number.isSafeInteger(r.offset) || r.offset < 0))) fail('INVALID_REQUEST', 'Invalid ephemeral check lookup')
@@ -1478,10 +1470,10 @@ export class RuntimeStore {
     if (r.type === 'export.prepare') {
       if (Object.hasOwn(r, 'offset')) fail('INVALID_REQUEST', 'Export prepare does not accept a diagnosis offset')
       this.recovery.assertWrite()
-      const { rows, selected, materials, resources, input, composition } = this.resolveExportSelection(r)
+      const { rows, selected, materials, resources, input } = this.resolveExportSelection(r)
       const answers = selected.map(answer => answer.binding), task = this.task(r.task_id)
       const version = answers.some(answer => 'question' in answer) ? { version: 5, materials } : materials.length ? { version: 4, materials } : { version: 3 }
-      const job = this.exports.create(task.id, this.epoch, this.journal.selected(), [...resources.values()], { ...version, title: task.title, views: rows.map(v => ({ view_id: v.id, history_id: v.history_id, view_revision: v.revision, fragments: v.fragments })), answer_ids: r.answer_ids, answers, ...(composition ? { runner: composition } : {}) })
+      const job = this.exports.create(task.id, this.epoch, this.journal.selected(), [...resources.values()], { ...version, title: task.title, views: rows.map(v => ({ view_id: v.id, history_id: v.history_id, view_revision: v.revision, fragments: v.fragments })), answer_ids: r.answer_ids, answers })
       if (!this.exportRunner) {
         try { const result = generateExport(input), preview = this.exports.preview(job.id, result.html, result.issues); return { ...this.exports.public(job.id), html: preview.html } }
         catch (error) { this.exports.generationFailed(job.id, error instanceof ContractError ? error.code : 'EXPORT_GENERATION_FAILED'); throw error }
@@ -1621,34 +1613,6 @@ export class RuntimeStore {
     if (!run.commit_valid || !['running', 'waiting'].includes(run.state) || run.runtime_epoch !== this.epoch) fail('SOURCE_INVALID', 'Run has no commit permission')
     return run
   }
-  private currentSummary(taskId: string): InstalledSummary | null {
-    const row = this.db.prepare("SELECT payload_json FROM records WHERE task_id=? AND kind='context.summary.installed' ORDER BY sequence DESC LIMIT 1").get(taskId) as Row | undefined
-    if (!row) return null
-    const value = JSON.parse(row.payload_json) as InstalledSummary
-    try { assertContract('installed_summary', value) } catch { fail('SUMMARY_STORED_INVALID', 'Stored summary structure or version is invalid; raw records are retained') }
-    if (!value.text.trim()) fail('SUMMARY_STORED_INVALID', 'Stored summary text is empty; raw records are retained')
-    const ids = [...(value.latest_user_id ? [value.latest_user_id] : []), ...value.retained_interactions.flat()]
-    if (new Set(ids).size !== ids.length) fail('SUMMARY_STORED_INVALID', 'Stored summary contains repeated references')
-    const retained = ids.map(id => this.summaryRecord(taskId, id, value.through_sequence))
-    if (value.latest_user_id && retained[0]?.kind !== 'message.user') fail('SUMMARY_STORED_INVALID', 'Stored latest input is not a user record')
-    try {
-      for (const group of value.retained_interactions) {
-        const records = group.map(id => retained.find(record => record.id === id)!)
-        if (records.some((record, index) => index > 0 && record.sequence <= records[index - 1]!.sequence)) throw new Error()
-        const messages = records.map(record => recordedMessage(record))
-        if (records.some(record => !['model.response','model.tool_result'].includes(record.kind) && !(record.kind === 'message.assistant' && record.payload.model_config_id === 'fixture')) || messages.some(message => !message) || interactions(messages as ChatMessage[]).length !== 1 || messages[0]?.role !== 'assistant') throw new Error()
-      }
-      const rounds = value.retained_interactions.map(group => group.map(id => retained.find(record => record.id === id)!))
-      if (rounds.length === 2 && rounds[1]![0]!.sequence <= rounds[0]!.at(-1)!.sequence) throw new Error()
-      if (retained.some(record => record.sequence > value.through_sequence)) throw new Error()
-    } catch { fail('SUMMARY_STORED_INVALID', 'Stored retained interaction is incomplete; raw records are retained') }
-    return value
-  }
-  private summaryRecord(taskId: string, id: string, through: number): HistoryRecord {
-    const row = this.db.prepare('SELECT id,sequence,kind,CASE WHEN length(CAST(payload_json AS BLOB))<=1048576 THEN payload_json END payload_json FROM records WHERE task_id=? AND id=? AND sequence<=?').get(taskId, id, through) as Row | undefined
-    if (!row || typeof row.payload_json !== 'string') fail('SUMMARY_STORED_INVALID', 'Retained original is unavailable or exceeds the loader limit; raw records are retained')
-    return { id: row.id, sequence: row.sequence, kind: row.kind, payload: JSON.parse(row.payload_json) }
-  }
   private modelConfiguration(raw: import('../shared/contracts.generated').HostModelRequest): unknown {
     switch (raw.type) {
       case 'model.configure': return this.models.configureConnection(raw)
@@ -1699,14 +1663,8 @@ export class RuntimeStore {
       if (operation) this.authorizedPluginOriginal(taskId, operation)
     }
     if (kind === 'summary') {
-      const current = this.currentSummary(taskId)
-      const row = this.db.prepare("SELECT id FROM records WHERE task_id=? AND kind='context.summary.installed' ORDER BY sequence DESC LIMIT 1").get(taskId) as Row | undefined
-      if (request.type === 'list') return { items: current && row ? [{ kind: 'summary', id: row.id, through_sequence: current.through_sequence }] : [], next_cursor: null }
-      if (!current || request.input.target.id !== row?.id) fail('NOT_FOUND', 'Current summary is absent; use list summary')
-      if (request.input.target.expected_revision !== undefined) fail('READ_VERSION_CHANGED', 'Summary uses an immutable record ID, not a mutable revision')
-      const options = modelReadOptions(request)
-      if (options) return this.summaryPager.page(current, [taskId, source, request.input.target], options, request.input.cursor, { metadata: { kind: 'summary', id: row.id } })
-      return { metadata: { kind: 'summary', id: row.id }, data: current, truncated: false }
+      if (request.type === 'list') return { items: [], next_cursor: null }
+      fail('NOT_FOUND', 'No current summary is available')
     }
     if (kind === 'plugin' || kind === 'capability') {
       const epoch = this.epoch
@@ -2036,20 +1994,24 @@ export class RuntimeStore {
       const body = Buffer.from(json(bundle))
       return { op, viewId, resourceId: id(), stageId: id(), hash: createHash('sha256').update(body).digest('hex'), body, bundle, draft, hasLocalInput, answers, source: loaded.source, direct: bundleResources(this.db, taskId, bundle) }
     })
-    this.surfaceLayout(input, prepared)
+    this.surfaceLayout(taskId, input, prepared)
     return prepared
   }
-  private surfaceLayout(input: SurfaceWrite['input'], prepared: PreparedView[]): Row {
+  private surfaceLayout(taskId: string, input: SurfaceWrite['input'], prepared: PreparedView[]): NonNullable<Snapshot['surface']['layout']> {
     const surface = this.one('SELECT layout_json FROM surfaces WHERE id=?', input.surface_id)
-    const layout = JSON.parse(surface.layout_json), current = new Set((this.db.prepare('SELECT id FROM views WHERE surface_id=?').all(input.surface_id) as Row[]).map(v => v.id))
-    for (const p of prepared) {
-      if (p.op.type === 'view.remove') current.delete(p.viewId)
-      if (p.op.type === 'view.create') { current.add(p.viewId); layout.slots[0].groups.push({ id: id(), type: 'column', views: [p.viewId] }) }
-    }
-    for (const slot of layout.slots) slot.groups = slot.groups.map((g: Row) => ({ ...g, views: g.views.filter((v: string) => current.has(v)) })).filter((g: Row) => g.views.length)
+    const layout = JSON.parse(surface.layout_json) as NonNullable<Snapshot['surface']['layout']>
+    const stored = new Set(this.db.prepare('SELECT id FROM views WHERE surface_id=?').pluck().all(input.surface_id) as string[])
     const changes = input.operations.filter(op => op.type === 'layout.set')
     if (changes.length > 1) fail('INVALID_LAYOUT', 'At most one layout.set is permitted')
-    if (!changes.length) return layout
+    const current = changes.length ? workspaceViewIds(this.db, taskId, input.surface_id) : stored
+    for (const p of prepared) {
+      if (p.op.type === 'view.remove') { stored.delete(p.viewId); current.delete(p.viewId) }
+      if (p.op.type === 'view.create') {
+        current.add(p.viewId)
+        if (!changes.length) layout.slots[0]!.groups.push({ id: id(), type: 'column', views: [p.viewId] })
+      }
+    }
+    if (!changes.length) return filterWorkspaceLayout(layout, stored)
     const requested = changes[0]!.layout, seen = new Set<string>(), groups = new Set<string>()
     if (requested.slots.length !== 1 || requested.slots[0]!.slot_id !== 'main') fail('INVALID_LAYOUT', 'Only main slot is enabled')
     const resolved = requested.slots[0]!.groups.map(group => {
@@ -2063,7 +2025,15 @@ export class RuntimeStore {
       return { id: group.id, type: group.mode, views, gap: group.gap, align: group.align, ...(group.column_weights ? { column_weights: group.column_weights } : {}) }
     })
     if (seen.size !== current.size) fail('INVALID_LAYOUT', 'Layout may not silently hide a current View; use view.remove')
-    return { slots: [{ id: 'main', groups: resolved }] }
+    // Keep hidden pages in storage without letting them participate in the requested layout.
+    const hidden = filterWorkspaceLayout(layout, new Set([...stored].filter(view => !current.has(view))))
+    const retained = hidden.slots.flatMap(slot => slot.groups).map(group => {
+      let groupId = group.id
+      while (groups.has(groupId)) groupId = id()
+      groups.add(groupId)
+      return { ...group, id: groupId }
+    })
+    return { slots: [{ id: 'main', groups: [...resolved, ...retained] }] }
   }
   private canAutoReplaceView(task: string, run: string | null, op: Extract<SurfaceWrite['input']['operations'][number], { type: 'view.replace' }>): boolean {
     const current = this.view(task, op.view_id, op.expected_view_revision, op.state_transition.expected_state_revision)
@@ -2115,7 +2085,7 @@ export class RuntimeStore {
         if (needsApproval) this.checkApproval(actionId, input, taskId, runId, 'surface-replace-v1', resolved)
         else if (!autoReplace()) fail('AUTHORIZATION_CHANGED', 'Automatic View modification eligibility changed')
         publication?.committing?.()
-        const surface = this.one('SELECT * FROM surfaces WHERE id=? AND task_id=?', input.surface_id, taskId), layout = this.surfaceLayout(input, prepared)
+        const surface = this.one('SELECT * FROM surfaces WHERE id=? AND task_id=?', input.surface_id, taskId), layout = this.surfaceLayout(taskId, input, prepared)
         const views: Row[] = []
         for (const p of prepared) {
           if (p.op.type === 'view.remove') { this.db.prepare('DELETE FROM views WHERE id=? AND surface_id=?').run(p.viewId, surface.id); views.push({ view_id: p.viewId, removed: true }); continue }

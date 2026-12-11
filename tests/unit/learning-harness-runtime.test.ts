@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
+import { closeStorageFixture, openStorageFixture } from '../helpers/business-fixture'
 import { ModelService } from '../../src/runtime/model/service'
 import { ChatAdapter, ModelError, type ChatMessage, type Completion, type ToolCall } from '../../src/runtime/model/adapter'
 import type { HarnessTaskProjection, TaskMessagePage } from '../../src/shared/types'
@@ -149,7 +150,7 @@ function setup(content: Partial<RuntimeFeatures> = {}, modelConfiguration: impor
     const stage = kernel.stageTerminalDelivery.bind(kernel)
     vi.spyOn(kernel, 'stageTerminalDelivery').mockImplementation((...args) => { const staged = stage(...args); if (staged) callback(args[0].id); return staged })
   }
-  return { root, task, adapter, models, complete, submit, status, messages, material, beginMaterial, host, board, flow, act, reopen,
+  return { root, task, adapter, models, complete, submit, status, messages, material, beginMaterial, host, board, flow, act, reopen, store: () => store,
     wire: (request: unknown) => store.handleWire(request), close: () => store.close(), sync, events, db, kernel, useLegacyDelegation, runtime, fixtureTools, continuity, interruptAfterPublication, interruptAfterFeedback, interruptBeforeToolDispatch, onTerminalStaged, otherTask: () => store.create('Other task').task.id }
 }
 
@@ -3318,6 +3319,9 @@ it('preserves a formal answer and confirmed feedback when its original question 
   expect(() => s.host('task.query', { query: { type: 'read', input: { target: { kind: 'event', id: stored.event_id } } } })).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
   expect(readFeedback()).toEqual(confirmed)
   expect(() => feedbackFor(s, { answer_id })).toThrow(expect.objectContaining({ code: 'LEARNING_ANSWER_UNAVAILABLE' }))
+  expect(() => guided(s, 'Give me a hint for the original question.', { kind: 'new', mode: 'hint',
+    question: { view_id: view.id, revision: view.revision, form_id: selection.form_id } }))
+    .toThrow(expect.objectContaining({ code: 'LEARNING_QUESTION_CHANGED' }))
   expect(model).not.toHaveBeenCalled()
 })
 
@@ -3687,6 +3691,41 @@ it('reads the original PDF page through the existing enabled PDF plugin and orig
   const selectedReply = s.messages().find(message => message.role === 'assistant' && message.request_id === selected.request_id)!
   expect(await s.host('host.learning.source', { message_id: selectedReply.id, source_key: 'S0.1' })).toMatchObject({ original_pdf: { page: 2, resource_id: pdf } })
 }, 15000)
+
+it('ignores a newer retired PDF index and keeps the original and valid independent derivation readable after restart', async () => {
+  const s = setup(), pdf = await s.beginMaterial(pdfFixture(), 'source.pdf', 'application/octet-stream').finish()
+  const current = s.material('CURRENT_INDEX_TEXT'), retired = s.material('RETIRED_INDEX_TEXT'), db = s.db()
+  const identity = (id: string) => db.prepare('SELECT id, sha256, byte_length FROM resources WHERE id=?').get(id) as { id: string; byte_length: number; sha256: string }
+  const original = identity(pdf), at = new Date().toISOString(), digest = '1'.repeat(64), plugin_version = '1.0.0'
+  const capability_id = pluginCapabilityId(digest, 'extract'), parameters = { resource_id: pdf }
+  const runner = openStorageFixture(s.store(), s.task)
+  const add = (outputId: string, owner: string | null) => {
+    const call_id = randomUUID(), output = identity(outputId)
+    db.prepare(`INSERT INTO calls (id,task_id,run_id,capability_id,state,dispatch,execution,delivery,input_json,limits_json,result_json,commit_valid,created_at)
+      VALUES (?,?,?,?,'ended','sent','success','delivered',?,?,?,0,?)`)
+      .run(call_id, s.task, owner, capability_id, JSON.stringify({ arguments: parameters }), JSON.stringify({ package_digest: digest, plugin_version }), JSON.stringify({ resources: [output] }), at)
+    const payload = { version: 1, call_id, capability_id, package_digest: digest, plugin_version, input: original, output, parameters,
+      pages: [{ page: 1, start: 0, end: output.byte_length }], partial: false, notice: 'PDF extraction fixture', location_verification: 'tool_reported' }
+    db.prepare("INSERT INTO records SELECT ?,id,next_sequence,'material.derived',?,? FROM tasks WHERE id=?").run(randomUUID(), JSON.stringify(payload), at, s.task)
+    db.prepare('UPDATE tasks SET next_sequence=next_sequence+1 WHERE id=?').run(s.task)
+  }
+  add(current, null); add(retired, runner)
+  closeStorageFixture(s.store(), s.task, runner)
+  const model = s.reopen()
+  expect(await s.host('material.read', { resource_id: pdf, representation: 'preview' })).toMatchObject({ mime: 'application/pdf' })
+  const readResource = (id: string) => s.host('task.query', { query: { type: 'read', input: { target: { kind: 'resource', id } } } })
+  expect(readResource(pdf)).toMatchObject({ data: { derived_results: { items: [{ resource_id: current }] } } })
+  expect(readResource(current)).toMatchObject({ data: { provenance: { input: original } } })
+  expect(() => readResource(retired)).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  model.mockResolvedValueOnce(group(read('current-index', pdf, { page: 1 }), read('retired-index', pdf, { page: 1, derived_resource_id: retired })))
+    .mockResolvedValueOnce(text('Done'))
+  const request = s.submit('Read the first page.', [pdf])
+  await vi.waitFor(() => expect(s.status(request).run_state).toBe('completed'))
+  const messages = model.mock.calls.at(-1)![2]
+  expect(result(messages, 'current-index')).toMatchObject({ status: 'ok', data: { text: 'CURRENT_INDEX_TEXT' } })
+  expect(result(messages, 'retired-index')).toMatchObject({ status: 'failed', code: 'PDF_INDEX_UNAVAILABLE' })
+  expect(s.db().prepare("SELECT count(*) FROM records WHERE kind='material.derived'").pluck().get()).toBe(2)
+})
 
 it.each(['before wait', 'approved before restart', 'after restart', 'cancelled', 'expired before settlement'] as const)('correlates plugin approval %s without holding sibling reads or redispatching', async when => {
   const s = setup()

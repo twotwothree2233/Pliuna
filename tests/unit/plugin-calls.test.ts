@@ -12,6 +12,7 @@ import { openStorageFixture, closeStorageFixture, fixtureStorageOperation } from
 import { ChatAdapter, type Completion } from '../../src/runtime/model/adapter'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import { pluginCapabilityId } from '../../src/runtime/plugins/directory'
+import type { PluginProcesses } from '../../src/runtime/plugins/process'
 import type { TaskMessagePage } from '../../src/shared/types'
 let root: string, store: RuntimeStore, task: string, db: Database.Database
 let adapter: ChatAdapter
@@ -380,6 +381,40 @@ it('gates an independent external invocation and records dispatch separately fro
  expect(db.prepare('SELECT kind,result FROM actions').get()).toEqual({kind:'invocation',result:'success'})
  expect(JSON.parse((db.prepare('SELECT result_json FROM actions').get() as any).result_json)).toMatchObject({dispatched:'sent',tool_execution:'not_proven'})
  expect(db.prepare('SELECT execution FROM calls WHERE capability_id=? AND run_id IS NULL').get(target.capability)).toEqual({execution:'success'})
+})
+it('preserves an independent write claim across host restart and reports the conflict to the plugin', async () => {
+ const caller = await plugin(), target = await plugin('external-write', 'fixture.target')
+ const processes = (store as unknown as { pluginProcesses: PluginProcesses }).pluginProcesses
+ const execute = processes.execute.bind(processes)
+ let disconnect!: () => void
+ const transport = new Promise<void>(resolve => { disconnect = resolve })
+ vi.spyOn(processes, 'execute').mockImplementation(async (copy, taskId, request) => {
+   if (copy.digest !== target.digest) return execute(copy, taskId, request)
+   request.beforeDispatch?.()
+   await transport
+   throw Error('Interrupted before recording the transport result')
+ })
+ const invoke = async () => {
+   const request = await run(caller.capability, { invocation: { capability: target.capability, arguments: { value: 'independent write' }, references: [] } })
+   expect(await request.result).toMatchObject({ execution: 'success' })
+   await release(caller.capability)
+ }
+ await invoke()
+ call('approval.decide', { task_id: task, approval_id: (await approval()).id, decision: 'approve' })
+ const original = () => db.prepare('SELECT id,dispatch,state,execution FROM calls WHERE capability_id=?').get(target.capability) as { id: string; dispatch: string; state: string; execution: string | null } | undefined
+ const dispatchClaim = db.prepare("SELECT json_extract(limits_json,'$.dispatch_claim') FROM calls WHERE capability_id=?").pluck()
+ try { await until(() => dispatchClaim.get(target.capability) === 1) }
+ finally { store.close(); disconnect() }
+ const operation_id = original()!.id
+ store = new RuntimeStore(root, new ModelService(adapter), { viewReplacement: true })
+ expect(original()).toMatchObject({ id: operation_id, dispatch: 'not_sent', state: 'ended', execution: 'unknown' })
+ expect(await call('plugin.operation.status', { task_id: task, operation_id })).toMatchObject({ operation_id, execution: 'unknown', receipt_lookup: 'not_registered' })
+ await invoke()
+ const rejected = () => db.prepare("SELECT result,result_json,call_id FROM actions WHERE result='not_executed' AND json_extract(result_json,'$.code')='PLUGIN_OPERATION_PENDING'").get() as { result_json: string; call_id: string | null } | undefined
+ await until(() => !!rejected())
+ expect(rejected()?.call_id).toBeNull()
+ expect(JSON.parse(rejected()!.result_json)).toMatchObject({ code: 'PLUGIN_OPERATION_PENDING', message: expect.any(String), suggestion: expect.any(String), details: {} })
+ expect(db.prepare('SELECT count(*) FROM calls WHERE capability_id=?').pluck().get(target.capability)).toBe(1)
 })
 it('links real nested calls and keeps reverse result queries responsive',async()=>{
  const caller=await plugin(),target=await plugin('read','fixture.target'),r=await run(caller.capability,{nested:{capability:target.capability,arguments:{value:'child result'},references:[]}})

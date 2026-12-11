@@ -10,6 +10,7 @@ import { operationContract } from '../../src/runtime/model/operation-contracts'
 import { modelToolRequest } from '../../src/runtime/model/tool-input'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import { ObjectQueries } from '../../src/runtime/queries'
+import { validateRunnerContract } from '../../src/shared/runner-validation'
 
 let root: string, store: RuntimeStore, task: string, run: string, db: Database.Database
 beforeEach(() => {
@@ -49,6 +50,25 @@ it('matches actual default export, exposes discovery, and creates no business or
   const exported = exportJob(view.id)
   expect(exported.issues).toEqual(result.data.issue_codes)
   store.handle({ type: 'export.cancel', task_id: task, operation_id: exported.id })
+})
+
+it('checks and exports a current page even when an unrelated retired plan is incomplete', async () => {
+  const view = publish(), request = randomUUID(), input = randomUUID(), record = randomUUID(), at = new Date().toISOString()
+  const plan = validateRunnerContract('runner_content_plan', { task_id: task, request_id: request, input_event_id: input,
+    intent_revision: 1, state: 'active', requirements: [{ requirement_id: 'unmet', kind: 'artifact', required: true, provenance_required: false }] })
+  db.prepare("INSERT INTO requests VALUES (?,?,'started','{}','{}',?)").run(request, task, at)
+  db.prepare("INSERT INTO records SELECT ?,id,next_sequence,'request.created','{}',? FROM tasks WHERE id=?").run(record, at, task)
+  db.prepare('UPDATE tasks SET next_sequence=next_sequence+1 WHERE id=?').run(task)
+  db.prepare("INSERT INTO runner_inputs VALUES (?,?,?,'request.created','{}',?)").run(input, task, record, at)
+  db.prepare('INSERT INTO runner_content_plans VALUES (?,?,1,?,?)').run(task, request, input, JSON.stringify(plan))
+
+  const selection = { task_id: task, view_ids: [view.id], answer_ids: [] }
+  expect(store.handle({ type: 'export.check', ...selection })).toMatchObject({ complete: true, issues: [] })
+  const job = exportJob(view.id)
+  expect(job).toMatchObject({ phase: 'preview', issues: [], html: expect.stringContaining('lesson') })
+  expect(job).not.toHaveProperty('selection')
+  expect(job.html).not.toContain('unmet')
+  store.handle({ type: 'export.cancel', task_id: task, operation_id: job.id })
 })
 
 it('identifies exact unclassified roots and uncovered text/graphics without copying their contents', async () => {

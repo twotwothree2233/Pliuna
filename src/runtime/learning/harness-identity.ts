@@ -81,6 +81,10 @@ export function workspaceResourceSql(task: string, resource: string): string {
     AND NOT EXISTS (SELECT 1 FROM records candidate WHERE candidate.task_id=${task}
       AND candidate.kind='content.operations.submitted' AND json_valid(candidate.payload_json)
       AND json_extract(candidate.payload_json,'$.bundle_resource_id')=${resource})
+    AND NOT EXISTS (SELECT 1 FROM records derivation JOIN calls origin
+      ON origin.id=json_extract(derivation.payload_json,'$.call_id') AND origin.task_id=derivation.task_id
+      WHERE derivation.task_id=${task} AND derivation.kind='material.derived'
+      AND json_extract(derivation.payload_json,'$.output.id')=${resource} AND NOT ${workspaceCallSql('origin')})
     AND NOT EXISTS (SELECT 1 FROM records creation JOIN actions author
       ON author.id=json_extract(creation.payload_json,'$.action_id') AND author.task_id=creation.task_id
       WHERE creation.task_id=${task} AND creation.kind='resource.created' AND json_valid(creation.payload_json)

@@ -30,7 +30,7 @@ const retiredEventOwner = `(SELECT json_extract(${eventPayload},'$.run_id') AS i
 const workspaceEvent = `${currentConversationRecordSql('o')}
   AND o.kind NOT GLOB 'runner.*' AND o.kind NOT GLOB 'worker.*'
   AND o.kind NOT GLOB 'chapter.*' AND o.kind NOT GLOB 'run.*'
-  AND o.kind!='content.operations.submitted' AND ${workspaceAnswerEventSql('o')}
+  AND o.kind NOT IN ('content.operations.submitted','context.summary.installed') AND ${workspaceAnswerEventSql('o')}
   AND (o.kind NOT IN ('learning.practice.input','learning.help.input','learning.help.skipped') OR EXISTS (
     SELECT 1 FROM requests event_request WHERE event_request.task_id=o.task_id
       AND event_request.id=json_extract(${eventPayload},'$.request_id') AND ${acceptedLearningRequestSql('event_request')}))
