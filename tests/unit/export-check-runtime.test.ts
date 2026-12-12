@@ -1,14 +1,16 @@
+import { fixturePluginStorageAction, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
 import Database from 'better-sqlite3'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 import { operationContract } from '../../src/runtime/model/operation-contracts'
 import { modelToolRequest } from '../../src/runtime/model/tool-input'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import { ObjectQueries } from '../../src/runtime/queries'
+import { validateRunnerContract } from '../../src/shared/runner-validation'
 
 let root: string, store: RuntimeStore, task: string, run: string, db: Database.Database
 beforeEach(() => {
@@ -16,17 +18,17 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'pliuna-export-check-'))
   store = new RuntimeStore(root, undefined, { viewReplacement: true })
   task = store.create('Isolated export check').task.id
-  run = store.start(task, 'held fixture', 'fixture', [])
+  run = openStorageFixture(store, task)
   db = new Database(join(root, 'pliuna.sqlite'))
 })
 afterEach(() => { db.close(); store.close(); vi.useRealTimers() })
 const bundle = (): Bundle => JSON.parse((operationContract('surface.update')!.example as any).input_json).operations[0].bundle.bundle
 function publish(b = bundle()) {
   const surface = store.snapshot(task).surface
-  store.modelTool(task, run, modelToolRequest('write', { operation: 'surface.update', input_json: JSON.stringify({ surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'example', slot_id: 'main', bundle: { type: 'inline', bundle: b } }] }) }))
+  fixtureStorageOperation(store, task, run, modelToolRequest('write', { operation: 'surface.update', input_json: JSON.stringify({ surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'example', slot_id: 'main', bundle: { type: 'inline', bundle: b } }] }) }))
   return store.snapshot(task).views.at(-1)!
 }
-const read = async (id: string, extra: any = {}, owner = task, source = run): Promise<any> => store.modelTool(owner, source, modelToolRequest('read', { kind: 'view', id, selection: { view: 'export_check' }, ...extra }))
+const read = async (id: string, extra: any = {}, owner = task, source = run): Promise<any> => fixtureStorageOperation(store, owner, source, modelToolRequest('read', { kind: 'view', id, selection: { view: 'export_check' }, ...extra }))
 const exportJob = (view: string): any => store.handle({ type: 'export.prepare', task_id: task, view_ids: [view], answer_ids: [] })
 const counts = () => Object.fromEntries(['records', 'actions', 'approvals', 'resources', 'views', 'view_history'].map(table => [table, (db.prepare('SELECT count(*) n FROM ' + table).get() as any).n]))
 
@@ -39,7 +41,7 @@ it('rejects cancelled diagnosis before reading or converting any View', () => {
 
 it('matches actual default export, exposes discovery, and creates no business or control state', async () => {
   const view = publish(), before = counts()
-  const listing: any = await store.modelTool(task, run, modelToolRequest('list', { kind: 'view' }))
+  const listing: any = await fixtureStorageOperation(store, task, run, modelToolRequest('list', { kind: 'view' }))
   expect(listing.items[0].read_options.export_check.selection).toEqual({ view: 'export_check', revision: 1 })
   const result = await read(view.id)
   expect(result.data).toMatchObject({ id: view.id, revision: 1, complete: true, issues: [], excluded_personal_fragments: [] })
@@ -48,6 +50,25 @@ it('matches actual default export, exposes discovery, and creates no business or
   const exported = exportJob(view.id)
   expect(exported.issues).toEqual(result.data.issue_codes)
   store.handle({ type: 'export.cancel', task_id: task, operation_id: exported.id })
+})
+
+it('checks and exports a current page even when an unrelated retired plan is incomplete', async () => {
+  const view = publish(), request = randomUUID(), input = randomUUID(), record = randomUUID(), at = new Date().toISOString()
+  const plan = validateRunnerContract('runner_content_plan', { task_id: task, request_id: request, input_event_id: input,
+    intent_revision: 1, state: 'active', requirements: [{ requirement_id: 'unmet', kind: 'artifact', required: true, provenance_required: false }] })
+  db.prepare("INSERT INTO requests VALUES (?,?,'started','{}','{}',?)").run(request, task, at)
+  db.prepare("INSERT INTO records SELECT ?,id,next_sequence,'request.created','{}',? FROM tasks WHERE id=?").run(record, at, task)
+  db.prepare('UPDATE tasks SET next_sequence=next_sequence+1 WHERE id=?').run(task)
+  db.prepare("INSERT INTO runner_inputs VALUES (?,?,?,'request.created','{}',?)").run(input, task, record, at)
+  db.prepare('INSERT INTO runner_content_plans VALUES (?,?,1,?,?)').run(task, request, input, JSON.stringify(plan))
+
+  const selection = { task_id: task, view_ids: [view.id], answer_ids: [] }
+  expect(store.handle({ type: 'export.check', ...selection })).toMatchObject({ complete: true, issues: [] })
+  const job = exportJob(view.id)
+  expect(job).toMatchObject({ phase: 'preview', issues: [], html: expect.stringContaining('lesson') })
+  expect(job).not.toHaveProperty('selection')
+  expect(job.html).not.toContain('unmet')
+  store.handle({ type: 'export.cancel', task_id: task, operation_id: job.id })
 })
 
 it('identifies exact unclassified roots and uncovered text/graphics without copying their contents', async () => {
@@ -79,13 +100,21 @@ it('paginates all diagnostics and invalidates a continuation after View revision
   expect(pages).toBeGreaterThan(1)
   expect(JSON.parse(text).issues).toHaveLength(75)
   expect(new Set(JSON.parse(text).issues.map((issue: any) => issue.element_id)).size).toBe(75)
-  db.prepare('UPDATE views SET revision=revision+1 WHERE id=?').run(view.id)
+  const { surface } = store.snapshot(task)
+  const replacing = fixturePluginStorageAction(store, task, { type: 'write', input: { type: 'surface.update',
+    surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.replace', view_id: view.id,
+      expected_view_revision: view.revision, state_transition: { type: 'preserve', expected_state_revision: view.state_revision,
+        compatibility_version: b.state.compatibility_version }, bundle: { type: 'inline', bundle: b } }],
+  } })
+  const approval = store.snapshot(task).approvals.find(item => item.decision === 'pending')!
+  store.handle({ type: 'approval.decide', task_id: task, approval_id: approval.id, decision: 'approve' })
+  await replacing
   await expect(read(view.id, { selection: { view: 'export_check', revision: 1 } })).rejects.toMatchObject({ code: 'READ_VERSION_CHANGED' })
-  await expect(read(view.id, { selection: undefined, cursor: first })).rejects.toBeDefined()
+  await expect(read(view.id, { selection: undefined, cursor: first })).rejects.toMatchObject({ code: 'READ_VERSION_CHANGED' })
 })
 
 it('refuses foreign Views, changed historical resource identity, and corrupted bundles', async () => {
-  const view = publish(), foreign = store.create('Foreign').task.id, foreignRun = store.start(foreign, 'held', 'fixture', [])
+  const view = publish(), foreign = store.create('Foreign').task.id, foreignRun = openStorageFixture(store, foreign)
   await expect(read(view.id, {}, foreign, foreignRun)).rejects.toMatchObject({ code: 'NOT_FOUND' })
   const resource = db.prepare('SELECT r.* FROM resources r JOIN views v ON v.bundle_resource_id=r.id WHERE v.id=?').get(view.id) as any
   const bytes = readFileSync(join(root, 'resources', resource.storage_key)); writeFileSync(join(root, 'resources', resource.storage_key), Buffer.alloc(bytes.length))
@@ -120,7 +149,7 @@ it('invalidates old export-check cursors on isolated restart without recreating 
   const view = publish(b), first = await read(view.id, { max_chars: 20 })
   expect(first.next_cursor).toBeTruthy()
   store.close(); store = new RuntimeStore(root, undefined, { viewReplacement: true })
-  run = store.start(task, 'new held fixture', 'fixture', [])
+  run = openStorageFixture(store, task)
   await expect(read(view.id, { selection: undefined, cursor: first.next_cursor })).rejects.toMatchObject({ code: 'INVALID_CURSOR' })
   expect((await read(view.id)).data.complete).toBe(false)
   expect(store.handle({ type: 'export.list', task_id: task })).toEqual([])
@@ -147,25 +176,25 @@ it('checks exact personal bindings but normally excludes valid personal content'
 
 it('advertises only saved text/page representations and offers object reads for JSON errors', async () => {
   const surface = store.snapshot(task).surface
-  const saved: any = store.modelTool(task, run, modelToolRequest('write', { operation: 'resource.create', input_json: JSON.stringify({ display_name: 'Result', content: { type: 'json', value: { value: 1.25 } } }) }))
-  const listing: any = await store.modelTool(task, run, modelToolRequest('list', { kind: 'resource' }))
+  const saved: any = fixtureStorageOperation(store, task, run, modelToolRequest('write', { operation: 'resource.create', input_json: JSON.stringify({ display_name: 'Result', content: { type: 'json', value: { value: 1.25 } } }) }))
+  const listing: any = await fixtureStorageOperation(store, task, run, modelToolRequest('list', { kind: 'resource' }))
   const resource = listing.items.find((r: any) => r.display_name === 'Result')
   expect(resource.read_options).toMatchObject({ default_view: 'object', page_index_available: false, selections: ['object'] })
   try {
-    await store.modelTool(task, run, modelToolRequest('read', { kind: 'resource', id: resource.id, selection: { lines: [1, 5] } }))
+    await fixtureStorageOperation(store, task, run, modelToolRequest('read', { kind: 'resource', id: resource.id, selection: { lines: [1, 5] } }))
     throw Error('Expected type error')
   } catch (error) {
     expect(error).toMatchObject({ code: 'UNSUPPORTED_REPRESENTATION' })
     const correction = JSON.parse((error as any).suggestion)
     expect(correction.arguments.selection).toEqual({ view: 'object' })
-    expect((await store.modelTool(task, run, modelToolRequest('read', correction.arguments)) as any).data.content).toEqual({ type: 'json', value: { value: 1.25 } })
+    expect((await fixtureStorageOperation(store, task, run, modelToolRequest('read', correction.arguments)) as any).data.content).toEqual({ type: 'json', value: { value: 1.25 } })
   }
   expect(saved).toBeTruthy(); expect(surface.revision).toBe(1)
-  store.modelTool(task, run, modelToolRequest('write', { operation: 'resource.create', input_json: JSON.stringify({ display_name: 'Plain text', content: { type: 'text', text: 'A中😀\nB' } }) }))
-  const plain: any = (await store.modelTool(task, run, modelToolRequest('list', { kind: 'resource' })) as any).items.find((r: any) => r.display_name === 'Plain text')
+  fixtureStorageOperation(store, task, run, modelToolRequest('write', { operation: 'resource.create', input_json: JSON.stringify({ display_name: 'Plain text', content: { type: 'text', text: 'A中😀\nB' } }) }))
+  const plain: any = (await fixtureStorageOperation(store, task, run, modelToolRequest('list', { kind: 'resource' })) as any).items.find((r: any) => r.display_name === 'Plain text')
   expect(plain.read_options).toMatchObject({ default_view: 'text', selections: ['lines', 'find'], page_index_available: false })
   try {
-    await store.modelTool(task, run, modelToolRequest('read', { kind: 'resource', id: plain.id, selection: { pages: [1, 1] } }))
+    await fixtureStorageOperation(store, task, run, modelToolRequest('read', { kind: 'resource', id: plain.id, selection: { pages: [1, 1] } }))
     throw Error('Expected no-index error')
   } catch (error) {
     expect(error).toMatchObject({ code: 'RESOURCE_RANGE_INVALID' })
@@ -195,17 +224,17 @@ it('checks immutable original questions after current View changes, without jobs
   // Simulate a newer current revision without rewriting the frozen old version.
   db.prepare('UPDATE views SET revision=revision+1 WHERE id=?').run(original.id)
   const before = counts()
-  const historical: any = await store.modelTool(task, run, modelToolRequest('read', { kind: 'view_history', id: history.id, selection: { view: 'export_check', revision: 1 } }))
+  const historical: any = await fixtureStorageOperation(store, task, run, modelToolRequest('read', { kind: 'view_history', id: history.id, selection: { view: 'export_check', revision: 1 } }))
   expect(historical.data).toMatchObject({ id: history.id, view_id: original.id, revision: 1, complete: false })
   expect(historical.data.issues).toEqual(expect.arrayContaining([expect.objectContaining({ element_id: 'send' })]))
-  const listing: any = await store.modelTool(task, run, modelToolRequest('list', { kind: 'view_history' }))
+  const listing: any = await fixtureStorageOperation(store, task, run, modelToolRequest('list', { kind: 'view_history' }))
   expect(listing.items[0].read_options.export_check).toMatchObject({ kind: 'view_history', id: history.id, selection: { revision: 1 } })
-  const foreign = store.create('Foreign history').task.id, foreignRun = store.start(foreign, 'held', 'fixture', [])
-  await expect(store.modelTool(foreign, foreignRun, modelToolRequest('read', { kind: 'view_history', id: history.id, selection: { view: 'export_check' } }))).rejects.toMatchObject({ code: 'NOT_FOUND' })
+  const foreign = store.create('Foreign history').task.id, foreignRun = openStorageFixture(store, foreign)
+  await expect(fixtureStorageOperation(store, foreign, foreignRun, modelToolRequest('read', { kind: 'view_history', id: history.id, selection: { view: 'export_check' } }))).rejects.toMatchObject({ code: 'NOT_FOUND' })
   // Ignore records from explicitly creating the unrelated fixture.
   expect(counts().resources).toBe(before.resources)
   expect(store.handle({ type: 'export.list', task_id: task })).toEqual([])
-  await expect(store.modelTool(task, run, modelToolRequest('read', { kind: 'view_history', id: history.id, selection: { view: 'export_check', revision: 2 } }))).rejects.toMatchObject({ code: 'READ_VERSION_CHANGED' })
+  await expect(fixtureStorageOperation(store, task, run, modelToolRequest('read', { kind: 'view_history', id: history.id, selection: { view: 'export_check', revision: 2 } }))).rejects.toMatchObject({ code: 'READ_VERSION_CHANGED' })
 })
 
 it('selection preflight locates frozen question blockers and matches actual export', () => {

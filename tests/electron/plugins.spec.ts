@@ -1,3 +1,4 @@
+import { sendTestRequest } from '../helpers/submission-wire'
 import { pendingApprovals } from '../helpers/agent-ui'
 import { openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect, test } from '@playwright/test'
@@ -5,7 +6,8 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, hostToolStream } from '../helpers/model-server'
+import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { demoProposal } from '../helpers/desktop-plugin'
 const electronPath: string = createRequire(import.meta.url)('electron')
 for (const scenario of ['echo-restart', 'independent-data', 'surface-preserve-reset', 'revoke-active', 'revoke-idle', 'mobile'] as const) test('isolated plugin desktop: '+scenario, async()=>{
  test.setTimeout(90000)
@@ -13,23 +15,21 @@ for (const scenario of ['echo-restart', 'independent-data', 'surface-preserve-re
  const server=await modelServer(({body,url},res)=>{
   if(url==='/v1/models'){res.writeHead(200,{'content-type':'application/json'});res.end('{"data":[{"id":"fixture-model"}]}');return}
   if(synthetic(body,res))return
-  const current=JSON.parse(body.messages.findLast((m:any)=>m.role==='user').content),last=body.messages.at(-1)
-  if(scenario==='echo-restart'){
-   const tools=body.messages.filter((m:any)=>m.role==='tool')
-   if(!tools.length){hostToolStream(res,'list',{kind:'capability'});return}
-   const value=JSON.parse(last.content)
-   if(tools.length===1){const echo=value.data.items.find((item:any)=>!item.id.startsWith('builtin:')&&!item.description.startsWith('Propose'));expect(echo).toBeDefined();hostToolStream(res,'read',{target:{kind:'capability',id:echo.id}});return}
-   if(tools.length===2){hostToolStream(res,'call',{capability:value.data.data.id,arguments:{text:'PLUGIN_ECHO_OK'},references:[]});return}
+  const current=body.messages.findLast((m:{role:string})=>m.role==='user').content as string,last=body.messages.at(-1)
+  if(current.startsWith('propose:'))return demoProposal(body,res,{operation:current.slice(8),text:'new fixture value'},'PLUGIN_REQUEST_FINISHED')
+  if(last.role!=='tool')return toolStream(res,'list_plugins',{},'','discover-capabilities')
+  const result=JSON.parse(last.content)
+  if(last.tool_call_id==='discover-capabilities'){
+   const echo=result.data.find((item:{description:string})=>!item.description.startsWith('Propose'))
+   expect(echo).toBeDefined()
+   return toolStream(res,'read_plugin_contract',{capability:echo.id},'','echo-contract')
   }
-  if(last.role!=='tool'){hostToolStream(res,'list',{kind:'capability'},'','discover-capabilities');return}
-  if(last.tool_call_id!=='discover-capabilities'){textStream(res,'PLUGIN_REQUEST_FINISHED');return}
-  const capabilities=JSON.parse(last.content).data.items.filter((c:any)=>!c.id.startsWith('builtin:')),propose=capabilities.find((c:any)=>c.description.startsWith('Propose'))
-  const args=current.request.startsWith('propose:')?{operation:current.request.slice(8),text:'new fixture value'}:{text:'PLUGIN_ECHO_OK',...(scenario==='revoke-active'?{delay_ms:5000}:{})}
-  hostToolStream(res,'call',{capability:current.request.startsWith('propose:')?propose.id:capabilities.find((c:any)=>c.id!==propose.id).id,arguments:args,references:[]})
+  if(last.tool_call_id==='echo-contract')return toolStream(res,'invoke_plugin',{capability:result.data.id,arguments:{text:'PLUGIN_ECHO_OK',...(scenario==='revoke-active'?{delay_ms:5000}:{})}},'','echo-result')
+  return textStream(res,'PLUGIN_REQUEST_FINISHED')
  })
- const launch=()=>electron.launch({executablePath:electronPath,args:['.'],env:{...process.env,ELECTRON_RUN_AS_NODE:'',ELECTRON_RENDERER_URL:'',PLIUNA_TEST_DATA:root,PLIUNA_ENABLE_VIEW_REPLACEMENT:'1'}})
+ const launch=()=>electron.launch({executablePath:electronPath,args:['.'],env:{...process.env,ELECTRON_RUN_AS_NODE:'',ELECTRON_RENDERER_URL:'',PLIUNA_TEST_DATA:root}})
  let app=await launch(),page=await app.firstWindow();const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message))
- const call=async(r:any):Promise<any>=>{const response=await page.evaluate(r=>window.pliuna.request(r),r);if(!response.ok)throw Error(response.error.code);return response.data}
+ const call=async(r:any):Promise<any>=>{const response=await page.evaluate(sendTestRequest,r);if(!response.ok)throw Error(response.error.code);return response.data}
  try{
   await call({type:'model.configure',configuration:{id:'fixture-main',base_url:server.url,wire_model_id:'fixture-model',context_tokens:1000000,max_output_tokens:4096,compatibility_profile:'chat-max-tokens'},api_key:'synthetic-only',confirm_memory_only:true})
   await call({type:'model.test',model_id:'fixture-main',role:'main',confirm_cost:true})
@@ -52,7 +52,7 @@ for (const scenario of ['echo-restart', 'independent-data', 'surface-preserve-re
   await panel.getByRole('button',{name:/^返回工作台/}).click()
   const submit=async(text:string)=>call({type:'request.submit',task_id:task,text,model_config_id:'fixture-main',resource_ids:[],import_ids:[]})
   const waitRun=async(id:string)=>expect.poll(async()=>(await call({type:'request.status',task_id:task,request_id:id})).run_state).toBe('completed')
-  const approve=async()=>{await pendingApprovals(page);const card=page.locator('.approval-card').filter({has:page.getByRole('button',{name:'批准',exact:true})}).last();await expect(card).toBeVisible();await card.getByRole('button',{name:'批准',exact:true}).click()}
+  const approve=async(text:string)=>page.getByRole('region',{name:'任务对话',exact:true}).getByRole('article',{name:'学习请求'}).filter({hasText:text}).last().getByRole('button',{name:'批准',exact:true}).click()
   if(scenario==='echo-restart'){
    const run=await submit('echo');await waitRun(run.request_id)
    const calls=await call({type:'task.query',task_id:task,query:{type:'list',input:{kind:'call'}}});expect(calls.items).toHaveLength(1)
@@ -61,18 +61,20 @@ for (const scenario of ['echo-restart', 'independent-data', 'surface-preserve-re
    expect((await call({type:'plugin.list',task_id:task})).items[0]).toMatchObject({trusted:true,enabled:true,workflow:'acceptance',instances:[]})
    expect((await call({type:'task.snapshot',task_id:task})).runs).toHaveLength(1)
   }else if(scenario==='independent-data'){
-   let run=await submit('propose:create_data');await approve();await waitRun(run.request_id)
+   let run=await submit('propose:create_data');await approve('propose:create_data');await waitRun(run.request_id)
    await expect.poll(async()=>(await call({type:'task.snapshot',task_id:task})).task_data.total).toBe(1)
-   run=await submit('propose:replace_data');await approve();await waitRun(run.request_id);await approve()
+   run=await submit('propose:replace_data');await approve('propose:replace_data');await waitRun(run.request_id);await (await pendingApprovals(page)).getByRole('button',{name:'批准',exact:true}).click()
    await expect.poll(async()=>(await call({type:'task.snapshot',task_id:task})).task_data.items[0].revision).toBe(2)
    const data=(await call({type:'task.snapshot',task_id:task})).task_data.items[0];expect((await call({type:'task.data.read',task_id:task,id:data.id,expected_revision:2})).value).toEqual({stage:'new fixture value'})
   }else if(scenario==='surface-preserve-reset'){
-   let run=await submit('propose:create_view');await approve();await waitRun(run.request_id);await expect(page.getByLabel('Plugin answer',{exact:true})).toBeVisible()
+   let run=await submit('propose:create_view');await approve('propose:create_view');await waitRun(run.request_id);await page.getByRole('tab',{name:'内容',exact:true}).click();await expect(page.getByLabel('Plugin answer',{exact:true})).toBeVisible()
    await page.getByLabel('Plugin answer',{exact:true}).fill('PRESERVED_INPUT');await expect(page.getByRole('status').filter({hasText:/^已保存$/})).toBeVisible()
-   run=await submit('propose:preserve');await approve();await waitRun(run.request_id);await expect.poll(async()=>(await call({type:'task.snapshot',task_id:task})).views[0].revision).toBe(2);await expect(page.getByLabel('Plugin answer',{exact:true})).toHaveValue('PRESERVED_INPUT')
+   run=await submit('propose:preserve');await approve('propose:preserve');await waitRun(run.request_id);await (await pendingApprovals(page)).getByRole('button',{name:'批准',exact:true}).click()
+   await expect.poll(async()=>(await call({type:'task.snapshot',task_id:task})).views[0].revision).toBe(2);await expect(page.getByLabel('Plugin answer',{exact:true})).toHaveValue('PRESERVED_INPUT')
    await expect.poll(async()=>(await call({type:'task.snapshot',task_id:task})).surface_updates.length).toBe(0)
    await expect(page.getByRole('region',{name:'待审批操作',exact:true})).toHaveCount(0)
-   run=await submit('propose:reset');await approve();await waitRun(run.request_id);await (await pendingApprovals(page)).getByRole('button',{name:'取消',exact:true}).click();await expect(page.getByLabel('Plugin answer',{exact:true})).toHaveValue('PRESERVED_INPUT')
+   run=await submit('propose:reset');await approve('propose:reset');await waitRun(run.request_id);await (await pendingApprovals(page)).getByRole('button',{name:'批准',exact:true}).click()
+   await page.getByRole('region',{name:'待确认草稿',exact:true}).getByRole('button',{name:'取消',exact:true}).click();await expect(page.getByLabel('Plugin answer',{exact:true})).toHaveValue('PRESERVED_INPUT')
   }else if(scenario==='revoke-idle'){
    const run=await submit('echo');await waitRun(run.request_id)
    await openSettings(page, '插件与主流程');panel=page.getByRole('dialog',{name:'应用设置',exact:true})

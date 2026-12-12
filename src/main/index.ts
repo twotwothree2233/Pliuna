@@ -2,6 +2,7 @@ import { app, BrowserWindow, ipcMain, Menu, dialog, utilityProcess, type Utility
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { HostResponse } from '../shared/types'
+import { disconnectRuntimeRequests, forwardRuntimeRequest, type PendingRuntimeRequest } from './runtime-request'
 import defaults from '../shared/contracts/development-defaults.json'
 import { validateIpc, assertContract } from '../shared/validation'
 import { diagnosticContext, inputDiagnostic, issue, type InputIssue } from '../shared/input-diagnostic'
@@ -38,15 +39,15 @@ const webOnly = webSetting === '1'
 const webEnabled = webOnly || webSetting === 'desktop'
 let webServer: Awaited<ReturnType<typeof startLocalWebServer>> | undefined
 let webStartupFailed = false
-const pending = new Map<string, { resolve: (value: HostResponse) => void; timer?: ReturnType<typeof setTimeout> }>()
-function runtimeRequest(request: unknown): Promise<any> {
-  if (!runtime) return Promise.reject(Error('OFFLINE'))
-  if (pending.size >= defaults.queues.model_pending_app) return Promise.reject(Error('BUSY'))
-  return new Promise((resolve, reject) => {
-    const id=randomUUID(), timer=setTimeout(()=>{pending.delete(id);reject(Error('UNKNOWN_RESULT'))},defaults.tool.execution_ms)
-    pending.set(id,{timer,resolve:response=>response.ok?resolve(response.data):reject(Error(response.error.code))})
-    runtime!.postMessage({id,request})
-  })
+const pending = new Map<string, PendingRuntimeRequest>()
+async function runtimeRequest(request: Record<string, unknown>): Promise<any> {
+  if (pending.size >= defaults.queues.model_pending_app) throw Error('BUSY')
+  // Registration can commit before its reply arrives. Keep the sources until the
+  // host gets the operation IDs or the worker exits and recovers the batch.
+  const timeout = request.type === 'material.internal.register' ? undefined : defaults.tool.execution_ms
+  const response = await forwardRuntimeRequest(runtime, pending, request, timeout)
+  if (!response.ok) throw Error(response.error.code)
+  return response.data
 }
 function startRuntime(): void {
   const child = utilityProcess.fork(join(__dirname, 'runtime.js'), [app.getPath('userData'), process.execPath], { serviceName: 'Pliuna Runtime', stdio: 'pipe' })
@@ -65,8 +66,7 @@ function startRuntime(): void {
   })
   runtime.on('exit', () => {
     runtime = undefined
-    for (const p of pending.values()) { clearTimeout(p.timer); p.resolve({ ok: false, error: { code: 'CONNECTION_LOST', message: 'Runtime disconnected; result may be unknown. Do not automatically resend.' } }) }
-    pending.clear()
+    disconnectRuntimeRequests(pending)
     restartTimes = restartTimes.filter(t => Date.now() - t < defaults.runtime.restart_window_ms)
     if (!closing && restartTimes.length < defaults.runtime.restart_max) { restartTimes.push(Date.now()); setTimeout(startRuntime, 1000) }
   })
@@ -84,7 +84,7 @@ app.whenReady().then(() => {
   window.webContents.on('will-navigate', event => event.preventDefault())
   const materials = new MaterialSources(runtimeRequest, async () => { const selected=await dialog.showOpenDialog(window,{title:'添加任务材料',properties:['openFile','multiSelections']});return selected.canceled?[]:selected.filePaths })
   let exportSaving = false
-  const hostRequest = (request: unknown): Promise<HostResponse> | HostResponse => {
+  const hostRequest = (request: unknown, readSignal?: AbortSignal): Promise<HostResponse> | HostResponse => {
     if (closing) return { ok: false, error: { code: 'SHUTTING_DOWN', message: 'Host is shutting down' } }
     if (Buffer.byteLength(JSON.stringify(request) ?? '') > defaults.transport.rpc_message_bytes) return { ok: false, error: { code: 'INPUT_TOO_LARGE', message: 'IPC message too large' } }
     if (typeof (request as any)?.type === 'string' && (request as any).type.startsWith('export.')) {
@@ -120,7 +120,10 @@ app.whenReady().then(() => {
               finish: (phase, reason) => runtimeRequest({ type: 'export.internal.finish', task_id: r.task_id, operation_id: r.operation_id, phase, reason })
             })
             return { ok: true, data }
-          } catch { return { ok: false, error: { code: 'EXPORT_SAVE_UNRESOLVED', message: 'Query the original export result; no automatic replay' } } }
+          } catch (error) {
+            if (error instanceof Error && error.message === 'EXPORT_SOURCE_CHANGED') return { ok: false, error: { code: 'EXPORT_SOURCE_CHANGED', message: '原选择已不可用。取消这个预览后重新选择。' } }
+            return { ok: false, error: { code: 'EXPORT_SAVE_UNRESOLVED', message: 'Query the original export result; no automatic replay' } }
+          }
           finally { exportSaving = false }
         })()
       }
@@ -155,28 +158,46 @@ app.whenReady().then(() => {
     }
     if (typeof (request as any)?.type==='string' && (request as any).type.startsWith('material.')) {
       try {
+        const type = (request as { type: string }).type
+        if (type.startsWith('material.internal.')) return { ok: false, error: { code: 'FORBIDDEN', message: 'Host-only transfer' } }
+        if (['material.pick', 'material.text', 'material.activity', 'material.reconcile'].includes(type) &&
+            !String((request as any).registration?.batch_id ?? '').startsWith('material-v2:'))
+          return { ok: false, error: { code: 'IMPORT_PROTOCOL_RETIRED', message: 'This material batch protocol is no longer supported.' } }
         const r=validateIpc(request)
-        if(r.type.startsWith('material.internal.'))return {ok:false,error:{code:'FORBIDDEN',message:'Host-only transfer'}}
-        if(r.type==='material.pick'||r.type==='material.text')return materials.start(r).then(data=>({ok:true as const,data})).catch(error=>({ok:false as const,error:{code:/^IMPORT_[A-Z_]+$/.test(error.message)||['UNKNOWN_RESULT','CONNECTION_LOST','OFFLINE'].includes(error.message)?error.message:'IMPORT_UNAVAILABLE',message:'Material import unavailable; query original operations'}}))
+        if(r.type==='material.pick'||r.type==='material.text')return materials.start(r).then(data=>({ok:true as const,data})).catch(error=>({ok:false as const,error:{code:/^IMPORT_[A-Z_]+$/.test(error.message)||['UNKNOWN_RESULT','CONNECTION_LOST','OFFLINE','WORKSPACE_CHANGED','NOT_FOUND','MAINTENANCE_BUSY','MAINTENANCE_BLOCKED'].includes(error.message)?error.message:'IMPORT_UNAVAILABLE',message:'Material import unavailable; query original operations'}}))
+        if (r.type === 'material.reconcile' && materials.isAdmitting(r.task_id, r.registration)) request = { ...r, type: 'material.activity' }
       }catch{return {ok:false,error:{code:'INVALID_REQUEST',message:'Invalid material request'}}}
     }
     if (request && typeof request === 'object' && typeof (request as any).type === 'string' && (request as any).type.startsWith('storage.inspect.')) {
       try { return { ok: true, data: inspections.handle(validateIpc(request)) } }
       catch (error) { const code = (error as Error).message; return { ok: false, error: { code: /^INSPECT_[A-Z_]+$/.test(code) ? code : 'INVALID_REQUEST', message: 'Read-only inspection unavailable; data and protections were not changed' } } }
     }
-    if (!runtime) return { ok: false, error: { code: 'OFFLINE', message: 'Runtime unavailable' } }
     if (pending.size >= defaults.queues.model_pending_app) return { ok: false, error: { code: 'BUSY', message: 'Too many pending requests' } }
-    return new Promise(resolve => {
-      const id = randomUUID()
-      // Model operations own request deadlines; queueing remains cancellable without an extra cap.
-      const modelOperation = ['model.test', 'model.probe', 'model.discover', 'model.channel.discover'].includes((request as any)?.type)
-      const timer = modelOperation ? undefined : setTimeout(() => { pending.delete(id); resolve({ ok: false, error: { code: 'UNKNOWN_RESULT', message: 'Response timeout. Query current state before deciding whether to submit again.' } }) }, defaults.tool.execution_ms)
-      pending.set(id, { resolve, timer }); runtime!.postMessage({ id, request })
-    })
+    // Model operations own their deadlines.
+    const modelOperation = ['model.test', 'model.probe', 'model.discover', 'model.channel.discover'].includes((request as any)?.type)
+    const receipt = (request as { type?: string } | null)?.type === 'plugin.operation.status'
+    return forwardRuntimeRequest(runtime, pending, request, modelOperation ? undefined : defaults.tool.execution_ms, receipt ? readSignal : undefined)
   }
-  ipcMain.handle('pliuna:request', (event, request: unknown) => {
-    if (event.sender !== window.webContents || event.senderFrame !== window.webContents.mainFrame) return { ok: false, error: { code: 'FORBIDDEN', message: 'Untrusted frame' } }
-    return hostRequest(request)
+  let desktopReadLifetime = new AbortController()
+  const desktopReceiptCallers = new Map<string, AbortController>()
+  const resetDesktopReads = () => { desktopReadLifetime.abort(); desktopReadLifetime = new AbortController(); desktopReceiptCallers.clear() }
+  const desktopCaller = (event: { sender: Electron.WebContents; senderFrame: Electron.WebFrameMain | null }) =>
+    event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame && !event.sender.isDestroyed()
+  window.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => { if (isMainFrame && !isInPlace) resetDesktopReads() })
+  window.webContents.on('render-process-gone', resetDesktopReads)
+  window.webContents.once('destroyed', resetDesktopReads)
+  ipcMain.handle('pliuna:request', async (event, request: unknown, caller?: unknown) => {
+    if (!desktopCaller(event)) return { ok: false, error: { code: 'FORBIDDEN', message: 'Untrusted frame' } }
+    if (caller === undefined) return hostRequest(request, desktopReadLifetime.signal)
+    if ((request as { type?: string } | null)?.type !== 'plugin.operation.status' || typeof caller !== 'string' || !/^[a-f0-9-]{36}$/.test(caller) || desktopReceiptCallers.has(caller))
+      return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid receipt caller' } }
+    const controller = new AbortController()
+    desktopReceiptCallers.set(caller, controller)
+    try { return await hostRequest(request, AbortSignal.any([desktopReadLifetime.signal, controller.signal])) }
+    finally { if (desktopReceiptCallers.get(caller) === controller) desktopReceiptCallers.delete(caller) }
+  })
+  ipcMain.on('pliuna:cancel-receipt', (event, caller: unknown) => {
+    if (desktopCaller(event) && typeof caller === 'string') desktopReceiptCallers.get(caller)?.abort()
   })
   if (webEnabled) {
     const port = Number(applicationEnvironment(process.env, 'WEB_PORT') ?? 4173)

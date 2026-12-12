@@ -1,15 +1,16 @@
+import { sendTestRequest, type TestHostRequest } from '../helpers/submission-wire'
+import { randomUUID } from 'node:crypto'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, hostToolStream } from '../helpers/model-server'
+import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { chooseTheme } from '../helpers/settings-ui'
 import type { Bundle } from '../../src/shared/contracts.generated'
 const electronPath: string = createRequire(import.meta.url)('electron')
 
 test('managed presentation follows all themes without changing drafts or SVG series', async () => {
-  let surface: { id: string; revision: number }
   let completed = false
   const bundle: Bundle = {
     profile: 'managed-v1',
@@ -21,25 +22,25 @@ test('managed presentation follows all themes without changing drafts or SVG ser
   const server = await modelServer(({ body }, res) => {
     if (synthetic(body, res)) return
     if (body.messages.at(-1).role === 'tool') { textStream(res, 'Published'); completed = true; return }
-    hostToolStream(res, 'write', { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'theme-test', slot_id: 'main', bundle: { type: 'inline', bundle } }] })
+    toolStream(res, 'publish_learning_pages', { pages: [{ slot: 'theme-test', bundle: bundle }] })
   })
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-managed-theme-'))
   const app = await electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: directory } })
   try {
     const page = await app.firstWindow()
-    const call = (request: unknown) => page.evaluate(async request => {
-      const result = await window.pliuna.request(request as any)
+    const call = (async (request: TestHostRequest) => {
+      const result = await page.evaluate(sendTestRequest, request)
       if (!result.ok) throw Error(result.error.code)
       return result.data as any
-    }, request)
+    })
     await call({ type: 'model.configure', configuration: { id: 'theme-test', base_url: server.url, wire_model_id: 'wire', context_tokens: 100000, max_output_tokens: 8192, compatibility_profile: 'chat-max-tokens' }, api_key: 'synthetic-theme-key', confirm_memory_only: true })
     await call({ type: 'model.test', model_id: 'theme-test', role: 'main', confirm_cost: true })
     await page.getByRole('button', { name: '创建第一个任务', exact: true }).click()
     await page.getByLabel('任务名称').fill('Managed colors')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
     const task = (await call({ type: 'host.tasks' }))[0]
-    surface = (await call({ type: 'task.snapshot', task_id: task.id })).surface
-    await call({ type: 'task.submit', task_id: task.id, text: 'Publish a themed view', model_config_id: 'theme-test', attachments: [] })
+    await call({ type: 'request.submit', task_id: task.id, request_key: randomUUID(), text: 'Publish a themed view', model_config_id: 'theme-test', resource_ids: [], import_ids: [] })
+    await page.getByRole('tab', { name: '内容', exact: true }).click()
     await expect(page.getByRole('heading', { name: 'Theme-aware content', exact: true })).toBeVisible()
     await expect.poll(() => completed).toBe(true)
     await page.getByLabel('Unsaved draft', { exact: true }).fill('retain this input')

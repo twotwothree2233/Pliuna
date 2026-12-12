@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3'
 import type { ContentPlan } from '../../shared/contracts.generated'
 import { ContractError } from '../../shared/validation'
 import type { ChatMessage } from '../model/adapter'
+import { currentLearningRunSql } from '../learning/harness-identity'
 import { captureExecutionScope, type ConversationSource } from '../model/request-evidence'
 import { containsProducerResult } from './production-result'
 
@@ -10,6 +11,8 @@ export interface ConversationBinding {
   through_sequence: number
   reply_to_request_id: string | null
   resource_ids?: string[]
+  /** Set only from a trusted, explicit input selection. */
+  reference?: { message_id: string; request_id: string | null }
 }
 export interface ConversationResult {
   id: string
@@ -62,7 +65,15 @@ const tailBytes = 256 * 1024, tailCount = 64, navigationBytes = 64 * 1024
 interface ConversationRow { id: string; sequence: number; kind: string; bytes: number; payload_json: string | null; request_id: string | null }
 const safePayload = (alias: string) => `CASE WHEN json_valid(${alias}.payload_json) THEN ${alias}.payload_json ELSE '{}' END`
 const payload = safePayload('r')
-export const conversationRecordKinds = `
+export function confirmedHarnessAnswerSql(record: string): string {
+  const body = safePayload(record)
+  return `(${record}.kind='harness.answer' AND json_type(${body},'$.text')='text'
+      AND EXISTS (SELECT 1 FROM harness_runs h JOIN harness_events e ON e.run_id=h.id
+        WHERE h.task_id=${record}.task_id AND ${currentLearningRunSql('h')} AND h.id=json_extract(${body},'$.run_id')
+          AND h.request_id=json_extract(${body},'$.request_id') AND h.input_record_id=json_extract(${body},'$.reply_to')
+          AND e.kind='delivery.confirmed' AND e.ref_id=${record}.id))`
+}
+const legacyRecordKinds = `
   (r.kind='message.user' AND json_type(${payload},'$.text')='text')
   OR (r.kind='runner.answer' AND json_extract(${payload},'$.purpose')='final_answer'
       AND json_extract(${payload},'$.owner.purpose')='production'
@@ -102,6 +113,11 @@ export const conversationRecordKinds = `
 
 function invalid(): never { throw new ContractError('CONVERSATION_INVALID', 'Conversation binding is invalid; original records are retained') }
 function validSequence(value: unknown): value is number { return Number.isSafeInteger(value) && (value as number) >= 0 }
+export function conversationBoundary(db: Database.Database, task: string): number {
+  const next = db.prepare("SELECT next_sequence FROM tasks WHERE id=? AND state='active'").pluck().get(task) as number | undefined
+  if (next === undefined || !validSequence(next) || next < 1) return invalid()
+  return next - 1
+}
 function bindingValue(binding: ConversationBinding): void {
   if (!binding || binding.version !== 1 || !validSequence(binding.through_sequence)
     || binding.reply_to_request_id !== null && (typeof binding.reply_to_request_id !== 'string' || !binding.reply_to_request_id)
@@ -122,11 +138,13 @@ export function precedingDelivery(db: Database.Database, task: string, binding: 
   return { request_id, intent_revision, state: row.state, required_outputs }
 }
 function rows(db: Database.Database, task: string, through: number): ConversationRow[] {
+  const kinds = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='harness_runs'").get()
+    ? `${legacyRecordKinds} OR ${confirmedHarnessAnswerSql('r')}` : legacyRecordKinds
   return db.prepare(`SELECT r.id,r.sequence,r.kind,length(CAST(r.payload_json AS BLOB)) AS bytes,
     CASE WHEN length(CAST(r.payload_json AS BLOB))<=${recordBytes} THEN r.payload_json END AS payload_json,
     COALESCE(json_extract(${payload},'$.request_id'),json_extract(${payload},'$.runner_input.request_id'),
       (SELECT request_id FROM runs WHERE task_id=r.task_id AND id=json_extract(${payload},'$.run_id'))) AS request_id
-    FROM records r WHERE r.task_id=@task AND r.sequence<=@through AND (${conversationRecordKinds})
+    FROM records r WHERE r.task_id=@task AND r.sequence<=@through AND (${kinds})
     ORDER BY r.sequence DESC LIMIT ${recordCount + 1}`).all({ task, through }) as ConversationRow[]
 }
 function originalMessage(row: ConversationRow, task: string): ChatMessage | null {
@@ -140,6 +158,8 @@ function originalMessage(row: ConversationRow, task: string): ChatMessage | null
     return { role: 'assistant', content: value.text }
   }
   if (row.kind === 'model.response') return containsProducerResult(value.message.content) ? null : { role: 'assistant', content: value.message.content }
+  if (row.kind === 'harness.answer') return { role: 'assistant', content: value.delivery === 'learning-material' && value.fragment_id
+    ? JSON.stringify({ published_material: value.fragment_id }) : value.text }
   if (row.kind === 'message.assistant' || row.kind === 'conversation.reply') return containsProducerResult(value.text) ? null : { role: 'assistant', content: value.text }
   return { role: 'user', content: JSON.stringify({ request: value.text, ...(value.materials ? { request_materials: value.materials } : {}),
     ...(value.resource_ids?.length ? { resource_ids: value.resource_ids } : {}), ...(value.import_ids?.length ? { import_ids: value.import_ids } : {}) }) }

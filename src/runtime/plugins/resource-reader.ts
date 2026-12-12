@@ -71,7 +71,7 @@ export async function readPluginBytes(root: string, resource: Resource, offset: 
 export async function verifyPluginFile(root: string, resource: Resource): Promise<string> {
   return verifiedResource(root, resource, async file => pluginFileIdentity(await fileHandleStat(file)))
 }
-export async function readResourceContent(root: string, resource: Resource, start: number, end: number, maxChars: number, valid: () => void): Promise<{ text: string; chars: number; end: number }> {
+export async function readResourceContent(root: string, resource: Resource, start: number, end: number, maxChars: number, valid: () => void, alignStart = false): Promise<{ text: string; chars: number; start: number; end: number }> {
   if (![start, end, maxChars].every(Number.isSafeInteger) || start < 0 || end < start || end > resource.byte_length || maxChars < 1 || maxChars > defaults.read.content_max_chars) throw new ContractError('RESOURCE_RANGE_INVALID', 'Invalid text range or max_chars; UTF-8 byte boundaries and 1..32000 characters required')
   valid()
   const result = await verifiedResource(root, resource, async file => {
@@ -89,6 +89,7 @@ export async function readResourceContent(root: string, resource: Resource, star
             const point = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(window.subarray(previous, next))
             if ([...point].length !== 1) return fail()
           } catch { return fail() }
+          if (field === 'offset_bytes' && alignStart && base + next <= end) { start = base + next; continue }
           throw new ContractError('RESOURCE_RANGE_INVALID', `${field}=${offset} splits a UTF-8 character; nearest valid byte boundaries: ${base + previous}, ${base + next}. Range was not adjusted; use the existing cursor for sequential reading`)
         }
       }
@@ -108,7 +109,7 @@ export async function readResourceContent(root: string, resource: Resource, star
     try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length)) } catch { return fail() }
     let selected = '', chars = 0
     for (const point of text) { if (chars === maxChars) break; selected += point; chars++ }
-    return { text: selected, chars, end: start + Buffer.byteLength(selected) }
+    return { text: selected, chars, start, end: start + Buffer.byteLength(selected) }
   })
   valid()
   return result

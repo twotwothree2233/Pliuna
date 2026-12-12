@@ -8,7 +8,7 @@ interface LocalWebOptions {
   root: string
   port: number
   platform: string
-  request(input: unknown): HostResponse | Promise<HostResponse>
+  request(input: unknown, readSignal?: AbortSignal): HostResponse | Promise<HostResponse>
 }
 export interface LocalWebServer { url: string; close(): Promise<void> }
 
@@ -41,20 +41,24 @@ function body(request: IncomingMessage): Promise<Buffer> {
   })
 }
 function bridge(platform: string): string {
-  return `Object.defineProperty(window, 'pliuna', { value: Object.freeze({
+  return `(() => { const readers = new Map(); Object.defineProperty(window, 'pliuna', { value: Object.freeze({
     platform: ${JSON.stringify(platform)}, transport: 'web',
-    async request(input) {
+    async request(input, caller) {
+      if (caller !== undefined && (input?.type !== 'plugin.operation.status' || typeof caller !== 'string' || readers.has(caller)))
+        return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid receipt caller' } };
+      const controller = caller === undefined ? undefined : new AbortController();
+      if (controller) readers.set(caller, controller);
       try {
         const response = await fetch('/_pliuna/request', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          credentials: 'same-origin', cache: 'no-store', body: JSON.stringify(input)
+          credentials: 'same-origin', cache: 'no-store', body: JSON.stringify(input), signal: controller?.signal
         });
         return await response.json();
       } catch {
-        return { ok: false, error: { code: 'CONNECTION_LOST', message: 'Local runtime disconnected; result may be unknown. Do not automatically resend.' } };
-      }
-    }
-  }), configurable: false, writable: false });`
+        return { ok: false, error: { code: 'CONNECTION_LOST', message: 'Local runtime disconnected. Query the original request.', requestDispatch: 'unknown' } };
+      } finally { if (controller) readers.delete(caller); }
+    }, cancelReceipt(caller) { readers.get(caller)?.abort(); }
+  }), configurable: false, writable: false }); })();`
 }
 
 export async function startLocalWebServer(options: LocalWebOptions): Promise<LocalWebServer> {
@@ -88,7 +92,15 @@ export async function startLocalWebServer(options: LocalWebOptions): Promise<Loc
           const large = error instanceof Error && error.message === 'WEB_REQUEST_TOO_LARGE'
           json(response, large ? 413 : 400, failure(large ? 'WEB_REQUEST_TOO_LARGE' : 'WEB_REQUEST_INVALID', 'Invalid local web request')); return
         }
-        json(response, 200, await options.request(input))
+        if ((input as { type?: string } | null)?.type === 'plugin.operation.status') {
+          const read = new AbortController(), cancel = () => read.abort()
+          response.once('close', cancel)
+          if (response.destroyed) cancel()
+          try {
+            const result = await options.request(input, read.signal)
+            if (!response.destroyed) json(response, 200, result)
+          } finally { response.off('close', cancel) }
+        } else json(response, 200, await options.request(input))
         return
       }
       if (request.method !== 'GET' && request.method !== 'HEAD') { json(response, 405, failure('WEB_METHOD_INVALID', 'GET required')); return }
@@ -97,7 +109,7 @@ export async function startLocalWebServer(options: LocalWebOptions): Promise<Loc
         response.end(request.method === 'HEAD' ? undefined : script); return
       }
       if (path === '/' || path === '/index.html') {
-        response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+        response.setHeader('Content-Security-Policy', "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
         response.writeHead(200, { 'Content-Type': types['.html']! })
         response.end(request.method === 'HEAD' ? undefined : index); return
       }
@@ -112,7 +124,8 @@ export async function startLocalWebServer(options: LocalWebOptions): Promise<Loc
       response.writeHead(200, { 'Content-Type': types[extname(file)]! })
       response.end(content)
     })().catch(() => {
-      if (!response.headersSent) json(response, 500, failure('WEB_REQUEST_FAILED', 'Local web operation failed; query the original result before retrying'))
+      if (response.destroyed) return
+      if (!response.headersSent) json(response, 500, { ok: false, error: { code: 'WEB_REQUEST_FAILED', message: 'Query the original request.', requestDispatch: 'unknown' } })
       else response.end()
     })
   })

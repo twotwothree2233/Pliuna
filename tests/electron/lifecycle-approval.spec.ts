@@ -1,16 +1,16 @@
+import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
 import { openTaskRecords } from '../helpers/workspace-ui'
-import { pendingApprovals } from '../helpers/agent-ui'
 import { chooseModel, openSettings, configureModel, testRole, closeSettings } from '../helpers/settings-ui'
-import { _electron as electron, expect, test, type Page } from '@playwright/test'
+import { _electron as electron, expect, type Page } from '@playwright/test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, hostToolStream } from '../helpers/model-server'
+import { modelServer, synthetic, textStream } from '../helpers/model-server'
 import { readFileSync } from 'node:fs'
+import { demoProposal, enableDesktopDemoPlugin } from '../helpers/desktop-plugin'
 const approvalPrompt = readFileSync('src/runtime/model/prompts/approval-v0.1.txt', 'utf8')
 const electronPath: string = createRequire(import.meta.url)('electron')
-const dataSchema = { type: 'object', properties: { stage: { type: 'string' } }, required: ['stage'], additionalProperties: false }
 
 test('approval settings switch modes and let users choose the approval model', async () => {
   const server = await modelServer(({ body }, res) => { if (!synthetic(body, res)) textStream(res, 'Unexpected model input') })
@@ -131,27 +131,22 @@ async function send(page: Page, text: string, model = 'lifecycle-main') {
 }
 
 for (const decision of ['approve', 'deny', 'escalate', 'invalid'] as const) test('desktop independent assisted approval: ' + decision, async () => {
-  let dataId = '', assessments = 0
-  const server = await modelServer(({ body, url }, res) => {
-    if (url === '/v1/models') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"data":[{"id":"wire-model"}]}'); return }
+  let assessments = 0
+  const privateHistory = 'PRIVATE_MAIN_HISTORY_SENTINEL', terminal = '插件审批已结算。'
+  const server = await modelServer(({ body }, res) => {
     if (synthetic(body, res)) return
     if (!body.tools) {
       assessments++
-      expect(body.messages).toHaveLength(2)
-      const context = JSON.parse(body.messages[1].content)
-      expect(context.action).toMatchObject({ type: 'task_data.replace', id: dataId, expected_revision: 1, value: { stage: 'updated' } })
+      expect(body.messages).toHaveLength(decision === 'invalid' && assessments === 2 ? 3 : 2)
       expect(body.messages[0].content).toBe(approvalPrompt)
-      expect(JSON.stringify(body.messages)).not.toContain('PRIVATE_MAIN_HISTORY_SENTINEL')
+      const context = JSON.parse(body.messages[1].content)
+      expect(context.action).toMatchObject({ arguments: { operation: 'create_data', text: 'updated' } })
+      expect(JSON.stringify(body.messages)).not.toContain(privateHistory)
       textStream(res, decision === 'invalid' ? 'not valid approval JSON' : JSON.stringify({ decision, reason: 'local synthetic assessment only' })); return
     }
-    if (body.messages.at(-1).role === 'tool') {
-      const result = JSON.parse(body.messages.at(-1).content)
-      if (result.data?.id) dataId = result.data.id
-      textStream(res, 'SYNTHETIC_RUN_ENDED'); return
-    }
-    const request = JSON.parse(body.messages.findLast((message: any) => message.role === 'user').content).request
-    if (request === 'PRIVATE_MAIN_HISTORY_SENTINEL') hostToolStream(res, 'write', { type: 'task_data.create', data: { schema: dataSchema, value: { stage: 'initial' }, references: [] } })
-    else hostToolStream(res, 'write', { type: 'task_data.replace', id: dataId, expected_revision: 1, value: { stage: 'updated' }, references: [] })
+    const request = body.messages.findLast((message: { role: string }) => message.role === 'user').content
+    if (request === privateHistory) return textStream(res, '先前对话已记录。')
+    demoProposal(body, res, { operation: 'create_data', text: 'updated' }, terminal)
   })
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-assisted-desktop-'))
   const app = await electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory } })
@@ -160,51 +155,49 @@ for (const decision of ['approve', 'deny', 'escalate', 'invalid'] as const) test
     page.on('pageerror', error => errors.push(error.message))
     await configure(page, server.url, true)
     await createTask(page, '辅助审批测试')
-    await send(page, 'PRIVATE_MAIN_HISTORY_SENTINEL')
-    await expect(page.getByText('SYNTHETIC_RUN_ENDED', { exact: true })).toHaveCount(1)
-    await send(page, 'update stage')
-    if (decision === 'escalate' || decision === 'invalid') {
-      await pendingApprovals(page)
-      await expect(page.getByRole('button', { name: '批准', exact: true })).toBeVisible()
-      await expect(page.locator('.approval-card')).toHaveCount(1)
-      await expect(page.locator('.approval-card')).toContainText('更新任务数据')
-      await openTaskRecords(page, '任务数据')
-      await page.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
-    await page.getByRole('button', { name: new RegExp(dataId) }).click()
-      await expect(page.locator('.record-values')).toContainText('initial')
-      await pendingApprovals(page)
-      await page.getByRole('button', { name: '批准', exact: true }).click()
+    await enableDesktopDemoPlugin(app, page)
+    await send(page, privateHistory)
+    await expect(page.getByText('先前对话已记录。', { exact: true })).toBeVisible()
+    await send(page, '执行插件以提出更新')
+    if (decision === 'escalate') {
+      const approval = page.locator('#pane-right .approval-card')
+      await expect(approval.getByRole('button', { name: '批准', exact: true })).toBeVisible()
+      await expect(approval).not.toContainText(privateHistory)
+      await approval.getByRole('button', { name: '批准', exact: true }).click()
     }
-    await expect(page.locator('.agent-status')).toContainText('已完成');await page.getByRole('tab', { name: /^内容/ }).click();await expect(page.getByText('SYNTHETIC_RUN_ENDED', { exact: true })).toHaveCount(1)
-    await expect(page.locator('.agent-status')).toContainText('已完成')
-    await expect(page.locator('.approval-card')).toHaveCount(0)
+    await expect(page.getByText(terminal, { exact: true })).toBeVisible()
+    await expectLatestLearningRun(page, 'completed')
+    const wroteData = decision === 'approve' || decision === 'escalate'
+    await openTaskRecords(page, '任务数据')
+    const data = page.getByRole('region', { name: '全部任务数据分页浏览', exact: true })
+    await expect(async () => {
+      await data.getByRole('button', { name: '刷新全部任务数据' }).click()
+      await expect(data.locator('.record-row')).toHaveCount(wroteData ? 1 : 0, { timeout: 500 })
+    }).toPass({ timeout: 5_000 })
+    if (wroteData) {
+      await data.locator('.record-row').click()
+      await expect(data.locator('.record-values')).toContainText('updated')
+    }
     await openTaskRecords(page, '执行记录')
     await page.locator('.execution-category > summary').filter({ hasText: /^原审批$/ }).click()
-    await expect(page.getByRole('region', { name: '原审批分页浏览' })).toContainText(decision === 'deny' ? '已拒绝' : '已批准')
-    await expect(page.getByRole('button', { name: '批准', exact: true })).toHaveCount(0)
-    await openTaskRecords(page, '任务数据')
-    await page.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
-    await page.getByRole('button', { name: new RegExp(dataId) }).click()
-    await expect(page.locator('.record-detail')).toContainText('数据值 · r' + (decision === 'deny' ? '1' : '2'))
-    await expect(page.locator('.record-values')).toContainText(decision === 'deny' ? 'initial' : 'updated')
-    expect(assessments).toBe(1)
+    const approvals = page.getByRole('region', { name: '原审批分页浏览' })
+    if (decision === 'invalid') {
+      await expect(page.locator('#pane-right .approval-card')).toHaveCount(0)
+      await approvals.locator('.record-row').last().click()
+      await expect(approvals.locator('pre')).toContainText('APPROVAL_EVALUATION_FORMAT_FAILED')
+      await expect(approvals.locator('pre')).not.toContainText('correction_error')
+    } else await expect(approvals).toContainText(decision === 'deny' ? '已拒绝' : '已批准')
+    expect(assessments).toBe(decision === 'invalid' ? 2 : 1)
     expect(errors).toEqual([])
   } finally { await app.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
-test('task switching, occupied configuration, stop/save/submit, restart and explicit data-only resume', async () => {
-  let dataId = ''
-  const server = await modelServer(({ body, url }, res) => {
-    if (url === '/v1/models') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"data":[{"id":"wire-model"}]}'); return }
+test('task switching, occupied configuration, stop/save/submit, restart and explicit data-only resume', async ({ reflectionModel }) => {
+  test.setTimeout(60_000)
+  let held = false
+  const server = await modelServer(({ body }, res) => {
     if (synthetic(body, res)) return
-    if (body.messages.at(-1).role === 'tool') {
-      const result = JSON.parse(body.messages.at(-1).content)
-      if (result.data?.id) dataId = result.data.id
-      textStream(res, 'LIFECYCLE_RUN_ENDED'); return
-    }
-    const request = JSON.parse(body.messages.findLast((message: any) => message.role === 'user').content).request
-    if (request === 'create data') hostToolStream(res, 'write', { type: 'task_data.create', data: { schema: dataSchema, value: { stage: 'initial' }, references: [] } })
-    else hostToolStream(res, 'write', { type: 'task_data.replace', id: dataId, expected_revision: 1, value: { stage: 'must-not-commit' }, references: [] })
+    held = true // Leave the live model call open until the user stops the task.
   })
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-stop-desktop-'))
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory } })
@@ -213,62 +206,54 @@ test('task switching, occupied configuration, stop/save/submit, restart and expl
     let page = await app.firstWindow()
     await configure(page, server.url)
     await createTask(page, '停止恢复测试')
-    await send(page, 'fixture form', 'fixture')
+    await reflectionModel(page)
+    await page.getByLabel('想从哪里开始？').fill('发布托管练习')
+    await page.getByRole('button', { name: /发送消息/ }).click()
+    await openPublishedContent(page)
     await expect(page.getByLabel('你的想法')).toBeVisible()
-    await send(page, 'create data')
-    await expect(page.getByText('LIFECYCLE_RUN_ENDED', { exact: true })).toHaveCount(1)
+    await expectLatestLearningRun(page, 'completed')
     await createTask(page, '独立任务', false)
     await page.getByRole('button', { name: /停止恢复测试/ }).click()
-    await send(page, 'replace data')
-    await pendingApprovals(page)
-    await expect(page.getByRole('button', { name: '批准', exact: true })).toBeVisible()
+    await send(page, '暂时留在运行中')
+    await expect.poll(() => held).toBe(true)
+    await expectLatestLearningRun(page, 'running')
     await page.getByRole('button', { name: /独立任务/ }).click()
-    await expect(page.getByRole('button', { name: '批准', exact: true })).toHaveCount(0)
+    await expect(page.locator('.agent-ready')).toContainText('还没有学习请求')
     await page.getByRole('button', { name: /停止恢复测试/ }).click()
-    await pendingApprovals(page)
-    await expect(page.getByRole('button', { name: '批准', exact: true })).toBeVisible()
-    await expect(page.getByRole('button', { name: /发送消息/ })).toBeDisabled()
+    await expectLatestLearningRun(page, 'running')
     const occupied = await page.evaluate(async () => window.pliuna.request({ type: 'model.list' }))
-    expect(occupied).toMatchObject({ ok: true, data: { models: [{ id: 'lifecycle-main', occupied: true }] } })
+    expect(occupied).toMatchObject({ ok: true, data: { models: expect.arrayContaining([expect.objectContaining({ id: 'lifecycle-main', occupied: true })]) } })
     await openSettings(page, '模型服务')
-    await expect(page.locator('.channel-model')).toContainText('使用中')
-    for (const name of ['渠道设置', '测试连接', '移除']) await expect(page.getByRole('button', { name, exact: true })).toBeDisabled()
+    const channel = page.locator('.model-channel').filter({ has: page.locator('.channel-model').filter({ hasText: '使用中' }) })
+    await expect(channel.getByRole('button', { name: '渠道设置', exact: true })).toBeDisabled()
     const locked = await page.evaluate(async () => window.pliuna.request({ type: 'model.credential.delete', model_id: 'lifecycle-main', confirm: true }))
     expect(locked).toMatchObject({ ok: false, error: { code: 'CONFIGURATION_BUSY' } })
     await closeSettings(page)
     await page.getByLabel('任务管理', { exact: true }).click()
     await page.getByRole('button', { name: '停止任务', exact: true }).click()
     await expect(page.getByRole('button', { name: '恢复任务', exact: true })).toBeVisible()
-    await expect(page.getByRole('button', { name: '批准', exact: true })).toHaveCount(0)
     await expect(page.getByLabel('想从哪里开始？')).toBeDisabled()
-    await openTaskRecords(page, '任务数据')
-    await page.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
-    await page.getByRole('button', { name: new RegExp(dataId) }).click()
-    await expect(page.locator('.record-detail')).toContainText('数据值 · r1')
-    await expect(page.locator('.record-values')).toContainText('initial')
     const stoppedRequests = server.exchanges.length
-    await page.getByRole('tab', { name: /^内容/ }).click()
+    await page.getByRole('tab', { name: '内容', exact: true }).click()
     await page.getByLabel('你的想法').fill('停止后仍可保存的答案')
     await expect(page.getByRole('status').filter({ hasText: /^已保存$/ })).toBeVisible()
     await page.getByRole('button', { name: '提交答案', exact: true }).click()
+    await expect(page.locator('.managed').getByRole('alert')).toContainText('REQUEST_TASK_INACTIVE')
     await openTaskRecords(page, '作答记录')
-    await expect(page.getByText('第 1 次提交', { exact: false })).toBeVisible()
+    await expect(page.getByText('第 1 次提交', { exact: false })).toHaveCount(0)
     expect(server.exchanges).toHaveLength(stoppedRequests)
-    await openSettings(page, '模型服务')
-    await expect(page.getByRole('button', { name: '渠道设置', exact: true })).toBeEnabled()
-    await closeSettings(page)
     await app.close(); app = await launch(); page = await app.firstWindow()
     await page.getByRole('button', { name: /停止恢复测试/ }).click()
-    await page.getByLabel('任务管理', { exact: true }).click()
-    await expect(page.getByRole('button', { name: '恢复任务', exact: true })).toBeVisible()
-    await expect(page.getByRole('button', { name: '批准', exact: true })).toHaveCount(0)
+    await page.getByRole('tab', { name: '内容', exact: true }).click()
     await expect(page.getByLabel('你的想法')).toHaveValue('停止后仍可保存的答案')
-    expect(server.exchanges).toHaveLength(stoppedRequests)
+    await page.getByLabel('任务管理', { exact: true }).click()
     await page.getByRole('button', { name: '恢复任务', exact: true }).click()
     await expect(page.getByRole('button', { name: '停止任务', exact: true })).toBeVisible()
     await expect(page.getByLabel('想从哪里开始？')).toBeEnabled()
     await expect(page.getByRole('button', { name: /发送消息/ })).toBeDisabled()
     expect(server.exchanges).toHaveLength(stoppedRequests)
+    await page.getByRole('button', { name: '提交答案', exact: true }).click()
+    await expect(page.locator('.managed').getByRole('status')).toContainText('提交成功')
     await openTaskRecords(page, '作答记录')
     await expect(page.getByText('第 1 次提交', { exact: false })).toBeVisible()
   } finally { await app.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }

@@ -1,39 +1,75 @@
 import { openTaskRecords } from '../helpers/workspace-ui'
 import { closeSettings, configureModel, openSettings, testRole } from '../helpers/settings-ui'
-import { modelInputFromHost } from '../helpers/model-server'
 import { _electron as electron, expect, test, type Page } from '@playwright/test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, frame } from '../helpers/model-server'
-import type { ServerResponse } from 'node:http'
+import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { enableDesktopDemoPlugin, serveMutation, submitDesktopMutation, type FixtureMutation } from '../helpers/desktop-plugin'
+import { desktopPagePublication, staticPageBundle } from '../helpers/desktop-page-publication'
 const electronPath: string = createRequire(import.meta.url)('electron')
-function toolStream(res: ServerResponse, name: string, args: unknown, text = '', id = 'call') {
-  res.writeHead(200, { 'content-type': 'text/event-stream' })
-  res.end(frame({ role: 'assistant', content: text, tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: JSON.stringify(modelInputFromHost(name, args)) } }] }) + frame({}, 'tool_calls') + 'data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 2000, completion_tokens: 2000 } }) + '\n\ndata: [DONE]\n\n')
-}
+
+test('material list opens current page resources and hides retired page resources after restart', async () => {
+  const workspace = await desktopPagePublication('页面资源来源', {
+    current: [{ slot: 'lesson', bundle: staticPageBundle('<h1 id="lesson">Current page resource</h1>') }],
+    retired: [{ slot: 'lesson', bundle: staticPageBundle('<h1 id="lesson">Retired page resource</h1>') }],
+  })
+  const { root, task_id, call } = workspace
+  const materials = () => workspace.page.getByRole('region', { name: '全部资源分页浏览' })
+  const openMaterials = () => workspace.page.getByRole('tab', { name: '材料', exact: true }).click()
+  try {
+    await workspace.submit('current')
+    const current = (await workspace.snapshot()).views[0]!.id
+    await workspace.submit('retired')
+    const retired = (await workspace.snapshot()).views.find(view => view.id !== current)!.id
+    await openMaterials()
+    await expect(materials().getByRole('group', { name: 'managed-v1 bundle', exact: true })).toHaveCount(2)
+    const retiredResource = await workspace.app.evaluate((_electron, { root, task_id, retired }) => {
+      const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3')
+      const db = new Database(root + '/pliuna.sqlite')
+      try {
+        const row = db.prepare(`SELECT h.bundle_resource_id, r.run_id FROM view_history h
+          JOIN harness_delivery_receipts r ON r.business_ref=h.id WHERE h.task_id=? AND h.view_id=?`).get(task_id, retired)
+        db.prepare('UPDATE harness_runs SET variant_version=1 WHERE id=?').run(row.run_id)
+        return row.bundle_resource_id as string
+      } finally { db.close() }
+    }, { root, task_id, retired })
+    await workspace.restart()
+
+    expect((await workspace.snapshot()).views.map(view => view.id)).toEqual([current])
+    await openMaterials()
+    const rows = materials().getByRole('group', { name: 'managed-v1 bundle', exact: true })
+    await expect(rows).toHaveCount(1)
+    await rows.getByRole('button', { name: /managed-v1 bundle/ }).click()
+    await expect(materials().getByRole('article', { name: '材料详情' })).toContainText('Current page resource')
+    await expect(call({ type: 'task.query', task_id, query: { type: 'read', input: {
+      target: { kind: 'resource', id: retiredResource },
+    } } })).rejects.toThrow('NOT_FOUND')
+  } finally { await workspace.clean() }
+})
 
 test('immutable resources: HTTP Agent, desktop continuation/reference/approval, restart and corruption', async () => {
   test.setTimeout(60000)
-  const text = '<script>globalThis.RESOURCE_EXECUTED=true</script>\n' + '资料中文😀\\"\n'.repeat(1000) + '资源全文末尾'
-  let textId = '', jsonId = '', dataId = ''
-  const schema = { type: 'object', properties: { stage: { type: 'string' } }, required: ['stage'], additionalProperties: false }
-  const reference = (id: string) => [{ name: '材料', target: { kind: 'resource', id } }]
-  const server = await modelServer(({ body, url }, res) => {
-    if (url === '/v1/models') { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"data":[{"id":"resource-model"}]}'); return }
+  const text = '<script>globalThis.RESOURCE_EXECUTED=true</script>\n' + '资料中文😀\\"\n'.repeat(1500) + '资源全文末尾'
+  let textId = '', jsonId = '', dataId = '', materialId = ''
+  const schema: Extract<FixtureMutation, { type: 'task_data.create' }>['data']['schema'] = { type: 'object', properties: { stage: { type: 'string' } }, required: ['stage'], additionalProperties: false }
+  const reference = (id: string) => [{ name: '材料', target: { kind: 'resource' as const, id } }]
+  const mutations = new Map<string, FixtureMutation>()
+  const server = await modelServer(({ body }, res) => {
     if (synthetic(body, res)) return
-    const request = JSON.parse(body.messages.findLast((m: any) => m.role === 'user').content).request
-    const last = body.messages.at(-1), result = last.role === 'tool' ? JSON.parse(last.content) : null
-    if (request === '创建资源与引用') {
-      if (!result) toolStream(res, 'write', { type: 'resource.create', display_name: '长文本材料', content: { type: 'text', text } }, '', 'create-text')
-      else if (last.tool_call_id === 'create-text') { textId = result.data.id; toolStream(res, 'write', { type: 'resource.create', display_name: 'JSON材料', content: { type: 'json', value: { title: '来源JSON', values: [1, true, null] } } }, '', 'create-json') }
-      else if (last.tool_call_id === 'create-json') { jsonId = result.data.id; toolStream(res, 'write', { type: 'task_data.create', data: { schema, value: { stage: 'initial' }, references: reference(textId) } }, '', 'create-data') }
-      else if (last.tool_call_id === 'create-data') { dataId = result.data.id; toolStream(res, 'list', { kind: 'resource' }, '', 'list-resources') }
-      else if (last.tool_call_id === 'list-resources') { expect(result.data.items).toHaveLength(2); toolStream(res, 'read', { target: { kind: 'resource', id: jsonId } }, '', 'read-json') }
-      else { expect(result.data.data.content.value).toEqual({ title: '来源JSON', values: [1, true, null] }); textStream(res, '资源与引用已保存并读回。') }
-    } else if (!result) toolStream(res, 'write', { type: 'task_data.replace', id: dataId, expected_revision: 1, value: { stage: 'updated' }, references: reference(jsonId) }, '', 'replace-reference')
-    else textStream(res, result.execution === 'success' ? '引用替换已提交。' : '引用替换未执行。')
+    const request = body.messages.findLast((m: { role: string }) => m.role === 'user').content
+    if (request !== '读取资源目录') return serveMutation(body, res, mutations.get(request)!)
+    const last = body.messages.at(-1)
+    if (last.role !== 'tool') return toolStream(res, 'list_request_materials', {}, '', 'resource-directory')
+    if (last.tool_call_id === 'resource-directory') {
+      const items = JSON.parse(last.content).data.items
+      expect(items.map((item: { id: string }) => item.id)).toEqual([materialId])
+      return toolStream(res, 'read_request_material', { material_key: items[0].material_key }, '', 'read-imported-resource')
+    }
+    expect(last.tool_call_id).toBe('read-imported-resource')
+    expect(JSON.parse(last.content).data.text).toBe('经用户导入的正文')
+    return textStream(res, '资源与引用已保存并读回。')
   })
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-resource-desktop-'))
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory } })
@@ -47,15 +83,18 @@ test('immutable resources: HTTP Agent, desktop continuation/reference/approval, 
     const region = page.getByRole('region', { name: '全部资源分页浏览' })
     await region.getByRole('button', { name: '刷新全部资源', exact: true }).click()
     await region.getByRole('button', { name: /长文本材料/ }).click()
-    const next = region.getByRole('button', { name: '继续读取全文', exact: true })
+    await region.getByRole('button', { name: '来源与记录', exact: true }).click()
+    await region.getByText('只读原记录', { exact: true }).click()
+    const original = region.locator('.record-raw pre')
+    const next = region.getByRole('button', { name: '继续读取原记录', exact: true })
     await expect(next).toBeVisible()
     for (let i = 0; i < 30 && await next.count(); i++) {
-      const length = (await region.locator('pre').textContent())!.length
+      const length = (await original.textContent())!.length
       await next.click()
-      await expect.poll(async () => (await region.locator('pre').textContent())!.length).toBeGreaterThan(length)
+      await expect.poll(async () => (await original.textContent())!.length).toBeGreaterThan(length)
     }
-    await expect(region.getByRole('article')).toContainText('全文读取完成')
-    expect(JSON.parse((await region.locator('pre').textContent())!).content.text).toBe(text)
+    await expect(next).toHaveCount(0)
+    expect(JSON.parse((await original.textContent())!).content.text).toBe(text)
     expect(await page.evaluate(() => (globalThis as any).RESOURCE_EXECUTED)).toBeUndefined()
   }
   try {
@@ -67,14 +106,42 @@ test('immutable resources: HTTP Agent, desktop continuation/reference/approval, 
     await page.getByRole('button', { name: '创建第一个任务' }).click()
     await page.getByLabel('任务名称').fill('资源闭环验收')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
-    await send(page, '创建资源与引用')
+    await enableDesktopDemoPlugin(app, page)
+    const tasks = await page.evaluate(() => window.pliuna.request({ type: 'host.tasks' }))
+    if (!tasks.ok) throw Error(tasks.error.code)
+    const task_id = (tasks.data as { id: string }[])[0]!.id
+    const mutate = async (text: string, mutation: FixtureMutation, decision?: '批准' | '拒绝') => {
+      mutations.set(text, mutation)
+      return submitDesktopMutation(page, task_id, text, decision)
+    }
+    const textAction = await mutate('保存长文本材料', { type: 'resource.create', display_name: '长文本材料', content: { type: 'text', text } })
+    expect(textAction.result).toBe('success'); textId = textAction.result_data.data!.id!
+    const jsonAction = await mutate('保存 JSON 材料', { type: 'resource.create', display_name: 'JSON材料', content: { type: 'json', value: { title: '来源JSON', values: [1, true, null] } } })
+    expect(jsonAction.result).toBe('success'); jsonId = jsonAction.result_data.data!.id!
+    const dataAction = await mutate('保存资源引用', { type: 'task_data.create', data: { schema, value: { stage: 'initial' }, references: reference(textId) } })
+    expect(dataAction.result).toBe('success'); dataId = dataAction.result_data.data!.id!
+    const importedFile = join(directory, 'agent-source.txt')
+    await writeFile(importedFile, '经用户导入的正文')
+    await app.evaluate(({ dialog }, file) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] }) }, importedFile)
+    await page.getByRole('tab', { name: '材料', exact: true }).click()
+    await page.getByRole('button', { name: '选择文件导入', exact: true }).click()
+    await expect(page.getByRole('group', { name: 'agent-source.txt', exact: true })).toBeVisible()
+    await expect.poll(async () => {
+      const result = await page.evaluate(task_id => window.pliuna.request({ type: 'material.list', task_id }), task_id)
+      if (!result.ok) throw Error(result.error.code)
+      materialId = (result.data as { items: { resource?: { id: string } }[] }).items[0]?.resource?.id ?? ''
+      return materialId
+    }).not.toBe('')
+    await send(page, '读取资源目录')
     await expect(page.getByText('资源与引用已保存并读回。', { exact: true })).toBeVisible()
     await page.getByRole('tab', { name: '材料' }).click()
     await fullText(page)
     const resources = page.getByRole('region', { name: '全部资源分页浏览' })
     await resources.getByRole('button', { name: /JSON材料/ }).click()
-    await expect(resources.locator('pre')).toContainText('来源JSON')
-    expect(JSON.parse((await resources.locator('pre').textContent())!).content.value).toEqual({ title: '来源JSON', values: [1, true, null] })
+    await resources.getByRole('button', { name: '来源与记录', exact: true }).click()
+    await resources.getByText('只读原记录', { exact: true }).click()
+    await expect(resources.locator('.record-raw pre')).toContainText('来源JSON')
+    expect(JSON.parse((await resources.locator('.record-raw pre').textContent())!).content.value).toEqual({ title: '来源JSON', values: [1, true, null] })
     await openTaskRecords(page, '任务数据')
     const data = page.getByRole('region', { name: '全部任务数据分页浏览' })
     await data.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
@@ -83,12 +150,10 @@ test('immutable resources: HTTP Agent, desktop continuation/reference/approval, 
     await expect(data.getByRole('region', { name: '引用资源分页浏览' }).locator('pre')).toContainText('RESOURCE_EXECUTED')
     await data.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
     await expect(data.getByRole('region', { name: '引用资源分页浏览' })).toHaveCount(0)
-    for (const decision of ['拒绝', '批准']) {
-      await send(page, '替换引用' + decision)
-      await expect(page.getByRole('button', { name: decision + '本次动作', exact: true })).toBeVisible()
-      await expect(page.locator('.approval-card pre').first()).toContainText(jsonId)
-      await page.getByRole('button', { name: decision + '本次动作', exact: true }).click()
-      await expect(page.getByText(decision === '批准' ? '引用替换已提交。' : '引用替换未执行。', { exact: true })).toBeVisible()
+    for (const decision of ['拒绝', '批准'] as const) {
+      const action = await mutate('替换引用' + decision, { type: 'task_data.replace', id: dataId, expected_revision: 1, value: { stage: 'updated' }, references: reference(jsonId) }, decision)
+      expect(action.result).toBe(decision === '批准' ? 'success' : 'not_executed')
+      await openTaskRecords(page, '任务数据')
       await data.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
       await data.getByRole('button', { name: new RegExp(dataId) }).click()
       await expect(data.locator('pre')).toContainText('"references"')

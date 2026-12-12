@@ -40,7 +40,8 @@
     "model_active_channel": 2,
     "task_pending": 20,
     "model_pending_app": 100,
-    "plugin_top_level_pending": 20
+    "plugin_top_level_pending": 20,
+    "plugin_receipt_processes": 4
   },
   "approval": {
     "ttl_ms": 900000
@@ -74,8 +75,6 @@
     "file_bytes": 268435456
   },
   "model": {
-    "frame_bytes": 1048576,
-    "tool_calls": 32,
     "no_output_retries": 1,
     "retry_delay_ms": 1000,
     "catalogue_bytes": 2097152

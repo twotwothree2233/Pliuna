@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import Database from 'better-sqlite3'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtempSync } from 'node:fs'
@@ -8,19 +9,30 @@ import { ChatAdapter } from '../../src/runtime/model/adapter'
 import { ModelService, type ModelLease } from '../../src/runtime/model/service'
 import { requestAccounting } from '../../src/runtime/model/accounting'
 import { performance as realPerformance } from 'node:perf_hooks'
+import { learningIdentity } from '../../src/runtime/learning/harness-identity'
 let root:string,store:RuntimeStore,db:Database.Database,task:string,run:string
 const config={id:'isolated',base_url:'https://example.invalid',wire_model_id:'synthetic',context_tokens:1000000,max_output_tokens:1024,compatibility_profile:'chat-max-tokens' as const}
-beforeEach(()=>{vi.useFakeTimers();root=mkdtempSync(join(tmpdir(),'pliuna-accounting-runtime-'));store=new RuntimeStore(root);db=new Database(join(root,'pliuna.sqlite'));task=store.create('synthetic').task.id;run=store.start(task,'synthetic','fixture',[])})
+function accountingRun(taskId: string) {
+ const id=randomUUID(),request=randomUUID(),input=randomUUID(),at=new Date().toISOString()
+ const sequence=db.prepare('UPDATE tasks SET next_sequence=next_sequence+1 WHERE id=? RETURNING next_sequence-1').pluck().get(taskId)
+ db.prepare("INSERT INTO records VALUES (?,?,?,'message.user',?,?)").run(input,taskId,sequence,JSON.stringify({text:'Accounting fixture',request_id:request}),at)
+ db.prepare("INSERT INTO requests VALUES (?,?,'started','{}',?,?)").run(request,taskId,JSON.stringify({binding_version:1,user_record_id:input}),at)
+ db.prepare(`INSERT INTO harness_runs(id,task_id,request_id,input_record_id,request_key,engine,target_id,generation,variant_id,variant_version,state,created_at)
+  VALUES (?,?,?,?,?,'harness',?,1,?,?,'completed',?)`).run(id,taskId,request,input,request,request,learningIdentity.id,learningIdentity.version,Date.now())
+ return id
+}
+beforeEach(()=>{vi.useFakeTimers();root=mkdtempSync(join(tmpdir(),'pliuna-accounting-runtime-'));store=new RuntimeStore(root);db=new Database(join(root,'pliuna.sqlite'));task=store.create('synthetic').task.id;run=accountingRun(task)})
 afterEach(()=>{vi.restoreAllMocks();store.close();db.close();vi.useRealTimers()})
 const read=(runId=run):any=>store.handle({type:'task.query',task_id:task,query:{type:'read',input:{target:{kind:'run',id:runId}}}})
 const page=(cursor?:string):any=>store.handle({type:'host.run.accounting',task_id:task,run_id:run,...(cursor?{cursor}:{})})
 const summary=(task_id=task,run_id=run)=>store.handle({type:'host.run.usage',task_id,run_id})
-function lease(){const value:ModelLease={id:config.id,revision:1,config,release(){}};(store as any).accountLease(task,run,value);return value}
+function account(taskId: string, runId: string, lease: ModelLease) { lease.accounting = event => (store as any).record(taskId, 'model.request.accounting', { ...event, run_id: runId }); return lease }
+function lease(){const value:ModelLease={id:config.id,revision:1,config,release(){}};return account(task,run,value)}
 it('persists strict versioned facts, shows incomplete dispatch unknown and restores without replay',()=>{
  const l=lease(),record=requestAccounting(l,[],undefined,1024,'main');record('reserved');record('dispatched')
  expect(read().data.accounting.requests[0]).toMatchObject({phase:'unknown',dispatched:true,usage:null})
  store.close();store=new RuntimeStore(root)
- expect(read().data.state).toBe('interrupted');expect(read().data.accounting.requests[0]).toMatchObject({phase:'unknown',dispatched:true,usage:null})
+ expect(read().data.state).toBe('completed');expect(read().data.accounting.requests[0]).toMatchObject({phase:'unknown',dispatched:true,usage:null})
  expect(db.prepare("SELECT count(*) n FROM records WHERE kind='model.request.accounting'").get()).toEqual({n:2})
 })
 it('does not invent per-request details for old Runs, and rejects corrupted accounting records',()=>{
@@ -28,6 +40,24 @@ it('does not invent per-request details for old Runs, and rejects corrupted acco
  const record=requestAccounting(lease(),[],undefined,1024,'summary');record('reserved')
  db.prepare("UPDATE records SET payload_json=json_set(payload_json,'$.version',9) WHERE kind='model.request.accounting'").run()
  expect(()=>read()).toThrow()
+})
+it('only opens per-Run accounting for the current learning variant after restart', () => {
+ const retired = accountingRun(task), legacy = randomUUID()
+ db.prepare('UPDATE harness_runs SET variant_version=? WHERE id=?').run(learningIdentity.version - 1, retired)
+ db.prepare(`INSERT INTO runs (id,task_id,state,commit_valid,runtime_epoch,limits_json,budget_json,created_at)
+   VALUES (?,?,'completed',0,'legacy','{}','{}',?)`).run(legacy, task, new Date().toISOString())
+ for (const [runId, tokens] of [[run, 10], [retired, 20], [legacy, 30]] as const) {
+  const record = requestAccounting(account(task, runId, lease()), [], undefined, 1024, 'main')
+  record('reserved'); record('dispatched'); record('completed', { prompt_tokens: tokens, completion_tokens: 2 })
+ }
+ store.close(); store = new RuntimeStore(root)
+ expect(page().requests).toMatchObject([{ usage: { prompt_tokens: 10 } }])
+ expect(summary()).toMatchObject({ run_id: run, input_tokens: 10 })
+ for (const run_id of [legacy, retired]) {
+  for (const type of ['host.run.accounting', 'host.run.usage']) {
+   expect(() => store.handle({ type, task_id: task, run_id })).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  }
+ }
 })
 it('record persistence failure prevents dispatch and leaves original business data intact',async()=>{
  const adapter=new ChatAdapter(),service=new ModelService(adapter),complete=vi.spyOn(adapter,'complete')
@@ -38,13 +68,13 @@ it('record persistence failure prevents dispatch and leaves original business da
 })
 it('late usage recording never reactivates a cancelled Run',()=>{
  const record=requestAccounting(lease(),[],undefined,1024,'approval');record('reserved');record('dispatched')
- store.handle({type:'run.cancel',task_id:task,run_id:run});record('completed',{prompt_tokens:10,completion_tokens:2})
+ db.prepare("UPDATE harness_runs SET state='cancelled' WHERE id=?").run(run);record('completed',{prompt_tokens:10,completion_tokens:2})
  expect(read().data.state).toBe('cancelled');expect(read().data.accounting.requests[0]).toMatchObject({phase:'completed',purpose:'approval',usage:{prompt_tokens:10,completion_tokens:2}})
 })
 it('reads unchanged v1 alongside v2 service-default records and preserves them across restart', () => {
  const record=requestAccounting(lease(),[],undefined,1024,'main');record('reserved');record('dispatched');record('completed',{prompt_tokens:10,completion_tokens:2})
  const rows=db.prepare("SELECT id,payload_json FROM records WHERE kind='model.request.accounting'").all() as any[]
- for(const row of rows){const value=JSON.parse(row.payload_json);delete value.output_policy;value.version=1;db.prepare('UPDATE records SET payload_json=? WHERE id=?').run(JSON.stringify(value),row.id)}
+ for(const row of rows){const value=JSON.parse(row.payload_json);delete value.output_policy;delete value.capacity_source;value.version=1;db.prepare('UPDATE records SET payload_json=? WHERE id=?').run(JSON.stringify(value),row.id)}
  const l=lease();l.config={...l.config};delete l.config.max_output_tokens
  const unknown=requestAccounting(l,[],undefined,undefined,'summary');unknown('reserved');unknown('dispatched');unknown('completed')
  expect(read().data.accounting.requests).toMatchObject([{version:1,output_reserve:1024},{version:2,output_policy:'service-default',output_reserve:null,usage:null}])
@@ -115,8 +145,8 @@ it('keeps a 1000-request ledger page and the Run summary bounded',()=>{
 })
 it('isolates Run summaries, deduplicates settled facts, and distinguishes incomplete and zero cache usage',()=>{
  const l=lease(),first=requestAccounting(l,[],undefined,1024,'main'),late=requestAccounting(l,[],undefined,1024,'approval');
- const other=store.create('Other concurrent task').task.id,otherRun=store.start(other,'other','fixture',[])
- const otherLease:ModelLease={id:config.id,revision:1,config,release(){}};(store as any).accountLease(other,otherRun,otherLease)
+ const other=store.create('Other concurrent task').task.id,otherRun=accountingRun(other)
+ const otherLease:ModelLease={id:config.id,revision:1,config,release(){}};account(other,otherRun,otherLease)
  const background=requestAccounting(otherLease,[],undefined,1024,'main');background('reserved');background('dispatched');background('completed',{prompt_tokens:100,completion_tokens:20,cached_prompt_tokens:90})
  const routing:ModelLease={...l,accounting(event){db.prepare("INSERT INTO records VALUES ('routing',?,?, 'model.request.accounting',?,?)").run(task,2000,JSON.stringify({...event,routing_operation_id:'op'}),event.at)}}
  requestAccounting(routing,[],undefined,1024,'main')('completed',{prompt_tokens:500,completion_tokens:10,cached_prompt_tokens:300})
@@ -142,9 +172,8 @@ it('totals a task across historical Runs and pre-Run routing without mixing othe
   emit(phase,{prompt_tokens:input,completion_tokens:output,cached_prompt_tokens:cached},phase==='unknown'?'MODEL_TIMEOUT':null)
  }
  report(lease(),100,10,80)
- store.handle({type:'run.cancel',task_id:task,run_id:run})
- const latest=store.start(task,'second','fixture',[]),latestLease:ModelLease={id:config.id,revision:1,config,release(){}}
- ;(store as any).accountLease(task,latest,latestLease)
+ const latest=accountingRun(task),latestLease:ModelLease={id:config.id,revision:1,config,release(){}}
+ ;account(task,latest,latestLease)
  report(latestLease,300,30,60,'unknown')
  const reported = { phase: 'unknown', dispatched: true, usage: { prompt_tokens: 300, completion_tokens: 30, cached_prompt_tokens: 60 } }
  expect(summary(task,latest)).toMatchObject({dispatched_requests:1,reported_requests:1,input_tokens:300,output_tokens:30,cache_hit_ratio:0.2})

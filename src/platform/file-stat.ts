@@ -10,7 +10,14 @@ function snapshot(before: BigIntStats, metadata: Stats, after: BigIntStats): Fil
   }
   const identity = exactFileIdentity(before)
   exactFileIdentity(after)
-  if (['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs', 'nlink', 'mode'].some(key => before[key as keyof BigIntStats] !== after[key as keyof BigIntStats])) return changed()
+  if (before.dev !== after.dev || before.ino !== after.ino || before.mode !== after.mode) return changed()
+  if (before.isDirectory()) {
+    // Other entries may be published in a live directory during sampling.
+    // Its metadata can move while its identity and permissions stay the same.
+    if (metadata.mode !== Number(before.mode) || metadata.dev !== Number(before.dev) || metadata.ino !== Number(before.ino)) return changed()
+  } else if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs || before.nlink !== after.nlink) {
+    return changed()
+  }
   // Keep Node's existing numeric metadata and Stats methods. In particular,
   // BigIntStats.mtimeMs truncates fractions and must not replace Stats.mtimeMs.
   return Object.assign(Object.create(Object.getPrototypeOf(metadata)), metadata, identity)

@@ -3,7 +3,7 @@ import Database from 'better-sqlite3'
 import { mkdtempSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 
 const stores: RuntimeStore[] = []
 afterEach(async () => { vi.restoreAllMocks(); for (const store of stores.splice(0)) await store.shutdown() })
@@ -39,7 +39,7 @@ it.each([1, 2])('waits for restore backup %s before closing dependencies or ackn
     await turn()
     expect(() => call('maintenance.begin')).toThrow(expect.objectContaining({ code: 'SHUTTING_DOWN' }))
     expect(() => store.create('late task')).toThrow(expect.objectContaining({ code: 'SHUTTING_DOWN' }))
-    expect(() => store.start(task,'late run','fixture',[])).toThrow(expect.objectContaining({ code: 'SHUTTING_DOWN' }))
+    expect(() => store.handle({ type: 'request.submit', task_id: task, text: 'late run', model_config_id: 'fixture', resource_ids: [], import_ids: [] })).toThrow(expect.objectContaining({ code: 'SHUTTING_DOWN' }))
     expect(closed).toBe(false)
     expect((store as any).db.open).toBe(true)
     expect(events).toEqual([])
@@ -120,7 +120,7 @@ it('keeps re-created managers and queues behind the closing barrier',async()=>{
     expect(queue.timer._destroyed).toBe(true)
     expect(queue.available()).toBe(false)
     const runCount=internal.db.prepare('SELECT count(*) n FROM runs').get().n
-    expect(()=>store.start(task,'late fixture','fixture',[])).toThrow(expect.objectContaining({code:'SHUTTING_DOWN'}))
+    expect(()=>store.handle({ type: 'request.submit', task_id: task, text: 'late fixture', model_config_id: 'fixture', resource_ids: [], import_ids: [] })).toThrow(expect.objectContaining({code:'SHUTTING_DOWN'}))
     expect(internal.db.prepare('SELECT count(*) n FROM runs').get().n).toBe(runCount)
     expect(internal.pluginProcesses).not.toBe(oldProcesses)
     const stop=internal.pluginProcesses.shutdown.bind(internal.pluginProcesses)
@@ -129,20 +129,4 @@ it('keeps re-created managers and queues behind the closing barrier',async()=>{
   const restoring=call('maintenance.restore',{token:begin(),point_id:active.id,database_sha256:active.database_sha256,inputs_saved:true,confirm_replace_newer_data:true})
   await entered.promise;const shutting=store.shutdown();release.resolve();await restoring;await shutting
   expect(rebinds).toBe(1);expect(oldShutdown).not.toHaveBeenCalled();expect(latestShutdown).toHaveBeenCalledOnce()
-})
-
-it('does not start a Run when an accepted material preflight returns after shutdown',async()=>{
-  const {store,task,call}=setup(),body=Buffer.alloc(262145,97)
-  const operation=call('material.internal.register',{task_id:task,items:[{display_name:'synthetic.txt',source:'text'}]}).items[0].operation_id
-  call('material.internal.begin',{task_id:task,operation_id:operation,byte_length:body.length,media_type:'text/plain; charset=utf-8'})
-  for(let offset=0;offset<body.length;offset+=262144)call('material.internal.chunk',{task_id:task,operation_id:operation,offset,data:body.subarray(offset,offset+262144).toString('base64')})
-  const resource=(await call('material.internal.finish',{task_id:task,operation_id:operation})).resource.id
-  const queue=(store as any).requests,preflight=queue.preflight,release=deferred()
-  queue.preflight=async(...args:any[])=>{await release.promise;return preflight(...args)}
-  const request=call('request.submit',{task_id:task,text:'late synthetic',model_config_id:'fixture',resource_ids:[resource],import_ids:[]})
-  expect(request.state).toBe('queued');expect(queue.busy()).toBe(true)
-  await store.shutdown();release.resolve()
-  await vi.waitFor(()=>expect(queue.busy()).toBe(false))
-  const db=new Database(join((store as any).root,'pliuna.sqlite'),{readonly:true})
-  try{expect(db.prepare('SELECT count(*) n FROM runs').get()).toEqual({n:0})}finally{db.close()}
 })

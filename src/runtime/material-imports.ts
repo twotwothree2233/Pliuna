@@ -10,7 +10,9 @@ import { pluginFileIdentity, readPluginResource, verifiedResource, type Resource
 import { binaryPreviewChunk, binaryPreviewLimit, binaryPreviewType } from '../shared/material-formats'
 import type { RestoreJournal } from './restore-journal'
 import type { StorageLifecycle } from './storage-lifecycle'
+import type { MaterialActivity, MaterialImportFact, MaterialRegistration } from '../shared/types'
 import { isMaterialRemoved } from './material-removals'
+import { workspaceResourceRowSql } from './learning/harness-identity'
 
 type Row = Record<string, any>
 type Transfer = { fd: number; key: string; stage: string; received: number; expected: number; hash: ReturnType<typeof createHash>; text: TextDecoder | null; media: string }
@@ -18,11 +20,48 @@ type VerifiedPreview = { resource: string; identity: string; bytes: Buffer }
 const previewCacheEntries = 2
 const now=()=>new Date().toISOString()
 const fail=(code:string):never=>{throw new ContractError(code,'Material operation unavailable; query the original result. No automatic retry or source path access.')}
+const materialBatch = `json_extract(request_json,'$.type')='material.import'`
+export function currentMaterialRegistration(db: Database.Database): boolean {
+  return !!db.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='material_registration_v2'").get()
+}
 export class MaterialImports {
   private closed = false
   private transfers=new Map<string,Transfer>()
   private previews = new Map<string, VerifiedPreview>()
-  constructor(private db:Database.Database,private root:string,private epoch:string,private storage:StorageLifecycle,private journal:RestoreJournal,private record:(task:string,kind:string,data:unknown)=>void){}
+  private fencedBatches = new Set<string>()
+  constructor(private db:Database.Database,private root:string,private epoch:string,private storage:StorageLifecycle,private journal:RestoreJournal,private record:(task:string,kind:string,data:unknown)=>void){
+    db.exec(`CREATE INDEX IF NOT EXISTS material_registration_v2 ON actions(task_id,json_extract(request_json,'$.batch_id')) WHERE ${materialBatch}`)
+  }
+  private batch(task: string, batch: string) {
+    return this.db.prepare(`SELECT * FROM actions WHERE task_id=? AND ${materialBatch} AND json_extract(request_json,'$.batch_id')=? ORDER BY rowid`).all(task,batch) as Row[]
+  }
+  private registration(row: Row): MaterialRegistration | undefined {
+    const source = JSON.parse(row.source_json), { batch_id } = JSON.parse(row.request_json)
+    if (source.workspace_generation && batch_id?.startsWith('material-v2:'))
+      return { batch_id, expected_epoch: source.epoch, workspace_generation: source.workspace_generation }
+  }
+  private batchKey(task: string, registration: MaterialRegistration) {
+    return JSON.stringify([task, registration.workspace_generation, registration.expected_epoch, registration.batch_id])
+  }
+  activity(task_id: string, registration: MaterialRegistration): MaterialActivity {
+    const runtime_epoch = this.epoch, result = { task_id, registration, runtime_epoch, items: [] as MaterialImportFact[] }
+    if (registration.workspace_generation !== this.journal.workspaceIdentity()) fail('WORKSPACE_CHANGED')
+    const task = this.db.prepare('SELECT state FROM tasks WHERE id=?').get(task_id) as Row | undefined
+    if (!task || task.state === 'deleting') return { ...result, state: 'task_gone' }
+    const rows = this.batch(task_id, registration.batch_id).filter(row => {
+      const saved = this.registration(row)
+      return saved?.workspace_generation === registration.workspace_generation && saved.expected_epoch === registration.expected_epoch
+    })
+    if (!rows.length) return { ...result, state: registration.expected_epoch === this.epoch && !this.fencedBatches.has(this.batchKey(task_id, registration)) ? 'unknown' : 'missing' }
+    return { ...result, state: rows.some(row => row.state !== 'ended') ? 'active' : 'settled', items: rows.map(row => this.public(row)) }
+  }
+  reconcile(task: string, registration: MaterialRegistration): MaterialActivity {
+    const activity = this.activity(task, registration)
+    if (activity.state !== 'unknown') return activity
+    // The runtime handles the fence and registration synchronously in the same epoch.
+    this.fencedBatches.add(this.batchKey(task, registration))
+    return { ...activity, state: 'missing' }
+  }
   private row(task:string,id:string):Row {
     const row=this.db.prepare("SELECT * FROM actions WHERE id=? AND task_id=? AND json_extract(request_json,'$.type')='material.import'").get(id,task) as Row|undefined
     if(!row)fail('IMPORT_NOT_FOUND');return row!
@@ -32,12 +71,14 @@ export class MaterialImports {
     if(!row.commit_valid||row.state==='ended'||source.type!=='host_import'||source.epoch!==this.epoch||t?.state!=='active')fail('IMPORT_SOURCE_INVALID')
     return row
   }
-  private public(row:Row):Row {
+  private public(row:Row) {
     const request=JSON.parse(row.request_json),result=row.result_json?JSON.parse(row.result_json):null
     const stage=this.db.prepare("SELECT received_bytes,expected_bytes FROM staging WHERE owner_id=? AND owner_kind='action'").get(row.id) as Row|undefined
     const resource = result?.resource ?? null
     const removed = resource !== null && isMaterialRemoved(this.db, row.task_id, resource.id)
-    return {operation_id:row.id,batch_id:request.batch_id,display_name:request.display_name,source:request.source,retry_of:request.retry_of??null,state:row.state==='ended'?(row.result==='success'?'success':row.result==='cancelled'?'cancelled':'failed'):row.state==='registered'?'waiting':'importing',code:result?.code??(row.state==='ended'&&row.result!=='success'?'IMPORT_INTERRUPTED':null),resource,removed,received_bytes:stage?.received_bytes??0,expected_bytes:stage?.expected_bytes??null,created_at:row.created_at,ended_at:row.ended_at}
+    const registration = this.registration(row)
+    const state: MaterialImportFact['state'] = row.state==='ended'?(row.result==='success'?'success':row.result==='cancelled'?'cancelled':'failed'):row.state==='registered'?'waiting':'importing'
+    return {operation_id:row.id,batch_id:request.batch_id,...(registration ? { registration } : {}),display_name:request.display_name,source:request.source,retry_of:request.retry_of??null,state,code:result?.code??(row.state==='ended'&&row.result!=='success'?'IMPORT_INTERRUPTED':null),resource,removed,received_bytes:stage?.received_bytes??0,expected_bytes:stage?.expected_bytes??null,created_at:row.created_at,ended_at:row.ended_at}
   }
   private remove(task: string, resource: string) {
     return this.db.transaction(() => {
@@ -58,16 +99,21 @@ export class MaterialImports {
     if(r.type==='material.internal.fail')return this.end(r.task_id,r.operation_id,'failure',r.code)
     if(r.type==='material.read')return r.representation === 'preview' ? this.preview(r.task_id, r.resource_id, r.offset ?? 0) : this.read(r.task_id,r.resource_id,r.offset??0)
     if(r.type==='material.internal.register'){
+      const registration: MaterialRegistration = r.registration, batch = registration.batch_id, ids: string[] = []
+      if (registration.workspace_generation !== this.journal.workspaceIdentity() || registration.expected_epoch !== this.epoch) fail('WORKSPACE_CHANGED')
+      if (this.fencedBatches.has(this.batchKey(r.task_id, registration))) fail('IMPORT_BATCH_CLOSED')
+      return this.db.transaction(() => {
+      if (this.batch(r.task_id, batch).length) fail('IMPORT_BATCH_CONFLICT')
       const task=this.db.prepare('SELECT state FROM tasks WHERE id=?').get(r.task_id) as Row|undefined
       if(task?.state!=='active')fail('IMPORT_TASK_INACTIVE')
       const live=(this.db.prepare("SELECT count(*) n FROM actions WHERE state!='ended' AND json_extract(request_json,'$.type')='material.import'").get() as Row).n
       if(live+r.items.length>50)fail('IMPORT_QUEUE_FULL')
       if(r.retry_of&&(r.items.length!==1||this.row(r.task_id,r.retry_of).state!=='ended'||!['failure','not_executed'].includes(this.row(r.task_id,r.retry_of).result)))fail('IMPORT_RETRY_INVALID')
-      const batch=randomUUID(),ids:string[]=[]
-      this.db.transaction(()=>{for(const item of r.items){const id=randomUUID();ids.push(id);const display=item.display_name.replace(/[\x00-\x1f\x7f/\\]/g,'_').slice(0,200)
-        this.db.prepare("INSERT INTO actions (id,task_id,kind,state,source_json,request_json,commit_valid,created_at) VALUES (?,?,'mutation','registered',?,?,1,?)").run(id,r.task_id,JSON.stringify({type:'host_import',epoch:this.epoch}),JSON.stringify({type:'material.import',batch_id:batch,display_name:display,source:item.source,...(r.retry_of?{retry_of:r.retry_of}:{})}),now())
-      }})()
+      for(const item of r.items){const id=randomUUID();ids.push(id);const display=item.display_name.replace(/[\x00-\x1f\x7f/\\]/g,'_').slice(0,200)
+        this.db.prepare("INSERT INTO actions (id,task_id,kind,state,source_json,request_json,commit_valid,created_at) VALUES (?,?,'mutation','registered',?,?,1,?)").run(id,r.task_id,JSON.stringify({type:'host_import',epoch:this.epoch,workspace_generation:registration.workspace_generation}),JSON.stringify({type:'material.import',batch_id:batch,display_name:display,source:item.source,...(r.retry_of?{retry_of:r.retry_of}:{})}),now())
+      }
       return {batch_id:batch,items:ids.map(id=>this.public(this.row(r.task_id,id)))}
+      }).immediate()
     }
     const row=this.qualify(r.task_id,r.operation_id)
     try {
@@ -125,7 +171,7 @@ export class MaterialImports {
   cancelTask(task:string):void {for(const r of this.db.prepare("SELECT id FROM actions WHERE task_id=? AND state!='ended' AND json_extract(request_json,'$.type')='material.import'").all(task) as Row[])this.end(task,r.id,'cancelled','IMPORT_TASK_STOPPED')}
   close():void {this.closed=true;for(const t of this.transfers.values())if(t.fd>=0)fs.closeSync(t.fd);this.transfers.clear();this.previews.clear()}
   private async preview(task: string, id: string, offset: number) {
-    const resource = () => this.db.prepare("SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id JOIN tasks task ON task.id=t.task_id WHERE t.task_id=? AND r.id=? AND task.state!='deleting'").get(task, id) as (Resource & { display_name: string; media_type: string }) | undefined
+    const resource = () => this.db.prepare(workspaceResourceRowSql).get(task, id) as (Resource & { display_name: string; media_type: string }) | undefined
     const r = resource()
     if (!r) throw new ContractError('IMPORT_NOT_FOUND', 'Material is not available in this task')
     const mime = binaryPreviewType(r.display_name, r.media_type)
@@ -165,7 +211,7 @@ export class MaterialImports {
     return { base64: bytes.toString('base64'), mime, offset, byte_length: r.byte_length, content_version: r.sha256, next_offset: end < r.byte_length ? end : null }
   }
   private read(task:string,id:string,offset:number):unknown {
-    const r=this.db.prepare('SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id WHERE t.task_id=? AND r.id=?').get(task,id) as Row|undefined
+    const r=this.db.prepare(workspaceResourceRowSql).get(task,id) as Row|undefined
     if(!r)fail('IMPORT_NOT_FOUND');this.journal.assertResource(r!)
     if(r!.media_type!=='text/plain; charset=utf-8')return {id,content_available:false,reason:'UNSUPPORTED_REPRESENTATION'}
     if(!Number.isSafeInteger(offset)||offset<0||offset>r!.byte_length)fail('INVALID_RANGE')
@@ -173,7 +219,7 @@ export class MaterialImports {
       const frozen = JSON.stringify(r)
       return readPluginResource(this.root, r as any, offset).then(part => {
         if (this.closed || !this.db.open) fail('IMPORT_SOURCE_INVALID')
-        const current = this.db.prepare("SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id JOIN tasks task ON task.id=t.task_id WHERE t.task_id=? AND r.id=? AND task.state!='deleting'").get(task,id)
+        const current = this.db.prepare(workspaceResourceRowSql).get(task,id)
         if (!current || JSON.stringify(current)!==frozen) fail('RESOURCE_CORRUPT')
         this.journal.assertResource(r!); return { id,sha256:r!.sha256,offset,content_available:true,...part }
       })

@@ -3,6 +3,16 @@
   "$id": "https://pliuna.local/contracts/0.1/core.schema.json",
   "title": "Pliuna core contract draft 0.1",
   "$defs": {
+    "material_registration": {
+      "type": "object",
+      "properties": {
+        "batch_id": { "type": "string", "pattern": "^material-v2:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$" },
+        "expected_epoch": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "workspace_generation": { "type": "string", "minLength": 1, "maxLength": 200 }
+      },
+      "required": ["batch_id", "expected_epoch", "workspace_generation"],
+      "additionalProperties": false
+    },
     "view_page_offset": {
       "type": "integer",
       "minimum": 0,
@@ -2275,41 +2285,6 @@
           "type": "object",
           "properties": {
             "type": {
-              "const": "task.submit"
-            },
-            "task_id": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200
-            },
-            "text": {
-              "type": "string"
-            },
-            "model_config_id": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200
-            },
-            "attachments": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/target"
-              }
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "text",
-            "model_config_id",
-            "attachments"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
               "const": "task.stop"
             },
             "task_id": {
@@ -2386,6 +2361,26 @@
             "task_id",
             "run_id"
           ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": ["harness.pause", "harness.resume"]
+            },
+            "task_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            },
+            "run_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 200
+            }
+          },
+          "required": ["type", "task_id", "run_id"],
           "additionalProperties": false
         },
         {
@@ -2482,6 +2477,9 @@
             "type": {
               "const": "answer.submit"
             },
+            "protocol": { "const": "managed-answer/v2" },
+            "request_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" },
+            "expected_epoch": { "type": "string", "minLength": 1, "maxLength": 200 },
             "task_id": {
               "type": "string",
               "minLength": 1,
@@ -2504,6 +2502,10 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 200
+            },
+            "intent_key": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
             }
           },
           "required": [
@@ -2512,8 +2514,23 @@
             "view_id",
             "view_revision",
             "expected_state_revision",
-            "form_id"
+            "form_id",
+            "request_key",
+            "protocol",
+            "expected_epoch"
           ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "const": "answer.status" },
+            "expected_epoch": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "task_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "protocol": { "const": "managed-answer/v2" },
+            "request_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" }
+          },
+          "required": ["type", "task_id", "request_key", "protocol", "expected_epoch"],
           "additionalProperties": false
         },
         {
@@ -2830,6 +2847,15 @@
           "properties": {
             "type": {
               "const": "maintenance.begin"
+            },
+            "expected_workspace": {
+              "type": "object",
+              "properties": {
+                "runtime_epoch": { "type": "string", "minLength": 1 },
+                "workspace_generation": { "type": "string", "minLength": 1 }
+              },
+              "required": ["runtime_epoch", "workspace_generation"],
+              "additionalProperties": false
             },
             "inputs": {
               "type": "array",
@@ -3433,6 +3459,7 @@
             "type": {
               "const": "material.pick"
             },
+            "registration": { "$ref": "#/$defs/material_registration" },
             "task_id": {
               "type": "string",
               "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -3444,6 +3471,7 @@
           },
           "required": [
             "type",
+            "registration",
             "task_id"
           ],
           "additionalProperties": false
@@ -3454,6 +3482,7 @@
             "type": {
               "const": "material.text"
             },
+            "registration": { "$ref": "#/$defs/material_registration" },
             "task_id": {
               "type": "string",
               "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -3474,10 +3503,31 @@
           },
           "required": [
             "type",
+            "registration",
             "task_id",
             "display_name",
             "text"
           ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "const": "material.activity" },
+            "task_id": { "type": "string", "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+            "registration": { "$ref": "#/$defs/material_registration" }
+          },
+          "required": ["type", "task_id", "registration"],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": { "const": "material.reconcile" },
+            "task_id": { "type": "string", "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$" },
+            "registration": { "$ref": "#/$defs/material_registration" }
+          },
+          "required": ["type", "task_id", "registration"],
           "additionalProperties": false
         },
         {
@@ -3599,6 +3649,7 @@
             "type": {
               "const": "material.internal.register"
             },
+            "registration": { "$ref": "#/$defs/material_registration" },
             "task_id": {
               "type": "string",
               "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
@@ -3636,6 +3687,7 @@
           },
           "required": [
             "type",
+            "registration",
             "task_id",
             "items"
           ],
@@ -3769,13 +3821,143 @@
             "type": {
               "const": "request.submit"
             },
+            "expected_epoch": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "conversation_reference_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "learning_workspace": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["delivery"],
+              "properties": {
+                "delivery": { "enum": ["material", "sidebar"] },
+                "current_material": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["document_id", "version"],
+                  "properties": {
+                    "document_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "version": { "type": "string", "minLength": 1, "maxLength": 200 }
+                  }
+                },
+                "clarification_id": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" },
+                "focus": {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["document_id", "version", "block_id"],
+                  "properties": {
+                    "document_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "version": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "block_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "fragment_id": { "type": "string", "minLength": 1, "maxLength": 200 }
+                  }
+                }
+              }
+            },
+            "request_key": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+            },
+            "learning_guidance": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["kind", "mode"],
+                  "properties": {
+                    "kind": { "const": "new" },
+                    "mode": { "enum": ["direct", "explain", "example", "hint"] },
+                    "source": {
+                      "type": "object", "additionalProperties": false,
+                      "required": ["resource_id", "version", "start", "end"],
+                      "properties": {
+                        "resource_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                        "version": { "type": "string", "minLength": 1, "maxLength": 200 },
+                        "start": { "type": "integer", "minimum": 0 },
+                        "end": { "type": "integer", "minimum": 1 },
+                        "pdf": {
+                          "type": "object", "additionalProperties": false,
+                          "required": ["page", "derived_resource_id", "derived_version"],
+                          "properties": {
+                            "page": { "type": "integer", "minimum": 1 },
+                            "derived_resource_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                            "derived_version": { "type": "string", "minLength": 1, "maxLength": 200 }
+                          }
+                        }
+                      }
+                    },
+                    "question": {
+                      "type": "object", "additionalProperties": false,
+                      "required": ["view_id", "revision", "form_id"],
+                      "properties": {
+                        "view_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                        "revision": { "type": "integer", "minimum": 1 },
+                        "form_id": { "type": "string", "minLength": 1, "maxLength": 200 }
+                      }
+                    }
+                  }
+                },
+                {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["kind", "object_id"],
+                  "properties": {
+                    "kind": { "const": "continue" },
+                    "object_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "mode": { "enum": ["direct", "explain", "example", "hint"] },
+                    "attempt": { "enum": ["chat", "transfer"] },
+                    "method": { "type": "string", "minLength": 1, "maxLength": 2000 }
+                  }
+                }
+              ]
+            },
+            "learning_feedback": {
+              "oneOf": [
+                {
+                  "type": "object", "additionalProperties": false,
+                  "required": ["material_question", "intent_key"],
+                  "properties": {
+                    "material_question": {
+                      "type": "object", "additionalProperties": false,
+                      "required": ["document_id", "block_id", "question_revision"],
+                      "properties": {
+                        "document_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                        "block_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                        "question_revision": { "type": "integer", "minimum": 1 }
+                      }
+                    },
+                    "intent_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" },
+                    "formative": { "const": true },
+                    "answer_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "response": {
+                      "oneOf": [
+                        { "type": "object", "additionalProperties": false, "required": ["choice"], "properties": { "choice": { "type": "integer", "minimum": 0 } } },
+                        { "type": "object", "additionalProperties": false, "required": ["text"], "properties": { "text": { "type": "string", "maxLength": 20000 } } }
+                      ]
+                    }
+                  },
+                  "not": { "anyOf": [{ "required": ["formative", "response"] }, { "required": ["formative", "answer_id"] }, { "required": ["answer_id", "response"] }] }
+                },
+                {
+                  "type": "object",
+                  "properties": { "answer_id": { "type": "string", "minLength": 1, "maxLength": 200 } },
+                  "required": ["answer_id"],
+                  "additionalProperties": false
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "view_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "view_revision": { "type": "integer", "minimum": 1 },
+                    "form_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "intent_key": { "type": "string", "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$" }
+                  },
+                  "required": ["view_id", "view_revision", "form_id", "intent_key"],
+                  "additionalProperties": false
+                }
+              ]
+            },
             "task_id": {
               "type": "string",
               "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
             },
             "text": {
               "type": "string",
-              "minLength": 1,
               "maxLength": 262144
             },
             "model_config_id": {
@@ -3808,7 +3990,9 @@
             "text",
             "model_config_id",
             "resource_ids",
-            "import_ids"
+            "import_ids",
+            "request_key",
+            "expected_epoch"
           ],
           "additionalProperties": false
         },
@@ -3935,190 +4119,6 @@
             "confirm"
           ],
           "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "const": "context.status"
-            },
-            "task_id": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200
-            }
-          },
-          "required": [
-            "type",
-            "task_id"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "const": "context.compact"
-            },
-            "task_id": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200
-            },
-            "model_config_id": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 200
-            },
-            "confirm_cost": {
-              "const": true
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "model_config_id",
-            "confirm_cost"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "const": "chapters.map"
-            },
-            "task_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "view_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "expected_view_revision": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 9007199254740991
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "view_id",
-            "expected_view_revision"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "const": "chapter.update"
-            },
-            "source_request_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "task_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "input_event_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "update_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "view_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "view_revision": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 9007199254740991
-            },
-            "state_revision": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 9007199254740991
-            },
-            "region_ids": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/runner_id"
-              },
-              "maxItems": 256,
-              "minItems": 1,
-              "tsType": "string[]"
-            },
-            "text": {
-              "type": "string",
-              "minLength": 1,
-              "maxLength": 65536
-            },
-            "model_config_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "tree_operations": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/runner_content_operation_plan"
-              },
-              "minItems": 1,
-              "maxItems": 256,
-              "tsType": "ContentOperationPlan[]"
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "input_event_id",
-            "update_id",
-            "view_id",
-            "view_revision",
-            "state_revision",
-            "region_ids",
-            "text",
-            "model_config_id"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "const": "chapter.cancel"
-            },
-            "task_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "update_id": {
-              "$ref": "#/$defs/runner_id"
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "update_id"
-          ],
-          "additionalProperties": false
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "const": "chapter.status"
-            },
-            "task_id": {
-              "$ref": "#/$defs/runner_id"
-            },
-            "update_id": {
-              "$ref": "#/$defs/runner_id"
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "update_id"
-          ],
-          "additionalProperties": false
         }
       ]
     },
@@ -4219,7 +4219,6 @@
         "id",
         "base_url",
         "wire_model_id",
-        "context_tokens",
         "compatibility_profile"
       ],
       "additionalProperties": false
@@ -4621,6 +4620,16 @@
     },
     "host_plugin_request": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": { "const": "plugin.operation.status" },
+            "task_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+            "operation_id": { "type": "string", "minLength": 1, "maxLength": 200 }
+          },
+          "required": ["type", "task_id", "operation_id"],
+          "additionalProperties": false
+        },
         {
           "type": "object",
           "properties": {
@@ -5780,8 +5789,17 @@
           "minimum": 1
         },
         "context_tokens": {
-          "type": "integer",
+          "type": ["integer", "null"],
           "minimum": 0
+        },
+        "capacity_source": {
+          "type": "object",
+          "properties": {
+            "context": { "enum": ["unknown", "manual", "service", "models.dev", "legacy", "configured"] },
+            "output": { "enum": ["service-default", "manual", "service", "models.dev", "legacy", "configured"] }
+          },
+          "required": ["context", "output"],
+          "additionalProperties": false
         },
         "components": {
           "type": "object",
@@ -6361,7 +6379,7 @@
           "const": "serialized-utf8-estimate"
         },
         "context_tokens": {
-          "type": "integer",
+          "type": ["integer", "null"],
           "minimum": 0
         },
         "input_bytes": {
@@ -6373,7 +6391,7 @@
           "minimum": 0
         },
         "available_input": {
-          "type": "integer"
+          "type": ["integer", "null"]
         },
         "output_reserve": {
           "type": [

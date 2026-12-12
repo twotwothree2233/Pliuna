@@ -1,31 +1,32 @@
+import { closeStorageFixture, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createHash, randomUUID } from 'node:crypto'
 import Database from 'better-sqlite3'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import { imageUrl } from '../../src/runtime/view-resources'
 let root: string, store: RuntimeStore, task: string, run: string, db: Database.Database
-beforeEach(() => { vi.useFakeTimers(); root = mkdtempSync(join(tmpdir(), 'pliuna-export-runtime-')); store = new RuntimeStore(root); task = store.create('Synthetic export').task.id; run = store.start(task, 'held fixture', 'fixture', []); db = new Database(join(root, 'pliuna.sqlite')) })
+beforeEach(() => { vi.useFakeTimers(); root = mkdtempSync(join(tmpdir(), 'pliuna-export-runtime-')); store = new RuntimeStore(root); task = store.create('Synthetic export').task.id; run = openStorageFixture(store, task); db = new Database(join(root, 'pliuna.sqlite')) })
 afterEach(() => { db.close(); store.close(); rmSync(root, { recursive: true, force: true }); vi.useRealTimers() })
 const call = (type: string, extra: any = {}): any => store.handle({ type, task_id: task, ...extra })
 const body = (text = 'Published learning'): Bundle => ({ profile: 'managed-v1', html: `<section id="lesson"><p>${text}</p></section>`, css: '', state: { schema: { type: 'object', additionalProperties: false, properties: {} }, initial: {}, compatibility_version: 'v1' }, forms: [], behaviors: [], references: [], export: [{ id: 'lesson', category: 'learning', source: { type: 'element', element_id: 'lesson' } }] })
-function publish(bundle = body()) { const surface = store.snapshot(task).surface; return store.modelTool(task, run, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'v', slot_id: 'main', bundle: { type: 'inline', bundle } }] } }) }
+function publish(bundle = body()) { const surface = store.snapshot(task).surface; return fixtureStorageOperation(store, task, run, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'v', slot_id: 'main', bundle: { type: 'inline', bundle } }] } }) }
 function image(body: Buffer, media_type = 'image/png') { const id = randomUUID(), r = { id, storage_key: id, sha256: createHash('sha256').update(body).digest('hex'), byte_length: body.length, media_type, display_name: 'synthetic.png' }; writeFileSync(join(root, 'resources', id), body); db.prepare('INSERT INTO resources VALUES (?,?,?,?,?,?,?)').run(id, id, r.sha256, r.byte_length, media_type, r.display_name, new Date().toISOString()); db.prepare('INSERT INTO task_resources VALUES (?,?)').run(task, id); return r }
 const png = () => Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a3foAAAAASUVORK5CYII=', 'base64')
 it('pins an immutable preview while ordinary publication continues and blocks maintenance', () => {
- publish(); store.handle({ type: 'run.cancel', task_id: task, run_id: run }); const job = call('export.prepare', { answer_ids: [] })
+ publish(); closeStorageFixture(store, task, run); const job = call('export.prepare', { answer_ids: [] })
  expect(job.phase).toBe('preview'); expect(job.html).toContain('Published learning'); expect(() => store.handle({ type: 'maintenance.begin' })).toThrow()
- run = store.start(task, 'new publication', 'fixture', []); publish(body('NEW_CONTENT'))
+ run = openStorageFixture(store, task); publish(body('NEW_CONTENT'))
  const fixed = call('export.internal.begin', { operation_id: job.id, partial: false, target: '/synthetic/output', temporary: '/synthetic/temp' })
  expect(fixed.html).not.toContain('NEW_CONTENT'); call('export.internal.finish', { operation_id: job.id, phase: 'saved', reason: null })
  expect(call('export.status', { operation_id: job.id })).toMatchObject({ phase: 'saved', pinned: false })
 })
 it('task deletion cancels a preview first but refuses unresolved publication', () => {
  publish(); let job = call('export.prepare', { answer_ids: [] }); call('task.delete'); expect(store.tasks()).toEqual([])
- task = store.create('another').task.id; run = store.start(task, 'fixture held', 'fixture', []); publish(); job = call('export.prepare', { answer_ids: [] })
+ task = store.create('another').task.id; run = openStorageFixture(store, task); publish(); job = call('export.prepare', { answer_ids: [] })
  call('export.internal.begin', { operation_id: job.id, partial: false, target: '/synthetic/output', temporary: '/synthetic/temp' })
  expect(() => call('task.delete')).toThrow(); expect(store.tasks()).toHaveLength(1)
 })
@@ -98,16 +99,16 @@ it('exports personal feedback only by explicit fragment and exact answer selecti
  expect(()=>call('export.prepare',{...selection,answer_ids:[]})).toThrow(expect.objectContaining({code:'EXPORT_PERSONAL_SELECTION_REQUIRED'}))
  job=call('export.prepare',{...selection,answer_ids:[answer.id]});expect(job.html).toContain('PERSONAL_FEEDBACK');expect(job.html).toContain('ORIGINAL_QUESTION');expect(job.html).toContain('SAVED_ANSWER');expect(job.html).not.toContain('CURRENT_LESSON');expect(job.html).not.toContain(answer.id);expect(job.html).not.toContain(answer.view_history_id)
  const control=new Database(join(root,'export-control.sqlite'));const snapshot=JSON.parse((control.prepare('SELECT manifest FROM export_jobs WHERE id=?').get(job.id) as any).manifest).snapshot;control.close()
- expect(snapshot).toMatchObject({version:1,answer_ids:[answer.id],views:[{view_id:view.id,fragments:[{id:'feedback',category:'feedback',personal_binding:{version:1,answer_id:answer.id,view_history_id:answer.view_history_id}}]}]})
+ expect(snapshot).toMatchObject({version:3,answer_ids:[answer.id],answers:[{answer_id:answer.id,history_id:answer.view_history_id}],views:[{view_id:view.id,fragments:[{id:'feedback',category:'feedback',personal_binding:{version:1,answer_id:answer.id,view_history_id:answer.view_history_id}}]}]})
  store.close();store=new RuntimeStore(root);expect(call('export.status',{operation_id:job.id})).toMatchObject({phase:'interrupted',pinned:true});call('export.cancel',{operation_id:job.id});expect(store.snapshot(task).answers[0]!.value).toEqual({response:'SAVED_ANSWER'})
 })
 it('rejects wrong answer history, foreign binding and malformed selectors without creating a snapshot',()=>{
  const {answer,view,feedback}=personalFixture();const revision=store.snapshot(task).surface.revision
  feedback.export[1]!.personal_binding!.view_history_id=(db.prepare('SELECT id FROM view_history WHERE id!=? LIMIT 1').get(answer.view_history_id) as any).id
  expect(()=>publish(feedback)).toThrow(expect.objectContaining({code:'PERSONAL_BINDING_INVALID'}))
- const other=store.create('foreign'),otherRun=store.start(other.task.id,'fixture','fixture',[]),surface=store.snapshot(other.task.id).surface
+ const other=store.create('foreign'),otherRun=openStorageFixture(store, other.task.id),surface=store.snapshot(other.task.id).surface
  feedback.export[1]!.personal_binding!.view_history_id=answer.view_history_id
- expect(()=>store.modelTool(other.task.id,otherRun,{type:'write',input:{type:'surface.update',surface_id:surface.id,expected_revision:surface.revision,operations:[{type:'view.create',slot_id:'main',client_ref:'foreign',bundle:{type:'inline',bundle:feedback}}]}})).toThrow(expect.objectContaining({code:'PERSONAL_BINDING_INVALID'}))
+ expect(()=>fixtureStorageOperation(store, other.task.id,otherRun,{type:'write',input:{type:'surface.update',surface_id:surface.id,expected_revision:surface.revision,operations:[{type:'view.create',slot_id:'main',client_ref:'foreign',bundle:{type:'inline',bundle:feedback}}]}})).toThrow(expect.objectContaining({code:'PERSONAL_BINDING_INVALID'}))
  for(const fragment_selection of [[{view_id:view.id,fragment_ids:['missing']}],[{view_id:view.id,fragment_ids:['feedback','feedback']}],[{view_id:'foreign',fragment_ids:[]}]])expect(()=>call('export.prepare',{answer_ids:[answer.id],view_ids:[view.id],expected_revision:revision,fragment_selection})).toThrow()
  expect(call('export.list')).toEqual([])
 })

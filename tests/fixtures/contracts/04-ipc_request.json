@@ -1,8 +1,12 @@
 {
   "type": "answer.submit",
+  "protocol": "managed-answer/v2",
   "task_id": "task_1",
   "view_id": "view_1",
   "view_revision": 1,
   "expected_state_revision": 2,
-  "form_id": "measurement-form"
+  "form_id": "measurement-form",
+  "request_key": "f71f5a49-b89c-43f4-97ac-08fe8c758757",
+  "intent_key": "4ab12169-d7ef-424d-a279-1bc886d78f64",
+  "expected_epoch": "runtime-epoch"
 }

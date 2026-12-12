@@ -1,9 +1,10 @@
+import { fixtureStorageAction, fixturePluginStorageAction, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 import { ModelService } from '../../src/runtime/model/service'
 import * as evidence from '../../src/runtime/evidence'
 import type { Bundle } from '../../src/shared/contracts.generated'
@@ -15,17 +16,17 @@ const bundle: Bundle = { profile: 'managed-v1', html: '<textarea id="a"></textar
 beforeEach(() => {
   vi.useFakeTimers(); root = mkdtempSync(join(tmpdir(), 'pliuna-evidence-'))
   store = new RuntimeStore(root, new ModelService(), { viewReplacement: true }); task = store.create('证据验收')
-  db = new Database(join(root, 'pliuna.sqlite')); run = store.start(task.task.id, 'held', 'fixture', [])
+  db = new Database(join(root, 'pliuna.sqlite')); run = openStorageFixture(store, task.task.id)
 })
 afterEach(() => { vi.restoreAllMocks(); db.close(); store.close(); rmSync(root, { recursive: true, force: true }); vi.useRealTimers() })
 async function data(text = '原始依据', references: unknown[] = []) {
-  const result = await store.agentTool(task.task.id, run, { type: 'write', input: { type: 'task_data.create', data: { schema, value: { text }, references } } }, new AbortController().signal) as any
+  const result = await fixtureStorageAction(store, task.task.id, run, { type: 'write', input: { type: 'task_data.create', data: { schema, value: { text }, references } } }, new AbortController().signal) as any
   return result.data.id as string
 }
 const source = (id: string, revision = 1) => ({ kind: 'task_data', id, expected_revision: revision })
 function publish(sources: unknown[] = [], count = 1): any {
   const surface = store.snapshot(task.task.id).surface
-  return store.modelTool(task.task.id, run, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, snapshot_sources: sources, operations: Array.from({ length: count }, (_, n) => ({ type: 'view.create', client_ref: 'v' + n, slot_id: 'main', bundle: { type: 'inline', bundle } })) } })
+  return fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, snapshot_sources: sources, operations: Array.from({ length: count }, (_, n) => ({ type: 'view.create', client_ref: 'v' + n, slot_id: 'main', bundle: { type: 'inline', bundle } })) } })
 }
 function query(kind: string, id?: string, extra = {}, taskId = task.task.id): any {
   return store.handle({ type: 'task.query', task_id: taskId, query: id ? { type: 'read', input: { target: { kind, id }, ...extra } } : { type: 'list', input: { kind, ...extra } } })
@@ -33,9 +34,9 @@ function query(kind: string, id?: string, extra = {}, taskId = task.task.id): an
 function history(): any { return query('view_history', query('view_history').items[0].id).data }
 function change(id: string, text = '新依据') { db.prepare('UPDATE task_data SET revision=revision+1,value_json=? WHERE id=?').run(JSON.stringify({ text }), id) }
 async function tick() { for (let i = 0; i < 12; i++) await Promise.resolve() }
-function replace(sources: unknown[]) {
+function replace(sources: unknown[], signal?: AbortSignal) {
   const snapshot = store.snapshot(task.task.id), view = snapshot.views[0]!
-  return store.agentTool(task.task.id, run, { type: 'write', input: { type: 'surface.update', surface_id: snapshot.surface.id, expected_revision: snapshot.surface.revision, snapshot_sources: sources, operations: [{ type: 'view.replace', view_id: view.id, expected_view_revision: view.revision, bundle: { type: 'inline', bundle }, state_transition: { type: 'preserve', expected_state_revision: view.state_revision, compatibility_version: 'e1' } }] } }, new AbortController().signal).then(value => ({ value, error: undefined }), error => ({ value: undefined, error }))
+  return fixturePluginStorageAction(store, task.task.id, { type: 'write', input: { type: 'surface.update', surface_id: snapshot.surface.id, expected_revision: snapshot.surface.revision, snapshot_sources: sources, operations: [{ type: 'view.replace', view_id: view.id, expected_view_revision: view.revision, bundle: { type: 'inline', bundle }, state_transition: { type: 'preserve', expected_state_revision: view.state_revision, compatibility_version: 'e1' } }] } }, signal).then(value => ({ value, error: undefined }), error => ({ value: undefined, error }))
 }
 function approve() { store.handle({ type: 'approval.decide', task_id: task.task.id, approval_id: store.snapshot(task.task.id).approvals.at(-1)!.id, decision: 'approve' }) }
 function respond(proceed = true): any { return store.handle({ type: 'surface.respond', task_id: task.task.id, action_id: store.snapshot(task.task.id).surface_updates[0]!.action_id, proceed, confirm_discard: false }) }
@@ -74,13 +75,13 @@ it('does not recursively resolve stale, cyclic or implicit mutable references', 
 })
 it('keeps frozen evidence after source update and manually approved removal', async () => {
   const id = await data(); publish([source(id)]); const before = history().evidence; change(id)
-  const pending = store.agentTool(task.task.id, run, { type: 'write', input: { type: 'task_data.remove', id, expected_revision: 2 } }, new AbortController().signal)
+  const pending = fixturePluginStorageAction(store, task.task.id, { type: 'write', input: { type: 'task_data.remove', id, expected_revision: 2 } }, new AbortController().signal)
   await tick(); approve(); await pending
   expect(query('task_data').items).toEqual([]); expect(history().evidence).toEqual(before)
   expect(db.prepare("SELECT * FROM object_references WHERE target_kind='task_data'").all()).toEqual([])
 })
 it('protects direct immutable resources and original bundle without source deletion blockers', async () => {
-  const r: any = store.modelTool(task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: '材料', content: { type: 'text', text: 'saved' } } })
+  const r: any = fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: '材料', content: { type: 'text', text: 'saved' } } })
   const id = await data('evidence', [{ name: 'material', target: { kind: 'resource', id: r.data.id } }]); publish([source(id)])
   const refs: any[] = db.prepare("SELECT * FROM object_references WHERE source_kind='view_history'").all()
   expect(refs).toHaveLength(2); expect(refs.every(ref => ref.protects_resource === 1 && ref.blocks_remove === 0)).toBe(true)
@@ -99,7 +100,7 @@ it('binds answers to original View history, not current sources or replacement',
 })
 it.each(['host', 'deleted', 'same_revision'])('rejects evidence races during %s without changing View history', async phase => {
   const id = await data(); publish()
-  const pending = replace([source(id)]); await tick()
+  const pending = replace([source(id)]); await tick(); approve(); await tick()
   if (phase === 'deleted') db.prepare('DELETE FROM task_data WHERE id=?').run(id)
   else if (phase === 'same_revision') db.prepare('UPDATE task_data SET value_json=? WHERE id=?').run('{"text":"tampered"}', id)
   else change(id)
@@ -137,7 +138,7 @@ it('represents legacy histories as explicitly empty evidence without inventing s
   expect(history()).toMatchObject({ initial: { text: 'legacy' }, evidence: { version: 1, sources: [] } })
 })
 it('does not accept altered resource metadata as original historical integrity', async () => {
-  const resource: any = store.modelTool(task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: '材料', content: { type: 'text', text: 'original' } } })
+  const resource: any = fixtureStorageOperation(store, task.task.id, run, { type: 'write', input: { type: 'resource.create', display_name: '材料', content: { type: 'text', text: 'original' } } })
   const id = await data('evidence', [{ name: 'r', target: { kind: 'resource', id: resource.data.id } }]); publish([source(id)])
   db.prepare('UPDATE resources SET media_type=? WHERE id=?').run('application/json', resource.data.id)
   expect(history().resource_status).toContainEqual({ id: resource.data.id, integrity: 'unavailable', reason: 'RESOURCE_CORRUPT' })
@@ -148,21 +149,22 @@ it('rechecks frozen values inside replacement commit without reading files in th
     if (args[4] === false) args[0].prepare('UPDATE task_data SET revision=revision+1 WHERE id=?').run(id)
     original(...args)
   })
-  const pending = replace([source(id)]); await tick(); await expect(respond()).rejects.toMatchObject({ code: 'SURFACE_NOT_COMMITTED' })
+  const pending = replace([source(id)]); await tick(); approve(); await tick(); await expect(respond()).rejects.toMatchObject({ code: 'SURFACE_NOT_COMMITTED' })
   expect((await pending).error).toMatchObject({ code: 'VERSION_CONFLICT' })
   expect(query('view_history').items).toHaveLength(1)
 })
-it.each(['host_cancel', 'run_cancel'])('keeps existing evidence on %s', async mode => {
+it.each(['host_cancel', 'plugin_cancel'])('keeps existing evidence on %s', async mode => {
   const id = await data(); publish([source(id)]); const before = history()
-  const pending = replace([source(id)]); await tick()
+  const controller = new AbortController()
+  const pending = replace([source(id)], controller.signal); await tick(); approve(); await tick()
   if (mode === 'host_cancel') await respond(false)
-  else store.handle({ type: 'run.cancel', task_id: task.task.id, run_id: run })
+  else controller.abort()
   expect((await pending).error).toBeDefined(); expect(history()).toEqual(before)
   expect(query('view_history').items).toHaveLength(1)
 })
 it('publishes a new explicitly empty evidence set without carrying old sources forward', async () => {
   const id = await data(); publish([source(id)])
-  const pending = replace([]); await tick(); await respond(); expect((await pending).error).toBeUndefined()
+  const pending = replace([]); await tick(); approve(); await tick(); await respond(); expect((await pending).error).toBeUndefined()
   const rows = query('view_history').items
   expect(query('view_history', rows[0].id).data.evidence.sources).toHaveLength(1)
   expect(query('view_history', rows[1].id).data.evidence.sources).toEqual([])

@@ -1,11 +1,13 @@
-import { chooseModel, openSettings } from '../helpers/settings-ui'
-import { _electron as electron, expect, test } from '@playwright/test'
+import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
+import { answerDesktopConfirmation } from '../helpers/desktop-confirmation'
+import { openSettings } from '../helpers/settings-ui'
+import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, rm, readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 const electronPath: string = createRequire(import.meta.url)('electron')
-for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 'current-fallback', 'partial-retry'] as const) test('isolated replica retirement desktop: ' + scenario, async () => {
+for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 'current-fallback', 'partial-retry'] as const) test('isolated replica retirement desktop: ' + scenario, async ({ reflectionModel }) => {
   test.setTimeout(60000)
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-replicas-desktop-'))
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory, PLIUNA_ENABLE_VIEW_REPLACEMENT: '1' } })
@@ -23,8 +25,8 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
   }
   try {
     await page.getByRole('button', { name: '创建第一个任务' }).click(); await page.getByLabel('任务名称').fill('副本隔离验收'); await page.getByRole('button', { name: '创建任务', exact: true }).click()
-    await chooseModel(page, 'fixture'); await page.getByLabel('想从哪里开始？').fill('正常发布'); await page.getByRole('button', { name: /发送消息/ }).click()
-    await expect(page.locator('.managed')).toHaveCount(1); await expect(page.locator('.agent-status')).toContainText('已完成')
+    await reflectionModel(page); await page.getByLabel('想从哪里开始？').fill('正常发布'); await page.getByRole('button', { name: /发送消息/ }).click(); await openPublishedContent(page)
+    await expect(page.locator('.managed')).toHaveCount(1); await expectLatestLearningRun(page, 'completed')
     await page.getByLabel('你的想法').fill('不会丢失的草稿'); await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
     await page.getByRole('button', { name: '提交答案', exact: true }).click(); await expect(page.locator('.managed').getByRole('status')).toContainText('提交成功')
     const before = await inspect(), resources = await readdir(join(directory, 'resources')), resourceBytes = await Promise.all(resources.map(f => readFile(join(directory, 'resources', f))))
@@ -65,9 +67,9 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
       await app.evaluate((_electron, root) => { const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3'), db = new Database(root + '/pliuna.sqlite'); db.exec('UPDATE views SET state_revision=state_revision+1'); db.close() }, directory)
       await page.getByLabel('你的想法').evaluate(inputElement => { const input = inputElement as HTMLTextAreaElement; input.value = '冲突输入不能丢'; input.dispatchEvent(new Event('input', { bubbles: true })); Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(b => b.textContent === '核验并退役此副本' && !b.disabled)!.click() })
       await expect(panel.getByRole('alert').last()).toContainText('VERSION_CONFLICT'); expect((await inspect()).journal.retirements).toHaveLength(0); await expect(page.getByLabel('你的想法')).toHaveValue('冲突输入不能丢')
-      await panel.getByRole('button', { name: /^返回工作台/ }).click(); page.once('dialog', d => d.accept()); await page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }).click()
+      await panel.getByRole('button', { name: /^返回工作台/ }).click(); await answerDesktopConfirmation(page, page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }))
     } else {
-      let message = ''; page.once('dialog', async d => { message = d.message(); if (scenario === 'cancel') await d.dismiss(); else await d.accept() }); await enabled.click()
+      const message = await answerDesktopConfirmation(page, enabled, scenario !== 'cancel')
       await expect(panel.getByRole('button', { name: /^返回工作台/ })).toBeEnabled(); expect(message).toContain('永远不可再选择或恢复'); expect(message).toContain('不删除正式资源')
       if (scenario === 'cancel') { expect((await inspect()).journal.retirements.every((r: any) => r.phase === 'preview')).toBe(true); expect((await readdir(join(directory, 'recovery'))).some(f => f === old.id + '.sqlite')).toBe(true) }
       else { await expect(section).toContainText('PROTECTION_RELEASED'); const r = (await inspect()).journal.retirements.find((r: any) => r.phase === 'released'); expect(r).toBeTruthy(); expect((await call({ type: 'maintenance.status' })).active.id).toBe(active.id); await app.close(); app = await launch(); page = await app.firstWindow(); expect((await call({ type: 'maintenance.replica.status', operation_id: r.id })).phase).toBe('released') }

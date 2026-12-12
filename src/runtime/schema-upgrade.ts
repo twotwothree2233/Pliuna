@@ -11,7 +11,9 @@ import type { PluginCopy } from './plugins/package'
 import type { RestoreJournal } from './restore-journal'
 import { installChapterSchema } from './runner/chapter-state'
 import { installContentTreeSchema } from './runner/content-tree-state'
-import { installProductionIdentitySchema } from './runner/production-identity'
+import { installProductionIdentitySchema } from './runner/production-schema'
+import { installHarnessSchema } from './harness/schema'
+import { installAnswerIntents } from './learning/answer-intents'
 
 export type BusinessSchema = 1 | 2
 const fail = (code: string, message: string): never => { throw new ContractError(code, message) }
@@ -33,6 +35,7 @@ export function hasV2Writes(db: Database.Database): boolean {
 export function purgeRunnerTask(db: Database.Database, task: string): void {
   if (!db.inTransaction) fail('TASK_DELETE_TRANSACTION', 'Runner history must be removed in the controlled Task deletion transaction')
   if (readBusinessSchema(db) === 1) return
+  db.prepare('DELETE FROM harness_runs WHERE task_id=?').run(task)
   for (const table of ['runner_production_submissions', 'runner_artifact_slots', 'runner_content_intent_relations', 'runner_content_tree_cursors', 'runner_content_tree_heads', 'runner_content_trees', 'runner_chapter_assemblies', 'runner_chapter_publication_evidence', 'runner_chapter_publications', 'runner_chapter_inheritance', 'runner_chapter_proposals', 'runner_chapter_intents', 'runner_content_scope_revisions', 'runner_chapter_updates', 'runner_chapter_heads', 'runner_chapter_manifests', 'runner_chapter_resources', 'runner_deliveries', 'runner_view_mappings', 'runner_manifests', 'runner_surface_history', 'runner_publications', 'runner_batches', 'runner_scopes', 'runner_index_cursors', 'runner_index_reads', 'runner_contribution_inventories', 'runner_work_outputs', 'runner_inventory_sources', 'runner_artifacts', 'runner_candidates', 'runner_artifact_owners', 'runner_outlines', 'runner_attempts', 'runner_work', 'runner_runs', 'runner_budget_reservations', 'runner_budgets', 'runner_content_removals', 'runner_content_plans', 'runner_consumptions', 'runner_inputs']) db.prepare(`DELETE FROM ${table} WHERE task_id=?`).run(task)
 }
 
@@ -58,18 +61,58 @@ function installTaskOrganization(db: Database.Database): void {
   })()
 }
 
-export function assertCurrentBusinessFormat(db: Database.Database): void {
-  if (readBusinessSchema(db) !== 2 || !db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='runner_content_removals'").get())
+function installWorkspaceQueries(db: Database.Database): void {
+  const indexed = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_page_publications'").get()
+  db.exec(workspaceQuerySql)
+  if (!indexed) db.exec('INSERT OR IGNORE INTO workspace_page_publications SELECT * FROM workspace_page_publication_items')
+}
+
+function assertBusinessV2(db: Database.Database): void {
+  if (readBusinessSchema(db) !== 2 || !db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runner_content_removals'").get())
     fail('SCHEMA_VERSION', 'This workspace uses a pre-release format. Open a workspace created with the current format.')
 }
 
+export function assertCurrentBusinessFormat(db: Database.Database): void {
+  assertBusinessV2(db)
+  const tables = db.prepare("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('harness_runs','harness_delivery_receipts')").pluck().get()
+  if (tables !== 2) fail('SCHEMA_VERSION', 'This workspace uses a pre-release format. Open a workspace created with the current format.')
+}
+
 function installBusinessExtensions(db: Database.Database): void {
+  assertBusinessV2(db)
+  db.transaction(() => {
+    installChapterSchema(db)
+    installContentTreeSchema(db)
+    installProductionIdentitySchema(db)
+    installHarnessSchema(db)
+    installAnswerIntents(db)
+    installTaskOrganization(db)
+    installWorkspaceQueries(db)
+  }).immediate()
+}
+
+export function assertLearningPreflight(db: Database.Database): void {
   assertCurrentBusinessFormat(db)
-  installChapterSchema(db)
-  installContentTreeSchema(db)
-  installProductionIdentitySchema(db)
-  installTaskOrganization(db)
-  db.exec(workspaceQuerySql)
+  for (const table of ['harness_runs', 'harness_work', 'harness_delivery_receipts', 'learning_answer_intents', 'learning_feedback_receipts', 'learning_form_practice_owners']) {
+    if (db.prepare(`PRAGMA foreign_key_check(${table})`).get()) fail('LEARNING_DB_PREFLIGHT', 'Learning execution references require reconciliation before accepting new work')
+  }
+  const invalid = db.prepare(`SELECT 1 FROM harness_runs h JOIN requests q ON q.id=h.request_id JOIN records r ON r.id=h.input_record_id
+    WHERE q.task_id<>h.task_id OR r.task_id<>h.task_id OR json_extract(r.payload_json,'$.request_id') IS NOT h.request_id
+      OR r.kind<>CASE WHEN json_type(q.input_json,'$.learning_preparation') IS NOT NULL THEN 'learning.help.input'
+        WHEN json_type(q.input_json,'$.learning_feedback.material_question') IS NOT NULL THEN 'learning.practice.input' ELSE 'message.user' END
+      OR r.kind='learning.practice.input' AND json_extract(q.input_json,'$.learning_feedback') IS NOT json_extract(r.payload_json,'$.learning_feedback')
+    UNION ALL SELECT 1 FROM learning_answer_intents i JOIN answers a ON a.id=i.answer_id JOIN view_history v ON v.id=a.view_history_id
+    WHERE a.task_id<>i.task_id OR v.task_id<>i.task_id OR a.form_id<>i.form_id OR v.view_id<>i.view_id OR v.view_revision<>i.view_revision
+    UNION ALL SELECT 1 FROM learning_feedback_receipts f JOIN answers a ON a.id=f.answer_id JOIN records m ON m.id=f.message_id JOIN requests q ON q.id=f.request_id
+    WHERE a.task_id<>f.task_id OR m.task_id<>f.task_id OR q.task_id<>f.task_id OR m.kind<>'harness.answer'
+    UNION ALL SELECT 1 FROM learning_form_practice_owners o JOIN requests q ON q.id=o.request_id JOIN harness_work w ON w.id=o.work_id
+      JOIN harness_runs h ON h.id=w.run_id
+    WHERE q.task_id<>o.task_id OR h.task_id<>o.task_id OR h.request_id<>o.request_id
+      OR json_extract(q.input_json,'$.learning_feedback.intent_key') IS NOT o.intent_key
+      OR json_extract(q.input_json,'$.learning_feedback.view_id') IS NOT o.view_id
+      OR json_extract(q.input_json,'$.learning_feedback.view_revision') IS NOT o.view_revision
+      OR json_extract(q.input_json,'$.learning_feedback.form_id') IS NOT o.form_id LIMIT 1`).get()
+  if (invalid) fail('LEARNING_DB_PREFLIGHT', 'Learning records do not match their task and original version')
 }
 
 // Only a private candidate or a brand-new database may be passed here.
@@ -82,10 +125,12 @@ export function upgradeCandidate(db: Database.Database, previous: BusinessSchema
     installChapterSchema(db)
     installContentTreeSchema(db)
     installProductionIdentitySchema(db)
+    installHarnessSchema(db)
+    installAnswerIntents(db)
     db.prepare('UPDATE schema_version SET version=2,applied_at=? WHERE version=1').run(new Date().toISOString())
     installWriteEvidence(db, previous)
     installTaskOrganization(db)
-    db.exec(workspaceQuerySql)
+    installWorkspaceQueries(db)
   })()
   if (readBusinessSchema(db) !== 2 || (db.pragma('foreign_key_check') as unknown[]).length) fail('SCHEMA_UPGRADE_INVALID', 'Upgraded business database is inconsistent')
 }
@@ -95,10 +140,13 @@ function configure(db: Database.Database): void {
 }
 
 export function openBusinessDatabase(root: string, file: string): Database.Database {
-  const path = managedRegularFile(root, file), db = new Database(path, { fileMustExist: true })
+  const path = managedRegularFile(root, file)
+  const probe = new Database(path, { fileMustExist: true, readonly: true })
+  try { assertCurrentBusinessFormat(probe) } finally { probe.close() }
+  // Closing the raw permission-check descriptor can release SQLite's process locks.
+  protectPrivatePath(path, 'file')
+  const db = new Database(path, { fileMustExist: true })
   try {
-    protectPrivatePath(path, 'file')
-    if (readBusinessSchema(db) !== 2) fail('SCHEMA_VERSION', 'Current runtime requires business schema v2')
     hasV2Writes(db)
     configure(db)
     installBusinessExtensions(db)
@@ -109,18 +157,22 @@ export function openBusinessDatabase(root: string, file: string): Database.Datab
 // The caller holds ownDirectory for this entire operation and runtime lifetime.
 export function prepareBusinessDatabase(root: string, journal: RestoreJournal, plugins: () => PluginCopy[] = () => [], currentFormatOnly = false): Database.Database {
   const path = managedRegularFile(root, journal.selected()), present = entryExistsSync(path)
-  let db = new Database(path, { fileMustExist: present })
+  let db = new Database(path, { fileMustExist: present, readonly: present })
   let switched = false, prepared = false
   try {
+    const schema = present && db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'").get()
+    if (present) {
+      if (!schema && (db.prepare('SELECT count(*) AS n FROM sqlite_master').get() as { n: number }).n) fail('SCHEMA_VERSION', 'Existing database has no supported business schema')
+      if (schema && currentFormatOnly) assertCurrentBusinessFormat(db)
+      db.close()
+    }
     protectPrivatePath(path, 'file')
-    const schema = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='schema_version'").get()
+    if (present) db = new Database(path, { fileMustExist: true })
     if (!schema) {
-      if ((db.prepare('SELECT count(*) AS n FROM sqlite_master').get() as { n: number }).n) fail('SCHEMA_VERSION', 'Existing database has no supported business schema')
       configure(db)
       db.transaction(() => { db.exec(coreSql); upgradeCandidate(db, null) })()
       return db
     }
-    if (currentFormatOnly) assertCurrentBusinessFormat(db)
     if (readBusinessSchema(db) === 2) { hasV2Writes(db); configure(db); installBusinessExtensions(db); return db }
 
     db.exec('BEGIN EXCLUSIVE')

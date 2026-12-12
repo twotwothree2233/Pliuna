@@ -159,12 +159,6 @@ type: "task.snapshot"
 task_id: string
 view_offset?: IpcRequestViewPageOffset
 } | {
-type: "task.submit"
-task_id: string
-text: string
-model_config_id: string
-attachments: IpcRequestTarget[]
-} | {
 type: "task.stop"
 task_id: string
 } | {
@@ -176,6 +170,10 @@ task_id: string
 invalidate_recovery_id?: string
 } | {
 type: "run.cancel"
+task_id: string
+run_id: string
+} | {
+type: ("harness.pause" | "harness.resume")
 task_id: string
 run_id: string
 } | {
@@ -202,11 +200,21 @@ value: unknown
 maintenance_token?: string
 } | {
 type: "answer.submit"
+protocol: "managed-answer/v2"
+request_key: string
+expected_epoch: string
 task_id: string
 view_id: string
 view_revision: number
 expected_state_revision: number
 form_id: string
+intent_key?: string
+} | {
+type: "answer.status"
+expected_epoch: string
+task_id: string
+protocol: "managed-answer/v2"
+request_key: string
 } | {
 type: "sync.subscribe"
 task_id: string
@@ -267,6 +275,10 @@ job_id: string
 type: "maintenance.status"
 } | {
 type: "maintenance.begin"
+expected_workspace?: {
+runtime_epoch: string
+workspace_generation: string
+}
 /**
  * @maxItems 256
  */
@@ -386,14 +398,24 @@ type: "storage.inspect.cancel"
 job_id: string
 } | {
 type: "material.pick"
+registration: IpcRequestMaterialRegistration
 task_id: string
 retry_of?: string
 } | {
 type: "material.text"
+registration: IpcRequestMaterialRegistration
 task_id: string
 display_name: string
 text: string
 retry_of?: string
+} | {
+type: "material.activity"
+task_id: string
+registration: IpcRequestMaterialRegistration
+} | {
+type: "material.reconcile"
+task_id: string
+registration: IpcRequestMaterialRegistration
 } | {
 type: "material.list"
 task_id: string
@@ -419,6 +441,7 @@ representation?: "preview"
 offset?: number
 } | {
 type: "material.internal.register"
+registration: IpcRequestMaterialRegistration
 task_id: string
 /**
  * @minItems 1
@@ -455,6 +478,71 @@ operation_id: string
 code: ("IMPORT_SOURCE_UNAVAILABLE" | "IMPORT_SOURCE_CHANGED" | "IMPORT_TOO_LARGE" | "IMPORT_UNSAFE_SOURCE" | "IMPORT_TRANSFER_FAILED")
 } | {
 type: "request.submit"
+expected_epoch: string
+conversation_reference_id?: string
+learning_workspace?: {
+delivery: ("material" | "sidebar")
+current_material?: {
+document_id: string
+version: string
+}
+clarification_id?: string
+focus?: {
+document_id: string
+version: string
+block_id: string
+fragment_id?: string
+}
+}
+request_key: string
+learning_guidance?: ({
+kind: "new"
+mode: ("direct" | "explain" | "example" | "hint")
+source?: {
+resource_id: string
+version: string
+start: number
+end: number
+pdf?: {
+page: number
+derived_resource_id: string
+derived_version: string
+}
+}
+question?: {
+view_id: string
+revision: number
+form_id: string
+}
+} | {
+kind: "continue"
+object_id: string
+mode?: ("direct" | "explain" | "example" | "hint")
+attempt?: ("chat" | "transfer")
+method?: string
+})
+learning_feedback?: ({
+material_question: {
+document_id: string
+block_id: string
+question_revision: number
+}
+intent_key: string
+formative?: true
+answer_id?: string
+response?: ({
+choice: number
+} | {
+text: string
+})
+} | {
+answer_id: string
+} | {
+view_id: string
+view_revision: number
+form_id: string
+intent_key: string
+})
 task_id: string
 text: string
 model_config_id: string
@@ -492,48 +580,6 @@ operation_id: string
 new_operation_id: string
 }[]
 confirm: true
-} | {
-type: "context.status"
-task_id: string
-} | {
-type: "context.compact"
-task_id: string
-model_config_id: string
-confirm_cost: true
-} | {
-type: "chapters.map"
-task_id: IpcRequestRunnerId
-view_id: IpcRequestRunnerId
-expected_view_revision: number
-} | {
-type: "chapter.update"
-source_request_id?: IpcRequestRunnerId
-task_id: IpcRequestRunnerId
-input_event_id: IpcRequestRunnerId
-update_id: IpcRequestRunnerId
-view_id: IpcRequestRunnerId
-view_revision: number
-state_revision: number
-/**
- * @minItems 1
- * @maxItems 256
- */
-region_ids: string[]
-text: string
-model_config_id: IpcRequestRunnerId
-/**
- * @minItems 1
- * @maxItems 256
- */
-tree_operations?: ContentOperationPlan[]
-} | {
-type: "chapter.cancel"
-task_id: IpcRequestRunnerId
-update_id: IpcRequestRunnerId
-} | {
-type: "chapter.status"
-task_id: IpcRequestRunnerId
-update_id: IpcRequestRunnerId
 })
 export type IpcRequestViewPageOffset = number
 export type IpcRequestJsonPointer = string
@@ -556,13 +602,7 @@ end: number
 max_chars?: number
 }
 })
-export type IpcRequestRunnerId = string
 
-export interface IpcRequestTarget {
-kind: ("task" | "message" | "event" | "answer" | "surface" | "view" | "view_history" | "task_data" | "resource" | "object_type" | "plugin" | "capability" | "run" | "call" | "action" | "approval" | "summary" | "content_tree" | "content_node")
-id: string
-expected_revision?: number
-}
 export interface IpcRequestList {
 kind: ("task" | "message" | "event" | "answer" | "surface" | "view" | "view_history" | "task_data" | "resource" | "object_type" | "plugin" | "capability" | "run" | "call" | "action" | "approval" | "summary" | "content_tree" | "content_node")
 filters?: {
@@ -573,6 +613,16 @@ until?: string
 }
 limit?: number
 cursor?: string
+}
+export interface IpcRequestTarget {
+kind: ("task" | "message" | "event" | "answer" | "surface" | "view" | "view_history" | "task_data" | "resource" | "object_type" | "plugin" | "capability" | "run" | "call" | "action" | "approval" | "summary" | "content_tree" | "content_node")
+id: string
+expected_revision?: number
+}
+export interface IpcRequestMaterialRegistration {
+batch_id: string
+expected_epoch: string
+workspace_generation: string
 }
 export type ModelRequest = ({
 type: "list"
@@ -898,7 +948,7 @@ export interface ModelConfiguration {
 id: string
 base_url: string
 wire_model_id: string
-context_tokens: number
+context_tokens?: number
 max_output_tokens?: number
 compatibility_profile: ("chat-max-tokens" | "chat-max-completion-tokens")
 metadata?: ModelConfigurationModelMetadata
@@ -1012,7 +1062,7 @@ export interface HostModelRequestModelConfiguration {
 id: string
 base_url: string
 wire_model_id: string
-context_tokens: number
+context_tokens?: number
 max_output_tokens?: number
 compatibility_profile: ("chat-max-tokens" | "chat-max-completion-tokens")
 metadata?: HostModelRequestModelMetadata
@@ -1046,6 +1096,10 @@ fetched_at: (string | null)
 manual_override: boolean
 }
 export type HostPluginRequest = ({
+type: "plugin.operation.status"
+task_id: string
+operation_id: string
+} | {
 type: "plugin.list"
 task_id: string
 before?: number

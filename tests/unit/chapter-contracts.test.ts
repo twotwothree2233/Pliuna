@@ -35,17 +35,13 @@ describe('chapter identity contracts', () => {
     expect(sameDependencies([a, shared], [shared, a])).toBe(true)
     expect(sameDependencies([a], [{ ...a, revision: 3 }])).toBe(false)
   })
-  it('requires precise IPC source versions and a nonempty chapter selection', () => {
+  it('rejects the retired chapter execution IPC methods', () => {
     const input = { type: 'chapter.update', task_id: 'task', input_event_id: 'input', update_id: 'update', view_id: 'view', view_revision: 1, state_revision: 1, region_ids: ['a'], text: 'Revise', model_config_id: 'model' }
-    expect(validateIpc(input)).toEqual(input)
-    expect(validateIpc({ ...input, source_request_id: 'clarification-request' })).toEqual({ ...input, source_request_id: 'clarification-request' })
-    expect(validateIpc({ type: 'chapters.map', task_id: 'task', view_id: 'view', expected_view_revision: 1 }).type).toBe('chapters.map')
-    expect(validateIpc({ type: 'chapter.cancel', task_id: 'task', update_id: 'update' }).type).toBe('chapter.cancel')
-    expect(validateIpc({ type: 'chapter.status', task_id: 'task', update_id: 'update' }).type).toBe('chapter.status')
-    expect(() => validateIpc({ ...input, region_ids: [] })).toThrow()
-    expect(() => validateIpc({ ...input, ignored_version: true })).toThrow()
-    expect(() => validateIpc({ ...input, source_request_id: '' })).toThrow()
-    expect(() => validateIpc({ ...input, source_request_id: 1 })).toThrow()
+    for (const command of [input, { ...input, source_request_id: 'clarification-request' },
+      { type: 'chapters.map', task_id: 'task', view_id: 'view', expected_view_revision: 1 },
+      { type: 'chapter.cancel', task_id: 'task', update_id: 'update' }, { type: 'chapter.status', task_id: 'task', update_id: 'update' }]) {
+      expect(() => validateIpc(command)).toThrow()
+    }
   })
   it('binds a published view to one composition or chapter operation source', () => {
     const entry = { task_id: 'task', request_id: 'goal', intent_revision: 1, artifact_id: 'artifact', artifact_revision: 1, section_id: 'section', source_bundle_resource_id: 'source', published_bundle_resource_id: 'published', view_id: 'view', view_revision: 1, state_revision: 1, surface_history_id: 'history' }

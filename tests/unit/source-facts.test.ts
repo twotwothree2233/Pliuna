@@ -1,5 +1,4 @@
 import { expect, it } from 'vitest'
-import { readFileSync } from 'node:fs'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { extractionCoverage, sourceFacts, sourceFieldLocations, type Provenance } from '../../src/renderer/src/source-facts'
@@ -28,22 +27,12 @@ it('keeps partial status distinct from semantic completeness and describes field
   expect(sourceFieldLocations.find(row => row.label === '页索引')?.location).toContain('不是原 Call')
 })
 
-it('labels Run token totals as cumulative and unavailable usage as nonzero-unknown rather than a bill', () => {
-  for (const [accounting, label] of [['provider-usage', '服务 usage'], ['mixed', '混合估算与 usage'], ['estimated', '估算']]) {
+it('labels cumulative Run token totals with their source and does not count unreported usage as zero', () => {
+  for (const [accounting, label] of [['provider-usage', '服务报告'], ['mixed', '估算与服务报告'], ['estimated', '估算']]) {
     const html = renderToStaticMarkup(createElement(RunOutcome, { run: { id: 'run', state: 'completed', primary_reason: 'model_stop', budget_json: JSON.stringify({ model_requests: 3, tool_requests: 2, tokens: 49303, accounting }) } }))
     expect(html).toContain('累计 token 49303')
     expect(html).toContain(label)
-    expect(html).toContain('不是单次上下文长度或服务账单')
-    expect(html).toContain('未完成请求不视为零消耗')
+    expect(html).toContain('每次发送的历史均计入用量')
+    expect(html).toContain('未报告的用量不按零计算')
   }
-})
-
-it('keeps source guidance out of the main role while the summary retains evidence distinctions', () => {
-  const agent = readFileSync('src/runtime/model/prompts/agent-v0.1.txt', 'utf8')
-  expect(agent.trim()).toBe('你是 Pliuna 的通用学习与任务助手。\n\n你可以与用户对话，使用当前提供的工具处理任务，并生成学习内容和交互界面。')
-  const summary = readFileSync('src/runtime/model/prompts/summary-v0.1.txt', 'utf8')
-  expect(summary).toContain('区分用户请求、模型陈述和工具结果')
-  expect(summary).toContain('不把模型自述当作执行证据')
-  expect(summary).toContain('以本次实际可见内容为依据')
-  expect(summary).toContain('不虚构界面过程或来源可见性')
 })

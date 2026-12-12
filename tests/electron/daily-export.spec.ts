@@ -1,103 +1,113 @@
+import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test } from '@playwright/test'
-import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createServer } from 'node:net'
-import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, hostToolStream } from '../helpers/model-server'
-import type { Bundle } from '../../src/shared/contracts.generated'
+import type { LearningFragment, LearningMaterialPage } from '../../src/shared/learning-presentation'
+import type { PracticeReceipt, PracticeState } from '../../src/shared/learning-practice'
+import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+
 const executablePath: string = createRequire(import.meta.url)('electron')
-const bundle: Bundle = { profile: 'managed-v1', html: '<section id="learning"><h2>OFFLINE_LEARNING</h2><svg viewBox="0 0 80 40"><circle cx="20" cy="20" r="12" fill="#147654"></circle></svg><math><mfrac><mi>x</mi><mn>2</mn></mfrac></math></section><section id="answer-area"><label for="answer">Private answer</label><textarea id="answer"></textarea><button id="submit">Submit answer</button></section>', css: '', state: { schema: { type: 'object', additionalProperties: false, properties: { answer: { type: 'string' } } }, initial: { answer: '' }, compatibility_version: 'v1' }, forms: [{ id: 'answer', fields: ['/answer'] }], behaviors: [{ type: 'input', element_id: 'answer', field: '/answer', control: 'textarea' }, { type: 'submit', element_id: 'submit', form_id: 'answer' }], references: [], export: [{ id: 'learning', category: 'learning', source: { type: 'element', element_id: 'learning' } }, { id: 'answer-area', category: 'learning', source: { type: 'element', element_id: 'answer-area' } }] }
 
-test('fixed preview, explicit answers, controlled overwrite, offline document and restart result', async () => {
-  let surface: any
-  const server = await modelServer(({ body }, res) => {
-    if (synthetic(body, res)) return
-    if (body.messages.at(-1).role === 'tool') return textStream(res, 'DAILY_READY')
-    hostToolStream(res, 'write', { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'learning', slot_id: 'main', bundle: { type: 'inline', bundle } }] })
+test('daily learning keeps the lesson, local edit and exact practice receipt after restart', async () => {
+  const title = 'Daily ratios', create = 'Create my lesson', revise = 'Explain the comparison in place'
+  let edit: { documentId: string; version: string; blockId: string }
+  const server = await modelServer(({ body }, response) => {
+    if (synthetic(body, response)) return
+    const last = body.messages.at(-1)
+    if (last.tool_call_id === 'daily-material') return toolStream(response, 'finish_work', {})
+    if (last.tool_call_id === 'daily-read') {
+      expect(JSON.parse(last.content).data.source.blockId).toBe(edit.blockId)
+      return toolStream(response, 'content_submit', { documentId: edit.documentId, version: edit.version,
+        edits: [{ type: 'replace', blockId: edit.blockId, body: '## Compare the ratios\n\nUse a common denominator.' }] }, '', 'daily-edit')
+    }
+    if (last.role === 'tool') return textStream(response, '')
+    if (body.messages.some((item: { content?: string }) => item.content?.startsWith('{"original_question"'))) {
+      return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: 'You compared equal sized parts.' }, '', 'daily-feedback')
+    }
+    if (last.content === revise) return toolStream(response, 'content_read', edit, '', 'daily-read')
+    if (last.content === create) return toolStream(response, 'publish_learning_material', { title, blocks: [
+      { kind: 'markdown', text: '## Read the ratios\n\nStart with two fractions.' },
+      { kind: 'markdown', text: '## Compare the ratios\n\nCompare their values.' },
+      { kind: 'exercise', label: 'Daily check', question: 'Which is larger, 1/2 or 1/3?', choices: ['1/2', '1/3'] },
+      { kind: 'exercise', label: 'Explain your comparison', question: 'Why?', reveal: 'after_submit', solution: 'Three sixths exceed two sixths.' },
+    ] }, '', 'daily-material')
+    textStream(response, '')
   })
-  const root = await mkdtemp(join(tmpdir(), 'pliuna-daily-export-')), target = join(root, 'learning.html')
-  const launch = () => electron.launch({ executablePath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root, PLIUNA_ENABLE_VIEW_REPLACEMENT: '1' } })
-  let app = await launch()
-  try {
-    let page = await app.firstWindow()
-    const call = (request: unknown) => page.evaluate(async r => { const response = await window.pliuna.request(r as any); if (!response.ok) throw Error(response.error.code); return response.data as any }, request)
-    await call({ type: 'model.configure', configuration: { id: 'daily', base_url: server.url, wire_model_id: 'wire', context_tokens: 100000, max_output_tokens: 8192, compatibility_profile: 'chat-max-tokens' }, api_key: 'synthetic', confirm_memory_only: true })
-    await call({ type: 'model.test', model_id: 'daily', role: 'main', confirm_cost: true })
-    await page.getByRole('button', { name: '创建第一个任务', exact: true }).click(); await page.getByLabel('任务名称').fill('Daily export'); await page.getByRole('button', { name: '创建任务', exact: true }).click()
-    const task = (await call({ type: 'host.tasks' }))[0]; surface = (await call({ type: 'task.snapshot', task_id: task.id })).surface
-    await call({ type: 'task.submit', task_id: task.id, text: 'Publish lesson', model_config_id: 'daily', attachments: [] }); await expect(page.getByText('DAILY_READY', { exact: true })).toBeVisible()
-    await expect(page.locator('.managed svg circle')).toHaveAttribute('r', '12'); await expect(page.locator('.managed math')).toBeVisible()
-    await page.getByLabel('Private answer', { exact: true }).fill('PRIVATE_DRAFT_NEVER_EXPORT'); await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
-    const count = server.exchanges.length
-    await page.getByRole('button', { name: '导出内容', exact: true }).click(); await page.getByRole('button', { name: '固定快照并预览', exact: true }).click()
-    const preview = page.frameLocator('iframe[title="固定快照离线预览"]'); await expect(preview.getByText('OFFLINE_LEARNING', { exact: true })).toBeVisible(); await expect(preview.locator('textarea,input,button')).toHaveCount(0)
-    const current = (await call({ type: 'export.list', task_id: task.id }))[0]
-    expect((await call({ type: 'maintenance.status' })).phase).toBe('idle')
-    const maintenance = await page.evaluate(() => window.pliuna.request({ type: 'maintenance.begin' })); expect(maintenance.ok).toBe(false)
-    await app.evaluate(({ dialog }, target) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: target }); dialog.showMessageBox = async () => ({ response: 0, checkboxChecked: false }) }, target)
-    await writeFile(target, 'ORIGINAL_FILE')
-    await page.getByRole('button', { name: '选择位置并保存 HTML', exact: true }).click(); await expect(page.getByRole('button', { name: '选择位置并保存 HTML', exact: true })).toBeEnabled(); expect(await readFile(target, 'utf8')).toBe('ORIGINAL_FILE')
-    await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false }) })
-    await page.getByRole('button', { name: '选择位置并保存 HTML', exact: true }).click(); await expect(page.getByRole('status').filter({ hasText: '导出状态：saved' })).toBeVisible()
-    const html = await readFile(target, 'utf8'); expect(html).toContain('OFFLINE_LEARNING'); expect(html).not.toContain('PRIVATE_DRAFT_NEVER_EXPORT'); expect(html).not.toMatch(/<input|<textarea|<button|<script|srcdoc=/)
-    const offline = await app.browserWindow(page).then(() => app.evaluate(({ BrowserWindow }, html) => { const window = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } }); return window.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html)).then(async () => { const value = await window.webContents.executeJavaScript('(()=>{const roots=[document,...Array.from(document.querySelectorAll("section")).flatMap(el=>el.shadowRoot?[el.shadowRoot]:[])];return{lesson:roots.some(root=>root.textContent?.includes("OFFLINE_LEARNING")),formula:roots.some(root=>!!root.querySelector("math")),geometry:roots.some(root=>!!root.querySelector("svg circle")),controls:roots.reduce((n,root)=>n+root.querySelectorAll("input,textarea,button,script").length,0)}})()'); window.destroy(); return value }) }, html))
-    expect(offline).toEqual({ lesson: true, formula: true, geometry: true, controls: 0 })
-    expect(server.exchanges).toHaveLength(count)
-    await page.getByRole('button', { name: '关闭导出', exact: true }).click(); await page.getByRole('button', { name: 'Submit answer', exact: true }).click(); await expect.poll(async () => (await call({ type: 'task.snapshot', task_id: task.id })).answer_total).toBe(1)
-    const snapshot = await call({ type: 'task.snapshot', task_id: task.id }), selected = await call({ type: 'export.prepare', task_id: task.id, answer_ids: [snapshot.answers[0].id] }); await expect.poll(async () => (await call({ type: 'export.status', task_id: task.id, operation_id: selected.id })).phase).toBe('preview'); const selectedPreview = await call({ type: 'export.preview', task_id: task.id, operation_id: selected.id }); expect(selectedPreview.html).toContain('PRIVATE_DRAFT_NEVER_EXPORT'); expect(selectedPreview.html).toContain('原题版本 1'); await call({ type: 'export.cancel', task_id: task.id, operation_id: selected.id })
-    await app.close(); app = await launch(); page = await app.firstWindow()
-    expect(await call({ type: 'export.status', task_id: task.id, operation_id: current.id })).toMatchObject({ phase: 'saved', pinned: false }); expect(server.exchanges).toHaveLength(count)
-    expect(await readFile(target, 'utf8')).toBe(html)
-  } finally { await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().forEach(window => window.destroy())).catch(() => {}); await app.close().catch(() => {}); await server.close(); await rm(root, { recursive: true, force: true }) }
-})
-
-test('View paging is local to each client and saves input across layout changes and restart', async () => {
- let mode: 'create'|'layout'|'remove'='create', source:any, ids:string[]=[]
- const server=await modelServer(({body},res)=>{
-  if(synthetic(body,res))return
-  if(body.messages.at(-1).role==='tool'){
-   if(mode==='create')ids=JSON.parse(body.messages.at(-1).content).data.views.map((view:any)=>view.view_id)
-   return textStream(res,'DAILY_'+mode.toUpperCase()+'_ENDED')
+  const root = await mkdtemp(join(tmpdir(), 'pliuna-daily-learning-'))
+  const launch = () => electron.launch({ executablePath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root } })
+  let app = await launch(), page = await app.firstWindow()
+  const call = async <T,>(input: HostRequest) => {
+    const result = await page.evaluate(sendTestRequest, input)
+    if (!result.ok) throw Error(`${input.type}: ${result.error.code} ${result.error.message}`)
+    return result.data as T
   }
-  const operations=mode==='create'?Array.from({length:12},(_,index)=>({type:'view.create',client_ref:'lesson-'+index,slot_id:'main',bundle:{type:'inline',bundle:{...bundle,html:bundle.html.replace('OFFLINE_LEARNING','Lesson '+index)}}})):mode==='layout'?[{type:'layout.set',layout:{slots:[{slot_id:'main',groups:[{id:'reordered',mode:'responsive_columns',views:[...ids].reverse().map(view_id=>({type:'existing',view_id})),gap:'large',align:'start'}]}]}}]:[{type:'view.remove',view_id:source.views[0].id,expected_view_revision:source.views[0].revision,expected_state_revision:source.views[0].state_revision}]
-  hostToolStream(res,'write',{type:'surface.update',surface_id:source.surface.id,expected_revision:source.surface.revision,operations})
- })
- const listener = createServer()
- await new Promise<void>((resolve, reject) => { listener.once('error', reject); listener.listen(0, '127.0.0.1', resolve) })
- const port = (listener.address() as { port: number }).port
- await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()))
- const webUrl = `http://127.0.0.1:${port}/`
- const root=await mkdtemp(join(tmpdir(),'pliuna-daily-surface-')),launch=()=>electron.launch({executablePath,args:['.'],env:{...process.env,ELECTRON_RUN_AS_NODE:'',ELECTRON_RENDERER_URL:'',PLIUNA_TEST_DATA:root,PLIUNA_ENABLE_VIEW_REPLACEMENT:'1',PLIUNA_WEB:'desktop',PLIUNA_WEB_PORT:String(port)}})
- let app=await launch()
- try{
-  let page=await app.firstWindow();const call=(request:unknown)=>page.evaluate(async r=>{const response=await window.pliuna.request(r as any);if(!response.ok)throw Error(response.error.code);return response.data as any},request)
-  await call({type:'model.configure',configuration:{id:'daily',base_url:server.url,wire_model_id:'wire',context_tokens:1000000,max_output_tokens:8192,compatibility_profile:'chat-max-tokens'},api_key:'synthetic',confirm_memory_only:true});await call({type:'model.test',model_id:'daily',role:'main',confirm_cost:true})
-  await page.getByRole('button',{name:'创建第一个任务',exact:true}).click();await page.getByLabel('任务名称').fill('Paged daily task');await page.getByRole('button',{name:'创建任务',exact:true}).click()
-  const task=(await call({type:'host.tasks'}))[0],snapshot=()=>call({type:'task.snapshot',task_id:task.id});source=await snapshot()
-  await call({type:'task.submit',task_id:task.id,text:'Create twelve lessons',model_config_id:'daily',attachments:[]});await expect(page.getByText('DAILY_CREATE_ENDED',{exact:true})).toBeVisible();await expect(page.locator('.managed')).toHaveCount(10)
-  await page.getByRole('button',{name:'下一页内容',exact:true}).click();await expect(page.locator('.managed')).toHaveCount(2);await expect(page.getByRole('heading',{name:'Lesson 10',exact:true})).toBeVisible()
-  await expect.poll(() => fetch(webUrl).then(response => response.status).catch(() => 0)).toBe(200)
-  const webWindow = app.waitForEvent('window')
-  await app.evaluate(({ BrowserWindow }, url) => { const window = new BrowserWindow({ show: false, width: 1440, height: 960, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false } }); void window.loadURL(url) }, webUrl)
-  const web = await webWindow
-  await web.getByRole('button', { name: /Paged daily task/ }).click()
-  await expect(web.locator('.managed')).toHaveCount(10)
-  await web.getByRole('button', { name: '下一页内容', exact: true }).click()
-  await expect(web.locator('.managed')).toHaveCount(2)
-  await page.locator('.managed').first().getByLabel('Private answer').fill('PAGE_TWO_SAVED');await page.getByRole('button',{name:'上一页内容',exact:true}).click();await expect(page.locator('.managed')).toHaveCount(10)
-  await expect(web.locator('.managed').first().getByLabel('Private answer')).toHaveValue('PAGE_TWO_SAVED')
-  await (await app.browserWindow(web)).evaluate(window => window.destroy())
-  await page.getByRole('button',{name:'下一页内容',exact:true}).click();await expect(page.locator('.managed').first().getByLabel('Private answer')).toHaveValue('PAGE_TWO_SAVED')
-  const approve = () => page.getByRole('button', { name: '批准', exact: true }).click()
-  const discard = page.getByRole('region', { name: '待确认草稿' })
-  mode='layout';source=await snapshot();await call({type:'task.submit',task_id:task.id,text:'Reorder lessons',model_config_id:'daily',attachments:[]});
-  await approve();await expect(page.getByText('DAILY_LAYOUT_ENDED',{exact:true})).toBeVisible();await expect(page.locator('.managed').first().getByRole('heading')).toHaveText('Lesson 1')
-  await page.getByRole('button',{name:'上一页内容',exact:true}).click();await expect(page.locator('.managed').first().getByRole('heading')).toHaveText('Lesson 11')
-  mode='remove';source=await snapshot();await call({type:'task.submit',task_id:task.id,text:'Remove the first View',model_config_id:'daily',attachments:[]});await approve();await discard.getByRole('button',{name:'取消',exact:true}).click();await expect(page.getByText('DAILY_REMOVE_ENDED',{exact:true})).toBeVisible();expect((await snapshot()).view_page.total).toBe(12)
-  source=await snapshot();await call({type:'task.submit',task_id:task.id,text:'Explicit new request: remove the first View',model_config_id:'daily',attachments:[]});await approve();await discard.getByRole('button',{name:'确认清空',exact:true}).click();await expect.poll(async()=>(await snapshot()).view_page.total).toBe(11);await expect(page.locator('.managed').first().getByRole('heading')).toHaveText('Lesson 10');await expect(page.locator('.managed').first().getByLabel('Private answer')).toHaveValue('PAGE_TWO_SAVED')
-  await expect.poll(async () => (await snapshot()).runs[0]?.state).toBe('completed')
-  const history=await call({type:'task.query',task_id:task.id,query:{type:'list',input:{kind:'view_history',limit:50}}});expect(history.items).toHaveLength(12)
-  const count=server.exchanges.length;await app.close();app=await launch();page=await app.firstWindow();await page.getByRole('button',{name:/Paged daily task/}).click();await expect(page.locator('.managed').first().getByRole('heading')).toHaveText('Lesson 10');await expect(page.locator('.managed').first().getByLabel('Private answer')).toHaveValue('PAGE_TWO_SAVED');expect(server.exchanges).toHaveLength(count)
- }finally{await app.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows().forEach(window=>window.destroy())).catch(()=>{});await app.close().catch(()=>{});await server.close();await rm(root,{recursive:true,force:true})}
+  try {
+    await call({ type: 'model.configure', configuration: { id: 'daily', base_url: server.url, wire_model_id: 'wire', context_tokens: 48000, compatibility_profile: 'chat-max-tokens' }, api_key: 'synthetic', confirm_memory_only: true })
+    await call({ type: 'model.test', model_id: 'daily', role: 'main', confirm_cost: true })
+    const task_id = (await call<{ task: { id: string } }>({ type: 'task.create', title: title + ' workspace' })).task.id
+    const open = () => page.getByRole('button', { name: /Daily ratios workspace/ }).click()
+    await page.reload(); await open()
+    const submit = async (text: string) => {
+      const request_key = randomUUID()
+      const run = await call<{ request_id: string; run_id: string }>({ type: 'request.submit', task_id, request_key, text, model_config_id: 'daily', resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material' } })
+      await expect.poll(async () => (await call<{ run_state: string }>({ type: 'request.status', task_id, request_id: run.request_id })).run_state).toBe('completed')
+      return { ...run, request_key }
+    }
+    const directory = () => call<LearningMaterialPage>({ type: 'host.learning.materials', task_id })
+    const original = await submit(create)
+    const [before] = (await directory()).materials
+    expect(before).toMatchObject({ title, request_id: original.request_id })
+    const fragment = () => call<LearningFragment>({ type: 'host.learning.fragment', task_id, material_id: before!.document_id })
+    const first = await fragment()
+    edit = { documentId: first.document_id, version: first.version, blockId: first.blocks[1]!.id }
+    const chapter = () => page.getByRole('navigation', { name: '学习材料目录' }).getByRole('button', { name: 'Compare the ratios', exact: true })
+    await chapter().click()
+    await expect(page.getByRole('heading', { name: 'Compare the ratios' })).toBeFocused()
+    const modified = await submit(revise)
+    const [after] = (await directory()).materials
+    expect((await directory()).materials).toHaveLength(1)
+    expect(after).toMatchObject({ document_id: first.document_id, request_id: original.request_id })
+    expect(after!.version).not.toBe(first.version)
+    await expect(page.getByText('Use a common denominator.')).toBeVisible()
+    const question = { document_id: first.document_id, block_id: first.blocks[2]!.id, question_revision: first.blocks[2]!.revision }
+    const practice = () => call<PracticeState>({ type: 'host.learning.practice', task_id, question, action: 'view' })
+    const exercise = () => page.getByRole('region', { name: 'Daily check' })
+    await exercise().getByRole('radio', { name: '1/2', exact: true }).check()
+    await exercise().getByRole('button', { name: '正式提交' }).click()
+    await expect.poll(async () => (await practice()).attempts).toEqual([expect.objectContaining({ answer_id: expect.any(String), response: { choice: 0 } })])
+    const [attempt] = (await practice()).attempts
+    const receipt = () => call<PracticeReceipt>({ type: 'host.learning.practice', task_id, question, action: 'receipt', intent_key: attempt!.intent_key })
+    const saved = await receipt()
+    expect(saved).toMatchObject({ answer_id: attempt!.answer_id, question, response: { choice: 0 } })
+    const free = { ...question, block_id: first.blocks[3]!.id, question_revision: first.blocks[3]!.revision }
+    const freeRegion = () => page.getByRole('region', { name: 'Explain your comparison' })
+    await freeRegion().getByText('题目帮助').click()
+    await expect(freeRegion().getByRole('button', { name: /看解法/ })).toBeDisabled()
+    for (let index = 0; index <= 8; index++) {
+      const run = await call<{ request_id: string }>({ type: 'request.submit', task_id, model_config_id: 'daily', resource_ids: [], import_ids: [],
+        text: `Compare step ${index}`, learning_feedback: { material_question: free, intent_key: randomUUID(),
+          ...(index ? { formative: true as const } : { response: { text: 'I used sixths.' } }) } })
+      await expect.poll(async () => (await call<{ run_state: string }>({ type: 'request.status', task_id, request_id: run.request_id })).run_state).toBe('completed')
+    }
+    await expect(freeRegion().getByRole('button', { name: '看解法', exact: true })).toBeEnabled()
+    await app.close(); app = await launch(); page = await app.firstWindow(); await open()
+    await expect(page.getByText('Use a common denominator.')).toBeVisible()
+    await expect(freeRegion().getByText('I used sixths.')).toHaveCount(0)
+    await freeRegion().getByRole('button', { name: '查看更早作答' }).click()
+    await expect(freeRegion().getByText('I used sixths.')).toBeVisible()
+    await expect(freeRegion().getByLabel('作答反馈', { exact: true })).toContainText('You compared equal sized parts.')
+    await freeRegion().getByRole('button', { name: '查看较新作答' }).click()
+    await expect(freeRegion().getByText('Compare step 8')).toBeVisible()
+    expect((await directory()).materials).toEqual([after])
+    await chapter().click()
+    await expect(chapter()).toHaveAttribute('aria-current', 'location')
+    expect(await receipt()).toEqual(saved)
+    for (const run of [original, modified]) expect(await call({ type: 'host.learning.request', task_id, request_key: run.request_key })).toMatchObject({ request_id: run.request_id, run_id: run.run_id, run_state: 'completed' })
+  } finally {
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().forEach(window => window.destroy())).catch(() => {})
+    await app.close().catch(() => {}); await server.close(); await rm(root, { recursive: true, force: true })
+  }
 })

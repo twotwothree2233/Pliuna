@@ -77,9 +77,7 @@ it('keeps application agent modules and original role prompts in legacy manifest
     ['app/out/.github/workflows/build.yml', 'unrelated GitHub configuration'],
     ['app/out/.github/ISSUE_TEMPLATE/bug.md', 'unrelated GitHub template']
   ])
-  for (const name of ['agent', 'approval', 'summary']) {
-    assets.set(`app/out/main/prompts/${name}-v0.1.txt`, readFileSync(`src/runtime/model/prompts/${name}-v0.1.txt`, 'utf8'))
-  }
+  assets.set('app/out/main/prompts/approval-v0.1.txt', readFileSync('src/runtime/model/prompts/approval-v0.1.txt', 'utf8'))
   for (const [path, body] of assets) put(root, path, body)
   const entries = fileManifest(root)
   expect(() => assertCleanPayload(entries)).not.toThrow()
@@ -94,7 +92,7 @@ function legacyWorkspace() {
   const root = temporaryRoot(), workspace = join(root, '.ao/workspace'), output = join(root, 'release')
   const target = nativeTargets.targets[0]!
   put(workspace, 'package.json', JSON.stringify({ name: 'pliuna', version: '0.1.0', type: 'module', main: 'out/main/index.js', dependencies: { '@pydantic/monty': '1.3.0', 'better-sqlite3': '12.4.1' }, devDependencies: { electron: '38.2.2' } }))
-  for (const path of ['pnpm-lock.yaml', 'pnpm-workspace.yaml', 'electron.vite.config.ts', 'tsconfig.json', 'src/runtime/model/agent.ts', 'src/runtime/model/prompts/agent-v0.1.txt', 'scripts/build.mjs', 'reference-plugins/pdf-text/manifest.json']) put(workspace, path)
+  for (const path of ['pnpm-lock.yaml', 'pnpm-workspace.yaml', 'electron.vite.config.ts', 'tsconfig.json', 'src/runtime/learning/harness-runtime.ts', 'src/runtime/model/prompts/approval-v0.1.txt', 'scripts/build.mjs', 'reference-plugins/pdf-text/manifest.json']) put(workspace, path)
   const manifests = [
     { name: '@pydantic/monty', version: '1.3.0', optionalDependencies: { [target.package]: '1.3.0' } },
     { name: target.package, version: '1.3.0' },
@@ -125,12 +123,12 @@ it.runIf(process.platform === 'darwin' && process.arch === 'arm64').each([
   expect(execFileSync).not.toHaveBeenCalled()
   expect(existsSync(output + '.zip')).toBe(false)
 })
-it.runIf(process.platform === 'darwin' && process.arch === 'arm64')('copies application agents, original prompts and framework links in the legacy workflow', () => {
+it.runIf(process.platform === 'darwin' && process.arch === 'arm64')('copies the learning runtime, approval prompt and framework links in the legacy packaging workflow', () => {
   const { workspace, output } = legacyWorkspace()
-  const assets = new Map([['out/main/agent.js', 'application agent']])
-  for (const name of ['agent', 'approval', 'summary']) {
-    assets.set(`out/main/prompts/${name}-v0.1.txt`, readFileSync(`src/runtime/model/prompts/${name}-v0.1.txt`, 'utf8'))
-  }
+  const assets = new Map([
+    ['out/main/runtime.js', 'learning runtime'],
+    ['out/main/prompts/approval-v0.1.txt', readFileSync('src/runtime/model/prompts/approval-v0.1.txt', 'utf8')],
+  ])
   for (const [path, body] of assets) put(workspace, path, body)
   const framework = 'node_modules/electron/dist/Electron.app/Contents/Frameworks/Fixture.framework'
   put(workspace, framework + '/Versions/A/Resources/asset')
@@ -148,8 +146,8 @@ it('excludes root guidance but rejects agent metadata nested in recorded source 
   const { workspace } = legacyWorkspace()
   put(workspace, 'AGENTS.md'); put(workspace, '.codex/config.toml')
   const paths = sourceManifest(workspace).map((entry: { path: string }) => entry.path)
-  expect(paths).toContain('src/runtime/model/agent.ts')
-  expect(paths).toContain('src/runtime/model/prompts/agent-v0.1.txt')
+  expect(paths).toContain('src/runtime/learning/harness-runtime.ts')
+  expect(paths).toContain('src/runtime/model/prompts/approval-v0.1.txt')
   expect(paths).not.toContain('AGENTS.md')
   expect(paths.some((path: string) => path.startsWith('.codex/'))).toBe(false)
   put(workspace, 'scripts/.agents/notes/audit.md')

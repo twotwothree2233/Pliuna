@@ -1,3 +1,4 @@
+import { closeStorageFixture, openStorageFixture } from '../helpers/business-fixture'
 import { beforeEach, afterEach, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import fs from 'node:fs'
@@ -154,7 +155,8 @@ it('keeps independent GC results through old-data restoration and stale current 
   expect(store.snapshot(taskId).runs).toEqual([]); expect(db.prepare('SELECT * FROM staging').all()).toEqual([])
 })
 it.each(['target', 'rollback', 'point', 'distinct-key'])('keeps independent %s resource protection absent from current resources', mode => {
-  const s = seed(), token = begin(), p = preview(token)
+  const s = seed(), token = begin()
+  preview(token)
   // Add independent authority after preview without creating a formal current resource row.
   if (mode === 'point') {
     const control = new Database(join(root, 'recovery-control.sqlite')), state = JSON.parse((control.prepare('SELECT manifest FROM control').get() as any).manifest)
@@ -192,7 +194,7 @@ it('reconciles deletion with lost result registration as absence rather than cla
   vi.restoreAllMocks(); restart(); expect(status(p.id).last).toMatchObject({ phase: 'settled', files_deleted: 0, deleted_bytes: 0 }); expect(status(p.id).last.items[0].state).toBe('absent')
 })
 it('blocks GC while an execution, model operation or necessary cleanup is active', () => {
-  seed(); vi.useFakeTimers(); const run = store.start(taskId, 'held', 'fixture', []); expect(() => begin()).toThrow(); store.handle({ type: 'run.cancel', task_id: taskId, run_id: run }); vi.useRealTimers()
+  seed(); vi.useFakeTimers(); const run = openStorageFixture(store, taskId); expect(() => begin()).toThrow(); closeStorageFixture(store, taskId, run); vi.useRealTimers()
   const busy = vi.spyOn(store.models, 'busy').mockReturnValue(true); expect(() => begin()).toThrow(); busy.mockRestore()
   db.prepare("INSERT INTO cleanup_jobs VALUES ('necessary',?,'call','unknown',1,'failed',0,NULL,'{}')").run(taskId); expect(() => begin()).toThrow(); expect(fs.readdirSync(join(root, 'resources'))).toHaveLength(2)
 })

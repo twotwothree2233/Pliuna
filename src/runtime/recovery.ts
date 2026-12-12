@@ -1,3 +1,4 @@
+import { currentMaterialRegistration } from './material-imports'
 import { fileLstatSync as lstatSync, assertDirectorySync, entryExistsSync as existsSync, flushDirectorySync, flushFileSync, managedFile, managedRegularFile, regularFile } from '../platform/files'
 import Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
@@ -12,6 +13,8 @@ import { digest,resourceBody } from './resources'
 import { describeDatabase,flushFile,RestoreJournal,verifyDatabase } from './restore-journal'
 import { assertCurrentBusinessFormat,readBusinessSchema,upgradeCandidate,type BusinessSchema } from './schema-upgrade'
 import { validateRunnerResourceReferences } from './runner/resource-references'
+import { fenceRestoredHarness } from './harness/recovery'
+import { currentFormFeedbackLayout } from './learning/answer-intents'
 
 type Row = Record<string, any>
 type Material = { id: string; storage_key: string; sha256: string; byte_length: number }
@@ -45,7 +48,8 @@ export class RecoveryManager {
   private last: { token: string; outcome: string; point_id?: string } | null = null
   private operation?: Promise<unknown>
   private folder: string
-  constructor(private db: Database.Database, private root: string, private busy: () => boolean, private pause: (held: boolean) => void, private settings: () => Record<string, unknown>, private journal: RestoreJournal, private rebind: (file: string) => Database.Database, private pluginCopies: () => PluginCopy[] = () => [], private beforeRebind: () => Promise<void> = async () => {}, private currentFormatOnly = false) {
+  private recoverablePointId: string | null = null
+  constructor(private db: Database.Database, private root: string, private busy: () => boolean, private pause: (held: boolean) => void, private settings: () => Record<string, unknown>, private journal: RestoreJournal, private rebind: (file: string) => Database.Database, private pluginCopies: () => PluginCopy[] = () => [], private beforeRebind: () => Promise<void> = async () => {}, private assertRestoreReady?: (db: Database.Database) => void) {
     this.folder = join(root, 'recovery')
     try {
       if (existsSync(this.folder) && !lstatSync(this.folder).isDirectory()) throw new Error()
@@ -66,7 +70,11 @@ export class RecoveryManager {
       if (state.version === 1) this.write({ ...state, version: 2, active: state.active ? { ...state.active, plugins: [] } : null, candidates: state.candidates.map((p: Point) => ({ ...p, plugins: [] })) })
       else this.state = state
       // Interrupted candidates are never promoted, but retain their pins until a later safe publication.
-      this.verifyActive(); this.project()
+      if (this.state.active && this.supported(this.state.active)) {
+        this.verify(this.state.active)
+        this.recoverablePointId = this.state.active.id
+      }
+      this.project()
     } catch { this.error = 'RECOVERY_CONTROL_INVALID'; this.pause(true) }
   }
   static validateControl(value: any): void {
@@ -88,8 +96,17 @@ export class RecoveryManager {
     RecoveryManager.validateControl(next)
     this.control!.transaction(() => { this.control!.prepare('UPDATE control SET manifest=? WHERE id=1').run(JSON.stringify(next)) })()
     this.state = next
+    if (this.recoverablePointId !== next.active?.id) this.recoverablePointId = null
   }
-  private verifyActive(): void { if (this.state.active) this.verify(this.state.active) }
+  private supported(point: Point): boolean {
+    if (point.schema_version !== 2) return false
+    const copy = new Database(managedRegularFile(this.root, 'recovery', point.id + '.sqlite'), { readonly: true, fileMustExist: true })
+    try {
+      try { assertCurrentBusinessFormat(copy) }
+      catch (error) { if (error instanceof ContractError && error.code === 'SCHEMA_VERSION') return false; throw error }
+      return currentFormFeedbackLayout(copy) && currentMaterialRegistration(copy)
+    } finally { copy.close() }
+  }
   private verify(point: Point): void {
     verifyPluginProtection(this.root, point.plugins)
     this.journal.assertMaterials(point.resources)
@@ -127,7 +144,10 @@ export class RecoveryManager {
     if (!this.reservation?.inputs.delete(taskId + ':' + viewId)) fail('MAINTENANCE_INPUT_INVALID', 'Only one save per registered mounted editor is allowed; retain input')
   }
   status(): unknown {
-    return { phase: this.error ? 'blocked' : this.reservation?.phase ?? 'idle', error: this.error, reservation: this.reservation ? { token: this.reservation.token, expires_at: new Date(this.reservation.expires).toISOString() } : null, active: this.state.active ? { id: this.state.active.id, created_at: this.state.active.created_at, task_ids: this.state.active.tasks, resource_count: this.state.active.resources.length, database_sha256: this.state.active.database_sha256, app_version: this.state.active.app_version, schema_version: this.state.active.schema_version } : null, last: this.last, retained_candidates: this.state.candidates.length, restore_enabled: !this.error && !!this.state.active, restore: this.journal.status(), gc_enabled: false, migration_enabled: false }
+    const current = this.state.active
+    const active = current?.id === this.recoverablePointId ? current : null
+    const protected_point = current ? { id: current.id, task_ids: current.tasks } : null
+    return { phase: this.error ? 'blocked' : this.reservation?.phase ?? 'idle', error: this.error, reservation: this.reservation ? { token: this.reservation.token, expires_at: new Date(this.reservation.expires).toISOString() } : null, active: active ? { id: active.id, created_at: active.created_at, task_ids: active.tasks, resource_count: active.resources.length, database_sha256: active.database_sha256, app_version: active.app_version, schema_version: active.schema_version } : null, protected_point, last: this.last, retained_candidates: this.state.candidates.length, restore_enabled: !this.error && !!active, restore: this.journal.status(), gc_enabled: false, migration_enabled: false }
   }
   begin(inputs: { task_id: string; view_id: string }[] = []): unknown {
     this.assertWrite()
@@ -174,7 +194,7 @@ export class RecoveryManager {
       flushDirectorySync(this.folder)
       point.database_sha256 = digest(readFileSync(path)); this.verify(point)
       this.write({ ...this.state, active: point, candidates: [], retired: [...this.state.retired, ...this.state.candidates.filter(p => p.id !== point.id).map(p => p.id), ...(this.state.active ? [this.state.active.id] : [])] })
-      switched = true; this.project(); this.release('created', point.id)
+      switched = true; this.recoverablePointId = point.schema_version === 2 ? point.id : null; this.project(); this.release('created', point.id)
       return this.status()
     } catch {
       // Any control/projection ambiguity closes writes. Restart reconciles from the independent control, never from the backup.
@@ -186,8 +206,8 @@ export class RecoveryManager {
   invalidateForDelete(taskId: string, confirmation?: string): void {
     this.assertWrite()
     const affected = this.state.active?.tasks.includes(taskId) ? this.state.active : null
-    if (affected && confirmation !== affected.id) fail('RECOVERY_CONFIRMATION_REQUIRED', 'Deleting this task invalidates the entire current recovery point; confirm its exact ID')
-    if (confirmation && confirmation !== affected?.id) fail('RECOVERY_CHANGED', 'Recovery point changed; refresh deletion scope')
+    if (confirmation && confirmation !== affected?.id) fail('RECOVERY_CHANGED', 'Recovery point changed; refresh deletion scope before confirming the entire current point')
+    if (affected && !confirmation) fail('RECOVERY_CONFIRMATION_REQUIRED', 'Deleting this task invalidates the entire current recovery point; confirm its exact ID')
     try {
       const candidates = this.state.candidates.filter(p => p.tasks.includes(taskId))
       if (affected || candidates.length) {
@@ -224,15 +244,12 @@ export class RecoveryManager {
   }
   restore(token: string, pointId: string, sha256: string): Promise<unknown> {
     this.assertWrite(token)
-    this.journal.assertRecoverySafe(this.db)
     if (!this.reservation || this.reservation.phase !== 'preparing') fail('MAINTENANCE_EXPIRED', 'A saved-input reservation is required')
     if (!this.state.active || this.state.active.id !== pointId || this.state.active.database_sha256 !== sha256) fail('RECOVERY_CHANGED', 'Refresh and personally confirm the current recovery point')
-    if (this.state.active!.schema_version > readBusinessSchema(this.db)) fail('SCHEMA_VERSION', 'Enable the required business schema before restoring this newer recovery point')
+    if (this.recoverablePointId !== pointId || !this.supported(this.state.active!)) fail('SCHEMA_VERSION', 'This recovery point uses an unsupported pre-release format')
+    this.journal.assertRecoverySafe(this.db)
+    this.assertRestoreReady?.(this.db)
     if (this.busy()) fail('MAINTENANCE_EXECUTION_ACTIVE', 'Wait for all executions before restoration')
-    if (this.currentFormatOnly) {
-      const backup = new Database(managedRegularFile(this.root, 'recovery', pointId + '.sqlite'), { readonly: true, fileMustExist: true })
-      try { assertCurrentBusinessFormat(backup) } finally { backup.close() }
-    }
     this.reservation!.phase = 'restoring'; clearTimeout(this.timer)
     this.operation = this.restorePoint(token)
     return this.operation
@@ -258,6 +275,7 @@ export class RecoveryManager {
         candidate.pragma('synchronous=FULL')
         if (businessVersion === 2) upgradeCandidate(candidate)
         candidate.transaction(() => {
+          if (businessVersion === 2) fenceRestoredHarness(candidate)
           candidate.prepare("UPDATE runs SET state=COALESCE(intended_terminal,'interrupted'),primary_reason=COALESCE(primary_reason,'data_restored'),commit_valid=0,ended_at=? WHERE state IN ('running','waiting')").run(new Date().toISOString())
           candidate.prepare('UPDATE runs SET commit_valid=0').run()
           candidate.prepare("UPDATE actions SET state='ended',result=COALESCE(result,'not_executed'),commit_valid=0 WHERE state!='ended'").run()
@@ -281,7 +299,11 @@ export class RecoveryManager {
       this.journal.finish('completed')
       this.release('restored', point.id)
       return this.status()
-    } catch {
+    } catch (error) {
+      if (!prepared && !switched && error instanceof ContractError && error.code === 'PLUGIN_RECEIPT_CLEANUP_UNCONFIRMED') {
+        this.release('cleanup_pending')
+        throw error
+      }
       try {
         if (switched || this.journal.phase() === 'switched') { const file = this.journal.rollback(); this.db = this.rebind(file); this.project() }
         else { if (prepared && this.journal.phase() === 'preparing') this.journal.finish('rolled_back'); if (!this.db.open) this.db = this.rebind(this.journal.selected()) }

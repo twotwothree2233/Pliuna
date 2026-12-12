@@ -3,6 +3,7 @@ import defaults from '../shared/contracts/development-defaults.json'
 import { ContractError } from '../shared/validation'
 import { resourceBody } from './resources'
 import type { ExportResource } from './export-control'
+import type { SourceRef } from '../shared/types'
 
 type Row = Record<string, any>
 type Target = { kind: string; id: string; expected_revision?: number }
@@ -39,9 +40,10 @@ export function checkEvidence(db: Database.Database, root: string, taskId: strin
   if (JSON.stringify(current) !== JSON.stringify(evidence)) fail('VERSION_CONFLICT', 'Evidence content changed; submit a new action')
 }
 
-export function saveHistory(db: Database.Database, historyId: string, taskId: string, viewId: string, revision: number, bundleId: string, initial: unknown, evidence: Evidence, directResources: ExportResource[] = []): void {
-  db.prepare('INSERT INTO view_history VALUES (?,?,?,?,?,?)').run(historyId, taskId, viewId, revision, bundleId, JSON.stringify({ initial, evidence, ...(directResources.length ? { resources: directResources } : {}) }))
-  const resources = new Set<string>([bundleId, ...directResources.map(r => r.id), ...evidence.sources.flatMap(source => source.resources.map((resource: Row) => resource.id))])
+export function saveHistory(db: Database.Database, historyId: string, taskId: string, viewId: string, revision: number, bundleId: string, initial: unknown, evidence: Evidence, directResources: ExportResource[] = [], learningSources: SourceRef[] = []): void {
+  db.prepare('INSERT INTO view_history VALUES (?,?,?,?,?,?)').run(historyId, taskId, viewId, revision, bundleId, JSON.stringify({ initial, evidence, ...(directResources.length ? { resources: directResources } : {}), ...(learningSources.length ? { learning_sources: learningSources } : {}) }))
+  const resources = new Set<string>([bundleId, ...directResources.map(r => r.id), ...evidence.sources.flatMap(source => source.resources.map((resource: Row) => resource.id)),
+    ...learningSources.flatMap(ref => [ref.resource_id, ...(ref.pdf ? [ref.pdf.derived_resource_id] : [])])])
   for (const resourceId of resources) db.prepare("INSERT INTO object_references VALUES (?,'view_history',?,?,'resource',?,NULL,1,0)").run(taskId, historyId, resourceId, resourceId)
 }
 
@@ -64,5 +66,5 @@ export function historyValue(db: Database.Database, root: string, row: Row): Row
       return { id, integrity: 'unavailable', reason: error.code }
     }
   })
-  return { id: row.id, view_id: row.view_id, revision: row.view_revision, bundle_resource_id: row.bundle_resource_id, initial: saved.initial, evidence, resource_status, notice: 'Saved evidence is not verified truth; mutable references are not recursively frozen.' }
+  return { id: row.id, view_id: row.view_id, revision: row.view_revision, bundle_resource_id: row.bundle_resource_id, initial: saved.initial, evidence, ...(saved.learning_sources ? { learning_sources: saved.learning_sources } : {}), resource_status, notice: 'Saved evidence is not verified truth; mutable references are not recursively frozen.' }
 }

@@ -21,7 +21,7 @@ export class MontyCalls {
   private closed = false
   readonly assets: MontyAssets | null
   readonly unavailable: string | null
-  constructor(private db: Database.Database, private root: string, private storage: StorageLifecycle, private validSource: (task: string, run: string) => void, private references: (task: string, references: any[]) => void, private record: (task: string, kind: string, value: Row) => string, private runtime: string, enabled: boolean, private runner: MontyRunner = nativeMonty, assetsFinder: () => MontyAssets = () => montyAssets(join(__dirname, 'monty-worker.js'))) {
+  constructor(private db: Database.Database, private storage: StorageLifecycle, private validSource: (task: string, run: string) => void, private references: (task: string, references: any[]) => void, private record: (task: string, kind: string, value: Row) => string, private runtime: string, enabled: boolean, private runner: MontyRunner = nativeMonty, assetsFinder: () => MontyAssets = () => montyAssets(join(__dirname, 'monty-worker.js'))) {
     try { this.assets = enabled ? assetsFinder() : null; this.unavailable = enabled ? null : 'MONTY_DISABLED' }
     catch (error) { this.assets = null; this.unavailable = error instanceof ContractError ? error.code : 'MONTY_RUNTIME_UNAVAILABLE' }
   }

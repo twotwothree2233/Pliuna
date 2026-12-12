@@ -1,0 +1,25 @@
+[
+  {
+    "id": "mirrors",
+    "action": "separate",
+    "blocks": [
+      "## Reflection\n\nA flat mirror follows the law of reflection."
+    ],
+    "prompt": "Keep the flat-mirror notes as they are. Make a separate study sheet comparing concave and convex car mirrors, with one practical use for each.",
+    "terms": [
+      "concave",
+      "convex"
+    ]
+  },
+  {
+    "id": "derivatives",
+    "action": "sidebar",
+    "blocks": [
+      "## Derivative\n\nThe gradient is the instantaneous rate of change."
+    ],
+    "prompt": "Just answer here in the Agent pane: if the derivative is negative, is the original function falling? Give one simple example and leave my note alone.",
+    "terms": [
+      "negative"
+    ]
+  }
+]

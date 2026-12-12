@@ -7,10 +7,17 @@ import { lstatSync } from 'node:fs'
 import { entryExistsSync as existsSync,flushDirectorySync,flushFileSync,managedRegularFile } from '../platform/files'
 import { protectPrivatePath } from '../platform/permissions'
 import { ContractError } from '../shared/validation'
+import type { MaterialQuestion } from '../shared/learning-presentation'
 import { exportCompositionIssue, exportCompositionSummary, validateExportComposition, withExportComposition, type FrozenExportComposition } from './export-composition'
+import type { ExportMaterialBinding } from './learning/material-export'
 
 export interface ExportResource { id: string; storage_key: string; sha256: string; byte_length: number; media_type: string; display_name: string }
 export type ExportPhase = 'preparing' | 'preview' | 'saving' | 'saved' | 'cancelled' | 'failed' | 'interrupted' | 'unknown'
+export type ExportAnswerBinding = { answer_id: string; feedback_id?: string } & ({ history_id: string } | { question: MaterialQuestion })
+export type ExportSelectionBindings = {
+  views: { history_id: string; view_id: string; view_revision: number; fragments: { id: string }[] }[]
+  answers: ExportAnswerBinding[]
+} & ({ version: 3 } | { version: 4 | 5; materials: ExportMaterialBinding[] })
 export interface ExportJob {
   version: IdentityEncoding; id: string; task_id: string; epoch: string; selected: string; created_at: string;
   phase: ExportPhase; resources: ExportResource[]; snapshot: unknown; issues: string[]; html: string | null;
@@ -28,7 +35,7 @@ function flush(root: string, file: string): void {
 export class ExportControl {
   private db: Database.Database
   readonly encoding: IdentityEncoding
-  constructor(private root: string, established: boolean, reconcile = true, expectedEncoding?: IdentityEncoding) {
+  constructor(root: string, established: boolean, reconcile = true, expectedEncoding?: IdentityEncoding) {
     const createEncoding = expectedEncoding ?? newTestIdentityEncoding(root)
     const file = managedRegularFile(root, 'export-control.sqlite'), present = existsSync(file)
     if (established && !present) fail()
@@ -67,8 +74,22 @@ export class ExportControl {
     if (snapshot && typeof snapshot === 'object' && 'version' in snapshot) {
       const keys = (value: any, expected: string) => !!value && typeof value === 'object' && Object.keys(value).sort().join(',') === expected
       const unique = (values: unknown[]) => values.every(v => typeof v === 'string' && uuid.test(v)) && new Set(values).size === values.length
-      if (!keys(snapshot, snapshot.version === 2 ? 'answer_ids,runner,title,version,views' : 'answer_ids,title,version,views') || ![1, 2].includes(snapshot.version) || typeof snapshot.title !== 'string' || !Array.isArray(snapshot.views) || !snapshot.views.length || snapshot.views.length > 50 || !Array.isArray(snapshot.answer_ids) || snapshot.answer_ids.length > 50 || !unique(snapshot.answer_ids) || !unique(snapshot.views.map((v: any) => v?.view_id))) fail()
-      if (snapshot.version === 2) {
+      const material = snapshot.version === 4 || snapshot.version === 5, modern = snapshot.version === 3 || material
+      const runner = snapshot.version === 2 || modern && Object.hasOwn(snapshot, 'runner')
+      const expected = ['answer_ids', 'title', 'version', 'views', ...(runner ? ['runner'] : []), ...(modern ? ['answers'] : []), ...(material ? ['materials'] : [])].sort().join(',')
+      if (!keys(snapshot, expected) || ![1, 2, 3, 4, 5].includes(snapshot.version) || typeof snapshot.title !== 'string' || !Array.isArray(snapshot.views) || !material && !snapshot.views.length || snapshot.views.length > 50 || !Array.isArray(snapshot.answer_ids) || snapshot.answer_ids.length > 50 || !unique(snapshot.answer_ids) || !unique(snapshot.views.map((v: any) => v?.view_id))) fail()
+      if (material && (!Array.isArray(snapshot.materials) || !(snapshot.materials.length || snapshot.version === 5 && snapshot.views.length) || snapshot.materials.length + snapshot.views.length > 50 || !unique(snapshot.materials.map((item: any) => item?.document_id)) || snapshot.materials.some((item: any) =>
+        !keys(item, 'document_id,image_ids,omitted_block_ids,version') || typeof item.version !== 'string' || !uuid.test(item.version) || !Array.isArray(item.image_ids) || !unique(item.image_ids) || item.image_ids.some((id: string) => !job.resources.some(resource => resource?.id === id)) ||
+        !Array.isArray(item.omitted_block_ids) || new Set(item.omitted_block_ids).size !== item.omitted_block_ids.length || item.omitted_block_ids.some((id: unknown) => typeof id !== 'string' || !id)))) fail()
+      if (modern && (!Array.isArray(snapshot.answers) || snapshot.answers.length !== snapshot.answer_ids.length || snapshot.answers.some((answer: any, index: number) => {
+        const question = answer?.question, fields = ['answer_id', question ? 'question' : 'history_id', ...(answer?.feedback_id === undefined ? [] : ['feedback_id'])].sort().join(',')
+        return !keys(answer, fields) || answer.answer_id !== snapshot.answer_ids[index] ||
+          (answer.feedback_id !== undefined && (typeof answer.feedback_id !== 'string' || !uuid.test(answer.feedback_id))) ||
+          (question ? snapshot.version !== 5 || !keys(question, 'block_id,document_id,question_revision') || typeof question.document_id !== 'string' || !uuid.test(question.document_id) ||
+            typeof question.block_id !== 'string' || !question.block_id || question.block_id.length > 200 || !Number.isSafeInteger(question.question_revision) || question.question_revision < 1
+            : typeof answer.history_id !== 'string' || !uuid.test(answer.history_id))
+      }))) fail()
+      if (runner) {
         validateExportComposition(snapshot.runner, job.task_id)
         if (snapshot.runner.publications.some((entry: FrozenExportComposition['publications'][number]) => !snapshot.views.some((view: any) => view.view_id === entry.view_id && view.view_revision === entry.view_revision) || !job.resources.some(resource => resource.id === entry.published_bundle_resource_id))) fail()
       }
@@ -139,7 +160,7 @@ export class ExportControl {
     for (const r of this.db.prepare("SELECT id FROM export_jobs WHERE phase NOT IN ('saved','cancelled','failed')").iterate() as Iterable<any>) if (this.get(r.id).resources.some(resource => resource.id === key || resource.storage_key === key)) return true
     return false
   }
-  public(id: string): Record<string, unknown> { const j = this.get(id), runner = (j.snapshot as { runner?: FrozenExportComposition } | null)?.runner; return { id: j.id, task_id: j.task_id, phase: j.phase, created_at: j.created_at, resource_count: j.resources.length, issues: j.issues, reason: j.reason, pinned: !terminal.has(j.phase), bytes: j.html ? Buffer.byteLength(j.html) : 0, ...(runner ? { selection: exportCompositionSummary(runner) } : {}) } }
+  public(job: string | ExportJob): Record<string, unknown> { const j = typeof job === 'string' ? this.get(job) : job, runner = (j.snapshot as { runner?: FrozenExportComposition } | null)?.runner; return { id: j.id, task_id: j.task_id, phase: j.phase, created_at: j.created_at, resource_count: j.resources.length, issues: j.issues, reason: j.reason, pinned: !terminal.has(j.phase), bytes: j.html ? Buffer.byteLength(j.html) : 0, ...(runner ? { selection: exportCompositionSummary(runner) } : {}) } }
   list(task: string): Record<string, unknown>[] { return (this.db.prepare('SELECT id FROM export_jobs WHERE task_id=? ORDER BY rowid DESC LIMIT 20').all(task) as any[]).map(r => this.public(r.id)) }
   close(): void { if (this.db.open) this.db.close() }
 }

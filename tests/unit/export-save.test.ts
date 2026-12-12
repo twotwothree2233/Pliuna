@@ -28,7 +28,7 @@ describe('host-only export publication', () => {
     await rm(target); await link(other, target); await expect(exportTargetIdentity(target)).rejects.toThrow('UNSAFE')
   })
   it('verifies a published result after lost completion without republishing', async () => {
-    const { root, target } = await setup(); let temporary = '', identity: any
+    const { target } = await setup(); let temporary = '', identity: any
     await expect(saveExport(target, null, { begin: async path => { temporary = path; return { html: 'fixed' } }, created: async value => { identity = value }, finish: async () => { throw Error('lost') } })).rejects.toThrow('UNKNOWN')
     expect(await reconcileExport({ html: 'fixed', destination: { target, temporary, identity } }, false)).toBe('saved')
     expect(await readFile(target, 'utf8')).toBe('fixed')
@@ -46,7 +46,7 @@ describe('host-only export publication', () => {
   })
 })
 it('revoked final permission preserves the old destination and cleans only its temporary file', async () => {
- const { root,target }=await setup();await writeFile(target,'original');const expected=await exportTargetIdentity(target);let temporary='',phase=''
+ const { target }=await setup();await writeFile(target,'original');const expected=await exportTargetIdentity(target);let temporary='',phase=''
  await saveExport(target,expected,{begin:async path=>{temporary=path;return {html:'new'}},valid:async()=>{throw Error('EXPORT_SOURCE_REVOKED')},finish:async value=>{phase=value}})
  expect(phase).toBe('failed');expect(await readFile(target,'utf8')).toBe('original');await expect(readFile(temporary)).rejects.toThrow()
 })

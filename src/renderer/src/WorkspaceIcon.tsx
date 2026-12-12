@@ -12,6 +12,7 @@ const paths = {
   restore: 'M5.5 4 2.5 7l3 3M2.5 7h6.75a3.5 3.5 0 0 1 0 7H8',
   download: 'M8 2.5v7m-3-3 3 3 3-3M3 10v3h10v-3',
   settings: 'M6.5 2h3l.5 2 2 .5 1.5 2.5-1.5 1.5.5 2.5-2 1.5-2-.8-2 .8-2-1.5.5-2.5L3.5 7 5 4.5 6 4zM10 8a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z',
+  chevron: 'm6 3 5 5-5 5',
   check: 'm3 8 3 3 7-7', more: 'M4 8h.1m3.9 0h.1m3.9 0h.1'
 }
 export type WorkspaceGlyph = keyof typeof paths

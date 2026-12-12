@@ -47,6 +47,7 @@ export function verifyDatabase(db: Database.Database, root: string, deleted: str
 // The selected database and restore outcome commit together, outside every business database.
 export class RestoreJournal {
   private db?: Database.Database
+  private installation = ''
   private value: Journal = { version: 5, export_control: 1, selected: defaultDatabaseFile, deleted_tasks: [], operations: [], verified_head: null, retirements: [], task_deletions: [], resource_cleanups: [] }
   readonly error: string | null
   get identityEncoding(): IdentityEncoding { if (this.error) fail(); return this.value.version === 6 ? 2 : 1 }
@@ -77,6 +78,14 @@ export class RestoreJournal {
       const markerValue = existsSync(marker) ? readRegularFileSync(marker, 32).toString('utf8') : null
       if ((markerValue === 'restore-v5\n' && parsed.version !== 5) || (markerValue === 'restore-v6\n' && parsed.version !== 6) || (parsed.version === 6 && markerValue !== null && markerValue !== 'restore-v6\n')) fail()
       const normalized = RestoreJournal.normalizeControl(parsed)
+      this.db.exec('CREATE TABLE IF NOT EXISTS restore_installation (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL)')
+      let installation = this.db.prepare('SELECT value FROM restore_installation WHERE id=1').pluck().get()
+      if (installation === undefined) {
+        installation = randomUUID()
+        this.db.prepare('INSERT INTO restore_installation VALUES (1,?)').run(installation)
+      }
+      if (typeof installation !== 'string' || !uuid.test(installation)) fail()
+      this.installation = installation as string
       if (originals.some(name => name !== initialDatabaseFile(normalized))) fail()
       const encoding: IdentityEncoding = normalized.version === 6 ? 2 : 1
       const exports = new ExportControl(root, present && [5, 6].includes(parsed.version), false, encoding); exports.close()
@@ -176,6 +185,7 @@ export class RestoreJournal {
     try { this.assertMaterials(image.resources); verifyDatabase(db, this.root, this.value.deleted_tasks, image) } finally { db.close() }
   }
   selected(): string { if (this.error) fail(); return this.value.selected }
+  workspaceIdentity(): string { return `${this.installation}:${this.selected()}` }
   deleted(): string[] { return [...this.value.deleted_tasks] }
   status(): unknown {
     const last = this.value.operations.at(-1)

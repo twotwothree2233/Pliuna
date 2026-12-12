@@ -1,9 +1,10 @@
-import { _electron as electron, expect, test, type Page } from '@playwright/test'
+import { openPublishedContent, test } from '../helpers/desktop-learning-model'
+import { _electron as electron, expect, type Page } from '@playwright/test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-import { chooseModel, chooseTheme, closeSettings, openSettings } from '../helpers/settings-ui'
+import { chooseTheme, closeSettings, openSettings } from '../helpers/settings-ui'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
 async function metrics(page: Page) {
@@ -16,7 +17,7 @@ async function metrics(page: Page) {
   }))
 }
 
-test('text size scales UI and managed text without remounting drafts, then persists across restart', async () => {
+test('text size scales UI and managed text without remounting drafts, then persists across restart', async ({ reflectionModel }) => {
   test.setTimeout(60000)
   const root = await mkdtemp(join(tmpdir(), 'pliuna-text-size-'))
   const launch = () => electron.launch({ executablePath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root } })
@@ -30,10 +31,10 @@ test('text size scales UI and managed text without remounting drafts, then persi
     await page.getByLabel('任务名称').fill('文字大小验证')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
     await chooseTheme(page, 'graphite')
-    await chooseModel(page, 'fixture')
+    await reflectionModel(page)
     await page.getByLabel('想从哪里开始？').fill('生成可编辑内容')
     await page.getByRole('button', { name: /发送消息/ }).click()
-    await expect(page.getByRole('heading', { name: '思考与记录' })).toBeVisible()
+    await openPublishedContent(page); await expect(page.getByRole('heading', { name: '思考与记录' })).toBeVisible()
     await page.getByLabel('你的想法').fill('调整字号后保留的正文草稿')
     await page.getByLabel('你的想法').evaluate(el => el.setAttribute('data-retained-editor', 'yes'))
     await page.getByLabel('想从哪里开始？').fill('调整字号后保留的请求草稿')
@@ -66,7 +67,7 @@ test('text size scales UI and managed text without remounting drafts, then persi
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setContentSize(390, 850))
     await expect(page.getByRole('radio', { name: '140%', exact: true })).toBeChecked()
     const categories = page.getByRole('navigation', { name: '设置分类' })
-    await expect(categories.getByRole('button')).toHaveCount(7)
+    await expect(categories.getByRole('button')).toHaveText(['外观', '模型服务', '权限与审批', '插件与主流程', '归档', '存储与恢复'])
     expect(await categories.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
     expect(await page.locator('.settings-content').evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { request as httpRequest } from 'node:http'
 import { runInNewContext } from 'node:vm'
 import { startLocalWebServer, type LocalWebServer } from '../../src/main/web-server'
+import { disconnectRuntimeRequests, forwardRuntimeRequest } from '../../src/main/runtime-request'
 import defaults from '../../src/shared/contracts/development-defaults.json'
 
 const roots: string[] = [], servers: LocalWebServer[] = []
@@ -92,6 +93,32 @@ test('reports host failures without echoing internal errors or retrying', async 
   app.handle.mockRejectedValueOnce(Error('private internal detail'))
   const response = await app.send({ type: 'host.tasks' })
   expect(response.status).toBe(500)
-  expect(await response.json()).toEqual({ ok: false, error: { code: 'WEB_REQUEST_FAILED', message: 'Local web operation failed; query the original result before retrying' } })
+  expect(await response.json()).toEqual({ ok: false, error: { code: 'WEB_REQUEST_FAILED', message: 'Query the original request.', requestDispatch: 'unknown' } })
   expect(app.handle).toHaveBeenCalledTimes(1)
+})
+
+
+test('distinguishes no forwarding from disconnection and timeout after forwarding', async () => {
+  const pending = new Map(), transport = { postMessage: vi.fn() }, request = { type: 'request.submit' }
+  expect(forwardRuntimeRequest(undefined, pending, request)).toMatchObject({ error: { requestDispatch: 'not_dispatched' } })
+  expect(pending.size).toBe(0)
+  expect(transport.postMessage).not.toHaveBeenCalled()
+  const disconnected = forwardRuntimeRequest(transport, pending, request, 10000)
+  disconnectRuntimeRequests(pending)
+  expect(await disconnected).toMatchObject({ error: { code: 'CONNECTION_LOST', requestDispatch: 'unknown' } })
+  expect(pending.size).toBe(0)
+  expect(await forwardRuntimeRequest(transport, pending, request, 0)).toMatchObject({ error: { code: 'UNKNOWN_RESULT', requestDispatch: 'unknown' } })
+  expect(pending.size).toBe(0)
+  expect(transport.postMessage).toHaveBeenCalledTimes(2)
+})
+
+test('Web relays a known host dispatch state and treats a lost POST response as unknown', async () => {
+  const app = await launch(), input = { type: 'request.submit' }
+  const offline = forwardRuntimeRequest(undefined, new Map(), input)
+  app.handle.mockImplementationOnce(async () => offline as never)
+  expect(await (await app.send(input)).json()).toEqual(offline)
+  const window: any = {}, transport = vi.fn().mockRejectedValue(Error('connection lost'))
+  runInNewContext(await (await fetch(app.url + '/_pliuna/bridge.js')).text(), { window, fetch: transport })
+  expect(await window.pliuna.request(input)).toMatchObject({ error: { requestDispatch: 'unknown' } })
+  expect(transport).toHaveBeenCalledTimes(1)
 })

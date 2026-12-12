@@ -9,11 +9,84 @@ import Ajv2020 from 'ajv/dist/2020.js'
 import { modelErrorMessage } from '../../src/renderer/src/model-errors'
 import type { ModelConfiguration } from '../../src/shared/contracts.generated'
 import defaults from '../../src/shared/contracts/development-defaults.json'
+import { acceptanceCapacity } from '../helpers/acceptance-capacity'
 const cleanups: (() => Promise<void>)[] = []
 afterEach(async () => { for (const close of cleanups.splice(0)) await close() })
 const config = (url: string): ModelConfiguration => ({ id: 'configured', base_url: url, wire_model_id: 'exact-model-id', context_tokens: 100000, max_output_tokens: 1024, compatibility_profile: 'chat-max-tokens' })
 const tool = [{ type: 'function' as const, function: { name: 'list', description: 'list', parameters: { type: 'object' } } }]
+describe('declared action transport', () => {
+  const verified = { ...config('http://127.0.0.1:3425/v1'), wire_model_id: 'gettokens/glm5.3-flash' }
+  const signal = new AbortController().signal
+  const headers = { 'content-type': 'text/event-stream' }
+  const done = 'data: [DONE]\n\n'
+  it.each([32, 33])('assembles %d independent tool calls without allocating sparse indices', async count => {
+    const calls = Array.from({ length: count }, (_, index) => ({ index: index * 1_000_000, id: `call-${index}`, type: 'function', function: { name: 'list', arguments: '{}' } }))
+    const adapter = new ChatAdapter(async () => new Response(frame({ tool_calls: calls.reverse() }) + frame({}, 'tool_calls') + done, { headers }))
+    const response = await adapter.complete(verified, '', [], tool, signal, undefined, undefined, 'individual-receipts')
+    expect(response.calls.map(call => call.id)).toEqual(Array.from({ length: count }, (_, i) => `call-${i}`))
+    expect(response.callIssues).toBeUndefined()
+  })
+  it('keeps a correlatable structural failure separate from an ambiguous call identity', async () => {
+    const valid = { index: 12, id: 'valid', type: 'function', function: { name: 'list', arguments: '{}' } }
+    const bad = { index: 9, id: 'bad', type: 'function', function: { name: 'list', arguments: {} } }
+    const responses = [[valid, bad], [valid, { ...bad, id: 'valid' }]]
+    const adapter = new ChatAdapter(async () => new Response(frame({ tool_calls: responses.shift() }) + frame({}, 'tool_calls') + done, { headers }))
+    await expect(adapter.complete(verified, '', [], tool, signal, undefined, undefined, 'individual-receipts')).resolves.toMatchObject({
+      calls: [{ id: 'bad' }, { id: 'valid' }], callIssues: { 0: { path: '/tool_calls/9/function/arguments' } },
+    })
+    await expect(adapter.complete(verified, '', [], tool, signal, undefined, undefined, 'individual-receipts')).rejects.toMatchObject({ code: 'INVALID_TOOL_ID' })
+  })
+  it('accepts an event beyond the former 1 MiB default and distinguishes actual byte protections', async () => {
+    const long = '需'.repeat(400_000)
+    const response = (content: string) => new Response(content, { headers })
+    const largeEvent = frame({ content: long }, 'stop') + done
+    await expect(new ChatAdapter(async () => response(largeEvent)).complete(verified, '', [], undefined, signal)).resolves.toMatchObject({ text: long })
+    await expect(new ChatAdapter(async () => response(largeEvent), 1024).complete(verified, '', [], undefined, signal)).rejects.toMatchObject({
+      code: 'MODEL_FRAME_LIMIT', capacity: { resource: 'sse-event', source: 'host-string-storage', limit_bytes: 1024, affected: 'current-response' },
+    })
+    const incremental = [frame({ content: 'x'.repeat(750) }), frame({ content: 'y'.repeat(750) }, 'stop'), done].join('')
+    await expect(new ChatAdapter(async () => response(incremental), 1024).complete(verified, '', [], undefined, signal)).rejects.toMatchObject({
+      capacity: { resource: 'retained-response', limit_bytes: 1024, observed_bytes: 1500 },
+    })
+    await expect(new ChatAdapter(async () => response(incremental)).complete({ ...verified, limits: { response_bytes: 1024 } }, '', [], undefined, signal)).rejects.toMatchObject({
+      capacity: { resource: 'response-bytes', source: 'model-configuration', limit_bytes: 1024 },
+    })
+  })
+  it.each(['', 'unbound draft'])('sends the constraint and preserves the actual stop signal (%j)', async text => {
+    const adapter = new ChatAdapter(async (_input, init) => {
+      expect(JSON.parse(String(init?.body))).toMatchObject({ tool_choice: 'required', tools: tool })
+      return new Response(frame({ content: text }, 'stop') + done, { headers })
+    })
+    await expect(adapter.complete(verified, '', [], tool, signal, undefined, undefined, 'individual-receipts', 'required'))
+      .resolves.toMatchObject({ text, calls: [], finish: 'stop' })
+  })
+  it('does not send a constrained request to an unverified channel', async () => {
+    const adapter = new ChatAdapter(async () => { throw Error('transport should not run') })
+    await expect(adapter.complete({ ...verified, base_url: 'https://example.invalid' }, '', [], tool, signal, undefined, undefined, 'individual-receipts', 'required'))
+      .rejects.toMatchObject({ code: 'HARNESS_OUTCOME_TRANSPORT_UNSUPPORTED' })
+  })
+  it('separates a rejected constraint from provider refusal and interrupted actions', async () => {
+    const partial = frame({ tool_calls: [{ index: 0, id: 'partial', type: 'function', function: { name: 'list', arguments: '{' } }] })
+    const responses = [new Response(JSON.stringify({ error: { param: 'tool_choice', message: 'private' } }), { status: 400 }),
+      new Response(frame({ refusal: 'no' }, 'stop') + done, { headers }),
+      new Response(partial, { headers }), new Response(partial + frame({}, 'length') + done, { headers })]
+    const adapter = new ChatAdapter(async () => responses.shift()!)
+    for (const code of ['MODEL_ACTION_CONSTRAINT_REJECTED', 'MODEL_REFUSAL', 'MODEL_STREAM_MISSING_DONE', 'MODEL_OUTPUT_TOKEN_LIMIT']) {
+      await expect(adapter.complete(verified, '', [], tool, signal, undefined, undefined, 'individual-receipts', 'required')).rejects.toMatchObject({ code })
+    }
+  })
+})
 describe('Chat Completions wire adapter via real HTTP', () => {
+  it.each([undefined, '12345'])('only sends an explicit acceptance output override (%s)', async output => {
+    const server = await modelServer((_exchange, res) => textStream(res, 'ok')); cleanups.push(server.close)
+    const { max_output_tokens: _unused, ...model } = config(server.url)
+    const capacity = acceptanceCapacity(output ? { PLIUNA_ACCEPTANCE_OUTPUT_TOKENS: output } : {})
+    await new ChatAdapter().complete({ ...model, ...capacity.configuration }, '', [], undefined, new AbortController().signal)
+    const body = server.exchanges[0]!.body
+    if (output) expect(body.max_tokens).toBe(Number(output))
+    else expect(body).not.toHaveProperty('max_tokens')
+    expect(body).not.toHaveProperty('max_completion_tokens')
+  })
   it.each([0, 10, undefined, -1, 21, 1.5, '10'])('retains only valid reported cached input (%s)', async cached => {
     const usage = { prompt_tokens: 20, completion_tokens: 4, prompt_tokens_details: { cached_tokens: cached }, cached_tokens: 18 }
     const adapter = new ChatAdapter(async () => new Response(frame({ content: 'ok' }, 'stop') + `data: ${JSON.stringify({ choices: [], usage })}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } }))
@@ -163,6 +236,16 @@ describe('Chat Completions wire adapter via real HTTP', () => {
   ]) it('rejects ' + name + ' without emitting executable calls', async () => {
     const server = await modelServer((_x, res) => { res.writeHead(200, { 'content-type': 'text/event-stream' }); res.end(payload) }); cleanups.push(server.close)
     await expect(new ChatAdapter().complete(config(server.url), '', [], tool, new AbortController().signal)).rejects.toMatchObject({ code, retryable: false })
+  })
+  it('separates a drained unconfirmed tool stream from an unaccounted stream', async () => {
+    const delta = frame({ tool_calls: [{ index: 0, id: 'unconfirmed', type: 'function', function: { name: 'list', arguments: '{}' } }] })
+    const usage = { prompt_tokens: 120, completion_tokens: 20 }
+    for (const known of [true, false]) {
+      const payload = delta + (known ? `data: ${JSON.stringify({ choices: [], usage })}\n\n` : '') + 'data: [DONE]\n\n'
+      const adapter = new ChatAdapter(async () => new Response(payload, { headers: { 'content-type': 'text/event-stream' } }))
+      await expect(adapter.complete(config('https://example.invalid'), '', [], tool, new AbortController().signal, undefined, undefined, 'individual-receipts'))
+        .rejects.toMatchObject({ code: known ? 'MODEL_STREAM_MISSING_FINISH' : 'MODEL_STREAM_INVALID_FINISH', usage: known ? usage : undefined })
+    }
   })
   it.each([
     ['length', 'data: [DONE]\n\n', 'MODEL_OUTPUT_TOKEN_LIMIT'],

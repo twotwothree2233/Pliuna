@@ -37,13 +37,13 @@ export function RequestUsage({ taskId, runId }: { taskId: string; runId: string 
   }
   const pageUsage = ledger && addUsage(emptyUsage, ledger.requests)
   return <section aria-label="单次请求用量" className="request-usage"><button disabled={busy} onClick={() => void load()}>查询单次请求用量</button>
-    <p>只读查询，不调用模型。字节构成为输入大小，不是精确 token 归因；估算为字节数 + 256。单次容量与 Run 累计用量不同；服务 usage 不是费用账单。派发登记先于适配器调用，不保证服务已收到。</p>
+    <p>这里汇总本次运行的 token 用量。字节数用于估算输入大小。派发先于适配器调用登记。</p>
     {error && <p role="alert">{error}</p>}{ledger && <p role="status">快照截至记录序号 {ledger.through_sequence} · 第 {page + 1} 页。仅显示本页，不是整个 Run 的合计；新增请求及迟到 usage 请重新查询。{ledger.complete ? '已到快照末页。' : '还有后续请求。'}</p>}
-    {pageUsage && <p>本页已知服务 usage：输入 {pageUsage.input} / 输出 {pageUsage.output} token；另有 {pageUsage.unknown} 个请求 usage 未知，未计入，不是零消耗或完整账单。</p>}
-    {ledger && <p>已遍历 {traversed.requests} 个请求，{ledger.complete ? '已覆盖当前快照全部请求' : '仅覆盖已遍历部分'}；已知服务 usage 累计：输入 {traversed.input} / 输出 {traversed.output} token；{traversed.unknown} 个请求 usage 未知，不计为零。{ledger.complete && traversed.unknown === 0 ? '当前快照 usage 齐全，仍不是费用账单。' : '不是完整消耗或费用账单。'}</p>}
+    {pageUsage && <p>本页已知用量：输入 {pageUsage.input} / 输出 {pageUsage.output} token。未知用量：{pageUsage.unknown} 个请求。</p>}
+    {ledger && <p>已遍历 {traversed.requests} 个请求。{ledger.complete ? '已覆盖当前快照全部请求' : '仅覆盖已遍历部分'}。已知用量累计：输入 {traversed.input} / 输出 {traversed.output} token。未知用量：{traversed.unknown} 个请求。</p>}
     {ledger && !ledger.requests.length && <p role="status">此 Run 未记录单次请求用量，不从旧聚合预算反推。</p>}
     {ledger?.requests.map((item, index) => <details key={item.request_id}><summary>请求 {page * 20 + index + 1} · {purposes[item.purpose]} · {phases[item.phase]}</summary>
-      <p>模型 {item.model_id} · 配置版本 {item.model_revision} · 请求 {item.request_id}</p><p>输入 {item.input_bytes} 字节 · {item.usage ? `服务端输入 ${item.usage.prompt_tokens} token` : `服务端用量未返回，输入估算 ${item.estimated_input_tokens} token`} · 输出设置 {item.output_reserve === null ? '未知（未设置输出上限，由服务决定）' : item.output_reserve} · 配置容量 {item.context_tokens}。输入容量不扣输出；剩余不超过10%时在完整请求边界压缩。累计用量持续记录，不设累计执行上限。</p>
+      <p>模型 {item.model_id} · 配置版本 {item.model_revision} · 请求 {item.request_id}</p><p>输入 {item.input_bytes} 字节 · {item.usage ? `服务端输入 ${item.usage.prompt_tokens} token` : `服务端用量未返回，输入估算 ${item.estimated_input_tokens} token`} · 输出设置 {item.output_reserve === null ? '未知（未设置输出上限，由服务决定）' : item.output_reserve} · 配置容量 {item.context_tokens ?? '未知'}。输入容量不扣输出；剩余不超过10%时在完整请求边界压缩。累计用量持续记录，不设累计执行上限。</p>
       <p>{item.usage ? `服务用量：输入 ${item.usage.prompt_tokens} / 输出 ${item.usage.completion_tokens} Token · 缓存命中输入 ${item.usage.cached_prompt_tokens ?? '未上报'}` : '服务用量未知，不是零消耗。'}{item.error && ` · ${item.error}`}</p>
       <dl>{Object.entries(item.components).map(([key, value]) => <div key={key}><dt>{key}</dt><dd>{value} 字节</dd></div>)}</dl>
       <p>原事件 {item.event_id} · {item.at}。{item.phase === 'reserved' || item.phase === 'unknown' ? '不会自动重试或继续业务。' : ''}</p><button disabled={busy} onClick={() => void load(item.event_id)}>查看此请求原用量事件</button>
@@ -54,15 +54,16 @@ const tokens = new Intl.NumberFormat('zh-CN')
 const compactTokens = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 1 })
 const percent = new Intl.NumberFormat('zh-CN', { style: 'percent', maximumFractionDigits: 1 })
 
-export function TaskUsageAction({ taskId, epoch }: { taskId: string; epoch: string }) {
+export function TaskUsageAction({ taskId, epoch, closeDialog }: { taskId: string; epoch: string; closeDialog?(): void }) {
   const key = JSON.stringify([taskId, epoch])
+  const dialogOnly = !!closeDialog
   const control = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
   const [result, setResult] = useState<{ key: string; usage: TaskUsageSummary | null } | null>(null)
   useEffect(() => {
     let stale = false, pending = false
     async function refresh() {
-      if (stale || pending || document.hidden || !control.current?.getClientRects().length) return
+      if (stale || pending || document.hidden || !dialogOnly && !control.current?.getClientRects().length) return
       pending = true
       try {
         const usage = await hostRequest<TaskUsageSummary>({ type: 'host.task.usage', task_id: taskId })
@@ -75,7 +76,7 @@ export function TaskUsageAction({ taskId, epoch }: { taskId: string; epoch: stri
     void refresh()
     const timer = setInterval(refresh, 1000)
     return () => { stale = true; clearInterval(timer) }
-  }, [key, taskId])
+  }, [key, taskId, dialogOnly])
 
   const current = result?.key === key ? result : null
   const usage = current?.usage
@@ -88,10 +89,10 @@ export function TaskUsageAction({ taskId, epoch }: { taskId: string; epoch: stri
   const label = `任务模型用量：${partial ? '部分 ' : ''}Token ${tokenText}，缓存命中率 ${cache}`
   const missing = !current ? '正在查询用量。' : !usage ? '暂时无法读取此任务的用量。' : !usage.reported_requests ? '此任务暂无实报 Token。' : ''
   return <>
-    <button ref={control} type="button" className="composer-usage" aria-label={label} title={missing || label} aria-haspopup="dialog" onClick={() => setOpen(true)}>
+    {!dialogOnly && <button ref={control} type="button" className="composer-usage" aria-label={label} title={missing || label} aria-haspopup="dialog" onClick={() => setOpen(true)}>
       <span>Token {displayTotal}{partial && ' 部分'}</span><span aria-hidden="true">·</span><span>缓存 {cache}</span>
-    </button>
-    {open && <AgentDialog title="任务模型用量" close={() => setOpen(false)}>
+    </button>}
+    {(open || dialogOnly) && <AgentDialog title="任务模型用量" close={closeDialog ?? (() => setOpen(false))}>
       {missing ? <p>{missing}</p> : <dl className="agent-usage-facts">
         <div><dt>{partial ? '已上报 Token 小计' : '累计 Token'}</dt><dd>{tokenText}</dd></div>
         <div><dt>输入 / 输出</dt><dd>{tokens.format(usage!.input_tokens)} / {tokens.format(usage!.output_tokens)}</dd></div>

@@ -1,13 +1,14 @@
-import { useEffect, useRef, useState } from 'react'
+import type { MaterialPosition } from '../../shared/learning-guidance'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { DialogFocus } from './Dialog'
 import { hostRequest } from './ModelSettings'
 import { RecordBrowser, formatBytes, formatTime } from './TaskInspector'
 import { WorkspaceIcon } from './WorkspaceIcon'
+import type { MaterialImportFact } from '../../shared/types'
+import { materialWrite, useUnknownMaterialWrite, type MaterialWrites } from './material-writes'
 
-type Item = {
-  operation_id: string
+type Item = MaterialImportFact & {
   display_name: string
-  state: 'waiting' | 'importing' | 'success' | 'failed' | 'cancelled'
   code: string | null
   received_bytes: number
   expected_bytes: number | null
@@ -20,23 +21,25 @@ type Page = { items: Item[]; next_before: number | null }
 const labels = { waiting: '等待中', importing: '导入中', success: '已导入', failed: '失败', cancelled: '已取消' }
 const inProgress = (item: Item) => item.state === 'waiting' || item.state === 'importing'
 
-export function Materials({ taskId, active, onDirty }: { taskId: string; active: boolean; onDirty: (id: string, dirty: boolean) => void }) {
+export function Materials({ taskId, active, onDirty, materialWrites, onGuide }: { taskId: string; active: boolean; onGuide?(position: MaterialPosition): void; onDirty: (id: string, dirty: boolean) => void; materialWrites: MaterialWrites }) {
   const [recent, setRecent] = useState<Page | null>(null), [older, setOlder] = useState<Page | null>(null)
   const [view, setView] = useState<'materials' | 'history'>('materials')
   const [version, setVersion] = useState(0), [error, setError] = useState(''), [listError, setListError] = useState('')
   const [busy, setBusy] = useState(false), [paging, setPaging] = useState(false)
   const [text, setText] = useState(''), [name, setName] = useState('文本材料'), [retry, setRetry] = useState<Item | null>(null)
-  const [textPending, setTextPending] = useState(false), [unknown, setUnknown] = useState(false)
+  const [textPending, setTextPending] = useState(false)
+  const unknown = useUnknownMaterialWrite(materialWrites, taskId, 'library')
   const [discardOpen, setDiscardOpen] = useState(false), [addingText, setAddingText] = useState(false)
   const [openOperation, setOpenOperation] = useState<string | null>(null), [linkedResource, setLinkedResource] = useState<string | null>(null)
   const pendingText = useRef<{ id: string; text: string } | null>(null), loadSequence = useRef(0)
   const seenSuccess = useRef<Set<string> | null>(null)
   const pendingImports = useRef(new Set<string>())
 
-  useEffect(() => {
-    onDirty('material-text', !!text || unknown)
-    return () => onDirty('material-text', false)
-  }, [text, unknown])
+  useLayoutEffect(() => {
+    onDirty(materialWrite.text, !!text)
+    onDirty(materialWrite.library, busy)
+    return () => { onDirty(materialWrite.text, false); onDirty(materialWrite.library, false) }
+  }, [text, busy])
 
   async function loadRecent() {
     const sequence = ++loadSequence.current
@@ -48,6 +51,7 @@ export function Materials({ taskId, active, onDirty }: { taskId: string; active:
       const missing = [...new Set([...pendingImports.current, ...(pending ? [pending.id] : [])])].filter(id => !byId.has(id))
       for (const item of await Promise.all(missing.map(id => hostRequest<Item>({ type: 'material.status', task_id: taskId, operation_id: id })))) byId.set(item.operation_id, item)
       if (sequence !== loadSequence.current) return
+      materialWrites.observe(taskId, [...byId.values()])
       const items = [...byId.values()]
       const successes = items.filter(item => item.state === 'success')
       const previousSuccess = seenSuccess.current
@@ -87,7 +91,8 @@ export function Materials({ taskId, active, onDirty }: { taskId: string; active:
     setPaging(true)
     setError('')
     try {
-      setOlder(await hostRequest<Page>({ type: 'material.list', task_id: taskId, before }))
+      const page = await hostRequest<Page>({ type: 'material.list', task_id: taskId, before })
+      materialWrites.observe(taskId, page.items); setOlder(page)
       setOpenOperation(null)
       setLinkedResource(null)
     } catch (e) { setError(String(e)) }
@@ -95,11 +100,12 @@ export function Materials({ taskId, active, onDirty }: { taskId: string; active:
   }
 
   async function start(type: 'material.pick' | 'material.text') {
+    onDirty(materialWrite.library, true)
     setBusy(true)
     setError('')
     try {
       const base = { task_id: taskId, ...(retry ? { retry_of: retry.operation_id } : {}) }
-      const result = await hostRequest<{ cancelled?: boolean; items: Item[] }>(type === 'material.text' ? { type, ...base, display_name: name, text } : { type, ...base })
+      const result = await materialWrites.start<Item>('library', type === 'material.text' ? { type, ...base, display_name: name, text } : { type, ...base })
       if (result.cancelled) return
       for (const item of result.items) pendingImports.current.add(item.operation_id)
       if (type === 'material.text') {
@@ -109,8 +115,7 @@ export function Materials({ taskId, active, onDirty }: { taskId: string; active:
       setRetry(null)
       showRecent()
     } catch (e) {
-      if (/UNKNOWN_RESULT|CONNECTION_LOST|OFFLINE/.test(String(e))) {
-        setUnknown(true)
+      if (materialWrites.unknown(taskId, 'library')) {
         setView('history')
         showRecent()
       } else setError(String(e))
@@ -121,6 +126,7 @@ export function Materials({ taskId, active, onDirty }: { taskId: string; active:
     setError('')
     try {
       const current = await hostRequest<Item>({ type, task_id: taskId, operation_id: item.operation_id })
+      materialWrites.observe(taskId, [current])
       setOlder(page => page && { ...page, items: page.items.map(row => row.operation_id === current.operation_id ? current : row) })
       await loadRecent()
     } catch (e) { setError(String(e)) }
@@ -154,14 +160,14 @@ export function Materials({ taskId, active, onDirty }: { taskId: string; active:
       <h2>丢弃未导入文本？</h2><p>只清除当前草稿。</p>
       <div className="inline-actions"><button onClick={() => setDiscardOpen(false)}>取消</button><button disabled={busy || textPending} onClick={() => { setText(''); setDiscardOpen(false) }}>确认丢弃</button></div>
     </section></div></DialogFocus>}
-    {unknown && <div role="alert" className="notice">注册结果未知。请先核对导入记录。<button onClick={() => { if (confirm('已检查原导入操作并确认结果？解除暂停不会重新导入。')) setUnknown(false) }}>已核对原结果，解除暂停</button></div>}
+    {unknown && <div role="alert" className="notice">注册结果未知。请先核对导入记录。<button onClick={() => { void materialWrites.check(taskId, 'library'); showRecent() }}>已核对原结果，解除暂停</button></div>}
     {error && <p role="alert" className="error">{error}</p>}
     <nav className="materials-nav" aria-label="材料浏览方式">
       <button aria-pressed={view === 'materials'} onClick={() => setView('materials')}>材料列表</button>
       <button aria-pressed={view === 'history'} onClick={() => setView('history')}>导入记录{pendingCount > 0 && <span className="material-counter">{pendingCount} 项导入中</span>}{failedCount > 0 && <span className="material-counter is-failed">{failedCount} 项失败</span>}</button>
     </nav>
     <div hidden={view !== 'materials'}>
-      <RecordBrowser taskId={taskId} kind="resource" label="全部资源" materials={{ version, onRefresh: showRecent }} />
+      <RecordBrowser taskId={taskId} kind="resource" label="全部资源" onGuide={active ? onGuide : undefined} materials={{ version, onRefresh: showRecent }} />
     </div>
     {view === 'history' && <section className="material-import-history" aria-label="导入操作">
       <div className="material-history-tools"><span>{older ? '更早记录' : '最近导入'}</span><button disabled={paging} onClick={showRecent}>{older ? '返回最近导入' : '刷新导入结果'}</button></div>
@@ -190,7 +196,7 @@ export function Materials({ taskId, active, onDirty }: { taskId: string; active:
     </section>}
     <details className="record-help materials-help"><summary>导入与使用说明</summary>
       <p>每批最多导入 50 项。单文件上限 256 MiB，粘贴文本上限 256 KiB。导入只保存材料，不会启动 Agent 或解析文件。</p>
-      <p>发送请求时默认使用当前任务已导入和正在导入的材料。可在 Agent 输入框旁调整本次范围。</p>
+      <p>普通学习请求默认使用本任务的资料，正在导入的会等到导入完成。可在输入框旁手动选择资料。</p>
     </details>
   </section>
 }

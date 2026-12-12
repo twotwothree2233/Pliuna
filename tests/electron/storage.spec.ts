@@ -1,13 +1,14 @@
+import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
 import { openTaskRecords } from '../helpers/workspace-ui'
-import { chooseModel, openSettings } from '../helpers/settings-ui'
-import { _electron as electron, expect, test } from '@playwright/test'
+import { openSettings } from '../helpers/settings-ui'
+import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 const electronPath: string = createRequire(import.meta.url)('electron')
 
-test('storage inspection: failed publication, retained files, recheck, damaged formal resource and restart', async () => {
+test('storage inspection: failed publication, retained files, recheck, damaged formal resource and restart', async ({ reflectionModel }) => {
   test.setTimeout(60000)
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-storage-desktop-'))
   const launch = () => electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory } })
@@ -28,10 +29,10 @@ test('storage inspection: failed publication, retained files, recheck, damaged f
     let page = await app.firstWindow(); page.on('pageerror', error => errors.push(error.message))
     await page.getByRole('button', { name: '创建第一个任务' }).click(); await page.getByLabel('任务名称').fill('存储登记验收')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
-    await chooseModel(page, 'fixture')
+    await reflectionModel(page)
     await database('fail')
     await page.getByLabel('想从哪里开始？').fill('失败发布'); await page.getByRole('button', { name: /发送消息/ }).click()
-    await expect(page.locator('.agent-status')).toContainText('失败')
+    await expectLatestLearningRun(page, 'failed')
     const failed = await database('drop'), originalFiles = await readdir(join(directory, 'resources'))
     expect(failed.actions).toHaveLength(1); expect(failed.actions[0].result).toBe('not_executed')
     await openSettings(page, '存储与恢复')
@@ -44,7 +45,7 @@ test('storage inspection: failed publication, retained files, recheck, damaged f
     expect(await readdir(join(directory, 'resources'))).toEqual(originalFiles)
     await panel.getByRole('button', { name: /^返回工作台/ }).click()
     await page.getByLabel('想从哪里开始？').fill('正常发布'); await page.getByRole('button', { name: /发送消息/ }).click()
-    await expect(page.locator('.managed')).toHaveCount(1); await expect(page.locator('.agent-status')).toContainText('已完成')
+    await openPublishedContent(page); await expect(page.locator('.managed')).toHaveCount(1); await expectLatestLearningRun(page, 'completed')
     await page.getByLabel('你的想法').fill('保持保存草稿'); await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
     await page.getByRole('button', { name: '提交答案', exact: true }).click(); await expect(page.locator('.managed').getByRole('status')).toContainText('提交成功')
     const before = await database('query'), key = before.stages.find((s: any) => s.state === 'committed').storage_key
@@ -60,11 +61,10 @@ test('storage inspection: failed publication, retained files, recheck, damaged f
     await review.getByRole('button', { name: '重新核对此项', exact: true }).click()
     await expect(panel.getByRole('heading', { name: '正式提交已核对', exact: true })).toBeVisible()
     await panel.getByRole('button', { name: /^返回工作台/ }).click()
-    await page.getByRole('button', { name: /存储登记验收/ }).click()
-    await expect(page.getByLabel('你的想法')).toHaveValue('保持保存草稿')
+    await page.getByRole('button', { name: /存储登记验收/ }).click(); await page.getByRole('tab', { name: '内容', exact: true }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('保持保存草稿')
     await openTaskRecords(page, '作答记录'); await expect(page.getByText('第 1 次提交')).toBeVisible()
     expect((await database('query')).actions).toEqual(before.actions)
-    expect((await database('query')).schema).toEqual([{ version: 1 }])
+    expect((await database('query')).schema).toEqual(before.schema)
     expect((await readdir(join(directory, 'resources'))).length).toBe(2)
     expect(errors).toEqual([])
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }

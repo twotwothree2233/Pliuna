@@ -102,10 +102,45 @@ it('detects replacement between lstat and open without reading the replacement',
   expect(() => openRegularFileSync(target)).toThrow('FILE_CHANGED')
   expect(fs.readFileSync(target, 'utf8')).toBe('foreign')
 })
+it('rejects a different directory appearing during identity sampling', () => {
+  const { root } = scene(), folder = join(root, 'folder')
+  fs.mkdirSync(folder)
+  const sample = fs.statSync
+  let replaced = false
+  vi.spyOn(fs, 'statSync').mockImplementation(((...args: Parameters<typeof sample>) => {
+    const observed = Reflect.apply(sample, fs, args)
+    if (args[0] === folder && !replaced) {
+      replaced = true
+      fs.renameSync(folder, join(root, 'previous'))
+      fs.mkdirSync(folder)
+    }
+    return observed
+  }) as typeof sample)
+  expect(() => fileStatSync(folder)).toThrow('FILE_CHANGED')
+  expect(replaced).toBe(true)
+})
 it('checks asynchronous readers through the same file identity contract', async () => {
   const { target } = scene(); fs.writeFileSync(target, 'async')
   const handle = await openRegularFile(target)
   try { expect(await handle.readFile('utf8')).toBe('async') } finally { await handle.close() }
+})
+it('keeps an async read valid while another file is published in the same directory', async () => {
+  const { root, target } = scene(); fs.writeFileSync(target, 'unchanged')
+  // Windows can spell the same temp directory differently in sync and native async realpath.
+  const stat = fs.promises.stat, folder = await fs.promises.realpath(root)
+  let published = false
+  vi.spyOn(fs.promises, 'stat').mockImplementation((async (...args: Parameters<typeof stat>) => {
+    const current = await Reflect.apply(stat, fs.promises, args)
+    if (args[0] === folder && !published) {
+      published = true
+      fs.writeFileSync(join(folder, 'another-page'), 'published')
+      fs.utimesSync(folder, new Date(0), new Date(0))
+    }
+    return current
+  }) as typeof stat)
+  const handle = await openRegularFile(target)
+  try { expect(await handle.readFile('utf8')).toBe('unchanged'); expect(published).toBe(true) }
+  finally { await handle.close() }
 })
 it('bounds reads and detects file growth during a read', () => {
   const { target } = scene(); fs.writeFileSync(target, 'old')

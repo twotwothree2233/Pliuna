@@ -11,28 +11,58 @@ import { operationContract, operationDirectory, contractRepresentation } from '.
 import { modelReadOptions } from './model/tool-input'
 import { readTextSelection } from './plugins/text-selection'
 import { RepresentationPager } from './model/representation'
-import { runnerFailureReason } from './runner/failure-reason'
 import { materialRemoved } from './material-removals'
-import { conversationPage, conversationText } from './runner/conversation-query'
+import { conversationPage, conversationText, currentConversationRecordSql, formFeedbackText } from './runner/conversation-query'
+import { currentLearningRunSql, currentWorkspacePageSql, workspaceActionSql, workspaceAnswerEventSql, workspaceCallSql, workspaceResourceRowSql, workspaceResourceSql } from './learning/harness-identity'
+import { filterWorkspaceLayout, workspaceViewIds } from './workspace-layout'
+import { materialReleaseSql } from './learning/material-publication'
+import { acceptedLearningRequestSql } from './request-queue'
 
 type Row = Record<string, any>
 type Query = Extract<ModelRequest, { type: 'list' | 'read' }>
 const fail = (code: string, message: string): never => { throw new ContractError(code, message) }
 const hash = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('base64url')
+const runTime = "strftime('%Y-%m-%dT%H:%M:%fZ',o.created_at/1000.0,'unixepoch')"
+const eventPayload = "CASE WHEN json_valid(o.payload_json) THEN o.payload_json ELSE '{}' END"
+const retiredEventOwner = `(SELECT json_extract(${eventPayload},'$.run_id') AS id
+  UNION SELECT json_extract(${eventPayload},'$.owner.run_id')
+  UNION SELECT json_extract(${eventPayload},'$.source.run_id'))`
+const workspaceEvent = `${currentConversationRecordSql('o')}
+  AND o.kind NOT GLOB 'runner.*' AND o.kind NOT GLOB 'worker.*'
+  AND o.kind NOT GLOB 'chapter.*' AND o.kind NOT GLOB 'run.*'
+  AND o.kind NOT IN ('content.operations.submitted','context.summary.installed') AND ${workspaceAnswerEventSql('o')}
+  AND (o.kind NOT IN ('learning.practice.input','learning.help.input','learning.help.skipped') OR EXISTS (
+    SELECT 1 FROM requests event_request WHERE event_request.task_id=o.task_id
+      AND event_request.id=json_extract(${eventPayload},'$.request_id') AND ${acceptedLearningRequestSql('event_request')}))
+  AND NOT EXISTS (SELECT 1 FROM runs retired WHERE retired.task_id=o.task_id AND retired.id IN ${retiredEventOwner})
+  AND NOT EXISTS (SELECT 1 FROM harness_runs retired WHERE retired.task_id=o.task_id
+    AND retired.id IN ${retiredEventOwner} AND NOT (${currentLearningRunSql('retired')}))
+  AND NOT EXISTS (SELECT 1 FROM actions event_action WHERE event_action.task_id=o.task_id
+    AND event_action.id=json_extract(${eventPayload},'$.action_id') AND NOT ${workspaceActionSql('event_action')})
+  AND NOT EXISTS (SELECT 1 FROM approvals event_approval JOIN actions approved_action ON approved_action.id=event_approval.action_id
+    WHERE approved_action.task_id=o.task_id AND event_approval.id=json_extract(${eventPayload},'$.approval_id')
+      AND NOT ${workspaceActionSql('approved_action')})
+  AND NOT EXISTS (SELECT 1 FROM calls event_call WHERE event_call.task_id=o.task_id
+    AND event_call.id=json_extract(${eventPayload},'$.call_id') AND NOT ${workspaceCallSql('event_call')})`
+const resourceDirectory = {
+  from: 'resources o JOIN task_resources t ON t.resource_id=o.id',
+  scope: `t.task_id=? AND ${workspaceResourceSql('t.task_id', 'o.id')}`,
+  time: 'o.created_at', name: 'o.display_name',
+}
 const directories: Record<string, { from: string; scope: string; time?: string; status?: string; name?: string; extra?: string }> = {
   task: { from: 'tasks o', scope: 'o.id=?', status: 'o.state', name: 'o.title' },
   surface: { from: 'surfaces o', scope: 'o.task_id=?' },
-  view: { from: 'views o JOIN surfaces s ON s.id=o.surface_id', scope: 's.task_id=?' },
-  view_history: { from: 'view_history o', scope: 'o.task_id=?' },
+  view: { from: 'views o JOIN surfaces s ON s.id=o.surface_id', scope: `s.task_id=? AND ${currentWorkspacePageSql('s.task_id', 'o.id', 'o.revision')}` },
+  view_history: { from: 'view_history o', scope: `o.task_id=? AND ${currentWorkspacePageSql('o.task_id', 'o.view_id', 'o.view_revision')}` },
   task_data: { from: 'task_data o', scope: 'o.task_id=?' },
-  message: { from: 'records o', scope: 'o.task_id=?', time: 'o.created_at', extra: "o.kind LIKE 'message.%'" },
-  event: { from: 'records o', scope: 'o.task_id=?', time: 'o.created_at' },
+  message: { from: 'records o', scope: `o.task_id=? AND ${currentConversationRecordSql('o')}`, time: 'o.created_at', extra: `o.kind LIKE 'message.%' OR o.kind='harness.answer'` },
+  event: { from: 'records o', scope: `o.task_id=? AND ${workspaceEvent}`, time: 'o.created_at' },
   answer: { from: 'answers o', scope: 'o.task_id=?', time: 'o.created_at' },
-  run: { from: 'runs o', scope: 'o.task_id=?', time: 'o.created_at', status: 'o.state' },
-  action: { from: 'actions o', scope: 'o.task_id=?', time: 'o.created_at', status: 'o.state' },
-  approval: { from: 'approvals o JOIN actions a ON a.id=o.action_id', scope: 'a.task_id=?', time: 'a.created_at', status: 'o.decision' },
-  resource: { from: 'resources o JOIN task_resources t ON t.resource_id=o.id', scope: 't.task_id=?', time: 'o.created_at', name: 'o.display_name' },
-  call: { from: 'calls o', scope: 'o.task_id=?', time: 'o.created_at', status: 'o.state' }
+  run: { from: 'harness_runs o', scope: `o.task_id=? AND ${currentLearningRunSql('o')}`, time: runTime, status: 'o.state' },
+  action: { from: 'actions o', scope: `o.task_id=? AND ${workspaceActionSql('o')}`, time: 'o.created_at', status: 'o.state' },
+  approval: { from: 'approvals o JOIN actions a ON a.id=o.action_id', scope: `a.task_id=? AND ${workspaceActionSql('a')}`, time: 'a.created_at', status: 'o.decision' },
+  resource: resourceDirectory,
+  call: { from: 'calls o', scope: `o.task_id=? AND ${workspaceCallSql('o')}`, time: 'o.created_at', status: 'o.state' }
 }
 
 export class ObjectQueries {
@@ -58,8 +88,25 @@ export class ObjectQueries {
       return position
     } catch { return fail('INVALID_CURSOR', 'Cursor expired or belongs to another source, task, query or representation; restart this query') }
   }
+
+  exportAnswers(task: string, cursor?: string) {
+    const binding = hash(['export-answers', task]), previous = cursor ? this.position(cursor, binding) : null
+    const rows = this.db.prepare(`WITH submitted AS (
+      SELECT a.id,a.created_at,'view' AS kind FROM answers a JOIN view_history h ON h.id=a.view_history_id AND h.task_id=a.task_id
+      JOIN records m ON m.id=a.event_id AND m.task_id=a.task_id AND m.kind='answer.submitted' WHERE a.task_id=@task AND ${currentWorkspacePageSql('h.task_id', 'h.view_id', 'h.view_revision')}
+      UNION ALL
+      SELECT a.answer_id,strftime('%Y-%m-%dT%H:%M:%fZ',f.at / 1000.0,'unixepoch'),'material'
+      FROM learning_material_attempts a JOIN learning_facts f ON f.task_id=a.task_id AND f.id='formal:' || a.answer_id
+      JOIN learning_material_releases release ON release.task_id=a.task_id AND release.document_id=a.document_id AND ${materialReleaseSql('release')}
+      WHERE a.task_id=@task AND a.kind='formal' AND a.answer_id IS NOT NULL AND a.body IS NOT NULL)
+      SELECT * FROM submitted WHERE @date IS NULL OR (created_at,id)>(@date,@id) ORDER BY created_at,id LIMIT 51`)
+      .all({ task, date: previous?.[0] ?? null, id: previous?.[1] ?? null }) as { id: string; created_at: string; kind: 'view' | 'material' }[]
+    const items = rows.slice(0, 50), last = items.at(-1)
+    return { items, next_cursor: last && rows.length > items.length ? this.token(binding, [last.created_at, last.id]) : null, consistency: 'live' }
+  }
+
   accounting(task: string, run: string, cursor?: string): unknown {
-    if (!this.db.prepare('SELECT id FROM runs WHERE task_id=? AND id=?').get(task, run)) fail('NOT_FOUND', 'Run unavailable within current task')
+    this.requireCurrentLearningRun(task, run)
     const binding = hash(['host-accounting-v1', task, run])
     const previous = cursor ? this.position(cursor, binding) : null
     if (previous && (!Array.isArray(previous) || previous.length !== 3 || !Number.isSafeInteger(previous[0]) || !Number.isSafeInteger(previous[1]) || previous[0] < previous[1] || previous[1] < 0 || typeof previous[2] !== 'string')) fail('INVALID_CURSOR', 'Invalid ledger snapshot')
@@ -72,8 +119,11 @@ export class ObjectQueries {
     return { version: 1, consistency: 'snapshot', through_sequence: through, requests: page.requests, next_cursor: page.next_after === null ? null : this.token(binding, [through, page.next_after, anchor]), complete: page.next_after === null, notice: 'Only this fixed snapshot is covered. Refresh for new requests or late usage. Missing usage is unknown, never zero; no automatic retry.' }
   }
   runUsage(task: string, run: string): RunUsageSummary {
-    if (!this.db.prepare('SELECT id FROM runs WHERE task_id=? AND id=?').get(task, run)) fail('NOT_FOUND', 'Run unavailable within current task')
+    this.requireCurrentLearningRun(task, run)
     return { ...this.usageFor(task, run), run_id: run }
+  }
+  private requireCurrentLearningRun(task: string, run: string): void {
+    if (!this.db.prepare(`SELECT 1 FROM harness_runs h WHERE h.task_id=@task AND h.id=@run AND ${currentLearningRunSql('h')}`).get({ task, run })) fail('NOT_FOUND', 'Run unavailable within current task')
   }
   taskUsage(task: string): TaskUsageSummary { return this.usageFor(task) }
   private usageFor(task: string, run?: string): TaskUsageSummary {
@@ -85,11 +135,14 @@ export class ObjectQueries {
     return next
   }
   taskOrganizationChanged(): void { this.organizationVersion++ }
-  messages(task: string, before?: string, after?: string, through?: number, limit?: number) {
-    return conversationPage(this.db, task, { read: (binding, value) => this.position(value, binding), write: (binding, value) => this.token(binding, value) }, before, after, through, limit)
+  messages(task: string, before?: string, after?: string) {
+    return conversationPage(this.db, task, { read: (binding, value) => this.position(value, binding), write: (binding, value) => this.token(binding, value) }, before, after)
   }
   messageText(task: string, id: string, cursor?: string) {
     return conversationText(this.db, task, id, { read: (binding, value) => this.position(value, binding), write: (binding, value) => this.token(binding, value) }, cursor)
+  }
+  formFeedbackText(task: string, answer: string, id?: string, cursor?: string) {
+    return formFeedbackText(this.db, task, answer, { read: (binding, value) => this.position(value, binding), write: (binding, value) => this.token(binding, value) }, id, cursor)
   }
   taskPage(input: Extract<Query, { type: 'list' }>['input'], archived: boolean, discardActions: readonly string[]): unknown {
     const { status, name_query } = input.filters ?? {}
@@ -103,13 +156,14 @@ export class ObjectQueries {
     const args: unknown[] = [JSON.stringify(discardActions), Number(archived)]
     if (name_query !== undefined) { where += ' AND instr(lower(t.title),lower(?))>0'; args.push(name_query) }
     const phase = `CASE WHEN t.state!='active' THEN 'ready'
-      WHEN EXISTS(SELECT 1 FROM requests q WHERE q.task_id=t.id AND q.state='confirmation_required')
+      WHEN EXISTS(SELECT 1 FROM requests q WHERE q.task_id=t.id AND q.state='confirmation_required' AND ${acceptedLearningRequestSql('q')})
         OR EXISTS(SELECT 1 FROM approvals a JOIN actions ac ON ac.id=a.action_id
-          WHERE ac.task_id=t.id AND a.decision='pending' AND a.validity='valid' AND a.handling='awaiting_human')
+          WHERE ac.task_id=t.id AND a.decision='pending' AND a.validity='valid' AND a.handling='awaiting_human' AND ${workspaceActionSql('ac')})
         OR EXISTS(SELECT 1 FROM discard_actions d JOIN actions ac ON ac.id=d.id
-          WHERE ac.task_id=t.id AND ac.state='waiting' AND ac.wait_reason='surface_host' AND ac.commit_valid=1) THEN 'review'
-      WHEN EXISTS(SELECT 1 FROM runs r WHERE r.task_id=t.id AND r.state IN ('running','waiting'))
-        OR EXISTS(SELECT 1 FROM requests q WHERE q.task_id=t.id AND q.state='queued') THEN 'running'
+          WHERE ac.task_id=t.id AND ac.state='waiting' AND ac.wait_reason='surface_host' AND ac.commit_valid=1 AND ${workspaceActionSql('ac')}) THEN 'review'
+      WHEN EXISTS(SELECT 1 FROM harness_runs h WHERE h.task_id=t.id AND h.state IN ('queued','running','waiting') AND ${currentLearningRunSql('h')})
+        OR EXISTS(SELECT 1 FROM actions ac WHERE ac.task_id=t.id AND ac.state IN ('registered','waiting','executing')
+          AND ac.commit_valid=1 AND ${workspaceActionSql('ac')} AND json_extract(ac.source_json,'$.type')='plugin') THEN 'running'
       ELSE 'ready' END`
     if (status === 'workspace_review' || status === 'workspace_running') {
       where += ` AND (${phase})=?`; args.push(status.slice('workspace_'.length))
@@ -141,7 +195,7 @@ export class ObjectQueries {
     const binding = hash([source, taskId, request.type, kind, request.type === 'list' ? request.input.filters ?? {} : request.input.target]).slice(0, 22)
     let where = descriptor?.scope ?? ''
     const args: unknown[] = [taskId]
-    if (descriptor?.extra) where += ' AND ' + descriptor.extra
+    if (descriptor?.extra) where += ` AND (${descriptor.extra})`
     if (request.type === 'list') {
       if (kind === 'resource') where += ' AND NOT ' + materialRemoved('t.task_id', 'o.id')
       const filters = request.input.filters ?? {}
@@ -165,7 +219,7 @@ export class ObjectQueries {
       const columns: Record<string, string> = {
         task: 'o.id,o.title,o.state,o.revision', surface: 'o.id,o.revision', view: 'o.id,o.revision,o.state_revision', task_data: 'o.id,o.revision',
         view_history: 'o.id,o.view_id,o.view_revision AS revision', message: 'o.id,o.kind,o.created_at', event: 'o.id,o.kind,o.created_at', answer: 'o.id,o.created_at',
-        run: 'o.id,o.state,o.created_at', action: 'o.id,o.state,o.kind,o.result,o.run_id,o.created_at',
+        run: `o.id,o.state,${runTime} AS created_at`, action: 'o.id,o.state,o.kind,o.result,o.run_id,o.created_at',
         approval: 'o.id,o.action_id,o.decision,o.validity,o.handling,a.created_at', call: 'o.id,o.state,o.run_id,o.created_at', resource: 'o.id,o.display_name,o.byte_length,o.media_type,o.sha256,o.created_at'
       }
       const rows: Row[] = descriptor
@@ -211,7 +265,7 @@ export class ObjectQueries {
         const database = this.db
         return readPluginResource(this.pluginRoot!, row as Parameters<typeof readPluginResource>[1], previous?.[1] ?? 0, false, options?.max_chars).then(part => {
           if (this.db !== database || !database.open) fail('READ_VERSION_CHANGED', 'Runtime database changed during resource reading')
-          const current = database.prepare("SELECT o.* FROM resources o JOIN task_resources t ON t.resource_id=o.id JOIN tasks task ON task.id=t.task_id WHERE o.id=? AND t.task_id=? AND task.state!='deleting'").get(row.id,taskId)
+          const current = database.prepare(workspaceResourceRowSql).get(taskId, row.id)
           if (!current || hash(current) !== version) fail('READ_VERSION_CHANGED', 'Task resource association changed during reading')
           this.checkPluginResource?.(row)
           return { metadata: { ...this.metadata(kind,row), provenance: this.provenance?.(taskId, row.id) ?? null, derived_results: this.derivedResults?.(taskId, row.id) }, representation: row.media_type, content_version: version, data: { text: part.text }, truncated: part.truncated, next_cursor: part.next_offset === null ? null : this.token(streamBinding,[version,part.next_offset]) }
@@ -274,7 +328,7 @@ export class ObjectQueries {
     const valid = () => {
       if (signal?.aborted) return fail('MODEL_CANCELLED', 'Read cancelled; no write was performed')
       if (this.db !== database || !database.open) return fail('READ_VERSION_CHANGED', 'Runtime changed during reading')
-      const current = database.prepare("SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id JOIN tasks task ON task.id=t.task_id WHERE t.task_id=? AND r.id=? AND task.state!='deleting'").get(task, row.id)
+      const current = database.prepare(workspaceResourceRowSql).get(task, row.id)
       if (!current || hash([current, this.provenance?.(task, row.id)]) !== version) return fail('READ_VERSION_CHANGED', 'Resource or source association changed')
       this.checkPluginResource?.(row)
     }
@@ -286,7 +340,7 @@ export class ObjectQueries {
   private async content(task: string, source: string, request: Extract<ModelRequest, { type: 'read' }>): Promise<unknown> {
     const { target, content, cursor } = request.input
     if (target.kind !== 'resource' || target.expected_revision !== undefined || !this.pluginRoot) return fail('RESOURCE_RANGE_INVALID', 'Content selection requires an immutable text resource')
-    const row = this.db.prepare("SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id JOIN tasks task ON task.id=t.task_id WHERE t.task_id=? AND r.id=? AND task.state!='deleting'").get(task, target.id) as Row | undefined
+    const row = this.db.prepare(workspaceResourceRowSql).get(task, target.id) as Row | undefined
     if (!row) return fail('NOT_FOUND', 'Text resource unavailable in this task')
     if (!['text/plain', 'text/plain; charset=utf-8'].includes(row.media_type)) fail('UNSUPPORTED_REPRESENTATION', 'Content selection supports UTF-8 text only; parsing is explicit')
     const options = modelReadOptions(request)
@@ -306,7 +360,7 @@ export class ObjectQueries {
     const database = this.db
     const valid = () => {
       if (this.db !== database || !database.open) fail('READ_VERSION_CHANGED', 'Runtime changed during reading')
-      const current = database.prepare("SELECT r.* FROM resources r JOIN task_resources t ON t.resource_id=r.id JOIN tasks task ON task.id=t.task_id WHERE t.task_id=? AND r.id=? AND task.state!='deleting'").get(task, row.id)
+      const current = database.prepare(workspaceResourceRowSql).get(task, row.id)
       if (!current || hash([current, this.provenance?.(task, row.id)]).slice(0, 22) !== version) fail('READ_VERSION_CHANGED', 'Resource or source association changed')
       this.checkPluginResource?.(row)
     }
@@ -335,15 +389,17 @@ export class ObjectQueries {
     if (kind === 'resource') return this.readResource(row)
     if (kind === 'view_history') return this.readHistory(row)
     if (kind === 'view') return this.readView(row)
-    if (kind === 'surface') result.layout = JSON.parse(row.layout_json)
+    if (kind === 'surface') result.layout = filterWorkspaceLayout(JSON.parse(row.layout_json), workspaceViewIds(this.db, row.task_id, row.id))
     if (kind === 'message' || kind === 'event') result.payload = JSON.parse(row.payload_json)
     if (kind === 'answer') {
-      const history = this.db.prepare('SELECT * FROM view_history WHERE id=? AND task_id=?').get(row.view_history_id, row.task_id) as Row | undefined
-      if (!history) fail('HISTORY_MISSING', 'Original answer history unavailable; current evidence was not substituted')
-      result.view_history = this.readHistory(history!)
-      Object.assign(result, { raw: JSON.parse(row.raw_json), value: JSON.parse(row.value_json), view_history_id: row.view_history_id, form_id: row.form_id })
+      const history = this.db.prepare(`SELECT h.* FROM view_history h WHERE h.id=? AND h.task_id=?
+        AND ${currentWorkspacePageSql('h.task_id', 'h.view_id', 'h.view_revision')}`).get(row.view_history_id, row.task_id) as Row | undefined
+      Object.assign(result, { raw: JSON.parse(row.raw_json), value: JSON.parse(row.value_json) })
+      if (history) Object.assign(result, { view_history: this.readHistory(history), view_history_id: row.view_history_id, form_id: row.form_id })
     }
-    if (kind === 'run') Object.assign(result, { primary_reason: row.state === 'failed' ? runnerFailureReason(this.db, row.task_id, row.id, row.primary_reason) : row.primary_reason, wait_reason: row.wait_reason, budget: JSON.parse(row.budget_json), accounting: readRequestAccounting(this.db, row.task_id, row.id), ended_at: row.ended_at })
+    if (kind === 'run') Object.assign(result, { created_at: new Date(row.created_at).toISOString(),
+      primary_reason: ['waiting', 'running', 'queued'].includes(row.state) ? null : row.reason,
+      wait_reason: row.state === 'waiting' ? row.reason : null, accounting: readRequestAccounting(this.db, row.task_id, row.id) })
     if (kind === 'action') { const approval = this.db.prepare('SELECT binding_json FROM approvals WHERE action_id=?').get(row.id) as Row | undefined; if (approval) { const binding = JSON.parse(approval.binding_json); if (binding.version === 2) result.resolved_approval = binding.resolved } }
     if (kind === 'action') Object.assign(result, { source: JSON.parse(row.source_json), request: JSON.parse(row.request_json), result_data: row.result_json ? JSON.parse(row.result_json) : null, wait_reason: row.wait_reason, ended_at: row.ended_at })
     if (kind === 'approval') Object.assign(result, { mode: row.mode, evaluation: row.evaluation_json ? JSON.parse(row.evaluation_json) : null, expires_at: row.expires_at, action_state: row.action_state, action_result: row.action_result, result_data: row.action_result_json ? JSON.parse(row.action_result_json) : null })

@@ -43,6 +43,7 @@
     "ajv": "8.17.1",
     "better-sqlite3": "12.4.1",
     "css-tree": "3.1.0",
+    "katex": "0.16.47",
     "parse5": "8.0.0",
     "react": "19.2.0",
     "react-dom": "19.2.0",
@@ -50,6 +51,7 @@
   },
   "devDependencies": {
     "@electron/rebuild": "4.0.1",
+    "@mdit/plugin-tex": "0.23.0",
     "@playwright/test": "1.56.1",
     "@types/better-sqlite3": "7.6.13",
     "@types/css-tree": "2.3.11",

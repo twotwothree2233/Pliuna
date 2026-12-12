@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync, mkdirSync, existsSync } from 'node:fs'
+import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync, symlinkSync, mkdirSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { FileModelStore } from '../../src/main/file-model-store'
@@ -46,6 +46,22 @@ describe('hidden profile file settings', () => {
     expect(readFileSync(join(root, 'settings.json'), 'utf8')).not.toContain(record.key)
     expect(readFileSync(join(root, 'auth.json'), 'utf8')).toContain(record.key)
     expect(new FileModelStore(root).load()).toMatchObject({ backend: 'plain-file', records: [record] })
+  })
+  it.each(['lstatSync', 'statSync'] as const)('restores saved settings when another file is added during %s of the profile directory', method => {
+    const { root, store } = setup(); store.save([record])
+    const sample = fs[method], directory = method === 'statSync' ? fs.realpathSync(root) : root
+    let published = false
+    vi.spyOn(fs, method).mockImplementation(((...args: Parameters<typeof sample>) => {
+      const observed = Reflect.apply(sample, fs, args)
+      if (args[0] === directory && !published) {
+        published = true
+        writeFileSync(join(root, 'sibling.tmp'), 'unrelated')
+        fs.utimesSync(root, new Date(0), new Date(0))
+      }
+      return observed
+    }) as typeof sample)
+    expect(new FileModelStore(root).load()).toMatchObject({ available: true, records: [record] })
+    expect(published).toBe(true)
   })
   it('protects the current file identities after every consecutive save', () => {
     const { root, store } = setup(), protect = permissions.protectPrivatePath

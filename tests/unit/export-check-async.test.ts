@@ -1,9 +1,10 @@
+import { fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, readFileSync, writeFileSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
-import { RuntimeStore } from '../../src/runtime/store'
+import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 import { captureCheck, generateCheck, ExportChecks, type CheckSnapshot, type CheckResult } from '../../src/runtime/export-check'
 import { generateExport } from '../../src/runtime/export-generation'
 import { operationContract } from '../../src/runtime/model/operation-contracts'
@@ -21,7 +22,7 @@ beforeEach(() => {
     const stop = vi.fn(() => stopped)
     pending.push({ snapshot, resolve, reject, exit, stop }); return { result, stop }
   })
-  task = store.create('Async selection synthetic').task.id; run = store.start(task, 'held synthetic fixture', 'fixture', [])
+  task = store.create('Async selection synthetic').task.id; run = openStorageFixture(store, task)
   db = new Database(join(root, 'pliuna.sqlite'))
 })
 afterEach(async () => { for (const item of pending) item.exit(); await Promise.resolve(); await store.shutdown(); db.close(); vi.useRealTimers() })
@@ -29,7 +30,7 @@ function publish(extra = '') {
   const bundle: Bundle = JSON.parse((operationContract('surface.update')!.example as any).input_json).operations[0].bundle.bundle
   bundle.html += extra
   const surface = (store as any).one('SELECT * FROM surfaces WHERE task_id=?', task)
-  store.modelTool(task, run, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'fixture', slot_id: 'main', bundle: { type: 'inline', bundle } }] } })
+  fixtureStorageOperation(store, task, run, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'fixture', slot_id: 'main', bundle: { type: 'inline', bundle } }] } })
   return (db.prepare('SELECT id FROM views ORDER BY rowid DESC LIMIT 1').get() as any).id as string
 }
 function selection(view: string) { return { task_id: task, view_ids: [view], answer_ids: [], expected_revision: (store as any).one('SELECT revision FROM surfaces WHERE task_id=?', task).revision } }
@@ -124,7 +125,7 @@ it('keeps formal preparation independent after a successful check', async () => 
   expect(store.handle({ type: 'export.list', task_id: task })).toEqual([])
 })
 it('clears checks on task deletion while the worker exits independently', async () => {
-  const check = start(publish())
+  start(publish())
   await store.handle({ type: 'task.delete', task_id: task })
   expect(pending[0]!.stop).toHaveBeenCalledTimes(1)
   pending[0]!.exit(); await Promise.resolve(); await Promise.resolve()
@@ -137,7 +138,7 @@ it('enforces personal selection and includes immutable original-question diagnos
   b.state = { schema: { type: 'object', properties: { response: { type: 'string' } }, required: ['response'], additionalProperties: false }, initial: { response: 'PRIVATE_ANSWER' }, compatibility_version: 'answer' }
   b.forms = [{ id: 'form', fields: ['/response'] }]; b.behaviors = [{ type: 'input', element_id: 'response', field: '/response', control: 'text' }, { type: 'submit', element_id: 'send', form_id: 'form' }]
   const surface = (store as any).one('SELECT * FROM surfaces WHERE task_id=?', task)
-  store.modelTool(task, run, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'q', slot_id: 'main', bundle: { type: 'inline', bundle: b } }] } })
+  fixtureStorageOperation(store, task, run, { type: 'write', input: { type: 'surface.update', surface_id: surface.id, expected_revision: surface.revision, operations: [{ type: 'view.create', client_ref: 'q', slot_id: 'main', bundle: { type: 'inline', bundle: b } }] } })
   const question: any = db.prepare('SELECT * FROM views ORDER BY rowid DESC LIMIT 1').get()
   store.handle({ type: 'answer.submit', task_id: task, view_id: question.id, view_revision: 1, expected_state_revision: 1, form_id: 'form' })
   const answer: any = db.prepare('SELECT * FROM answers').get(), current = publish()

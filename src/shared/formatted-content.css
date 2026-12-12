@@ -1,0 +1,21 @@
+.formatted-content { min-inline-size:0; white-space:normal; overflow-wrap:anywhere }
+.formatted-content :where(p,ul,ol,blockquote,pre,.formatted-content-scroll) { margin-block:.7em }
+.formatted-content > :first-child,.formatted-content > header > :first-child { margin-block-start:0 }
+.formatted-content > :last-child { margin-block-end:0 }
+.formatted-content :where(h1,h2,h3,h4,h5,h6) { margin-block:1.3em .45em; line-height:1.4 }
+.formatted-content h1 { font-size:1.5em }
+.formatted-content h2 { font-size:1.28em }
+.formatted-content h3 { font-size:1.14em }
+.formatted-content :where(h4,h5,h6) { font-size:1em }
+.formatted-content :where(ul,ol) { padding-inline-start:1.55em }
+.formatted-content li > :where(ul,ol,p) { margin-block:.28em }
+.formatted-content blockquote { margin-inline:0; padding-inline-start:1em; border-inline-start:1px solid var(--pliuna-content-line,var(--line,#777)) }
+.formatted-content :where(pre,code) { font-family:var(--font-mono,monospace); background:var(--pliuna-content-block,var(--block,transparent)) }
+.formatted-content code { padding:.08em .2em; border-radius:.2em }
+.formatted-content pre { box-sizing:border-box; max-inline-size:100%; padding:.65em .8em; overflow-x:auto; white-space:pre; border-radius:.35em }
+.formatted-content pre code { padding:0; background:none }
+.formatted-content :where(.formatted-content-scroll,math[display="block"]) { max-inline-size:100%; overflow-x:auto }
+.formatted-content-equation > .katex { display:block; min-inline-size:max-content }
+.formatted-content table { border-collapse:collapse; min-inline-size:100%; overflow-wrap:normal }
+.formatted-content :where(th,td) { padding:.4em .65em; border-block-end:1px solid var(--pliuna-content-line,var(--line,#777)); text-align:start }
+.formatted-content .formatted-content-math-error { white-space:pre-wrap }

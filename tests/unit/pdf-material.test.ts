@@ -1,3 +1,4 @@
+import { invokeInstalledPlugin } from '../helpers/plugin-call-fixture'
 import Database from 'better-sqlite3'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtemp, writeFile, readFile, readdir } from 'node:fs/promises'
@@ -20,11 +21,7 @@ async function input(body = pdfFixture(), id = randomUUID()) {
   return id
 }
 async function execute(resource: string, signal = new AbortController().signal) {
-  const run = store.start(task, 'synthetic PDF extraction', 'fixture', [])
-  clearTimeout((store as any).timers.get(run)); (store as any).timers.delete(run)
-  const result = await store.agentTool(task, run, { type: 'call', input: { capability, arguments: { resource_id: resource }, references: [] } }, signal) as any
-  host('run.cancel', { task_id: task, run_id: run })
-  return result
+  return invokeInstalledPlugin(store, task, capability, { resource_id: resource }, signal)
 }
 async function parser(body: Buffer): Promise<any> {
   const bytes = Uint8Array.from(body), worker = new Worker(new URL('../../reference-plugins/pdf-text/parser-worker.mjs', import.meta.url), { workerData: { bytes: bytes.buffer }, transferList: [bytes.buffer], resourceLimits: { maxOldGenerationSizeMb: 256 } })

@@ -49,7 +49,6 @@ const plain = (node: AstNode): string => node.nodeName === '#text' && 'value' in
 const significant = (node: AstNode): boolean => element(node) ? !INERT.has(node.tagName) : node.nodeName === '#text' && !!plain(node).trim()
 const encloses = (outer: Span, inner: Span): boolean => outer.start <= inner.start && outer.end >= inner.end
 const sameSpan = (left: Span, right: Span): boolean => left.start === right.start && left.end === right.end
-const overlaps = (left: Span, right: Span): boolean => left.start < right.end && right.start < left.end
 const heading = (node: Element): number => /^h[1-6]$/.test(node.tagName) ? Number(node.tagName[1]) : 0
 function boundedTitle(value: string): string {
   let result = '', bytes = 0
@@ -293,7 +292,7 @@ function astFor(parsed: Markup, node: ContentNode): Element | undefined {
   return parsed.elements.find(item => sourceSpan(item)?.start === node.span.start && (node.kind === 'section' ? heading(item) > 0 : sourceSpan(item)?.end === node.span.end))
 }
 function contextElement(tag: string): Element { return defaultTreeAdapter.createElement(tag, htmlNamespace.NS.HTML, []) }
-function containerFor(parsed: Markup, tree: ContentTree, node: ContentNode): Element {
+function containerFor(parsed: Markup, node: ContentNode): Element {
   const ast = astFor(parsed, node)
   if (node.kind === 'document') return parsed.elements.find(item => item.tagName === 'body') ?? contextElement('div')
   if (node.kind === 'section') return ast?.parentNode && element(ast.parentNode) ? ast.parentNode : contextElement('div')
@@ -341,7 +340,7 @@ function targetGroup(tree: ContentTree, operation: OperationFields): ContentNode
   return nodes.sort((left, right) => left.span.start - right.span.start)
 }
 function insertionPoint(parsed: Markup, tree: ContentTree, operation: OperationFields): { offset: number; context: Element } {
-  const parent = contentNode(tree, operation.parent_id!), container = containerFor(parsed, tree, parent)
+  const parent = contentNode(tree, operation.parent_id!), container = containerFor(parsed, parent)
   if (operation.position === 'before' || operation.position === 'after') {
     const anchor = contentNode(tree, operation.anchor_id!), ast = astFor(parsed, anchor)
     const context = ast?.parentNode && element(ast.parentNode) ? ast.parentNode : container

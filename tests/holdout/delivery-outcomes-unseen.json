@@ -1,0 +1,8 @@
+[
+  {"id":"dice-chat","action":"sidebar","prompt":"不用开新文档。我卡在这里：两个骰子各掷一次，为什么恰好一个是 6，要乘以 2？就在聊天里讲给我听。","blocks":["## 两颗骰子\n\n每颗骰子都有六个等可能的点数。"],"terms":["2","6"]},
+  {"id":"ice-correction","action":"replace","prompt":"The claim under Melting is wrong. Fix that paragraph using energy and temperature at the melting point. Leave Freezing alone and add a one-sentence chat note saying what changed.","blocks":["## Melting\n\nThe temperature of the ice rises throughout melting at its melting point.","## Freezing\n\nLiquid water releases energy as it freezes."],"terms":["energy","temperature"],"forbidden":"rises throughout melting","alsoReply":true},
+  {"id":"map-insert","action":"insert","prompt":"别动现有句子。在比例尺和方向两节中间加一道带数字的示例：图上 2 厘米，比例尺 1:50000，算实际距离。","blocks":["## 比例尺\n\n比例尺把图上距离和实际距离联系起来。","## 方向\n\n可以用指北针判定方向。"],"terms":["50000","2"],"afterHeading":"## 比例尺","beforeHeading":"## 方向"},
+  {"id":"chess-separate","action":"separate","prompt":"I want a separate note to keep beside this one for rook versus bishop movement. Show what changes on an empty board and keep the knight notes untouched.","blocks":["## Knight\n\nA knight makes an L-shaped move and can jump over pieces."],"terms":["rook","bishop"]},
+  {"id":"slope-clarify","action":"clarify","prompt":"帮我把那份斜率笔记的开头改清楚点。两份笔记我都在看，但我没说要改哪一份；你先问我选哪一份。","blocks":["## 斜率\n\n直线的斜率等于竖直变化与水平变化之比。"],"second":["## 斜率\n\n屋顶斜率描述屋面爬升与水平距离的关系。"],"terms":[]},
+  {"id":"angle-silent","action":"silent","prompt":"检查这句：如果直角确实是 90 度，原样保留，也不用给我回话。只有写错了才改。","blocks":["## 角度\n\n直角是 90 度。"],"terms":[]}
+]

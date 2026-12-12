@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { MaterialPosition } from '../../shared/learning-guidance'
 import MarkdownIt from 'markdown-it'
 import { materialExtension } from '../../shared/material-formats'
 import { materialTable } from './material-table'
@@ -18,11 +19,13 @@ export function isPlainTextMaterial(mediaType?: string) {
   return mediaType === 'text/plain' || mediaType === 'text/plain; charset=utf-8'
 }
 
-export function MaterialTextPreview({ taskId, resourceId, name }: { taskId: string; resourceId: string; name?: string }) {
+export function MaterialTextPreview({ taskId, resourceId, name, onGuide }: { taskId: string; resourceId: string; name?: string; onGuide?(value: MaterialPosition): void }) {
   const [request, setRequest] = useState<{ cursor: string | null }>({ cursor: null })
   const [preview, setPreview] = useState<{ text: string; cursor: string | null; version: string; windowed: boolean } | null>(null)
   const [busy, setBusy] = useState(true), [error, setError] = useState('')
   const [raw, setRaw] = useState(false)
+  const textNode = useRef<HTMLPreElement>(null)
+  const [guideError, setGuideError] = useState('')
   useEffect(() => {
     let active = true
     const cursor = request.cursor
@@ -43,18 +46,34 @@ export function MaterialTextPreview({ taskId, resourceId, name }: { taskId: stri
 
   const text = preview?.text ?? ''
   const extension = materialExtension(name)
-  const renderMarkdown = !preview?.windowed && ['md', 'markdown'].includes(extension)
+  const renderMarkdown = !raw && !preview?.windowed && ['md', 'markdown'].includes(extension)
   const delimiter = extension === 'csv' ? ',' : extension === 'tsv' ? '\t' : null
   const table = useMemo(() => delimiter && !preview?.windowed && !raw ? materialTable(text, delimiter, !!preview?.cursor) : null, [delimiter, preview, raw, text])
   const showTable = !!table?.rows.length
   const renderSource = !!extension && !['txt', 'md', 'markdown'].includes(extension)
   const html = useMemo(() => renderMarkdown ? markdown.render(text) : '', [renderMarkdown, text])
   function restart() { setPreview(null); setRequest({ cursor: null }) }
+  const selectText = () => {
+    const selection = window.getSelection(), node = textNode.current
+    if (!preview || preview.windowed || !node || !selection?.rangeCount || selection.isCollapsed) { setGuideError('请在原文中选中一段文字。'); return }
+    const range = selection.getRangeAt(0)
+    if (!node.contains(range.startContainer) || !node.contains(range.endContainer)) { setGuideError('请只选择这份材料中的文字。'); return }
+    const prefix = document.createRange(), encoder = new TextEncoder()
+    prefix.selectNodeContents(node); prefix.setEnd(range.startContainer, range.startOffset)
+    const start = encoder.encode(prefix.toString()).length, end = start + encoder.encode(range.toString()).length
+    if (end <= start || end - start > 2048) { setGuideError('请选择更短的一段文字。'); return }
+    setGuideError(''); onGuide?.({ resource_id: resourceId, version: preview.version, start, end })
+  }
 
   return <section className="material-text-preview" aria-label="材料正文" aria-busy={busy}>
     {error && <p role="alert" className="error">{error} <button onClick={() => setRequest({ ...request })}>重试</button>{request.cursor && <button onClick={restart}>从头读取</button>}</p>}
     {!preview && busy && <p className="record-caption" role="status">正在读取正文…</p>}
     {preview && (text.length ? <>
+      {onGuide && !preview.windowed && <div className="inline-actions">
+        {(renderMarkdown || showTable) ? <button onClick={() => setRaw(true)}>选择原文片段</button>
+          : <button type="button" onMouseDown={event => event.preventDefault()} onClick={selectText}>就所选文字提问</button>}
+        {guideError && <span role="status">{guideError}</span>}
+      </div>}
       {delimiter && !preview.windowed && (showTable || raw) && <div className="material-format-tools">
         {showTable && table.clipped && <span>显示前 {table.rows.length} 行，每行最多 16 列</span>}
         <button disabled={busy} onClick={() => setRaw(!raw)}>{raw ? '返回表格' : '查看原文'}</button>
@@ -62,6 +81,7 @@ export function MaterialTextPreview({ taskId, resourceId, name }: { taskId: stri
       {showTable ? <div className="material-table-scroll" role="region" aria-label="表格滚动区域" tabIndex={0}>
         <table aria-label="表格预览"><tbody>{table.rows.map((row, i) => <tr key={i}>{row.map((cell, j) => <td key={j}>{cell}</td>)}</tr>)}</tbody></table>
       </div> : renderMarkdown ? <div className="material-markdown" dangerouslySetInnerHTML={{ __html: html }} />
+        : onGuide && !preview.windowed ? <pre className={renderSource ? 'material-code' : 'record-value-text'} ref={textNode} tabIndex={0}>{text}</pre>
         : renderSource ? <pre className="material-code"><code>{text}</code></pre>
         : <div className="record-value-text">{text}</div>}
     </> : <p className="muted">文件没有正文。</p>)}

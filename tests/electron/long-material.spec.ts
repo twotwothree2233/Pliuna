@@ -1,10 +1,11 @@
+import { sendTestRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 import { randomUUID } from 'node:crypto'
-import { modelServer, synthetic, hostToolStream, toolStream, frame } from '../helpers/model-server'
+import { modelServer, synthetic, toolStream, frame } from '../helpers/model-server'
 const electronPath: string = createRequire(import.meta.url)('electron')
 
 test('long plaintext selection, independent tail evidence, request accounting and isolated restart reuse', async () => {
@@ -18,22 +19,19 @@ test('long plaintext selection, independent tail evidence, request accounting an
     const last = body.messages.at(-1)
     if (last.role !== 'tool') {
       if (firstRun) expect(JSON.stringify(body.messages)).not.toContain(marker)
-      toolStream(res, 'read', { kind: 'resource', id: resource, max_chars: 32000, selection: firstRun ? { view: 'text' } : { view: 'text', find: marker } })
-      return
+      return toolStream(res, 'read_request_material', { resource_id: resource, ...(firstRun ? {} : { tail: true }) }, '', 'first-material-read')
     }
-    const result = JSON.parse(last.content).data
-    expect(result.content_selection).toBe(true)
-    if (!firstRun) {
-      expect(result.completion.search_complete).toBe(true)
-      expect(result.data.matches).toHaveLength(1)
-      expect(result.data.matches[0].text).toContain(marker)
+    const result = JSON.parse(last.content)
+    expect(result.status, JSON.stringify(result)).toBe('ok')
+    const part = result.data
+    if (last.tool_call_id === 'first-material-read' && firstRun) {
+      expect(part.start_offset).toBe(0)
+      expect(part.text).not.toContain(marker)
+      expect(part.next_offset).toBe(part.end_offset)
+      return toolStream(res, 'read_request_material', { resource_id: resource, version: part.version, tail: true }, '', 'tail-call')
     }
-    if (result.next_cursor) {
-      expect(result.actual_range.chars).toBe(32000); expect(result.data.text).toHaveLength(32000)
-      hostToolStream(res, 'read', { target: { kind: 'resource', id: resource }, cursor: result.next_cursor }, '', 'tail-call')
-      return
-    }
-    if (firstRun) expect(result.data.text).toContain(marker)
+    expect(part.text).toContain(marker)
+    expect(part.next_offset).toBeNull()
     res.writeHead(200, { 'content-type': 'text/event-stream' })
     res.end(frame({ role: 'assistant', content: 'Read tail evidence: ' + marker }) + `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: { prompt_tokens: 123, completion_tokens: 7 } })}\n\n` + 'data: [DONE]\n\n')
   })
@@ -41,7 +39,7 @@ test('long plaintext selection, independent tail evidence, request accounting an
   let app = await launch(), page = await app.firstWindow()
   const errors: string[] = []; page.on('pageerror', error => errors.push(error.message))
   const call = async (request: any): Promise<any> => {
-    const response = await page.evaluate(r => window.pliuna.request(r), request)
+    const response = await page.evaluate(sendTestRequest, request)
     if (!response.ok) throw Error(response.error.code)
     return response.data
   }
@@ -59,11 +57,15 @@ test('long plaintext selection, independent tail evidence, request accounting an
     expect(business).toBe(3)
     const snapshot = await call({ type: 'task.snapshot', task_id: task }), run = snapshot.runs[0].id
     const before = server.exchanges.length
+    await page.getByRole('button', { name: '更多 Agent 操作' }).click()
+    await page.getByRole('menuitem', { name: '本次请求详情' }).click()
+    await page.getByRole('button', { name: '用量', exact: true }).click()
     const usage = page.getByRole('region', { name: '单次请求用量', exact: true }).first()
     await usage.getByRole('button', { name: '查询单次请求用量', exact: true }).click()
     await expect(usage.locator('details')).toHaveCount(3)
     await usage.locator('summary').last().click(); await expect(usage).toContainText('输入 123 / 输出 7 token')
     await usage.getByRole('button', { name: '查看此请求原用量事件', exact: true }).last().click(); await expect(usage.getByLabel('原用量事件')).toContainText('model.request.accounting')
+    await page.getByRole('dialog', { name: '本次请求详情' }).getByRole('button', { name: '关闭弹窗' }).click()
     await page.getByRole('tab', { name: '材料', exact: true }).click()
     const browser = page.getByRole('region', { name: '全部资源分页浏览', exact: true })
     await browser.getByRole('button', { name: '刷新全部资源', exact: true }).click(); await browser.getByLabel('搜索全部资源已加载记录').fill(resource); await browser.locator('.material-list-row .record-row').click()
@@ -76,8 +78,8 @@ test('long plaintext selection, independent tail evidence, request accounting an
     expect(server.exchanges).toHaveLength(before)
     await app.close(); app = await launch(); page = await app.firstWindow(); await page.getByRole('button', { name: /Long material fixture/ }).click()
     expect(server.exchanges).toHaveLength(before)
-    const restored = await call({ type: 'task.query', task_id: task, query: { type: 'read', input: { target: { kind: 'run', id: run } } } })
-    expect(restored.data.accounting.requests).toHaveLength(3); expect(restored.data.accounting.requests.at(-1).usage).toEqual({ prompt_tokens: 123, completion_tokens: 7 })
+    const restored = await call({ type: 'host.run.accounting', task_id: task, run_id: run })
+    expect(restored.requests).toHaveLength(3); expect(restored.requests.at(-1).usage).toEqual({ prompt_tokens: 123, completion_tokens: 7 })
     firstRun = false
     const reuse = await call({ type: 'request.submit', task_id: task, text: 'Read the same existing resource tail again without creating or extracting anything.', model_config_id: 'long-fixture', resource_ids: [resource], import_ids: [] })
     await expect.poll(async () => (await call({ type: 'request.status', task_id: task, request_id: reuse.request_id })).run_state).toBe('completed')

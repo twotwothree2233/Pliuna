@@ -1,3 +1,4 @@
+import { closeStorageFixture, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import * as platformFiles from '../../src/platform/files'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
@@ -21,9 +22,9 @@ const journal = (): any => { const db = new Database(join(root, 'restore-control
 const database = (): Database.Database => new Database(join(root, journal().selected))
 const remove = (id = task, invalidate?: string) => store.handle({ type: 'task.delete', task_id: id, ...(invalidate ? { invalidate_recovery_id: invalidate } : {}) })
 function resource(text = 'original', title = '材料'): string {
-  vi.useFakeTimers(); const run = store.start(task, 'held', 'fixture', [])
-  const result = store.modelTool(task, run, { type: 'write', input: { type: 'resource.create', display_name: title, content: { type: 'text', text } } }) as any
-  store.handle({ type: 'run.cancel', task_id: task, run_id: run }); vi.useRealTimers(); return result.data.id
+  vi.useFakeTimers(); const run = openStorageFixture(store, task)
+  const result = fixtureStorageOperation(store, task, run, { type: 'write', input: { type: 'resource.create', display_name: title, content: { type: 'text', text } } }) as any
+  closeStorageFixture(store, task, run); vi.useRealTimers(); return result.data.id
 }
 function candidate(key = resource()): any { remove(); const r = list().items.find((r: any) => r.resource_id === key); return r }
 function prepare(id: string): string { const t = begin(); preview(id, t); return t }

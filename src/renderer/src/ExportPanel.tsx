@@ -1,13 +1,56 @@
-import React, { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { hostRequest } from './ModelSettings'
-import type { Snapshot } from '../../shared/types'
+import type { ExportFeedbackPage, ExportFeedbackReference, ExportFeedbackVersion, ExportSelection, Snapshot } from '../../shared/types'
+import type { LearningFragmentRef, LearningMaterial, LearningMaterialPage } from '../../shared/learning-presentation'
 type CatalogFragment = { id: string; category: string; selectable: boolean; personal_binding?: { answer_id: string; view_history_id: string } }
-export function ExportPanel({ snapshot, close }: { snapshot: Snapshot; close(): void }) {
-  const [job, setJob] = useState<any>(null), [busy, setBusy] = useState(false), [error, setError] = useState(''), [partial, setPartial] = useState(false), [answers, setAnswers] = useState<string[]>([]), [history, setHistory] = useState<any[]>([])
+const sourceChanged = (error: unknown) => error instanceof Error && 'code' in error && error.code === 'EXPORT_SOURCE_CHANGED'
+function FeedbackVersions({ task_id, answer_id, selected, pinned, disabled, choose }: {
+  task_id: string; answer_id: string; selected?: string; pinned?: ExportFeedbackVersion; disabled: boolean; choose(value?: string): void
+}) {
+  const [items, setItems] = useState<ExportFeedbackVersion[]>([]), [before, setBefore] = useState<number | null>(null)
+  const [pending, setPending] = useState(true), [unavailable, setUnavailable] = useState(false)
+  const serial = useRef(0)
+  async function load(cursor?: number) {
+    const turn = ++serial.current
+    setPending(true); setUnavailable(false)
+    try {
+      const page = await hostRequest<ExportFeedbackPage>({ type: 'export.feedback', task_id, answer_id, ...(cursor === undefined ? {} : { before: cursor }) })
+      if (serial.current !== turn) return
+      setItems(old => cursor === undefined ? page.items : [...old, ...page.items.filter(item => !old.some(previous => previous.feedback_id === item.feedback_id))])
+      setBefore(page.next_before)
+    } catch { if (serial.current === turn) setUnavailable(true) }
+    finally { if (serial.current === turn) setPending(false) }
+  }
+  useEffect(() => { void load(); return () => { serial.current++ } }, [task_id, answer_id])
+  const visible = pinned && !items.some(item => item.feedback_id === pinned.feedback_id) ? [...items, pinned] : items
+  return <fieldset className="export-feedback-versions">
+    <legend>反馈版本 · {answer_id.slice(0, 8)}</legend>
+    <label><input type="radio" name={`export-feedback-${answer_id}`} checked={!selected} disabled={disabled} onChange={() => choose()} />不附反馈</label>
+    {selected && !visible.some(item => item.feedback_id === selected) && <p>已选反馈 · {selected.slice(0, 8)}</p>}
+    {visible.map(item => <label key={item.feedback_id}>
+      <input type="radio" name={`export-feedback-${answer_id}`} checked={selected === item.feedback_id} disabled={disabled} onChange={() => choose(item.feedback_id)} />
+      {item.excerpt || '已确认反馈'} · {new Date(item.created_at).toLocaleString()} · {item.feedback_id.slice(0, 8)}
+    </label>)}
+    {pending && <p role="status">正在读取反馈版本…</p>}
+    {unavailable && <p role="status">暂时无法读取反馈版本。已选引用保持不变。</p>}
+    {!pending && !unavailable && !visible.length && <p>没有可选的已确认反馈。</p>}
+    <button disabled={disabled || pending} onClick={() => void load()}>刷新反馈版本</button>
+    {before !== null && <button disabled={disabled || pending} onClick={() => void load(before)}>加载更早反馈</button>}
+  </fieldset>
+}
+
+export function ExportPanel({ snapshot, initialFeedback, close }: { snapshot: Snapshot; initialFeedback?: ExportFeedbackReference; close(): void }) {
+  const [job, setJob] = useState<any>(null), [busy, setBusy] = useState(false), [error, setError] = useState(''), [partial, setPartial] = useState(false), [answers, setAnswers] = useState<string[]>(initialFeedback ? [initialFeedback.answer_id] : []), [history, setHistory] = useState<any[]>([])
   const [check, setCheck] = useState<any>(null)
+  const [loadedPreview, setLoadedPreview] = useState<string>()
+  const [feedback, setFeedback] = useState<Record<string, string>>(initialFeedback ? { [initialFeedback.answer_id]: initialFeedback.feedback_id } : {})
+  const [pinned, setPinned] = useState<ExportFeedbackVersion>()
+  const [initialValidity, setInitialValidity] = useState<'pending' | 'valid' | 'invalid'>(initialFeedback ? 'pending' : 'valid')
   const [inspection, setInspection] = useState<any>(null)
   const checkEpoch = useRef(0), checkId = useRef<string | null>(null)
   const [views, setViews] = useState(snapshot.views.map(view => view.id))
+  const [materials, setMaterials] = useState<LearningMaterial[]>([]), [materialSelection, setMaterialSelection] = useState<LearningFragmentRef[]>([])
+  const [materialPage, setMaterialPage] = useState<LearningMaterialPage | null>(null)
   const [catalog, setCatalog] = useState<{ items: {id:string;revision:number;history_id:string;fragments:CatalogFragment[]}[]; offset:number; total:number } | null>(null)
   const [fragments, setFragments] = useState<Record<string, string[]>>({})
   const [answerItems, setAnswerItems] = useState<{ id:string;created_at:string }[]>([]), [answerCursor, setAnswerCursor] = useState<string | null>(null)
@@ -15,7 +58,32 @@ export function ExportPanel({ snapshot, close }: { snapshot: Snapshot; close(): 
   const [acknowledged, setAcknowledged] = useState<string[]>([])
   const [sourceRevision] = useState(snapshot.surface.revision)
   const task_id = snapshot.task.id
-  const selection = { task_id, answer_ids: answers, view_ids: views, expected_revision: sourceRevision, fragment_selection: views.map(view_id => ({ view_id, fragment_ids: fragments[view_id] ?? [] })) }
+  const count = views.length + materialSelection.length
+  const selection: ExportSelection = { task_id, answer_ids: answers, feedback_ids: answers.flatMap(id => feedback[id] ? [feedback[id]] : []),
+    ...(views.length ? { view_ids: views, expected_revision: sourceRevision, fragment_selection: views.map(view_id => ({ view_id, fragment_ids: fragments[view_id] ?? [] })) } : {}),
+    ...(materialSelection.length ? { material_selection: materialSelection } : {}) }
+  const initialSelected = initialFeedback && feedback[initialFeedback.answer_id] === initialFeedback.feedback_id
+  const canPrepare = !busy && count > 0 && (!views.length || !!catalog) && (!initialSelected || initialValidity === 'valid')
+  const visibleAnswers = initialFeedback && !answerItems.some(item => item.id === initialFeedback.answer_id)
+    ? [{ id: initialFeedback.answer_id, created_at: '' }, ...answerItems] : answerItems
+  useEffect(() => {
+    if (!initialFeedback) return
+    let active = true
+    void hostRequest<ExportFeedbackPage>({ type: 'export.feedback', task_id, ...initialFeedback }).then(page => {
+      if (!active) return
+      const hit = page.items.find(item => item.feedback_id === initialFeedback.feedback_id)
+      setPinned(hit); setInitialValidity(hit ? 'valid' : 'invalid')
+    }).catch(() => { if (active) setInitialValidity('invalid') })
+    return () => { active = false }
+  }, [task_id, initialFeedback])
+  function chooseFeedback(answer: string, version?: string) {
+    setFeedback(old => {
+      const next = { ...old }
+      if (version) next[answer] = version
+      else delete next[answer]
+      return next
+    })
+  }
   const selectionKey = JSON.stringify(selection)
   const visibleCheck = check?.key === selectionKey ? check : null
   async function cancelInspection() {
@@ -72,35 +140,93 @@ export function ExportPanel({ snapshot, close }: { snapshot: Snapshot; close(): 
   }, [inspection?.id, inspection?.phase, selectionKey])
   const reload = async () => setHistory(await hostRequest<any[]>({ type: 'export.list', task_id }))
   async function loadCatalog(offset = 0) { const page = await hostRequest<NonNullable<typeof catalog>>({ type: 'export.catalog', task_id, offset, expected_revision: sourceRevision }); setCatalog(page); setFragments(old => { const next = { ...old }; for (const view of page.items) if (!next[view.id]) next[view.id] = view.fragments.filter(f => f.category === 'learning').map(f => f.id); return next }) }
-  async function loadAnswers(more = false) {
-    const page = await hostRequest<any>({ type: 'task.query', task_id, query: { type: 'list', input: { kind: 'answer', limit: 50, ...(more && answerCursor ? { cursor: answerCursor } : {}) } } })
-    setAnswerItems(old => more ? [...old, ...page.items].slice(-200) : page.items); setAnswerCursor(page.next_cursor)
+  async function loadMaterials(before?: number) {
+    const page = await hostRequest<LearningMaterialPage>({ type: 'host.learning.materials', task_id, ...(before === undefined ? {} : { before }) })
+    if (!alive.current) return
+    setMaterialPage(page)
+    setMaterials(old => before === undefined ? page.materials : [...old, ...page.materials.filter(material => !old.some(item => item.document_id === material.document_id))])
+    if (before === undefined) setMaterialSelection(page.materials.slice(0, 50 - views.length).map(({ document_id, version }) => ({ document_id, version })))
   }
-  useEffect(() => { alive.current = true; void Promise.all([reload(), loadCatalog(), loadAnswers()]).catch(e => setError(String(e))); return () => { alive.current = false } }, [task_id])
+  async function loadAnswers(more = false) {
+    const page = await hostRequest<any>({ type: 'export.answers', task_id, ...(more && answerCursor ? { cursor: answerCursor } : {}) })
+    setAnswerItems(old => more ? [...old, ...page.items.filter((item: { id: string }) => !old.some(entry => entry.id === item.id))] : page.items); setAnswerCursor(page.next_cursor)
+  }
+  useEffect(() => { alive.current = true; void Promise.all([reload(), loadCatalog(), loadAnswers(), loadMaterials()]).catch(e => setError(String(e))); return () => { alive.current = false } }, [task_id])
   async function status(id: string) {
     const epoch = queryEpoch.current
     const next = await hostRequest<any>({ type: 'export.status', task_id, operation_id: id })
     const result = next.phase === 'preview' ? await hostRequest<any>({ type: 'export.preview', task_id, operation_id: id }) : next
     if (alive.current && epoch === queryEpoch.current) setJob(result)
   }
+  function previewError(error: unknown, id?: string) {
+    queryEpoch.current++
+    setJob((old: any) => old && (!id || old.id === id) ? { ...old, html: undefined, sourceInvalid: old.sourceInvalid || sourceChanged(error) } : old)
+    setLoadedPreview(undefined)
+    setError(String(error))
+  }
   useEffect(() => {
-    if (job?.phase !== 'preparing') return
+    const { id, phase, html } = job ?? {}
+    if (!(phase === 'preparing' && !busy) && !(phase === 'preview' && html)) return
     let active = true, timer: ReturnType<typeof setTimeout>
-    const poll = async () => { try { if (active) await status(job.id) } catch (e) { if (active) setError(String(e)) }; if (active) timer = setTimeout(poll, 500) }
-    timer = setTimeout(poll, 100)
+    const epoch = queryEpoch.current, current = () => active && alive.current && epoch === queryEpoch.current
+    const poll = async () => {
+      if (!current()) return
+      try {
+        if (phase === 'preparing') {
+          await status(id)
+          if (current()) setError('')
+        }
+        else {
+          const next = await hostRequest<any>({ type: 'export.status', task_id, operation_id: id })
+          if (current() && next.phase !== 'preview') { setLoadedPreview(undefined); setJob(next) }
+        }
+      } catch (error) {
+        if (!current()) return
+        if (phase === 'preview' || sourceChanged(error)) { previewError(error, id); return }
+        setError(String(error))
+      }
+      if (current()) timer = setTimeout(poll, phase === 'preparing' ? 500 : 1000)
+    }
+    timer = setTimeout(poll, phase === 'preparing' ? 100 : 1000)
     return () => { active = false; clearTimeout(timer) }
-  }, [job?.id, job?.phase])
-  async function act(work: () => Promise<void>) { queryEpoch.current++; setBusy(true); setError(''); try { await work(); await reload() } catch (e) { setError(String(e)) } finally { queryEpoch.current++; setBusy(false) } }
+  }, [task_id, job?.id, job?.phase, Boolean(job?.html), busy])
+  async function act(work: () => Promise<void>) {
+    queryEpoch.current++; setBusy(true); setError('')
+    try { await work(); await reload() }
+    catch (e) {
+      if (sourceChanged(e)) previewError(e)
+      else setError(String(e))
+    } finally { queryEpoch.current++; setBusy(false) }
+  }
   async function dismiss() {
     close()
   }
   return <div className="overlay"><section className="modal export-panel" role="dialog" aria-modal="true" aria-label="导出离线材料"><h2>导出离线材料</h2>
     <p>固定已发布内容版本，不调用模型或插件。默认排除个人作答、反馈和未提交草稿；正文和图片仍可能包含个人信息，请检查预览。</p>
     {error && <p role="alert" className="error">{error}</p>}
-    {!job && <><fieldset><legend>跨页选择已发布内容（最多 50 项，已选 {views.length} 项）</legend>{catalog?.items.map((view, index) => <div key={view.id}><label><input type="checkbox" checked={views.includes(view.id)} disabled={busy || (!views.includes(view.id) && views.length >= 50)} onChange={event => setViews(old => event.target.checked ? [...old, view.id] : old.filter(id => id !== view.id))} />内容 {catalog.offset + index + 1} · 版本 {view.revision}</label>{views.includes(view.id) && view.fragments.map(f => <label key={f.id}><input type="checkbox" checked={(fragments[view.id] ?? []).includes(f.id)} disabled={busy || !f.selectable} onChange={e => setFragments(old => ({ ...old, [view.id]: e.target.checked ? [...(old[view.id] ?? []), f.id] : (old[view.id] ?? []).filter(id => id !== f.id) }))} />片段 {f.id} · {f.category}{f.personal_binding ? ` · 需另选正式作答 ${f.personal_binding.answer_id.slice(0, 8)}（附原题）` : f.category !== 'learning' ? ' · 缺少绑定或分类，不可选择' : ''}</label>)}</div>)}{catalog && <><p>共 {catalog.total} 项，翻页保留选择；内容版本变化时请关闭后重新选择。</p><button disabled={busy || catalog.offset === 0} onClick={() => void act(() => loadCatalog(Math.max(0, catalog.offset - 20)))}>上一页导出内容</button><button disabled={busy || catalog.offset + catalog.items.length >= catalog.total} onClick={() => void act(() => loadCatalog(catalog.offset + 20))}>下一页导出内容</button></>}</fieldset><details><summary>可选：附带已提交作答（已选 {answers.length} 份）</summary>{answerItems.map((a, i) => <label key={a.id}><input type="checkbox" checked={answers.includes(a.id)} disabled={busy || (!answers.includes(a.id) && answers.length >= 50)} onChange={e => setAnswers(old => e.target.checked ? [...old, a.id] : old.filter(x => x !== a.id))} />{new Date(a.created_at).toLocaleString()} · {a.id.slice(0, 8)} · 原题版本绑定</label>)}{answerCursor && <button disabled={busy} onClick={() => void act(() => loadAnswers(true))}>加载更多可选作答</button>}</details><button disabled={busy || !catalog || !views.length || inspection?.exited === false} onClick={() => void inspectSelection()}>检查当前导出选择</button>{inspection && <section aria-label="后台预检状态"><p role="status">预检状态：{({ starting: '启动中', checking: '检查中', cancelling: '取消中，等待线程退出', cancelled: '已取消，线程已退出', ready: '检查完成', failed: '检查失败', invalidated: '来源已变化，请重新检查' } as Record<string, string>)[inspection.phase]}{inspection.phase === 'checking' ? '；可继续选择或关闭面板' : ''}</p><button disabled={inspection.phase !== 'checking'} onClick={() => void cancelInspection().catch(e => setError(String(e)))}>取消本次检查</button></section>}{visibleCheck && <section aria-label="导出选择检查"><p role="status">{visibleCheck.complete ? '完整性检查通过' : '存在遗漏，完整导出受阻'} · {visibleCheck.issue_count} 项诊断</p><p>包含已选作答的冻结原题；修改当前内容不会修改旧原题。检查不创建作业，保存前仍会重新核验。</p><ul>{visibleCheck.issues.map((issue: any, i: number) => <li key={i}>{issue.source === 'composition' ? '成稿范围' : <>{issue.source === 'original_question' ? '冻结原题' : '当前内容'} · View {issue.view_id} · 版本 {issue.revision} · 历史 {issue.history_id}</>} · {issue.code}{issue.fragment_id ? ` · 片段 ${issue.fragment_id}` : ''}{issue.element_id ? ` · 元素 ${issue.element_id}` : ''}{issue.node_path !== undefined ? ` · 节点 ${issue.node_path}` : ''}</li>)}</ul>{visibleCheck.next_offset !== null && <button disabled={busy} onClick={() => void act(() => inspectSelection(visibleCheck.next_offset))}>加载更多诊断</button>}</section>}<button disabled={busy || !catalog || !views.length} onClick={() => void act(async () => { setJob(await hostRequest({ type: 'export.prepare', ...selection })); setPartial(false) })}>固定快照并预览</button></>}
-    {job && <><p role="status">导出状态：{job.phase} · {job.bytes ?? 0} 字节</p>{job.selection && <p>已固定范围版本 {job.selection.composition_version ?? '尚未建立'} · {job.selection.state === 'complete' ? '完整工作版' : '部分工作版'} · {job.selection.unresolved_count} 项缺项 · {job.selection.omitted_count} 个未完整选择片段</p>}{job.html && <iframe title="固定快照离线预览" sandbox="" srcDoc={job.html} style={{ width: '100%', height: 300, border: '1px solid var(--line)' }} />}
+    {initialSelected && initialValidity === 'invalid' && <p role="alert">原反馈已不可用或无法核对。请重新选择反馈。</p>}
+    {!job && <><fieldset><legend>已发布内容（最多 50 项，已选 {count} 项）</legend>
+      {materials.map(({ document_id, version, title }) => {
+        const checked = materialSelection.some(item => item.document_id === document_id)
+        return <div key={document_id}><label><input type="checkbox" checked={checked} disabled={busy || (!checked && count >= 50)} onChange={event => {
+          const selected = event.target.checked
+          setMaterialSelection(old => selected ? [...old, { document_id, version }] : old.filter(item => item.document_id !== document_id))
+        }} />{title}</label></div>
+      })}
+      {materialPage?.next_before != null && <button disabled={busy} onClick={() => void act(() => loadMaterials(materialPage.next_before!))}>加载更多学习材料</button>}
+      {materialPage && !materials.length && catalog?.total === 0 && materialPage.next_before === null && <p>暂无可导出的已发布内容。</p>}
+      {catalog?.items.map((view, index) => <div key={view.id}><label><input type="checkbox" checked={views.includes(view.id)} disabled={busy || (!views.includes(view.id) && count >= 50)} onChange={event => setViews(old => event.target.checked ? [...old, view.id] : old.filter(id => id !== view.id))} />内容 {catalog.offset + index + 1} · 版本 {view.revision}</label>{views.includes(view.id) && view.fragments.map(f => <label key={f.id}><input type="checkbox" checked={(fragments[view.id] ?? []).includes(f.id)} disabled={busy || !f.selectable} onChange={e => setFragments(old => ({ ...old, [view.id]: e.target.checked ? [...(old[view.id] ?? []), f.id] : (old[view.id] ?? []).filter(id => id !== f.id) }))} />片段 {f.id} · {f.category}{f.personal_binding ? ` · 需另选正式作答 ${f.personal_binding.answer_id.slice(0, 8)}（附原题）` : f.category !== 'learning' ? ' · 缺少绑定或分类，不可选择' : ''}</label>)}</div>)}{!!catalog?.total && <><p>共 {catalog.total} 项，翻页保留选择；内容版本变化时请关闭后重新选择。</p><button disabled={busy || catalog.offset === 0} onClick={() => void act(() => loadCatalog(Math.max(0, catalog.offset - 20)))}>上一页导出内容</button><button disabled={busy || catalog.offset + catalog.items.length >= catalog.total} onClick={() => void act(() => loadCatalog(catalog.offset + 20))}>下一页导出内容</button></>}</fieldset><details open={initialFeedback ? true : undefined}><summary>可选：附带已提交作答（已选 {answers.length} 份）</summary>{visibleAnswers.map(a => <div key={a.id}>
+      <label><input type="checkbox" checked={answers.includes(a.id)} disabled={busy || (!answers.includes(a.id) && answers.length >= 50)} onChange={e => {
+        const checked = e.target.checked
+        setAnswers(old => checked ? [...old, a.id] : old.filter(x => x !== a.id))
+        if (!checked) chooseFeedback(a.id)
+      }} />{a.created_at ? new Date(a.created_at).toLocaleString() : '原作答'} · {a.id.slice(0, 8)} · 原题版本绑定</label>
+      {answers.includes(a.id) && <FeedbackVersions task_id={task_id} answer_id={a.id} selected={feedback[a.id]}
+        pinned={a.id === initialFeedback?.answer_id ? pinned : undefined} disabled={busy} choose={version => chooseFeedback(a.id, version)} />}
+    </div>)}{answerCursor && <button disabled={busy} onClick={() => void act(() => loadAnswers(true))}>加载更多可选作答</button>}</details><button disabled={!canPrepare || inspection?.exited === false} onClick={() => void inspectSelection()}>检查当前导出选择</button>{inspection && <section aria-label="后台预检状态"><p role="status">预检状态：{({ starting: '启动中', checking: '检查中', cancelling: '取消中，等待线程退出', cancelled: '已取消，线程已退出', ready: '检查完成', failed: '检查失败', invalidated: '来源已变化，请重新检查' } as Record<string, string>)[inspection.phase]}{inspection.phase === 'checking' ? '；可继续选择或关闭面板' : ''}</p><button disabled={inspection.phase !== 'checking'} onClick={() => void cancelInspection().catch(e => setError(String(e)))}>取消本次检查</button></section>}{visibleCheck && <section aria-label="导出选择检查"><p role="status">{visibleCheck.complete ? '完整性检查通过' : '存在遗漏，完整导出受阻'} · {visibleCheck.issue_count} 项诊断</p><p>包含已选作答的冻结原题；修改当前内容不会修改旧原题。检查不创建作业，保存前仍会重新核验。</p><ul>{visibleCheck.issues.map((issue: any, i: number) => <li key={i}>{issue.source === 'composition' ? '成稿范围' : issue.source === 'learning_material' ? issue.title : <>{issue.source === 'original_question' ? '冻结原题' : '当前内容'} · View {issue.view_id} · 版本 {issue.revision} · 历史 {issue.history_id}</>} · {issue.code}{issue.block_id ? ` · 段落 ${issue.block_id}` : ''}{issue.fragment_id ? ` · 片段 ${issue.fragment_id}` : ''}{issue.element_id ? ` · 元素 ${issue.element_id}` : ''}{issue.node_path !== undefined ? ` · 节点 ${issue.node_path}` : ''}</li>)}</ul>{visibleCheck.next_offset !== null && <button disabled={busy} onClick={() => void act(() => inspectSelection(visibleCheck.next_offset))}>加载更多诊断</button>}</section>}<button disabled={!canPrepare} onClick={() => void act(async () => { setJob(await hostRequest({ type: 'export.prepare', ...selection })); setPartial(false) })}>固定快照并预览</button></>}
+    {job && <><p role="status">导出状态：{job.phase} · {job.bytes ?? 0} 字节{job.phase === 'failed' && job.reason ? ` · ${job.reason}` : ''}</p>{job.selection && <p>已固定范围版本 {job.selection.composition_version ?? '尚未建立'} · {job.selection.state === 'complete' ? '完整工作版' : '部分工作版'} · {job.selection.unresolved_count} 项缺项 · {job.selection.omitted_count} 个未完整选择片段</p>}{job.html && <iframe key={job.id} title="固定快照离线预览" sandbox="" srcDoc={job.html} onLoad={() => setLoadedPreview(job.id)} style={{ width: '100%', height: 300, border: '1px solid var(--line)' }} />}
       {job.issues?.length > 0 && <><p className="error">完整导出被以下遗漏阻止：</p><ul>{job.issues.map((issue: string, i: number) => <li key={i}>{issue}</li>)}</ul><label><input type="checkbox" checked={partial} onChange={e => setPartial(e.target.checked)} />我确认部分导出，文件内保留遗漏提示</label></>}
-      <button disabled={busy || job.phase !== 'preview' || Boolean(job.issues?.length && !partial)} onClick={() => void act(async () => { const next = await hostRequest<any>({ type: 'export.save', task_id, operation_id: job.id, partial }); if (!next.cancelled) setJob(next) })}>选择位置并保存 HTML</button>
+      <button disabled={busy || job.phase !== 'preview' || !job.html || loadedPreview !== job.id || job.sourceInvalid || Boolean(job.issues?.length && !partial)} onClick={() => void act(async () => { const next = await hostRequest<any>({ type: 'export.save', task_id, operation_id: job.id, partial }); if (!next.cancelled) setJob(next) })}>选择位置并保存 HTML</button>
       <button disabled={busy} onClick={() => void act(async () => { await status(job.id) })}>查询原导出结果</button>
       <button disabled={busy || !['preview', 'preparing', 'interrupted'].includes(job.phase)} onClick={() => void act(async () => { await hostRequest({ type: 'export.cancel', task_id, operation_id: job.id }); setJob(null) })}>取消并释放本次快照</button>
     </>}

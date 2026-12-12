@@ -311,7 +311,7 @@ function monty(custom?: MontyRunner) {
   const db = database(), records = vi.fn(() => 'record'), references = vi.fn(), validRun = vi.fn()
   const storage = { publish: vi.fn(), commit: vi.fn(), failed: vi.fn() }
   const runner = vi.fn<MontyRunner>(custom ?? ((_assets, _input, _signal, _runtime, started) => { started(123); return { result: Promise.resolve(montyOutput), async stop() {} } }))
-  const manager = new MontyCalls(db, '/unused', storage as unknown as StorageLifecycle, validRun, references, records, process.execPath, true, runner, () => ({ binary: 'binary', native: 'native', binary_sha256: 'synthetic', runner: 'runner' }))
+  const manager = new MontyCalls(db, storage as unknown as StorageLifecycle, validRun, references, records, process.execPath, true, runner, () => ({ binary: 'binary', native: 'native', binary_sha256: 'synthetic', runner: 'runner' }))
   cleanups.push(() => manager.shutdown())
   const call = (origin?: MontyCallSource) => manager.call('task', 'run', { code: 'result = 17', inputs: {} }, [], new AbortController().signal, origin) as Promise<Record<string, any>>
   return { db, records, references, validRun, storage, runner, manager, call }

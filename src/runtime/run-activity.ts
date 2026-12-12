@@ -6,6 +6,16 @@ type Item = Omit<RunActivity['items'][number], 'blocked_by_error'> & { sequence:
 
 // Project only status metadata. Tool arguments, results and reply bodies stay in their original records.
 export function runActivity(db: Database.Database, task: string, run: string): RunActivity {
+  const harness = db.prepare(`SELECT substr(json_extract(r.payload_json,'$.text'),1,120) text FROM harness_runs h
+    JOIN records r ON r.id=h.input_record_id AND r.task_id=h.task_id WHERE h.task_id=? AND h.id=? AND h.engine='harness'`).get(task, run) as { text: string } | undefined
+  if (harness) {
+    const rows = db.prepare(`SELECT CAST(e.cursor AS TEXT) id,CASE WHEN e.kind='delivery.confirmed' THEN 'reply' ELSE 'tool' END type,
+      CASE WHEN e.kind='delivery.confirmed' THEN 'reply' ELSE 'call' END name,NULL operation,NULL target_kind,NULL target_id,
+      c.tool label, CASE WHEN e.kind='delivery.confirmed' OR c.status IN ('ok','reused') THEN 'success' ELSE 'not_executed' END execution,
+      NULL delivery,c.code error FROM harness_events e LEFT JOIN harness_call_receipts c ON e.ref_id=c.work_id||':'||c.round||':'||c.ordinal
+      WHERE e.run_id=? AND e.kind IN ('delivery.confirmed','call.settled') ORDER BY e.cursor DESC LIMIT 3`).all(run) as RunActivity['items']
+    return { request: harness.text, items: rows.reverse() }
+  }
   const request = db.prepare(`SELECT substr(json_extract(r.payload_json,'$.text'),1,121) text FROM runs c
     JOIN records r ON r.task_id=c.task_id AND r.id=COALESCE(${runMessage('c')},
       (SELECT u.id FROM records u WHERE u.task_id=c.task_id AND u.kind='message.user'

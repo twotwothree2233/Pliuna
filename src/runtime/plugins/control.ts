@@ -127,6 +127,7 @@ export class PluginControl {
     this.assertOpen()
     return this.availableIn(this.state, task, digest)
   }
+  authorizationRevision(): number { this.assertOpen(); return this.revision }
   private availableIn(state: PluginControlState, task: string, digest: string): boolean {
     const packages = new Map(state.packages.map(p => [p.digest, p]))
     const enabled = state.enabled.filter(e => e.task_id === null || e.task_id === task)

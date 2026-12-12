@@ -34,12 +34,14 @@ export async function saveExport(target: string, expected: Identity | null, hook
     await flushDirectory(await realpath(dirname(target)))
     return await hooks.finish('saved', null)
   } catch (error) {
-    if (!begun) throw Error('EXPORT_NOT_STARTED')
+    const failure = error as { code?: string; message?: string }
+    const code = failure?.code ?? failure?.message ?? ''
+    if (!begun) throw Error(code === 'EXPORT_SOURCE_CHANGED' ? code : 'EXPORT_NOT_STARTED')
     uncertain = published || (error instanceof FilePublicationError && error.outcome !== 'not-published')
     if (!published && created) {
       try { if (!same(await identity(temporary), created)) uncertain = true; else await unlink(temporary) } catch { uncertain = true }
     }
-    const message = (error as Error).message, reason = /^EXPORT_[A-Z_]+$/.test(message) ? message : 'EXPORT_SAVE_FAILED'
+    const reason = /^EXPORT_[A-Z_]+$/.test(code) ? code : 'EXPORT_SAVE_FAILED'
     try { return await hooks.finish(uncertain ? 'unknown' : 'failed', reason) } catch { throw Error('EXPORT_SAVE_UNKNOWN') }
   }
 }

@@ -3,7 +3,7 @@ import { defaultWorkspace, fitWorkspace, maximumPaneWidth, paneMinimum, resizeWo
 import { shortcutLabel } from './desktop-platform'
 import { WorkspaceIcon } from './WorkspaceIcon'
 
-export interface WorkspaceHandle { showContent(): void; showAgent(focusComposer?: boolean): void }
+export interface WorkspaceHandle { showContent(): void; showAgent(): void }
 interface LayoutControls {
   narrow: boolean
   contentVisible: boolean
@@ -17,6 +17,7 @@ interface LayoutControls {
 const LayoutContext = createContext<LayoutControls | null>(null)
 function useLayoutControls() { const controls = useContext(LayoutContext); if (!controls) throw new Error('Workspace controls require WorkspaceLayout'); return controls }
 export function useWorkspaceContentVisible() { return useLayoutControls().contentVisible }
+export function useAgentVisible() { return useLayoutControls().visible('right') }
 const paneName = { left: '任务栏', right: 'Agent 栏' }
 
 export function PaneToggle({ side, pending = 0 }: { side: PaneSide; pending?: number }) {
@@ -83,11 +84,10 @@ export const WorkspaceLayout = forwardRef<WorkspaceHandle, Props>(function Works
   }, [geometry.leftDock, geometry.rightDock, narrow, page])
   useImperativeHandle(ref, () => ({
     showContent: () => setPage('content'),
-    showAgent: (focusComposer = true) => {
+    showAgent: () => {
       const next = { ...state.current.preferences, rightOpen: true }
       if (state.current.narrow) setPage('right')
       else setPreferences(next)
-      if (focusComposer) requestAnimationFrame(() => body.current?.querySelector<HTMLTextAreaElement>('#message')?.focus())
     }
   }), [])
   function resize(side: PaneSide | 'center', value: number) {
