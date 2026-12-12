@@ -42,6 +42,7 @@ const tool = (id: string, args: string, name = 'list_request_materials'): ToolCa
 const read = (id: string, resource_id: string, extra: Record<string, unknown> = {}) => tool(id, JSON.stringify({ resource_id, ...extra }), 'read_request_material')
 const result = (messages: ChatMessage[], id: string) => JSON.parse(messages.find(message => message.tool_call_id === id)!.content!)
 const group = (...calls: ToolCall[]): Completion => ({ ...text(''), calls, finish: 'tool_calls' })
+const finished = group(tool('finish-work', '{}', 'finish_work'))
 type DelegationAttention = { questions: { child_key: string; question_id: string; question?: string; state: string }[]; waiting_for?: { key: string; questions: string[] }[];
   results?: { key: string; state: string; outcome?: string; text?: string; candidate_ids?: string[] }[] }
 function delegationAttention(messages: readonly ChatMessage[]): DelegationAttention | undefined {
@@ -157,7 +158,7 @@ function setup(content: Partial<RuntimeFeatures> = {}, modelConfiguration: impor
 }
 
 const candidateFeatures = runtimeFeatures({ PLIUNA_LEARNING_ENTRY: 'agent-authority' })
-const candidatePublish = (value: string) => group(tool('formal-output', JSON.stringify({ title: 'Candidate material', text: value, finish: true }), 'publish_learning_material'))
+const candidatePublish = (value: string) => group(tool('formal-output', JSON.stringify({ title: 'Candidate material', text: value }), 'publish_learning_material'))
 const legacyInputs = (s: ReturnType<typeof setup>) => s.db().prepare('SELECT count(*) FROM runner_inputs').pluck().get()
 const noLegacyDispatch = (s: ReturnType<typeof setup>, previous: unknown = 0) => {
   expect(legacyInputs(s)).toBe(previous)
@@ -248,6 +249,7 @@ it.each([false, true])('hands off a waiting tool slot and rechecks permission on
     if (!granted) throw new ContractError('FIXTURE_REVOKED', 'Approval access was revoked')
   } } }), fixtureTool('fixture_busy', async (_input, _signal, scope) => { other(); await busy.promise; scope.valid(); return 'other' }))
   s.complete.mockImplementation(async (_config, _key, messages) => {
+    if (messages.some(item => item.tool_call_id === 'formal-output')) return finished
     if (messages.some(item => item.tool_call_id === 'wait')) return candidatePublish('Original request finished.')
     if (messages.some(item => item.tool_call_id === 'busy')) return text('')
     if (messages.some(item => item.role === 'user' && item.content?.includes('Other run'))) return group(tool('busy', '{}', 'fixture_busy'))
@@ -304,13 +306,14 @@ it('delivers a formal study material through SSE after a long tool and a 33-call
     }, { interruptibleRead: true }))
     const ids = Array.from({ length: 33 }, (_, index) => `read-${index}`)
     const queues = [group(tool('long-read', '{}', 'fixture_slow_read')), group(...ids.map(id => tool(id, '{}', 'fixture_batched_read'))),
-      candidatePublish('Durable study material after all reads.')]
+      candidatePublish('Durable study material after all reads.'), finished]
     const gateway = new ChatAdapter(async (_url, init) => {
       const wire = JSON.parse(String(init?.body)), next = queues.shift()!
       expect(wire).not.toHaveProperty('max_tokens')
       expect(wire).not.toHaveProperty('max_completion_tokens')
-      if (queues.length === 1) expect(result(wire.messages, 'long-read')).toMatchObject({ status: 'ok', data: { prepared: true } })
-      if (!queues.length) expect(ids.map(id => result(wire.messages, id).status)).toEqual(ids.map(() => 'ok'))
+      if (queues.length === 2) expect(result(wire.messages, 'long-read')).toMatchObject({ status: 'ok', data: { prepared: true } })
+      if (queues.length === 1) expect(ids.map(id => result(wire.messages, id).status)).toEqual(ids.map(() => 'ok'))
+      if (!queues.length) expect(result(wire.messages, 'formal-output')).toMatchObject({ status: 'ok', delivery: { state: 'confirmed' } })
       const fragments = next.calls.map((call, index) => ({ ...call, index: index * 3000 })).reverse()
       return new Response(frame({ tool_calls: fragments }) + frame({}, 'tool_calls') + 'data: [DONE]\n\n', { headers: { 'content-type': 'text/event-stream' } })
     })
@@ -328,7 +331,7 @@ it('delivers a formal study material through SSE after a long tool and a 33-call
       { request: s.status(request), before: [], after: [document], receipts, replies: [] })
     expect(facts).toMatchObject({ delivery: 'delivered', status: 'pass', duplicate: false, unintended: false })
     expect(new Set(visits).size).toBe(33)
-    expect(s.db().prepare("SELECT count(*) FROM harness_call_receipts c JOIN harness_work w ON w.id=c.work_id WHERE w.run_id=? AND c.status='ok'").pluck().get(request.run_id)).toBe(35)
+    expect(s.db().prepare("SELECT count(*) FROM harness_call_receipts c JOIN harness_work w ON w.id=c.work_id WHERE w.run_id=? AND c.status='ok'").pluck().get(request.run_id)).toBe(36)
     expect(s.db().prepare("SELECT count(*) FROM harness_attempts WHERE state='active'").pluck().get()).toBe(0)
   } finally { vi.useRealTimers() }
 })
@@ -338,7 +341,7 @@ it('uses only the candidate entry with no marker, configured fixtures, errors an
   const submit = (fields: Record<string, unknown> = {}) => s.host('request.submit', { text: 'Explain serial execution', model_config_id: config.id, resource_ids: [], import_ids: [], ...fields }) as Status
   const failure = (code: string) => expect.objectContaining({ code })
   expect(() => submit({ model_config_id: 'fixture' })).toThrow(failure('MODEL_NOT_CONFIGURED'))
-  s.complete.mockResolvedValueOnce(candidatePublish('Fixture produced formal material.'))
+  s.complete.mockResolvedValueOnce(candidatePublish('Fixture produced formal material.')).mockResolvedValueOnce(finished)
   const first = submit()
   await vi.waitFor(() => expect(s.status(first).run_state).toBe('completed'))
   s.complete.mockRejectedValueOnce(new ModelError('MODEL_NETWORK_ERROR'))
@@ -346,7 +349,7 @@ it('uses only the candidate entry with no marker, configured fixtures, errors an
   await vi.waitFor(() => expect(s.status(broken).run_state).toBe('failed'))
   expect(submit({ request_key: failedKey }).request_id).toBe(broken.request_id)
   expect(() => submit({ request_key: failedKey, text: 'Different prompt' })).toThrow(failure('HARNESS_REQUEST_CONFLICT'))
-  s.complete.mockResolvedValueOnce(candidatePublish('New request succeeded.'))
+  s.complete.mockResolvedValueOnce(candidatePublish('New request succeeded.')).mockResolvedValueOnce(finished)
   const retried = submit({ request_key: randomUUID() })
   await vi.waitFor(() => expect(s.status(retried).run_state).toBe('completed'))
   expect(() => s.host('task.submit', { text: 'Send direct', model_config_id: 'fixture', attachments: [] })).toThrow(failure('INVALID_REQUEST'))
@@ -354,7 +357,7 @@ it('uses only the candidate entry with no marker, configured fixtures, errors an
   expect(roots.at(-1)!.store).not.toHaveProperty('start')
   expect(s.db().prepare('SELECT count(*) FROM runs').pluck().get()).toBe(0)
   expect(s.db().prepare("SELECT count(*) FROM harness_runs WHERE engine='harness' AND variant_version=2").pluck().get()).toBe(3)
-  expect(s.complete).toHaveBeenCalledTimes(3)
+  expect(s.complete).toHaveBeenCalledTimes(5)
   noLegacyDispatch(s)
 })
 
@@ -374,11 +377,15 @@ it('reopens compatible work, fences incompatible work, and keeps formal data rea
   const incompatible = oldKernel.accept({ taskId, requestId: request, inputRecordId: input, requestKey: request, targetId: request, generation: 1, engine: 'harness', variant: retiredVariant })
   const retiredWork = oldKernel.activate(incompatible)
   const oldRun = randomUUID(), local = randomUUID(), at = new Date().toISOString()
-  const oldAction = randomUUID(), oldApproval = randomUUID()
+  const oldAction = randomUUID(), oldApproval = randomUUID(), retiredWrites = [randomUUID(), randomUUID()]
   s.db().prepare(`INSERT INTO actions(id,task_id,kind,state,wait_reason,source_json,request_json,commit_valid,created_at)
     VALUES (?,?,'mutation','waiting','approval',?,'{}',1,?)`).run(oldAction, s.task, JSON.stringify({ harness: { run_id: incompatible.id, request_id: request } }), at)
   s.db().prepare("INSERT INTO approvals VALUES (?,?,'pending','valid','manual','awaiting_human',?,NULL,'{}')").run(oldApproval, oldAction, '2200-01-01T00:00:00.000Z')
   s.db().prepare("INSERT INTO runs(id,task_id,state,commit_valid,runtime_epoch,limits_json,budget_json,created_at) VALUES (?,?,'running',1,'legacy','{}','{}',?)").run(oldRun, s.task, at)
+  const interruptedWrite = s.db().prepare(`INSERT INTO actions(id,task_id,run_id,kind,state,source_json,request_json,commit_valid,created_at)
+    VALUES (?,?,?,'mutation','executing',?,'{}',1,?)`)
+  interruptedWrite.run(retiredWrites[0], s.task, oldRun, JSON.stringify({ type: 'run', run_id: oldRun }), at)
+  interruptedWrite.run(retiredWrites[1], s.task, null, JSON.stringify({ type: 'worker', harness: { run_id: incompatible.id, request_id: request } }), at)
   s.db().prepare(`INSERT INTO calls(id,task_id,run_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at)
     VALUES (?,?,?,'local-fixture','executing','sent','pending','{}','{}',1,?)`).run(local, s.task, oldRun, at)
   const candidate = s.reopen(true, candidateFeatures)
@@ -391,6 +398,7 @@ it('reopens compatible work, fences incompatible work, and keeps formal data rea
   expect(() => s.host('approval.decide', { approval_id: oldApproval, decision: 'approve' })).toThrow()
   expect(s.db().prepare('SELECT state,commit_valid FROM runs WHERE id=?').get(oldRun)).toEqual({ state: 'interrupted', commit_valid: 0 })
   expect(s.db().prepare('SELECT execution,commit_valid FROM calls WHERE id=?').get(local)).toEqual({ execution: 'unknown', commit_valid: 0 })
+  for (const action of retiredWrites) expect(s.db().prepare('SELECT result FROM actions WHERE id=?').pluck().get(action)).toBe('unknown')
   const store = roots.at(-1)!.store
   const checkpoint = store.handle({ type: 'maintenance.begin', inputs: [] }) as { reservation: { token: string } }
   expect(s.host('answer.status', { request_key })).toEqual(official)
@@ -403,11 +411,20 @@ it('reopens compatible work, fences incompatible work, and keeps formal data rea
   const directory = (status: string) => store.handle({ type: 'host.tasks.page', archived: false, input: { kind: 'task', filters: { status } } })
   expect(directory('workspace_running')).toMatchObject({ items: [expect.objectContaining({ id: s.task, phase: 'running' })] })
   const restarted = s.reopen(true, candidateFeatures)
-  restarted.mockResolvedValueOnce(candidatePublish('Recovered from compatible checkpoint.'))
+  restarted.mockResolvedValueOnce(candidatePublish('Recovered from compatible checkpoint.')).mockResolvedValueOnce(finished)
   await vi.waitFor(() => expect(s.status(active)).toMatchObject({ run_id: active.run_id, run_state: 'completed' }))
   expect(s.host('answer.status', { request_key })).toEqual(official)
   expect(s.db().prepare("SELECT count(*) FROM runs WHERE state IN ('running','waiting')").pluck().get()).toBe(0)
-  expect(restarted).toHaveBeenCalledOnce()
+  expect(restarted).toHaveBeenCalledTimes(2)
+  const unsettled = randomUUID()
+  s.db().prepare(`INSERT INTO actions(id,task_id,kind,state,result,source_json,request_json,commit_valid,created_at)
+    VALUES (?,?,'mutation','ended','unknown',?,'{}',0,?)`).run(unsettled, s.task,
+    JSON.stringify({ harness: { run_id: active.run_id, request_id: active.request_id } }), at)
+  const next = s.submit('Wait for the current write')
+  expect(s.runtime().canStart(s.task, next.run_id)).toBe(false)
+  restarted.mockResolvedValueOnce(text('The current write settled.'))
+  s.db().prepare("UPDATE actions SET result='not_executed' WHERE id=?").run(unsettled)
+  await vi.waitFor(() => expect(s.status(next).run_state).toBe('completed'))
   noLegacyDispatch(s, previous)
 })
 
@@ -552,10 +569,10 @@ it('gives each invalid call a receipt and lets the Agent continue beyond the old
   expect(s.db().prepare("SELECT count(*) FROM harness_attempts WHERE run_id=? AND resource='tool'").pluck().get(malformed.run_id)).toBe(1)
 })
 
-it('lets the Agent see precise sibling failures before honoring a mixed finish batch', async () => {
+it('lets the Agent see publication warnings and sibling failures before finishing', async () => {
   const s = setup(), step = (id: string, name: string, args: object) => tool(id, JSON.stringify(args), name)
   s.complete.mockResolvedValueOnce(group(
-    step('publish-finish', 'publish_learning_material', { title: 'Learning notes', text: 'Published once.', finish: true, prepare_paragraph: { block: 2, purpose: 'explanation' } }),
+    step('publish-finish', 'publish_learning_material', { title: 'Learning notes', text: 'Published once.', prepare_paragraph: { block: 2, purpose: 'explanation' } }),
     tool('bad-json', '{\n "limit": 1, "limit": 2}'),
     step('bad-grant', 'register_work', { items: [{ key: 'child', instruction: 'Read the material list.', grants: ['unavailable'] }] }),
   )).mockImplementationOnce(async (_c, _k, messages) => {
@@ -1569,6 +1586,10 @@ it('releases an ordered material after a reversed unit arrival and checks confir
   await vi.waitFor(() => expect(second).toBeTypeOf('function'))
   const [firstRelease] = catalog()
   expect(firstRelease).toMatchObject({ published_units: 1, required_units: 3 })
+  const exportVersion = (ref: LearningMaterialPage['materials'][number]) => s.runtime().materialForExport(s.task, { document_id: ref.document_id, version: ref.version }, true).material
+  const exportSelection = ({ document_id, version }: LearningMaterialPage['materials'][number]) => ({ answer_ids: [], material_selection: [{ document_id, version }] })
+  expect(exportVersion(firstRelease!)).toMatchObject({ title: 'Number lines', publication_pending: true })
+  expect(s.host('export.check', exportSelection(firstRelease!))).toMatchObject({ complete: false, issues: [{ code: 'LEARNING_PUBLICATION_PARTIAL' }] })
   const read = (material_id: string) => s.host('host.learning.fragment', { material_id }) as LearningFragment
   expect(read(firstRelease!.document_id).blocks.map(block => [block.title, block.fallback])).toEqual([['Continue', 'Body 2']])
   expect(s.flow(accepted.run_id).delivery.items.filter(item => item.confirmed)).toHaveLength(1)
@@ -1585,6 +1606,16 @@ it('releases an ordered material after a reversed unit arrival and checks confir
   await vi.waitFor(() => expect(s.status(accepted).run_state).toBe('completed'))
   const [published] = catalog()
   expect(published).toMatchObject({ document_id: partial!.document_id, published_units: 3, required_units: 3 })
+  const originalExport = exportVersion(firstRelease!)
+  expect(originalExport).toMatchObject({ title: 'Number lines', publication_pending: true, blocks: [{ title: 'Continue', body: { text: 'Body 2' } }] })
+  expect(exportVersion(partial!)).toMatchObject({ publication_pending: true, blocks: [{ title: 'Start' }, { title: 'Continue' }] })
+  expect(exportVersion(published!)).toMatchObject({ publication_pending: false, blocks: [{ title: 'Start' }, { title: 'Continue' }, { title: 'Finish' }] })
+  expect(s.host('export.check', exportSelection(firstRelease!))).toMatchObject({ complete: false, issues: [{ code: 'LEARNING_PUBLICATION_PARTIAL' }] })
+  expect(s.host('export.check', exportSelection(published!))).toMatchObject({ complete: true, issues: [] })
+  const preview = s.host('export.prepare', exportSelection(firstRelease!)) as { id: string; issues: string[]; html: string }
+  expect(preview).toMatchObject({ issues: ['Number lines：LEARNING_PUBLICATION_PARTIAL'], html: expect.stringContaining('此版本发布时还有章节未完成。') })
+  expect(preview.html).not.toMatch(/Body 1|Body 3/)
+  s.host('export.cancel', { operation_id: preview.id })
   expect(read(published!.document_id).blocks.map(block => [block.title, block.fallback])).toEqual([['Start', 'Body 1'], ['Continue', 'Body 2'], ['Finish', 'Body 3']])
   expect(request().request_id).toBe(accepted.request_id)
   expect(catalog()).toHaveLength(1)
@@ -1612,7 +1643,7 @@ it.each(['plan', 'whole'] as const)('binds both creation paths to one publicatio
       expect(result(messages, 'late').status).toBe(winner === 'plan' ? 'ok' : 'failed')
       expect(catalog()).toHaveLength(1)
       formalVersion = catalog()[0]!.version
-      return group(call('old-summary', 'publish_learning_material', { title: 'Learning notes', text: 'Do not duplicate.', finish: true }))
+      return group(call('old-summary', 'publish_learning_material', { title: 'Learning notes', text: 'Do not duplicate.' }))
     }).mockImplementationOnce(async (_c, _k, messages) => {
       expect(result(messages, 'old-summary').code).toBe('LEARNING_PUBLICATION_ALREADY_BOUND')
       expect(catalog()).toHaveLength(1)
@@ -1753,21 +1784,32 @@ it('requires partial export confirmation when a published page is missing a requ
   closeStorageFixture(store, s.task, run)
 })
 
-it('can publish and explicitly finish in a single model response', async () => {
+it('returns the publication receipt before accepting a standalone finish', async () => {
   const s = setup()
   s.complete.mockImplementationOnce(async (_config, _key, _messages, tools) => {
     const api = tools!.map(tool => tool.function)
     expect(api.filter(tool => tool.name === 'publish_learning_material')).toHaveLength(1)
     expect(api.find(tool => tool.name === 'publish_learning_material')?.parameters).not.toHaveProperty('properties.finish')
+    expect(api.find(tool => tool.name === 'publish_learning_material')?.parameters).toMatchObject({ properties: { after: { enum: ['continue'] } } })
     expect(api.find(tool => tool.name === 'publish_learning_material')?.description).toContain('adds one learning directory entry')
     expect(api.find(tool => tool.name === 'deliver_learning_reply')?.parameters).toMatchObject({ properties: { delivery: { enum: ['sidebar', 'clarification'] } } })
     expect(api.find(tool => tool.name === 'deliver_learning_reply')?.parameters).not.toHaveProperty('properties.blocks')
-    return group(tool('one-response', JSON.stringify({ title: 'Learning notes', text: 'One explanation.', after: 'finish' }), 'publish_learning_material'))
+    return group(tool('premature-after', JSON.stringify({ title: 'Premature', text: 'Must not publish.', after: 'finish' }), 'publish_learning_material'))
+  }).mockImplementationOnce(async (_config, _key, messages) => {
+    expect(result(messages, 'premature-after')).toMatchObject({ status: 'invalid', code: 'HARNESS_TOOL_ARGUMENTS' })
+    return group(tool('publication', JSON.stringify({ title: 'Learning notes', text: 'One explanation.' }), 'publish_learning_material'),
+      tool('premature-finish', '{}', 'finish_work'))
+  }).mockImplementationOnce(async (_config, _key, messages) => {
+    expect(s.status(request).run_state).toBe('running')
+    expect(result(messages, 'publication')).toMatchObject({ status: 'ok', delivery: { state: 'confirmed' } })
+    expect(result(messages, 'premature-finish')).toMatchObject({ status: 'invalid', code: 'HARNESS_TOOL_REQUIRES_SINGLE_CALL' })
+    return group(tool('finished', '{}', 'finish_work'))
   })
   const request = s.host('request.submit', { request_key: randomUUID(), text: 'Explain in one paragraph', model_config_id: config.id,
     resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material' } }) as Status
   await vi.waitFor(() => expect(s.status(request).run_state).toBe('completed'))
-  expect(s.complete).toHaveBeenCalledTimes(1)
+  expect(s.complete).toHaveBeenCalledTimes(3)
+  expect((s.host('host.learning.materials', {}) as LearningMaterialPage).materials.map(material => material.title)).toEqual(['Learning notes'])
   expect((s.host('host.learning.fragment', { material_id: request.run_id }) as LearningFragment).blocks[0]?.fallback).toBe('One explanation.')
 })
 
@@ -1813,7 +1855,7 @@ it.each([false, true])('keeps independent sidebar sends separate from the explic
   const reply = (id: string, body: object) => tool(id, JSON.stringify(body), 'deliver_learning_reply')
   const settle = async (request: Status) => vi.waitFor(() => expect(s.status(request)).toMatchObject({ run_state: 'completed' }))
   const catalog = () => (s.host('host.learning.materials', {}) as LearningMaterialPage).materials
-  s.complete.mockResolvedValueOnce(group(tool('seed', JSON.stringify({ title: 'Main material', text: 'Formal main material', ...end }), 'publish_learning_material')))
+  s.complete.mockResolvedValueOnce(group(tool('seed', JSON.stringify({ title: 'Main material', text: 'Formal main material' }), 'publish_learning_material'))).mockResolvedValueOnce(finished)
   await settle(send('material', 'Learn about diagrams'))
   const original = catalog()
   expect(original).toHaveLength(1)
@@ -1823,7 +1865,7 @@ it.each([false, true])('keeps independent sidebar sends separate from the explic
   })
   const direct = send('sidebar', 'Tell me here')
   await settle(direct)
-  expect(s.complete).toHaveBeenCalledTimes(2)
+  expect(s.complete).toHaveBeenCalledTimes(3)
   s.complete.mockResolvedValueOnce(group(reply('progress', { delivery: 'sidebar', message_role: 'progress', text: 'A short progress update.' })))
     .mockResolvedValueOnce(text('Final after progress.'))
   const progress = send('sidebar', 'Explain here while you work')
@@ -1923,6 +1965,27 @@ it('recovers a default silent stop after checkpoint acceptance without asking th
   expect(s.complete).toHaveBeenCalledTimes(1)
 })
 
+it('offers optional silent finish without changing ordinary text or empty stops', async () => {
+  const s = setup()
+  s.complete.mockImplementationOnce(async (_c, _k, messages, tools) => {
+    const finish = tools?.find(item => item.function.name === 'finish_work')
+    expect(finish?.function.parameters).toEqual({ type: 'object', properties: {}, additionalProperties: false })
+    expect(tools?.some(item => item.function.name === 'wait_for_event')).toBe(false)
+    expect(messages.filter(message => message.role === 'system').map(message => message.content).join('\n')).toContain('Call finish_work by itself only after reviewing tool results and completing everything the user requested')
+    return { ...group(tool('quiet', '{}', 'finish_work')), text: 'Private tool preamble.' }
+  }).mockResolvedValueOnce(text('Visible ordinary answer.')).mockResolvedValueOnce(text(''))
+  const quiet = s.submit('Work without a visible reply.')
+  await vi.waitFor(() => expect(s.status(quiet).run_state).toBe('completed'))
+  const ordinary = s.submit('Answer normally.')
+  await vi.waitFor(() => expect(s.status(ordinary).run_state).toBe('completed'))
+  const empty = s.submit('No output is needed.')
+  await vi.waitFor(() => expect(s.status(empty).run_state).toBe('completed'))
+  expect(s.messages().filter(message => message.role === 'assistant')).toEqual([
+    expect.objectContaining({ request_id: ordinary.request_id, delivery: 'learning-sidebar', text: 'Visible ordinary answer.' }),
+  ])
+  expect(s.complete).toHaveBeenCalledTimes(3)
+})
+
 it('lets the declared learning protocol choose different effects for the same material context', async () => {
   const s = setup({ declaredTurnOutcome: true })
   const step = (id: string, name: string, args: object) => group(tool(id, JSON.stringify(args), name))
@@ -1935,8 +1998,8 @@ it('lets the declared learning protocol choose different effects for the same ma
     expect(choice).toBeUndefined()
     expect(offered?.map(tool => tool.function.name)).toContain('finish_work')
     expect(messages.some(message => message.role === 'system' && message.content?.includes('finish_work'))).toBe(true)
-    return step('original', 'publish_learning_material', { title: 'One document', blocks: [ { kind: 'markdown', text: 'First.' }, { kind: 'markdown', text: 'Second.' } ], after: 'finish' })
-  })
+    return step('original', 'publish_learning_material', { title: 'One document', blocks: [ { kind: 'markdown', text: 'First.' }, { kind: 'markdown', text: 'Second.' } ] })
+  }).mockResolvedValueOnce(step('finish-original', 'finish_work', {}))
   await wait(send('Create the seed material.'))
   const catalog = () => (s.host('host.learning.materials', {}) as LearningMaterialPage).materials
   const { document_id } = catalog()[0]!
@@ -1956,15 +2019,23 @@ it('lets the declared learning protocol choose different effects for the same ma
       .mockImplementationOnce(async (_c, _k, messages) => {
         const read = result(messages, 'read').data
         const body = { kind: 'markdown', text: type === 'replace' ? 'Revised.' : 'Inserted.' }
-        return step(type, 'content_submit', { ...address, readRefs: [read.readRef], after: 'finish', edits: [type === 'replace' ? { type, blockId, body }
+        return step(type, 'content_submit', { ...address, readRefs: [read.readRef], edits: [type === 'replace' ? { type, blockId, body }
           : { type, positionRef: read.positions.find((value: { side: string }) => value.side === 'after').positionRef, body }] })
+      }).mockImplementationOnce(async (_c, _k, messages) => {
+        const receipt = result(messages, type)
+        expect(receipt).toMatchObject({ status: 'ok', data: { state: 'committed' } })
+        return type === 'replace' ? text('I revised the first section.') : step('finish-insert', 'finish_work', {})
       })
-    await wait(send(samePrompt, current()))
+    const edited = send(type === 'replace' ? 'Revise the first section and explain the change here.' : samePrompt, current())
+    await wait(edited)
+    expect(s.messages().filter(item => item.request_id === edited.request_id && item.delivery === 'learning-sidebar').map(item => item.text))
+      .toEqual(type === 'replace' ? ['I revised the first section.'] : [])
     expect(catalog()).toHaveLength(1)
   }
   expect(manifest().blocks.map(block => block.fallback)).toEqual(['Revised.', 'Inserted.', 'Second.'])
   const revised = manifest()
-  s.complete.mockResolvedValueOnce(step('extra', 'publish_learning_material', { title: 'Separate document', text: 'Separate explanations.', after: 'finish' }))
+  s.complete.mockResolvedValueOnce(step('extra', 'publish_learning_material', { title: 'Separate document', text: 'Separate explanations.' }))
+    .mockResolvedValueOnce(step('finish-extra', 'finish_work', {}))
   await wait(send(samePrompt, current()))
   expect(catalog()).toHaveLength(2)
   expect(manifest()).toEqual(revised)
@@ -1979,7 +2050,7 @@ it('lets the declared learning protocol choose different effects for the same ma
   await wait(waiting)
   expect(s.flow(waiting.run_id)).toMatchObject({ todo: { total: 0 }, waits: { total: 0 } })
   expect(manifest()).toEqual(revised)
-  expect(s.complete.mock.calls).toHaveLength(11)
+  expect(s.complete.mock.calls).toHaveLength(15)
 })
 
 it.each([false, true])('binds recovery to the protocol accepted before a flag change (%s)', async original => {
@@ -1990,7 +2061,8 @@ it.each([false, true])('binds recovery to the protocol accepted before a flag ch
     learning_workspace: { delivery: 'material', ...(clarification_id ? { clarification_id } : {}) },
   }) as Status
   const wait = (run: Status, state: string) => vi.waitFor(() => expect(s.status(run).run_state).toBe(state))
-  s.complete.mockResolvedValueOnce(step('publish', 'publish_learning_material', { title: 'Original notes', text: 'Preserved material.', after: 'finish' }))
+  s.complete.mockResolvedValueOnce(step('publish', 'publish_learning_material', { title: 'Original notes', text: 'Preserved material.' }))
+    .mockResolvedValueOnce(step('finish-publish', 'finish_work', {}))
     .mockResolvedValueOnce(step('question', 'deliver_learning_reply', { delivery: 'clarification', text: 'Which section?', after: 'wait_for_answer' }))
   const published = send('Publish these notes'); await wait(published, 'completed')
   const waiting = send('Ask about the notes'); await wait(waiting, 'waiting')
@@ -2005,11 +2077,13 @@ it.each([false, true])('binds recovery to the protocol accepted before a flag ch
   expect(() => s.host('host.execution.flow', { task_id: outsider, mode: 'locate', target: { kind: 'message', id: question.id } })).toThrow(expect.objectContaining({ code: 'EXECUTION_FLOW_UNAVAILABLE' }))
   resumed.mockImplementationOnce(async (_c, _k, _messages, tools, _s, _p, _l, _v, choice) => {
     expect(choice).toBeUndefined()
-    expect(tools?.some(tool => tool.function.name === 'finish_work')).toBe(original)
+    expect(tools?.some(tool => tool.function.name === 'finish_work')).toBe(true)
+    expect(tools?.some(tool => tool.function.name === 'wait_for_event')).toBe(original)
     return original ? step('finish-original', 'finish_work', {}) : text('')
   }).mockImplementationOnce(async (_c, _k, _messages, tools, _s, _p, _l, _v, choice) => {
     expect(choice).toBeUndefined()
-    expect(tools?.some(tool => tool.function.name === 'finish_work')).toBe(!original)
+    expect(tools?.some(tool => tool.function.name === 'finish_work')).toBe(true)
+    expect(tools?.some(tool => tool.function.name === 'wait_for_event')).toBe(!original)
     return text('An independent reply.')
   })
   send('The first section', question.id); await wait(waiting, 'completed')
@@ -2115,6 +2189,121 @@ it('recovers the matched reply receipt after admission loses its response at res
   expect(s.db().prepare('SELECT count(*) FROM harness_runs').pluck().get()).toBe(1)
   expect(s.db().prepare("SELECT count(*) FROM records WHERE kind='message.user' AND json_extract(payload_json,'$.clarification_id')=?").pluck().get(question)).toBe(1)
   expect(s.db().prepare("SELECT count(*) FROM harness_events WHERE run_id=? AND kind='wait.resolved'").pluck().get(origin.run_id)).toBe(1)
+})
+
+it.each(['read', 'transfer', 'reopen', 'terminal-restart', 'uncertain', 'cancel', 'revoke'] as const)('settles a formal answer submitted during an unparked model turn: %s', async mode => {
+  const s = setup(), source = s.material('An authorized explanation.')
+  let release!: (completion: Completion) => void
+  const gate = new Promise<Completion>(resolve => { release = resolve })
+  const call = (id: string, name: string, input: object = {}) => group(tool(id, JSON.stringify(input), name))
+  let inflight: AbortSignal | undefined
+  const originText = 'Start the original work.'
+  s.complete.mockResolvedValueOnce(group(read('source', source))).mockImplementationOnce(async (_c, _k, messages) =>
+    call('ask', 'deliver_learning_reply', { delivery: 'clarification', text: `Which part? ${result(messages, 'source').data.citation}` }))
+    .mockImplementationOnce(async (_c, _k, _messages, _tools, signal) => { inflight = signal; return gate })
+  const origin = s.submit(originText, [source])
+  await vi.waitFor(() => expect(inflight).toBeDefined())
+  const question = s.messages().find(item => item.delivery === 'learning-clarification')!.id
+  const input = { request_key: randomUUID(), text: 'The first part.', model_config_id: config.id, resource_ids: [], import_ids: [],
+    learning_workspace: { delivery: 'material', clarification_id: question } }
+  const send = (text = input.text) => s.host('request.submit', { ...input, text }) as Status
+  const answer = send()
+  expect(inflight!.aborted).toBe(false)
+  expect(s.status(answer)).toMatchObject({ run_id: null, matched_reply: { state: 'pending', question_id: question, origin_request_id: origin.request_id } })
+  expect(send().request_id).toBe(answer.request_id)
+  expect(() => send('Changed.')).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_CONFLICT' }))
+  const workCount = () => s.db().prepare('SELECT count(*) FROM harness_runs').pluck().get()
+  expect(workCount()).toBe(1)
+  const current = (messages: ChatMessage[]) => resumedInputs(messages).filter(value => value.phase === 'current')
+  if (mode === 'read') {
+    s.complete.mockImplementationOnce(async (_c, _k, messages) => {
+      expect(current(messages)).toMatchObject([{ question_id: question, answer: input.text }])
+      expect(result(messages, 'retrieve').data.answer.text).toBe(input.text)
+      return text('Original work followed the answer.')
+    })
+    release(call('retrieve', 'read_learning_clarification', { clarification_id: question }))
+  } else if (mode === 'transfer' || mode === 'terminal-restart' || mode === 'uncertain') {
+    const finish = async (_c: unknown, _k: unknown, messages: ChatMessage[]) => {
+      expect(current(messages)).toMatchObject([{ question_id: question, answer: input.text }])
+      return text('Linked work followed the answer.')
+    }
+    if (mode === 'transfer') s.complete.mockImplementationOnce(finish)
+    if (mode === 'terminal-restart') {
+      s.runtime().settleClarifications = undefined
+      s.runtime().workEnded = undefined
+    }
+    if (mode === 'uncertain') s.db().prepare(`UPDATE harness_operation_state SET state='unknown',evidence_json='{"state":"unknown"}'
+      WHERE operation_key='2:0' AND work_id IN (SELECT id FROM harness_work WHERE run_id=?)`).run(origin.run_id)
+    release(text(''))
+    await vi.waitFor(() => expect(s.status(origin).run_state).toBe('completed'))
+    if (mode !== 'transfer') {
+      expect(s.status(answer)).toMatchObject({ run_id: null, matched_reply: { state: 'pending' } })
+      const restored = s.reopen().mockImplementationOnce(finish)
+      if (mode === 'uncertain') {
+        expect(send()).toMatchObject({ request_id: answer.request_id, run_id: null, matched_reply: { state: 'pending' } })
+        expect(restored).not.toHaveBeenCalled()
+      }
+    }
+    if (mode !== 'uncertain') {
+      await vi.waitFor(() => expect(s.status(answer).run_state).toBe('completed'))
+      expect(s.flow(answer.request_id, 'request')).toMatchObject({ request: { request_id: answer.request_id }, matched_reply: { question_id: question, state: 'processed' } })
+    }
+  } else if (mode === 'reopen') {
+    const restarted = s.reopen().mockImplementationOnce(async (_c, _k, messages) => {
+      expect(current(messages)).toMatchObject([{ question_id: question, answer: input.text }])
+      return text('Recovered work followed the answer.')
+    })
+    release(text('Late response from an expired attempt.'))
+    await vi.waitFor(() => expect(s.status(origin).run_state).toBe('completed'))
+    expect(restarted).toHaveBeenCalledOnce()
+  } else if (mode === 'cancel') {
+    s.act('run.cancel', origin.run_id)
+    release(text('Late response after cancellation.'))
+  } else {
+    s.host('material.delete', { resource_id: source, confirm: true })
+    release(text(''))
+  }
+  await vi.waitFor(() => expect(s.status(origin).run_state).toBe(mode === 'cancel' ? 'cancelled' : 'completed'))
+  expect(workCount()).toBe(mode === 'transfer' || mode === 'terminal-restart' ? 2 : 1)
+  const unavailable = mode === 'cancel' || mode === 'revoke'
+  expect(s.status(answer)).toMatchObject({ matched_reply: { state: unavailable ? 'unavailable' : mode === 'uncertain' ? 'pending' : 'processed' } })
+  expect(s.messages().filter(item => item.reference_message_id === question)).toHaveLength(1)
+  const receipt = s.db().prepare(`SELECT h.accepted_round FROM learning_clarification_receipts r LEFT JOIN harness_input_handoffs h
+    ON h.work_id=r.owner_work_id AND h.subject=r.question_id AND h.input_id=r.message_id WHERE r.question_id=?`).pluck().get(question)
+  expect(receipt).toEqual(unavailable || mode === 'uncertain' ? null : expect.any(Number))
+})
+
+it('routes identical replies to separate questions on two waiting works, including reverse admission and replay', async () => {
+  const s = setup(), origins = ['First original', 'Second original'], questions = new Map<string, string>(), delivered = new Map<string, number>()
+  const step = (id: string, name: string, args: object) => group(tool(id, JSON.stringify(args), name))
+  s.complete.mockImplementation(async (_c, _k, messages) => {
+    const own = origins.find(value => messages.some(item => item.content === value))
+    if (!own) {
+      expect(resumedInputs(messages)).toEqual([])
+      if (!messages.some(item => item.tool_call_id === 'foreign')) return step('foreign', 'read_learning_clarification', { clarification_id: questions.get(origins[0]!) })
+      expect(result(messages, 'foreign')).toMatchObject({ status: 'failed', code: 'LEARNING_CLARIFICATION_UNAVAILABLE' })
+      return text('Independent reply.')
+    }
+    if (!messages.some(item => item.tool_call_id === 'ask')) return step('ask', 'deliver_learning_reply', { delivery: 'clarification', text: 'Which option?', after: 'wait_for_answer' })
+    expect(resumedInputs(messages)).toMatchObject([{ question_id: questions.get(own), phase: 'current', answer: 'The second option.' }])
+    delivered.set(own, (delivered.get(own) ?? 0) + 1)
+    return text(`Reply for ${own}`)
+  })
+  const requests = origins.map(value => s.submit(value))
+  await vi.waitFor(() => { for (const run of requests) expect(s.status(run).run_state).toBe('waiting') })
+  requests.forEach((request, index) => questions.set(origins[index]!, s.messages().find(item => item.request_id === request.request_id && item.delivery === 'learning-clarification')!.id))
+  const ordinary = s.submit('The second option.')
+  await vi.waitFor(() => expect(s.status(ordinary).run_state).toBe('completed'))
+  const keys = origins.map(() => randomUUID())
+  const send = (index: number) => s.host('request.submit', { request_key: keys[index], text: 'The second option.', model_config_id: config.id, resource_ids: [], import_ids: [],
+    learning_workspace: { delivery: 'material', clarification_id: questions.get(origins[index]!) } }) as Status
+  const second = send(1), first = send(0)
+  expect(send(1).request_id).toBe(second.request_id)
+  await vi.waitFor(() => { for (const request of requests) expect(s.status(request).run_state).toBe('completed') })
+  expect([...delivered].sort()).toEqual(origins.map(origin => [origin, 1]))
+  expect([first, second].map(answer => s.status(answer).run_id)).toEqual([null, null])
+  expect(s.db().prepare('SELECT count(*) FROM learning_clarification_receipts').pluck().get()).toBe(2)
+  expect(s.db().prepare('SELECT count(*) FROM harness_input_handoffs WHERE accepted_round IS NOT NULL').pluck().get()).toBe(2)
 })
 
 it('keeps atomic practice admission, original-key conflict and abandonment in one transaction', async () => {
@@ -2662,9 +2851,13 @@ it('applies explicit insert, remove, replace and move operations as one material
   const commit = (id: string, edits: object[]) => step(id, 'content_submit', { documentId, version, edits })
   const remove = { type: 'remove', blockId: 'block-2' }
   const move = { type: 'move', blockId: 'block-3', parentId: 'fragment', position: 'before', anchorId: 'block-1' }
-  const append = { type: 'insert', parentId: 'fragment', position: 'after', anchorId: 'block-4', body: 'Fifth' }
+  let append: object
   const replace = { type: 'replace', blockId: 'block-1', body: { kind: 'markdown', text: 'A new first block.' } }
-  s.complete.mockResolvedValueOnce(commit('atomic-failure', [append, remove, { ...move, anchorId: 'block-2' }]))
+  s.complete.mockResolvedValueOnce(step('find-gap', 'content_find', { documentId, version }))
+    .mockImplementationOnce(async (_c, _k, messages) => {
+      append = { type: 'insert', positionRef: result(messages, 'find-gap').data.positions.find((item: { side: string }) => item.side === 'end').positionRef, body: 'Fifth' }
+      return commit('atomic-failure', [append, remove, { ...move, anchorId: 'block-2' }])
+    })
     .mockImplementationOnce(async (_c, _k, messages) => {
       expect(result(messages, 'atomic-failure').data).toMatchObject({ state: 'not_applied', code: 'CONTENT_EDIT_INVALID', locations: ['/edits/2/anchorId'],
         diagnostic: { issues: [{ path: '/edits/2/anchorId', fix: expect.stringContaining('anchor must exist') }] } })
@@ -2722,10 +2915,11 @@ it('recovers a committed admission after the client loses its reply before any d
   expect(s.complete).not.toHaveBeenCalled()
   const admitted = new HarnessKernel(s.db(), []).byKey(s.task, input.request_key)!
   expect(admitted.state).toBe('queued')
-  const restored = s.reopen(true).mockResolvedValueOnce(group(tool('reply', JSON.stringify({ title: 'Learning notes', text: 'One durable result.', finish: true }), 'publish_learning_material')))
+  const restored = s.reopen(true).mockResolvedValueOnce(group(tool('reply', JSON.stringify({ title: 'Learning notes', text: 'One durable result.' }), 'publish_learning_material')))
+    .mockResolvedValueOnce(finished)
   expect(s.host('request.submit', input)).toMatchObject({ request_id: admitted.requestId, run_id: admitted.id })
   await vi.waitFor(() => expect(s.status({ request_id: admitted.requestId } as Status).run_state).toBe('completed'))
-  expect(restored).toHaveBeenCalledTimes(1)
+  expect(restored).toHaveBeenCalledTimes(2)
   expect(s.messages().filter(item => item.request_id === admitted.requestId)).toHaveLength(2)
   expect(s.db().prepare('SELECT count(*) FROM harness_delivery_receipts WHERE run_id=?').pluck().get(admitted.id)).toBe(1)
 })
@@ -2762,8 +2956,8 @@ it('keeps declared Markdown boundaries and rejects ambiguous or protected change
       expect(result(messages, 'ambiguous-body')).toMatchObject({ status: 'invalid', code: 'HARNESS_TOOL_ARGUMENTS', fields: expect.arrayContaining([expect.objectContaining({ path: '/arguments/text' })]) })
       expect(s.db().prepare("SELECT count(*) FROM harness_operation_state WHERE operation_key='1:0'").pluck().get()).toBe(0)
       expect((s.host('host.learning.materials', {}) as LearningMaterialPage).materials).toHaveLength(0)
-      return step('declare-shape', 'publish_learning_material', { title: 'Learning notes', blocks, finish: true })
-    })
+      return step('declare-shape', 'publish_learning_material', { title: 'Learning notes', blocks })
+    }).mockResolvedValueOnce(finished)
   await wait(send('Publish the exact structure'))
   const { document_id, version } = (s.host('host.learning.materials', {}) as LearningMaterialPage).materials[0]!
   const read = () => s.host('host.learning.fragment', { material_id: document_id }) as LearningFragment
@@ -2791,7 +2985,7 @@ it('preserves media alternatives without inheriting the previous resource on rep
   const step = (id: string, name: string, args: object) => group(tool(id, JSON.stringify(args), name))
   const send = (text: string) => s.host('request.submit', { request_key: randomUUID(), text, model_config_id: config.id,
     resource_ids: [resource], import_ids: [], learning_workspace: { delivery: 'material' } }) as Status
-  s.complete.mockResolvedValueOnce(step('publish-audio', 'publish_learning_material', { title: 'Learning notes', blocks: [sound, sound], finish: true }))
+  s.complete.mockResolvedValueOnce(step('publish-audio', 'publish_learning_material', { title: 'Learning notes', blocks: [sound, sound] })).mockResolvedValueOnce(finished)
   const first = send('Publish two listening blocks')
   await vi.waitFor(() => expect(s.status(first).run_state).toBe('completed'))
   const { document_id, version } = (s.host('host.learning.materials', {}) as LearningMaterialPage).materials[0]!
@@ -2827,8 +3021,8 @@ it('leaves edit recovery and target choice with the workspace Agent', async () =
   const material = (s.host('host.learning.materials', {}) as LearningMaterialPage).materials[0]!
   const { document_id, version } = material, base = { documentId: document_id, version }
   const manifest = () => s.host('host.learning.fragment', { material_id: document_id }) as LearningFragment
-  const invalid = (anchorId: string) => step(anchorId, 'content_submit', { ...base, edits: [{ type: 'insert', parentId: 'fragment', position: 'after', anchorId, body: 'Extra context.' }] })
-  const feedback = { status: 'failed', code: 'CONTENT_EDIT_INVALID', fields: [expect.objectContaining({ path: '/arguments/edits/0/anchorId' })] }
+  const invalid = (id: string, placement: object) => step(id, 'content_submit', { ...base, edits: [{ type: 'insert', ...placement, body: 'Extra context.' }] })
+  const feedback = { status: 'invalid', code: 'HARNESS_TOOL_ARGUMENTS', fields: expect.arrayContaining([expect.objectContaining({ path: '/arguments/edits/0/positionRef', fix: expect.stringContaining('content_find') })]) }
   const sameFocus = { document_id, version, block_id: 'block-1' }, samePrompt = 'Help me with this part.'
   for (const delivery of ['sidebar', 'clarification']) {
     s.complete.mockResolvedValueOnce(step(`choose-${delivery}`, 'deliver_learning_reply', { delivery, text: `Chosen ${delivery}`, after: 'finish' }))
@@ -2841,10 +3035,10 @@ it('leaves edit recovery and target choice with the workspace Agent', async () =
   s.complete.mockImplementationOnce(async (_c, _k, _messages, tools) => {
     expect(tools?.map(tool => tool.function.name)).toContain('content_submit')
     expect(tools?.map(tool => tool.function.name)).not.toContain('plan_learning_delivery')
-    return invalid('wrong-anchor-a')
+    return invalid('wrong-anchor-a', { parentId: 'fragment', position: 'after', anchorId: 'block-1' })
   }).mockImplementationOnce(async (_c, _k, messages) => {
     expect(result(messages, 'wrong-anchor-a')).toMatchObject(feedback)
-    return invalid('wrong-anchor-b')
+    return invalid('wrong-anchor-b', { blockId: 'block-1', boundaryId: 'section', position: 'end' })
   }).mockImplementationOnce(async (_c, _k, messages) => {
     expect(result(messages, 'wrong-anchor-b')).toMatchObject(feedback)
     expect(manifest().version).toBe(version)
@@ -2855,8 +3049,11 @@ it('leaves edit recovery and target choice with the workspace Agent', async () =
     const receipt = result(messages, 'apply')
     expect(receipt).toMatchObject({ status: 'ok', data: { state: 'committed', document: { documentId: document_id } } })
     expect(receipt.data.document.version).not.toBe(version)
-    return step('append', 'content_submit', { ...receipt.data.document, edits: [
-      { type: 'insert', parentId: 'fragment', position: 'end', body: 'A final example.' },
+    return step('find-end', 'content_find', receipt.data.document)
+  }).mockImplementationOnce(async (_c, _k, messages) => {
+    const { document, positions } = result(messages, 'find-end').data
+    return step('append', 'content_submit', { ...document, edits: [
+      { type: 'insert', positionRef: positions.find((item: { side: string }) => item.side === 'end').positionRef, body: 'A final example.' },
     ] })
   }).mockImplementationOnce(async (_c, _k, messages) => {
     expect(result(messages, 'append')).toMatchObject({ status: 'ok', data: { state: 'committed' } })
@@ -4345,7 +4542,11 @@ it('resumes by original identity and fences stale review due events, reads, reca
   expect(() => invoke('review.open', { plan_id, revision: 1, mode: 'direct' })).toThrow(expect.objectContaining({ code: 'LEARNING_REVIEW_CHANGED' }))
   expect(current().reviews[0]).toMatchObject({ revision: 2, status: 'scheduled' })
   s.host('host.learning.stop', { object_id })
+  const previousEpoch = roots.at(-1)!.store.epoch
   s.reopen(true)
+  expect(() => invoke('status', { operation_key: 'moved', expected_epoch: previousEpoch })).toThrow(expect.objectContaining({ code: 'WORKSPACE_CHANGED' }))
+  expect(() => invoke('review.schedule', { object_id, label: 'Stale workspace', due_at: 0, operation_key: 'stale', expected_epoch: previousEpoch }))
+    .toThrow(expect.objectContaining({ code: 'WORKSPACE_CHANGED' }))
   expect(invoke('status', { operation_key: 'moved' })).toEqual(moved)
   expect(current()).toMatchObject({ preference: 'example', resume: { object_id, available: true, origin_request_id: request.request_id }, reviews: [{ revision: 2, status: 'scheduled' }] })
   invoke('resume.open', { object_id, operation_key: 'return' })
@@ -4459,6 +4660,44 @@ it('revises disjoint formal material blocks in reverse order and reconciles the 
   const revisionLink = s.flow(add.run_id).delivery.items.find(item => item.result?.kind === 'material')?.result
   expect(revisionLink).toMatchObject({ kind: 'material', document_id: documentId, version: manifest().version, block_id: manifest().blocks[1]?.id })
   expect(s.host('host.learning.fragment', { material_id: documentId, version: current.version })).toEqual(current)
+  const applied = s.db().prepare('SELECT id,outcome FROM harness_content_operations WHERE principal=?').get(add.run_id) as { id: string; outcome: string }
+  const inserted = manifest(), later = { documentId, version: inserted.version }
+  restored.mockResolvedValueOnce(step('independent-after-insert', 'content_submit', { ...later, edits: [{ type: 'replace', blockId: right!.id, body: 'Later independent revision.' }] }))
+    .mockResolvedValueOnce(finished)
+  const independent = revisionRequest('Edit the final note separately.')
+  await vi.waitFor(() => expect(s.status(independent).run_state).toBe('completed'))
+  const latest = manifest()
+  s.db().prepare("UPDATE harness_content_operations SET state='committing',outcome=? WHERE id=?").run(JSON.stringify({ state: 'committing', operationId: applied.id }), applied.id)
+  s.reopen(true)
+  expect(JSON.parse(s.db().prepare('SELECT outcome FROM harness_content_operations WHERE id=?').pluck().get(applied.id) as string)).toEqual(JSON.parse(applied.outcome))
+  expect(latest.version).not.toBe(inserted.version)
+  expect(manifest()).toEqual(latest)
+})
+
+it('resumes an insertion accepted before the precise position schema was required', async () => {
+  const s = setup({ declaredTurnOutcome: true }), edit = { type: 'insert', parentId: 'fragment', position: 'end', body: 'Original accepted edit.' }
+  s.complete.mockResolvedValueOnce(group(tool('seed', '{"title":"Seed","text":"Keep the seed."}', 'publish_learning_material'))).mockResolvedValueOnce(finished)
+  const publication = s.submit('Publish a seed.')
+  await vi.waitFor(() => expect(s.status(publication).run_state).toBe('completed'))
+  const documentId = publication.run_id, manifest = () => s.host('host.learning.fragment', { material_id: documentId }) as LearningFragment
+  const before = manifest(), kernel = s.kernel(), accept = kernel.acceptModelTurn.bind(kernel)
+  vi.spyOn(kernel, 'acceptModelTurn').mockImplementation((...args) => {
+    // Represent the checkpoint written by the wide catalog before this change.
+    if (args[3].group) delete args[3].group.strictOfferSchemas
+    return accept(...args)
+  })
+  s.interruptBeforeToolDispatch()
+  s.complete.mockResolvedValueOnce(group(tool('accepted-insert', JSON.stringify({ documentId, version: before.version, edits: [edit] }), 'content_submit')))
+  const writing = s.submit('Use the accepted insertion.')
+  await vi.waitFor(() => expect(s.db().open).toBe(false))
+  const resumed = s.reopen().mockImplementationOnce(async (_c, _k, messages) => {
+    expect(result(messages, 'accepted-insert')).toMatchObject({ status: 'ok', data: { state: 'committed' } })
+    return finished
+  })
+  await vi.waitFor(() => expect(s.status(writing).run_state).toBe('completed'))
+  expect(resumed).toHaveBeenCalledOnce()
+  expect(manifest().blocks.map(block => block.fallback)).toEqual(['Keep the seed.', edit.body])
+  expect(s.db().prepare("SELECT count(*) FROM harness_content_operations WHERE state='committed'").pluck().get()).toBe(1)
 })
 
 it('uses local text to distinguish both sides of a move and reports the original landing after recovery', async () => {
@@ -4470,7 +4709,7 @@ it('uses local text to distinguish both sides of a move and reports the original
     { kind: 'exercise', label: 'Ratio check', question: 'Which one is larger?', reveal: 'after_submit', solution: 'PRIVATE_SOLUTION' },
     { kind: 'table', label: 'Ratio table', fallback: 'Ratios for groups A and B.', columns: ['Group', 'Ratio'], rows: [['A', '1/4'], ['B', '1/2']] },
     { kind: 'markdown', text: '## Recap\n\nCompare the denominators.' },
-  ], finish: true }))
+  ] })).mockResolvedValueOnce(finished)
   const publication = send('Explain the two ratios')
   await vi.waitFor(() => expect(s.status(publication).run_state).toBe('completed'))
   const documentId = publication.run_id, manifest = () => s.host('host.learning.fragment', { material_id: documentId }) as LearningFragment
@@ -4511,6 +4750,85 @@ it('uses local text to distinguish both sides of a move and reports the original
   expect(s.db().prepare('SELECT count(*) FROM learning_material_revisions').pluck().get()).toBe(1)
 })
 
+it('keeps fragment edits atomic and remaps independent ranges without replacing neighboring Markdown', async () => {
+  const s = setup(), call = (id: string, name: string, args: object) => group(tool(id, JSON.stringify(args), name))
+  const source = '## One\r\n\r\nFirst paragraph.\r\n\r\nSecond paragraph.\r\n\r\n- One item\r\n- Neighbor.\r\n'
+  const send = (text: string) => s.host('request.submit', { request_key: randomUUID(), text, model_config_id: config.id,
+    resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material' } }) as Status
+  const done = (request: Status) => vi.waitFor(() => expect(s.status(request).run_state,
+    JSON.stringify({ request: s.status(request), latest: s.complete.mock.calls.at(-1)?.[2].filter(item => item.role === 'tool').slice(-3) })).toBe('completed'))
+  s.complete.mockResolvedValueOnce(call('publish-fragments', 'publish_learning_material', { title: 'Fragments', blocks: [{ kind: 'markdown', text: source }, { kind: 'markdown', text: 'Summary.' }] })).mockResolvedValueOnce(finished)
+  const publication = send('Create a note.'); await done(publication)
+  const documentId = publication.run_id, manifest = () => s.host('host.learning.fragment', { material_id: documentId }) as LearningFragment
+  const initial = manifest(), address = { documentId, version: initial.version }, blockId = initial.blocks[0]!.id, summary = initial.blocks[1]!.id
+  const replace = (fragmentId: string, body: string) => ({ type: 'replace_fragment', blockId, fragmentId, body })
+  const edit = (id: string, edits: object[], readRefs: string[]) => call(id, 'content_submit', { ...address, edits, readRefs })
+  const read = (id: string, fragmentId: string, target = blockId) => call(id, 'content_read', { ...address, blockId: target, fragmentId })
+  let prior!: string, firstRef!: string, release!: () => void, ready = false
+  const gate = new Promise<void>(resolve => { release = resolve })
+  s.complete.mockResolvedValueOnce(read('second', 'paragraph:5')).mockImplementationOnce(async (_c, _k, messages) => {
+    expect(result(messages, 'second').data).toMatchObject({ body: 'Second paragraph.' })
+    const ref = result(messages, 'second').data.readRef
+    ready = true; await gate
+    return edit('independent', [replace('paragraph:5', 'Second, revised.')], [ref])
+  })
+  const concurrent = send('Revise the second paragraph.'); await vi.waitFor(() => expect(ready).toBe(true))
+  s.complete.mockResolvedValueOnce(read('first', 'paragraph:3')).mockImplementationOnce(async (_c, _k, messages) => {
+    const ref = firstRef = result(messages, 'first').data.readRef
+    return group(tool('list-item', JSON.stringify({ ...address, blockId, fragmentId: 'list-item:7' }), 'content_read'),
+      tool('bad-mixed', JSON.stringify({ ...address, readRefs: [ref], edits: [replace('paragraph:3', '### Wrong structure'), { type: 'replace', blockId: summary, body: 'New summary.' }] }), 'content_submit'))
+  }).mockImplementationOnce(async (_c, _k, messages) => {
+    expect(result(messages, 'list-item').data.body).toBe('- One item')
+    expect(result(messages, 'bad-mixed').data).toMatchObject({ state: 'not_applied', code: 'CONTENT_FRAGMENT_BOUNDARY_CHANGED' })
+    expect(manifest()).toEqual(initial)
+    return edit('first-commit', [replace('paragraph:3', 'Revised first paragraph.\r\nA continuation.')], [firstRef])
+  }).mockImplementationOnce(async (_c, _k, messages) => {
+    prior = result(messages, 'first-commit').data.operationId
+    expect(result(messages, 'first-commit').data.state).toBe('committed')
+    return text('')
+  })
+  await done(send('Revise the first paragraph.'))
+  s.complete.mockImplementationOnce(async (_c, _k, messages) => {
+    expect(result(messages, 'independent').data.state).toBe('committed')
+    return text('')
+  })
+  release(); await done(concurrent)
+  const final = manifest()
+  expect(final.blocks[0]!.fallback).toBe(source.replace('First paragraph.', 'Revised first paragraph.\r\nA continuation.').replace('Second paragraph.', 'Second, revised.'))
+  expect(final.blocks[1]!.fallback).toBe('Summary.')
+  for (const [id, fragmentId, replacement, whole] of [
+    ['overlap', 'paragraph:3', 'Stale overlap.', false], ['whole', 'list-item:7', '- Stale whole-block read.', true],
+  ] as const) {
+    s.complete.mockResolvedValueOnce(group(tool('fragment-read', JSON.stringify({ ...address, blockId, fragmentId }), 'content_read'),
+      ...(whole ? [tool('whole-read', JSON.stringify({ ...address, blockId }), 'content_read')] : [])))
+      .mockImplementationOnce(async (_c, _k, messages) => edit(id, [replace(fragmentId, replacement)], [result(messages, 'fragment-read').data.readRef,
+        ...(whole ? [result(messages, 'whole-read').data.readRef] : [])]))
+      .mockImplementationOnce(async (_c, _k, messages) => {
+        expect(result(messages, id).data).toMatchObject({ state: 'not_applied', code: 'CONTENT_EDIT_CONFLICT' })
+        return text('')
+      })
+    await done(send(`Test stale ${id}.`)); expect(manifest()).toEqual(final)
+  }
+  let cancelReady = false
+  const cancelled = deferred<void>()
+  s.complete.mockResolvedValueOnce(call('current-fragment', 'content_read', { ...address, version: final.version, blockId, fragmentId: 'paragraph:3' }))
+    .mockImplementationOnce(async (_c, _k, messages) => {
+      const ref = result(messages, 'current-fragment').data.readRef
+      cancelReady = true; await cancelled.promise
+      return call('late-write', 'content_submit', { ...address, version: final.version, readRefs: [ref], edits: [replace('paragraph:3', 'Late change.')] })
+    })
+  const pending = send('Do not commit after cancellation.'); await vi.waitFor(() => expect(cancelReady).toBe(true))
+  s.act('run.cancel', pending.run_id)
+  cancelled.resolve()
+  await vi.waitFor(() => expect(s.status(pending).run_state).toBe('cancelled'))
+  expect(manifest()).toEqual(final)
+  const outcome = s.db().prepare('SELECT outcome FROM harness_content_operations WHERE id=?').pluck().get(prior) as string
+  s.db().prepare("UPDATE harness_content_operations SET state='committing',outcome=? WHERE id=?").run(JSON.stringify({ state: 'committing', operationId: prior }), prior)
+  s.reopen(true)
+  expect(s.db().prepare('SELECT outcome FROM harness_content_operations WHERE id=?').pluck().get(prior)).toBe(outcome)
+  expect(manifest()).toEqual(final)
+})
+
 it('inserts at a verified section inside one Markdown block and atomically applies a separate replacement', async () => {
   const s = setup(), call = (id: string, name: string, args: object) => group(tool(id, JSON.stringify(args), name))
   const send = (text: string) => s.host('request.submit', { request_key: randomUUID(), text, model_config_id: config.id,
@@ -4526,10 +4844,23 @@ it('inserts at a verified section inside one Markdown block and atomically appli
   const documentId = publication.run_id, manifest = () => s.host('host.learning.fragment', { material_id: documentId }) as LearningFragment
   const initial = manifest(), address = { documentId, version: initial.version }, blockId = initial.blocks[0]!.id, summary = initial.blocks[1]!.id
   const replacement = { type: 'replace', blockId: summary, body: 'Revised summary.' }
-  let positionRef!: string, readRef!: string
+  let positionRef!: string, readRef!: string, documentEnd!: string
   const insert = () => ({ type: 'insert', positionRef, body: 'A note with $y^2$.' })
   const submit = (id: string, edits: object[], refs?: string[]) => call(id, 'content_submit', { ...address, edits, ...(refs ? { readRefs: refs } : {}) })
-  s.complete.mockResolvedValueOnce(call('read', 'content_read', { ...address, blockId }))
+  s.complete.mockImplementationOnce(async () => group(tool('search', JSON.stringify({ ...address, positions: true, query: 'Identical' }), 'content_find'),
+    tool('document-end', JSON.stringify(address), 'content_find')))
+    .mockImplementationOnce(async (_c, _k, messages) => {
+      const candidates = result(messages, 'search').data.positions.filter((position: { scope: string }) => position.scope === 'within-block')
+      expect(candidates).toHaveLength(6)
+      expect(new Set(candidates.map((position: { positionRef: string }) => position.positionRef)).size).toBe(6)
+      expect(candidates[0].context.previous).toEqual({ kind: 'start' })
+      expect(candidates[3]).toMatchObject({ document: address, context: { boundary: { type: 'before-heading', line: 9 }, next: { excerpt: { text: expect.stringContaining('## Identical') } } } })
+      expect(candidates[4]).toMatchObject({ context: { boundary: { type: 'body-start' }, next: { excerpt: { text: expect.stringContaining('Second equation') } } } })
+      expect(candidates[4].context.next.excerpt.text).not.toContain('## Identical')
+      positionRef = candidates[3].positionRef
+      documentEnd = result(messages, 'document-end').data.positions.find((item: { side: string }) => item.side === 'end').positionRef
+      return call('read', 'content_read', { ...address, blockId })
+    })
     .mockImplementationOnce(async (_c, _k, messages) => {
       const data = result(messages, 'read').data, body = JSON.parse(data.body)
       expect(body.sections.map((section: { title: string }) => section.title)).toEqual(['Identical', 'Identical'])
@@ -4543,7 +4874,7 @@ it('inserts at a verified section inside one Markdown block and atomically appli
       expect(inside[0].context.previous).toEqual({ kind: 'start' })
       expect(inside[3]).toMatchObject({ document: address, context: { boundary: { type: 'before-heading', line: 9, headingPath: ['Identical'] },
         previous: { location: { headingPath: ['Identical'] } }, next: { location: { line: 9, headingPath: ['Identical'] } } } })
-      readRef = data.readRef; positionRef = inside[3].positionRef
+      readRef = data.readRef; expect(inside[3].positionRef).toBe(positionRef)
       return call('mixed-preview', 'content_read', { positionRef, blockId })
     }).mockImplementationOnce(async (_c, _k, messages) => {
       expect(result(messages, 'mixed-preview')).toMatchObject({ status: 'invalid', code: 'HARNESS_TOOL_ARGUMENTS' })
@@ -4562,7 +4893,7 @@ it('inserts at a verified section inside one Markdown block and atomically appli
     }).mockImplementationOnce(async (_c, _k, messages) => {
       expect(result(messages, 'wrong-position')).toMatchObject({ status: 'failed', code: 'CONTENT_EDIT_CONFLICT', fields: [{ path: '/arguments/edits/1/positionRef' }] })
       expect(manifest()).toEqual(initial)
-      return submit('commit', [replacement, insert(), { type: 'insert', parentId: 'fragment', position: 'end', body: [
+      return submit('commit', [replacement, insert(), { type: 'insert', positionRef: documentEnd, body: [
         { kind: 'markdown', text: 'Further reading.' }, { kind: 'markdown', text: 'Try another example.' },
       ] }], [readRef])
     }).mockImplementationOnce(async (_c, _k, messages) => {
@@ -4648,7 +4979,7 @@ it('keeps send-time material context, exposes unavailable references, and leaves
     expect(s.status(request).run_state).toBe('completed')
   })
   async function create(title: string) {
-    s.complete.mockResolvedValueOnce(call('create', 'publish_learning_material', { title, text: title, finish: true }))
+    s.complete.mockResolvedValueOnce(call('create', 'publish_learning_material', { title, text: title })).mockResolvedValueOnce(finished)
     const request = send(title)
     await wait(request)
     const { document_id, version } = (s.host('host.learning.materials', { request_id: request.request_id }) as LearningMaterialPage).materials[0]!
@@ -4673,6 +5004,30 @@ it('keeps send-time material context, exposes unavailable references, and leaves
   await wait(pending)
   expect((s.host('host.learning.fragment', { material_id: other.document_id }) as LearningFragment).blocks[0]!.fallback).toBe('Improved B.')
   expect((s.host('host.learning.fragment', { material_id: first.document_id }) as LearningFragment).version).toBe(first.version)
+})
+
+it('preserves exact fragment focus and distinguishes whole-block and unavailable selections', async () => {
+  const s = setup()
+  const send = (prompt: string, focus?: object) => s.host('request.submit', { request_key: randomUUID(), text: prompt, model_config_id: config.id,
+    resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material', ...(focus ? { focus } : {}) } }) as Status
+  s.complete.mockResolvedValueOnce(group(tool('publish', JSON.stringify({ title: 'Focus', text: 'First paragraph.\n\nSecond paragraph.' }), 'publish_learning_material'))).mockResolvedValueOnce(finished)
+  const publication = send('Publish a note to annotate.')
+  await vi.waitFor(() => expect(s.status(publication).run_state).toBe('completed'))
+  const ref = (s.host('host.learning.materials', {}) as LearningMaterialPage).materials[0]!
+  const focus = { document_id: ref.document_id, version: ref.version, block_id: 'block-1' }
+  for (const [selection, expected] of [
+    [{ ...focus, fragment_id: 'paragraph:3' }, { selected_paragraph: { ...focus, fragment_id: 'paragraph:3' }, selected_paragraph_scope: 'fragment' }],
+    [focus, { selected_paragraph: focus, selected_paragraph_scope: 'block' }],
+    [{ ...focus, fragment_id: 'paragraph:2' }, { selected_paragraph_status: 'unavailable' }],
+  ] as const) {
+    s.complete.mockImplementationOnce(async (_c, _k, messages) => {
+      const context = JSON.parse(messages.find(item => item.content?.startsWith('{"delivery_context"'))!.content!).delivery_context
+      expect(context).toMatchObject(expected)
+      return text('')
+    })
+    const request = send('Explain the selected part.', selection)
+    await vi.waitFor(() => expect(s.status(request).run_state).toBe('completed'))
+  }
 })
 
 it('opens a single optional paragraph candidate and discards it when its paragraph changes', async () => {
@@ -4717,8 +5072,7 @@ async function practiceReplyFixture(options: Partial<RuntimeFeatures> = {}) {
   s.complete.mockResolvedValueOnce(practiceReplyStep('publish-exercises', 'publish_learning_material', { title: 'Measurement practice',
     blocks: [{ kind: 'exercise', label: 'Markings', question: 'How far apart are the marks?', reveal: 'after_submit', solution: 'PRIVATE_MARKINGS_SOLUTION' },
       { kind: 'exercise', label: 'Reading', question: 'Explain your reading.', reveal: 'after_submit', solution: 'PRIVATE_READING_SOLUTION' }],
-    ...(options.declaredTurnOutcome ? { after: 'finish' } : { finish: true }),
-  }))
+  })).mockResolvedValueOnce(finished)
   await ended(send('Create two exercises.', { learning_workspace: workspace }))
   const material = (s.host('host.learning.materials', {}) as LearningMaterialPage).materials[0]!
   const question = { document_id: material.document_id, block_id: 'block-1', question_revision: 1 }, other = { ...question, block_id: 'block-2' }

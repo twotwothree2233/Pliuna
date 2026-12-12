@@ -5,6 +5,35 @@ import { ContentService } from '../../src/runtime/harness/content-service'
 import type { ContentAuthority } from '../../src/runtime/harness/structured-content'
 import { blockRef, documentRef } from '../../src/runtime/harness/structured-content'
 import { recordReader, recordSnapshot, storedRecord } from '../helpers/structured-record'
+import { parseContentMarkup } from '../../src/shared/formatted-content'
+
+it('reads a versioned fragment without returning neighboring text, including duplicate paragraphs', () => {
+  const db = new Database(':memory:')
+  try {
+    const body = 'Repeat this phrase.\r\n\r\nRepeat this phrase.\r\n\r\n- Separate item\r\n- Secret neighbor'
+    const adapter = recordReader(new Map([['1', { first: body }]])), snapshot = recordSnapshot()
+    const service = new ContentService(db, [{ ...adapter, fragments: () => ({ body, format: 'text/markdown', fragments: parseContentMarkup(body).fragments.map(part => ({
+      id: part.id, kind: part.kind, label: String(part.line), range: { start: part.start, end: part.end, unit: 'utf16' },
+    })) }) }])
+    service.index.install(snapshot, null)
+    const input = { documentId: 'notes', version: '1', blockId: 'first' }
+    let allowed = true
+    const authority: ContentAuthority = { taskId: 'task', principal: 'owner', valid() {}, allows: () => allowed }
+    const found = service.find(authority, { ...input, parentId: 'first', fragments: true }).fragments!
+    expect(found.map(part => part.kind)).toEqual(['paragraph', 'paragraph', 'list-item', 'list-item'])
+    expect(found[0]!.id).not.toBe(found[1]!.id)
+    const read = service.read(authority, { ...input, fragmentId: found[1]!.id, bytes: 8 })
+    expect(read.readRef).toBeUndefined()
+    let page = read, text = page.body
+    while (page.nextCursor) { page = service.read(authority, { cursor: page.nextCursor }); text += page.body }
+    expect(text).toBe('Repeat this phrase.')
+    expect(page).toMatchObject({ fragment: found[1], complete: true, readRef: expect.any(String) })
+    expect(() => service.read(authority, { ...input, fragmentId: 'forged' })).toThrow(expect.objectContaining({ code: 'CONTENT_FRAGMENT_UNAVAILABLE' }))
+    allowed = false
+    expect(() => service.read(authority, { cursor: read.nextCursor! })).toThrow(expect.objectContaining({ code: 'CONTENT_ACCESS_DENIED' }))
+    expect(() => service.find(authority, { ...input, parentId: 'first', fragments: true })).toThrow(expect.objectContaining({ code: 'CONTENT_ACCESS_DENIED' }))
+  } finally { db.close() }
+})
 
 describe('structured content', () => {
   it('uses the same versioned contract for non-page records', () => {

@@ -17,6 +17,7 @@ test('daily learning keeps the lesson, local edit and exact practice receipt aft
   const server = await modelServer(({ body }, response) => {
     if (synthetic(body, response)) return
     const last = body.messages.at(-1)
+    if (last.tool_call_id === 'daily-material') return toolStream(response, 'finish_work', {})
     if (last.tool_call_id === 'daily-read') {
       expect(JSON.parse(last.content).data.source.blockId).toBe(edit.blockId)
       return toolStream(response, 'content_submit', { documentId: edit.documentId, version: edit.version,
@@ -31,7 +32,7 @@ test('daily learning keeps the lesson, local edit and exact practice receipt aft
       { kind: 'markdown', text: '## Read the ratios\n\nStart with two fractions.' },
       { kind: 'markdown', text: '## Compare the ratios\n\nCompare their values.' },
       { kind: 'exercise', label: 'Daily check', question: 'Which is larger, 1/2 or 1/3?', choices: ['1/2', '1/3'] },
-    ], finish: true }, '', 'daily-material')
+    ] }, '', 'daily-material')
     textStream(response, '')
   })
   const root = await mkdtemp(join(tmpdir(), 'pliuna-daily-learning-'))

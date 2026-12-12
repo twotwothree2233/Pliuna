@@ -15,6 +15,7 @@ export type Placement = Readonly<{ parentId: string; position: 'before' | 'after
 export type BoundaryPlacement = Readonly<{ blockId: string; boundaryId: string; position: 'before' | 'start' | 'end' }>
 /** Half-open UTF-16 range in the adapter's displayed text. */
 export type ContentRange = Readonly<{ start: number; end: number; unit: 'utf16' }>
+export type ContentFragment = Readonly<{ id: string; kind: string; range: ContentRange; label: string }>
 export type ContentTextLocation = Readonly<{ line: number; offset: number; headingPath: readonly string[] }>
 export type ContentInlineContext = Readonly<{
   previous: ContentTextLocation | 'start'; next: ContentTextLocation | 'end';
@@ -35,6 +36,7 @@ export type ContentMoveReceipt = Readonly<{ edit: number } & ({ state: 'unavaila
 })>
 export type ContentEdit =
   | Readonly<{ type: 'replace'; blockId: string; body: string }>
+  | Readonly<{ type: 'replace_fragment'; blockId: string; fragmentId: string; body: string }>
   | Readonly<{ type: 'remove'; blockId: string }>
   | (Readonly<{ type: 'insert'; body: string }> & Placement)
   | (Readonly<{ type: 'insert'; body: string }> & BoundaryPlacement)
@@ -76,6 +78,10 @@ export interface ContentAdapter {
   operations?(snapshot: ContentSnapshot): ContentSnapshot['operations']
   /** One complete requested fragment. The common reader handles pagination. */
   read(snapshot: ContentSnapshot, block: BlockMetadata): { format: string; body: string }
+  /** Adapter-owned fragments in the same coordinates as its visible text. */
+  fragments?(snapshot: ContentSnapshot, block: BlockMetadata): { fragments: readonly ContentFragment[]; body: string; format: string } | undefined
+  /** Map an unchanged fragment through confirmed edits. Missing or ambiguous mappings conflict. */
+  remapFragment?(baseline: ContentSnapshot, current: ContentSnapshot, block: BlockMetadata, now: BlockMetadata, fragment: ContentFragment): ContentFragment | undefined
   /** Internal positions owned by the representation. Generic block gaps are supplied by the service. */
   positions?(snapshot: ContentSnapshot, block: BlockMetadata): readonly ContentPosition[]
   /** The exact visible text used for block excerpts and within-block coordinates. */

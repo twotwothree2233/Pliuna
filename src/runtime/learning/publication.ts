@@ -173,7 +173,7 @@ export function workspacePageTools(args: {
       ] } },
     }, ['pages']),
     refreshResult: true,
-    contract: { version: 1, effect: 'content-write', delivery: { location: 'Each independent page opens from its own page entry, outside the learning material directory.' },
+    contract: { version: 1, effect: 'content-write', delivery: { location: 'Each independent page opens from its own page entry, outside the learning material directory.', receiptOnly: true },
       evidence: value => ({ state: 'confirmed', results: (value as PublishedLearningPages).pages.map(page => ({
       kind: 'content-page', id: page.history_id, version: page.view_revision, locator: page.view_id,
     })) }) },

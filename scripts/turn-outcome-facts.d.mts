@@ -6,4 +6,5 @@ export function deliveryFacts(item: object, row?: object, review?: ContentReview
   requiredEffect: boolean | null; stateMatches: boolean | null; contentMatches: boolean | null; unintended: boolean | null; duplicate: boolean | null;
   contentReview?: { documentId: string; version: string; prompt?: string; oldClaim: string; previousText: string; text: string; review?: ReviewDecision };
   unresolved: string | null; programIssue: string | null; diagnostic: ReturnType<typeof import('./acceptance-evidence.mjs').classifyTurn>
+  toolExecution: { attempted: number; succeeded: number; rejected: number; confirmedEffects: number } | null;
 }

@@ -10,7 +10,8 @@ export class SubmissionFixtureStore extends RuntimeStore {
     const type = input.type, action = input.action
     if (type === 'request.submit' || type === 'answer.submit' || type === 'answer.status'
       || type === 'host.learning.request' || type === 'host.learning.request.abandon'
-      || type === 'host.learning.practice' && (action === 'submit' || action === 'receipt')) {
+      || type === 'host.learning.practice' && (action === 'submit' || action === 'receipt')
+      || type === 'host.learning.continuity' && 'operation_key' in input) {
       return super.handle({
         expected_epoch: this.epoch,
         ...(type === 'answer.submit' || type === 'answer.status' ? { protocol: 'managed-answer/v2' } : {}),

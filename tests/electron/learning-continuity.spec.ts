@@ -99,14 +99,15 @@ test('chat tutoring restores its review and exact form feedback after lost recei
   }
   const dueNow = () => call<GuidanceState>({ type: 'host.learning.guidance', task_id: task })
   const messages = () => call<TaskMessagePage>({ type: 'host.messages.page', task_id: task })
-  async function dropAfterCommit(matches: (request: any) => boolean) {
+  async function dropAfterCommit(matches: (request: any) => boolean, error?: Extract<HostResponse, { ok: false }>['error']) {
     const capture: { input?: HostRequest; result?: HostResponse } = {}
     await page.route('**/_pliuna/request', async route => {
       const input = route.request().postDataJSON()
       if (capture.input || !matches(input)) return route.continue()
       capture.input = input
       capture.result = await (await route.fetch()).json()
-      await route.abort('connectionreset')
+      if (error) await route.fulfill({ status: 500, json: { ok: false, error } })
+      else await route.abort('connectionreset')
     })
     return capture
   }
@@ -152,12 +153,15 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     expect(discardedAttempt.result?.ok).toBe(true)
     await expect.poll(async () => (await history()).facts[0]).toMatchObject({ kind: 'transfer', response: attempt, help: [], feedback_id: expect.any(String), result: 'correct' })
 
-    const lostPlan = await dropAfterCommit(input => input.type === 'host.learning.continuity' && input.action === 'review.schedule')
+    const lostPlan = await dropAfterCommit(input => input.type === 'host.learning.continuity' && input.action === 'review.schedule',
+      { code: 'WEB_REQUEST_FAILED', requestDispatch: 'unknown', message: 'Query the original request.' })
     await content().getByRole('button', { name: '安排复习' }).click()
     await content().getByLabel('复习主题').fill('复习零点')
     await content().getByLabel('复习时间').fill('2024-01-01T09:00')
     await content().getByRole('button', { name: '确认保存', exact: true }).click()
     await expect.poll(() => lostPlan.result?.ok).toBe(true)
+    await expect(content().getByRole('button', { name: '确认保存', exact: true })).toBeDisabled()
+    await expect(content().getByRole('button', { name: '核对原操作' })).toBeEnabled()
     expect((await history()).reviews).toMatchObject([{ object_id, status: 'due', revision: 1 }])
     await content().getByRole('button', { name: '停止本题辅导' }).click()
     await expect.poll(async () => (await history()).reviews.length).toBe(1)
@@ -178,7 +182,11 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     if (!(await content().isVisible())) await page.getByRole('button', { name: /接续与回执验收/ }).click()
     await openPanel()
     await panel().getByRole('button', { name: '核对原操作' }).click()
-    expect(await call(lostPlan.input!)).toEqual(lostPlan.result?.ok ? lostPlan.result.data : undefined)
+    const previousPlan = lostPlan.input!
+    if (previousPlan.type !== 'host.learning.continuity' || previousPlan.action !== 'review.schedule') throw Error('Missing original review request')
+    expect(await send(previousPlan)).toMatchObject({ ok: false, error: { code: 'WORKSPACE_CHANGED' } })
+    const { runtime_epoch } = await call<Snapshot>({ type: 'task.snapshot', task_id: task })
+    expect(await call({ ...previousPlan, expected_epoch: runtime_epoch })).toEqual(lostPlan.result?.ok ? lostPlan.result.data : undefined)
     await expect(panel()).toContainText('原操作已确认。')
     await expect(panel().getByText('复习零点', { exact: true })).toHaveCount(1)
     await panel().getByRole('button', { name: '先回忆' }).click()
@@ -235,11 +243,12 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     expect((await messages()).items.filter(item => item.request_id === parked.request_id && item.role === 'assistant')).toHaveLength(1)
     expect((await call<Snapshot>({ type: 'task.snapshot', task_id: task })).answer_total).toBe(1)
     const prior = (await history()).reviews[0]!
-    const move = { type: 'host.learning.continuity' as const, task_id: task, action: 'review.reschedule' as const, operation_key: randomUUID(), plan_id: prior.id, revision: 1, due_at: Date.now() + 60_000 }
+    const expected_epoch = (await call<Snapshot>({ type: 'task.snapshot', task_id: task })).runtime_epoch
+    const move = { type: 'host.learning.continuity' as const, task_id: task, action: 'review.reschedule' as const, expected_epoch, operation_key: randomUUID(), plan_id: prior.id, revision: 1, due_at: Date.now() + 60_000 }
     const moved = await call<LearningContinuityReceipt>(move)
     expect(await call(move)).toEqual(moved)
     expect(await send({ type: 'host.learning.continuity', task_id: task, action: 'review.open', plan_id: prior.id, revision: 1, mode: 'direct' })).toMatchObject({ ok: false, error: { code: 'LEARNING_REVIEW_CHANGED' } })
-    await call({ type: 'host.learning.continuity', task_id: task, action: 'review.cancel', plan_id: prior.id, revision: 2, operation_key: randomUUID() })
+    await call({ type: 'host.learning.continuity', task_id: task, action: 'review.cancel', plan_id: prior.id, revision: 2, expected_epoch, operation_key: randomUUID() })
     expect((await history()).reviews).toMatchObject([{ revision: 3, status: 'cancelled', available: true }])
     expect((await history()).facts.map(fact => fact.kind).sort()).toEqual(['formal', 'recall', 'transfer'])
     await info.attach('form-and-continuity-submission', { contentType: 'application/json', body: JSON.stringify({

@@ -22,6 +22,7 @@ const independent = originalPoint?.startsWith('independent-') ?? false
 const preciseForm = originalPoint?.startsWith('precise-form-') ?? false
 const managed = originalPoint?.includes('-form-') ?? false
 const quietCrash = originalPoint === 'default-stop-accepted'
+const explicitQuietCrash = originalPoint === 'optional-silent-finish'
 const handoffCrash = originalPoint?.startsWith('handoff-') ?? false
 const directHandoff = originalPoint?.startsWith('handoff-direct-') ?? false
 const revokedHandoff = originalPoint === 'handoff-direct-revoked'
@@ -41,6 +42,7 @@ let releaseQuiet: ((completion: Completion) => void) | undefined
 const sentHandoffs: string[] = []
 adapter.complete = async (_config, _key, messages, definitions) => {
   calls++
+  const finishAfter = (...ids: string[]) => messages.some(item => ids.includes(item.tool_call_id ?? '') && JSON.parse(item.content!).status === 'ok')
   if ((preciseForm || independent && managed) && messages.some(item => item.content === 'Set up recovery practice.')) {
     if (messages.some(item => item.tool_call_id === 'publish_learning_pages')) return text()
     return tool('publish_learning_pages', { pages: [{ slot: 'exercise', bundle: { profile: 'managed-v1',
@@ -58,10 +60,16 @@ adapter.complete = async (_config, _key, messages, definitions) => {
     return text()
   }
   if ((submissionCrash || independent) && messages.some(item => item.content === 'Set up recovery practice.'))
-    return tool('publish_learning_material', { title: 'Recovery practice', finish: true,
+    return finishAfter('publish_learning_material') ? tool('finish_work', {}) : tool('publish_learning_material', { title: 'Recovery practice',
       blocks: [{ kind: 'exercise', label: 'Intervals', question: 'What is the interval?' }] })
   if (quietCrash && messages.some(item => item.content === 'End without a delivery.'))
     return new Promise(resolve => { releaseQuiet = resolve })
+  if (explicitQuietCrash && messages.some(item => item.content === 'Publish without another reply.')) {
+    if (!messages.some(item => item.tool_call_id === 'publish_learning_material'))
+      return tool('publish_learning_material', { title: 'Silent publication', text: 'Keep this once.' })
+    if (!definitions?.some(item => item.function.name === 'finish_work')) throw Error('Optional silent finish was not offered')
+    return tool('finish_work', {})
+  }
   if (historyCrash) {
     if (messages.some(item => item.content === 'Seed history before admission.')) return text('Original authorized note.')
     if (messages.some(item => item.content === 'Seed history after admission.')) return text('Late note.')
@@ -148,14 +156,15 @@ adapter.complete = async (_config, _key, messages, definitions) => {
   }
   if (practiceCrash) {
     if (messages.some(item => item.role === 'user' && item.content === 'Set up recovery practice.'))
-      return tool('publish_learning_material', { title: 'Recovery practice', finish: true,
+      return finishAfter('publish_learning_material') ? tool('finish_work', {}) : tool('publish_learning_material', { title: 'Recovery practice',
         blocks: [{ kind: 'exercise', label: 'Intervals', question: 'What is the interval?' }] })
     return text('Recovered practice sidebar reply.')
   }
   if (messages.some(item => item.content?.includes('Independent stop'))) return text('Independent reply.')
   if (dual) {
     const saw = (id: string) => messages.find(item => item.tool_call_id === id)
-    const material = (title: string, id: string) => tool('publish_learning_material', { title, text: `${title} survives one restart.`, after: 'finish' }, id)
+    if (finishAfter('recovered-publication', 'dual-publication')) return tool('finish_work', {})
+    const material = (title: string, id: string) => tool('publish_learning_material', { title, text: `${title} survives one restart.` }, id)
     const check = saw('original-wait-record')
     if (check) {
       const { data } = JSON.parse(check.content!)
@@ -168,11 +177,12 @@ adapter.complete = async (_config, _key, messages, definitions) => {
     return tool('fixture_wait_for_approval', {}, 'approval-step')
   }
   if (originalPoint === 'unknown-after-dispatch') {
+    if (finishAfter('publish_learning_material')) return tool('finish_work', {})
     const status = messages.find(item => item.tool_call_id === 'check-original')
     if (status) {
       const { data } = JSON.parse(status.content!)
       if (data.operation_key !== '1:0' || data.dispatch_state !== 'unknown' || data.effect !== 'unknown') throw Error('Original external effect must stay unresolved')
-      return tool('publish_learning_material', { title: 'Independent formal material', text: 'One confirmed result.', after: 'finish' })
+      return tool('publish_learning_material', { title: 'Independent formal material', text: 'One confirmed result.' })
     }
     const previous = messages.find(item => item.tool_call_id === 'send-once')
     if (previous) {
@@ -190,12 +200,13 @@ adapter.complete = async (_config, _key, messages, definitions) => {
         return tool('read_learning_clarification', { clarification_id: JSON.parse(messages.find(item => item.tool_call_id === 'declare-question')!.content!).data.receipt })
       return tool('deliver_learning_reply', { delivery: 'clarification', text: 'Which chapter?', after: 'wait_for_answer' }, 'declare-question')
     }
-    return tool('publish_learning_material', { title: 'Durable material', text: 'One confirmed version.', after: 'finish' })
+    if (finishAfter('publish_learning_material')) return tool('finish_work', {})
+    return tool('publish_learning_material', { title: 'Durable material', text: 'One confirmed version.' })
   }
   if (point === 'staged' || point === 'replied') return text('Recovered terminal answer.')
   if (point === 'published') return tool('publish_learning_material', { title: 'Durable material', text: 'One confirmed version.' })
   if (point === 'waiting') return tool('deliver_learning_reply', { delivery: 'clarification', text: 'Which chapter?', wait_for_answer: true })
-  if (point === 'before-dispatch' || point === 'after-unsettled') return tool('publish_learning_material', { title: 'Durable material', text: 'One confirmed version.', after: 'finish' })
+  if (point === 'before-dispatch' || point === 'after-unsettled') return tool('publish_learning_material', { title: 'Durable material', text: 'One confirmed version.' })
   if (point === 'confirmed-no-reply') return tool('deliver_learning_reply', { delivery: 'sidebar', message_role: 'answer', text: 'One confirmed message.', after: 'finish' })
   if (point === 'combo-waiting') return tool('deliver_learning_reply', { delivery: 'clarification', text: 'Which chapter?', after: 'wait_for_answer' })
   if (point === 'reply-tool' || messages.some(item => item.tool_call_id === 'second-send')) {
@@ -218,6 +229,7 @@ adapter.complete = async (_config, _key, messages, definitions) => {
     return text('This terminal text would repeat the formal answer.')
   }
   if (messages.some(item => item.tool_call_id === 'publish_learning_material' && JSON.parse(item.content!).status !== 'ok')) throw Error('Original publication did not reconcile')
+  if (['before-dispatch', 'after-unsettled'].includes(originalPoint ?? '') && finishAfter('publish_learning_material')) return tool('finish_work', {})
   if (messages.some(item => item.tool_call_id === 'deliver_learning_reply')) return text('Following the exact clarification.')
   return text()
 }
@@ -321,7 +333,7 @@ if (originalPoint === 'unknown-after-dispatch') {
   host.extraTools = (...args) => [...extras(...args), external]
 }
 async function run() {
-  if (submissionCrash || quietCrash || independent || preciseForm) {
+  if (submissionCrash || quietCrash || explicitQuietCrash || independent || preciseForm) {
     const send = (value: object, hold: boolean) => {
       if (hold) {
         process.send!(value)
@@ -330,6 +342,26 @@ async function run() {
       }
       store.close()
       process.send!(value, () => process.disconnect())
+    }
+    if (explicitQuietCrash) {
+      const capture = (state: State) => ({ task: task_id, request: state.request_id, run: state.run_id, calls,
+        finishes: db.prepare("SELECT count(*) FROM harness_events WHERE run_id=? AND kind='work.ended'").pluck().get(state.run_id),
+        replies: invoke<TaskMessagePage>('host.messages.page').items.filter(item => item.request_id === state.request_id && item.role === 'assistant' && item.delivery !== 'learning-material'),
+        documents: invoke<LearningMaterialPage>('host.learning.materials').materials,
+        receipts: receipt(state.run_id),
+      })
+      if (point === 'reopen') {
+        send(capture(await wait(requestId!, 'completed')), false)
+        return
+      }
+      const finish = kernel.finish.bind(kernel)
+      kernel.finish = (...args) => {
+        const [run, work] = args, checkpoint = kernel.readCheckpoint<{ group?: { followup?: { kind: string } } }>(run, work)
+        if (checkpoint?.group?.followup?.kind !== 'finish') return finish(...args)
+        send(capture(invoke<State>('request.status', { request_id: run.requestId })), true)
+      }
+      await wait(submit('Publish without another reply.', 'material').request_id, 'completed')
+      throw Error('Expected forced finish boundary')
     }
     if (preciseForm) {
       const key = requestId ?? randomUUID()

@@ -57,7 +57,7 @@ export function LearningPresentation({ fragment, taskId, owner, sources, onSourc
   return <div className="learning-presentation formatted-content" data-learning-fragment={fragment.document_id}>
     {fragment.blocks.map(block => {
       const anchor = learningBlockAnchor(taskId, fragment.document_id, block.id), resourceIdentity = `${anchor}:${block.revision}`
-      const formatted = markup?.get(block.id)?.render(false, heading => learningSectionAnchor(taskId, fragment.document_id, block.id, heading.key))
+      const formatted = markup?.get(block.id)?.render(false, heading => learningSectionAnchor(taskId, fragment.document_id, block.id, heading.key), true)
       return <div key={anchor} className="learning-block" id={anchor} data-learning-block={block.id} tabIndex={-1}>
         {block.title && (markup ? <h3 id={learningSectionAnchor(taskId, fragment.document_id, block.id, structuredTitleKey)} data-learning-section={structuredTitleKey} tabIndex={-1}>{block.title}</h3> : <h3>{block.title}</h3>)}{block.kind === 'markdown' ? (block.expand_label ? <details><summary>{block.expand_label}</summary>
           <Markup text={block.fallback} formatted={formatted} sources={sources} onSource={onSource} /></details> : <Markup text={block.fallback} formatted={formatted} sources={sources} onSource={onSource} />)

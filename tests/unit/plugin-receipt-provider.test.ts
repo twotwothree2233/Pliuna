@@ -66,7 +66,8 @@ it('parks 32 Agent queries while unrelated formal material still writes and read
     const goal = [...messages].reverse().find(message => message.role === 'user' && /park:|publish peer|read peer/.test(message.content ?? ''))?.content ?? ''
     requests.set(goal, (requests.get(goal) ?? 0) + 1)
     const result = (id: string) => JSON.parse(messages.find(message => message.tool_call_id === id)?.content ?? 'null')
-    if (goal === 'publish peer') return tools(tool('publish_learning_material', { title: 'Peer receipt load', text: 'The peer wrote while every gate was closed.', finish: true }))
+    if (goal === 'publish peer') return result('publish_learning_material') ? tools(tool('finish_work', {}))
+      : tools(tool('publish_learning_material', { title: 'Peer receipt load', text: 'The peer wrote while every gate was closed.' }))
     if (goal === 'read peer') {
       if (!result('catalog')) return tools(tool('content_list', {}, 'catalog'))
       reads = result('catalog').data.items.filter((item: { documentId: string }) => item.documentId === published).length

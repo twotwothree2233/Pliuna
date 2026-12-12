@@ -1,47 +1,80 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { LearningContinuityCommand, LearningContinuityReceipt, LearningContinuityView, LearningResume, LearningReview } from '../../shared/learning-continuity'
 import { renderContentMarkup } from '../../shared/formatted-content'
 import { hostRequest } from './ModelSettings'
 import { useSubmissionWorkspace } from './submission-workspace'
-import { useLearningSubmission } from './use-learning-submission'
+import { submissionFailure, useLearningSubmission } from './use-learning-submission'
 import { SubmissionRecovery } from './SubmissionRecovery'
 import { useWindowDraft } from './use-window-draft'
 
 const message = (error: unknown) => (error as { code?: string })?.code === 'LEARNING_REVIEW_CHANGED' ? '这项安排已经更新，请选择当前版本。' : '操作暂不可用，请查看原结果。'
-const commandKey = (task: string) => `pliuna.learning.operation.${task}`
+const commandKey = (generation: string, task: string) => `pliuna.learning.operation.v2:${JSON.stringify([generation, task])}`
 const savedKey = (key: string) => { try { return localStorage.getItem(key) } catch { return null } }
-const saveKey = (key: string, value: string | null) => { try { if (value) localStorage.setItem(key, value); else localStorage.removeItem(key) } catch { /* Host receipt is the source of truth. */ } }
-const status = (task_id: string, operation_key: string) => hostRequest<LearningContinuityReceipt | null>({ type: 'host.learning.continuity', task_id, operation_key, action: 'status' })
+const saveKey = (key: string, value: string | null) => { try { if (value) localStorage.setItem(key, value); else localStorage.removeItem(key) } catch { /* Keep the in-window identity. */ } }
+type CommandState = { pending: string | null; busy: boolean }
+const idle: CommandState = { pending: null, busy: false }
+const commands = new Map<string, { state: CommandState; listeners: Set<() => void> }>()
+function commandState(slot: string) {
+  let entry = commands.get(slot)
+  if (!entry) { entry = { state: { ...idle, pending: savedKey(slot) }, listeners: new Set() }; commands.set(slot, entry) }
+  return entry
+}
 
 export function useLearningCommand(task: string) {
-  const key = commandKey(task)
-  const [pending, setPending] = useState(() => savedKey(key)), [busy, setBusy] = useState(false), [notice, setNotice] = useState('')
-  const inFlight = useRef(false)
+  const { generation, epoch: expected_epoch } = useSubmissionWorkspace()
+  const slot = commandKey(generation, task), entry = generation && expected_epoch ? commandState(slot) : undefined
+  const current = useRef({ entry, expected_epoch }); current.current = { entry, expected_epoch }
+  const sent = useRef<string>(undefined)
+  const state = useSyncExternalStore(update => {
+    entry?.listeners.add(update)
+    return () => { entry?.listeners.delete(update) }
+  }, () => entry?.state ?? idle)
+  const [feedback, setFeedback] = useState<{ slot: string; text: string }>()
+  const notice = (text: string) => { if (entry === current.current.entry && expected_epoch === current.current.expected_epoch) setFeedback({ slot, text }) }
+  const update = (next: Partial<CommandState>) => {
+    if (!entry) return
+    entry.state = { ...entry.state, ...next }
+    if (next.pending !== undefined) saveKey(slot, next.pending)
+    for (const listener of entry.listeners) listener()
+  }
+  const identity = { type: 'host.learning.continuity' as const, task_id: task, expected_epoch }
   async function run(action: LearningContinuityCommand) {
-    if (inFlight.current || savedKey(key)) { setPending(savedKey(key)); return false }
-    inFlight.current = true; setBusy(true); setNotice('')
+    if (!entry || entry.state.busy || entry.state.pending) return false
+    const saved = savedKey(slot)
+    if (saved) { update({ pending: saved }); return false }
     const operation_key = crypto.randomUUID()
-    saveKey(key, operation_key); setPending(operation_key)
+    sent.current = operation_key
+    update({ pending: operation_key, busy: true }); notice('')
     try {
-      await hostRequest<LearningContinuityReceipt>({ type: 'host.learning.continuity', task_id: task, operation_key, ...action })
-      saveKey(key, null); setPending(null); return true
+      const receipt = await hostRequest<LearningContinuityReceipt>({ ...identity, operation_key, ...action })
+      if (receipt?.operation_key !== operation_key || receipt.state !== 'confirmed') { notice('回执无法关联，请核对原操作。'); return false }
+      update({ pending: null })
+      return entry === current.current.entry && expected_epoch === current.current.expected_epoch
     } catch (error) {
-      if (!/UNKNOWN_RESULT|CONNECTION_LOST|OFFLINE|NETWORK|Failed to fetch/u.test(String(error))) { saveKey(key, null); setPending(null) }
-      setNotice(message(error)); return false
-    } finally { inFlight.current = false; setBusy(false) }
+      const failure = submissionFailure(error)
+      if (failure === 'rejected' || failure === 'not_dispatched') update({ pending: null })
+      notice(failure === 'workspace_changed' ? '工作区已变化，请刷新后核对。'
+        : failure === 'unknown' ? '操作结果未知，请核对原操作。' : message(error))
+      return false
+    } finally { update({ busy: false }) }
   }
   async function check() {
-    const operation_key = savedKey(key)
-    if (!operation_key || inFlight.current) return
-    setBusy(true); inFlight.current = true
+    if (!entry || entry.state.busy) return false
+    const operation_key = entry.state.pending ?? savedKey(slot)
+    if (!operation_key) return false
+    update({ busy: true })
     try {
-      const original = await status(task, operation_key)
-      setNotice(original ? '原操作已确认。' : '宿主未收到原操作，可以重新选择。')
-      saveKey(key, null); setPending(null)
-    } catch { setNotice('仍无法查询原操作。') }
-    finally { setBusy(false); inFlight.current = false }
+      const original = await hostRequest<LearningContinuityReceipt | null>({ ...identity, operation_key, action: 'status' })
+      if (original !== null && (original.operation_key !== operation_key || original.state !== 'confirmed')) {
+        notice('回执无法关联，请继续核对。'); return false
+      }
+      notice(original ? '原操作已确认。' : '宿主未收到原操作，可以重新选择。')
+      update({ pending: null })
+      return !!original && operation_key === sent.current && entry === current.current.entry && expected_epoch === current.current.expected_epoch
+    } catch { notice('仍无法查询原操作。'); return false }
+    finally { update({ busy: false }) }
   }
-  return { run, check, busy, pending, notice }
+  return { run, check, ...state, notice: feedback?.slot === slot ? feedback.text : '' }
 }
 
 const reviewLabels = { scheduled: '已安排', due: '待复习', completed: '已完成', skipped: '已跳过', cancelled: '已取消' }
@@ -99,7 +132,7 @@ export function LearningContinuityPanel({ taskId, enabled, locate, revision }: {
   return <div className="learning-continuity-body">
       {(error || command.notice) && <p role="status">{error || command.notice}</p>}
       {navigationError && <p role="status">暂时无法定位原学习内容。</p>}
-      {(command.pending || savedKey(commandKey(taskId))) && <button disabled={command.busy} onClick={() => void command.check().then(reload)}>核对原操作</button>}
+      {command.pending && <button disabled={command.busy} onClick={() => void command.check().then(reload)}>核对原操作</button>}
       {value && <>
         <label>本任务的辅导偏好 <select value={value.preference ?? ''} disabled={!enabled || command.busy} onChange={event => void act({ action: 'preference.save', mode: (event.target.value || null) as typeof value.preference })}>
           <option value="">无已保存偏好</option>{Object.entries(modeLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
@@ -155,6 +188,7 @@ export function LearningPracticeActions({ taskId, objectId, modelId, transfer, r
   })
   const { form, response, method, time } = draft
   const [notice, setNotice] = useState('')
+  const sentDraft = useRef<number>(undefined)
   const command = useLearningCommand(taskId)
   const submission = useLearningSubmission(taskId, `continue:${objectId}`, {
     draftVersion,
@@ -177,7 +211,11 @@ export function LearningPracticeActions({ taskId, objectId, modelId, transfer, r
     const action: LearningContinuityCommand = form === 'save' ? { action: 'resume.save', object_id: objectId, note: response }
       : form === 'self' ? { action: 'self-assess', object_id: objectId, response }
         : { action: 'review.schedule', object_id: objectId, label: response, due_at: Date.parse(time) }
-    if (await command.run(action)) { choose(undefined); setNotice('已保存。'); refresh?.() }
+    sentDraft.current = draftVersion()
+    if (await command.run(action)) {
+      if (sentDraft.current === draftVersion()) choose(undefined)
+      setNotice('已保存。'); refresh?.()
+    }
   }
   return <div className="learning-practice-actions">
     <div className="inline-actions">
@@ -195,7 +233,12 @@ export function LearningPracticeActions({ taskId, objectId, modelId, transfer, r
         <button type="button" onClick={() => choose(undefined)}>取消</button></div>
     </div>}
     <SubmissionRecovery submission={submission} label="核对原尝试" />
-    {command.pending && <button type="button" disabled={command.busy} onClick={() => void command.check()}>核对原操作</button>}
+    {command.pending && <button type="button" disabled={command.busy} onClick={() => void command.check().then(confirmed => {
+      if (confirmed) {
+        if (sentDraft.current === draftVersion()) choose(undefined)
+        refresh?.()
+      }
+    })}>核对原操作</button>}
     {(submission.notice || notice || command.notice) && <p role="status">{submission.notice || notice || command.notice}</p>}
   </div>
 }

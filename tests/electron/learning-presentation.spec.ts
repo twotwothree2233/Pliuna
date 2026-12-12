@@ -31,7 +31,8 @@ for (const web of [false, true]) test(`structured learning keeps its location an
   let mediaId = ''
   const upstream = await modelServer(({ body }, response) => {
     if (body.messages.some((message: { content?: string }) => message.content === '故意运行失败。')) { response.writeHead(401).end(); return }
-    return toolStream(response, 'publish_learning_material', { title: 'Study notes', blocks: content.map(block => block.kind === 'audio' && mediaId ? { ...block, material_key: 'M1' } : block), finish: true })
+    if (body.messages.at(-1)?.tool_call_id === 'publish-notes') return toolStream(response, 'finish_work', {})
+    return toolStream(response, 'publish_learning_material', { title: 'Study notes', blocks: content.map(block => block.kind === 'audio' && mediaId ? { ...block, material_key: 'M1' } : block) }, '', 'publish-notes')
   })
   const app = await electron.launch({ executablePath: createRequire(import.meta.url)('electron'), args: ['.'], env: {
     ...process.env, PLIUNA_ENABLE_LEARNING_HARNESS: '1', PLIUNA_ENABLE_LEARNING_MATERIAL_WORKSPACE: '1', PLIUNA_TEST_DATA: root, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '',

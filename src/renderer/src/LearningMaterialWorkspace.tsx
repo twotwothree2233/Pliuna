@@ -292,6 +292,14 @@ function MaterialDocument({ material, fragment, markup, taskId, cursor, modelId,
   const owner = { material_id: material.document_id }
   const [source, setSource] = useState<{ key: string; value?: LearningSource; unavailable?: boolean }>()
   const sourcePanel = useRef<HTMLElement>(null), sourceOrigin = useRef<{ trigger: HTMLElement; block: HTMLElement | null }>(null)
+  const pointerFocus = useRef<{ blockId: string; version: string; fragmentId?: string } | undefined>(undefined)
+  const selectedFragment = (trigger: HTMLElement) => {
+    const selection = trigger.ownerDocument.getSelection(), container = trigger.closest('[data-learning-block]')
+    if (!selection || selection.isCollapsed || selection.rangeCount !== 1 || !selection.toString().trim() || !container) return
+    const fragmentOf = (node: Node | null) => (node instanceof Element ? node : node?.parentElement)?.closest('[data-learning-edit-fragment]')
+    const part = fragmentOf(selection.anchorNode)
+    if (part && container.contains(part) && part === fragmentOf(selection.focusNode)) return part.getAttribute('data-learning-edit-fragment') ?? undefined
+  }
   const openSource = useCallback((key: string, trigger: HTMLElement) => {
     sourceOrigin.current = { trigger, block: trigger.closest<HTMLElement>('[data-learning-block]') }
     setSource({ key })
@@ -309,7 +317,15 @@ function MaterialDocument({ material, fragment, markup, taskId, cursor, modelId,
         const focus = { document_id: material.document_id, version: fragment.version, block_id: block.id }, label = block.title ?? block.locator ?? '这段'
         if (block.kind === 'exercise') return <MaterialExerciseBlock key={block.revision} task={taskId} question={{ document_id: material.document_id, block_id: block.id, question_revision: block.revision }}
           active={writable} modelId={modelId} cursor={cursor} onAnswer={onAnswer} locateRequest={locateRequest} onExportFeedback={onExportFeedback} selectedRevision={blockTarget?.blockId === block.id ? blockTarget.questionRevision : undefined} />
-        return <>{onAsk && <button type="button" className="material-follow-up" aria-label={`追问：${label}`} onClick={() => onAsk(focus, label)}>追问这段</button>}
+        return <>{onAsk && <button type="button" className="material-follow-up" aria-label={`追问：${label}`} onPointerDown={event => {
+          pointerFocus.current = { blockId: block.id, version: fragment.version, fragmentId: selectedFragment(event.currentTarget) }
+        }} onPointerCancel={() => { pointerFocus.current = undefined }} onClick={event => {
+          const captured = pointerFocus.current; pointerFocus.current = undefined
+          const fragmentId = event.detail > 0 && captured?.blockId === block.id && captured.version === fragment.version
+            ? captured.fragmentId : selectedFragment(event.currentTarget)
+          const part = markup.get(block.id)?.fragments.find(item => item.id === fragmentId)
+          onAsk(part ? { ...focus, fragment_id: part.id } : focus, part ? `${label} · 第 ${part.line} 行` : label)
+        }}>追问这段</button>}
           {block.kind !== 'prediction' && <MaterialExtras key={block.revision} taskId={taskId} modelId={modelId} focus={focus} />}</>
       }} /></ReadingPosition>}
     {source && fragment && <section className="notice" ref={sourcePanel} tabIndex={-1} aria-label="引用原文"><button type="button" onClick={() => {

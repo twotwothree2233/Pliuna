@@ -1,13 +1,13 @@
 import type Database from 'better-sqlite3'
 import { ContractError } from '../../shared/validation'
 import { HarnessKernel } from './kernel'
-import { currentLearningRunSql, workspacePluginWriteSql } from '../learning/harness-identity'
 
-export function assertHarnessRestoreReady(db: Database.Database): void {
-  if (db.prepare(`SELECT 1 FROM actions a JOIN harness_runs h ON h.task_id=a.task_id AND h.id=json_extract(a.source_json,'$.harness.run_id')
-    WHERE a.result='unknown' AND ${currentLearningRunSql('h')}
-    UNION ALL SELECT 1 FROM calls c WHERE c.execution='unknown' AND ${workspacePluginWriteSql('c')} LIMIT 1`).get())
-    throw new ContractError('HARNESS_RESTORE_UNSETTLED', 'Resolve the original learning operation or plugin write in this workspace before switching to an earlier recovery point.')
+export type HarnessRestoreScope = { action: string; call: string }
+
+export function assertHarnessRestoreReady(db: Database.Database, scope: HarnessRestoreScope): void {
+  if (db.prepare(`SELECT 1 FROM actions a WHERE a.result='unknown' AND (${scope.action})
+    UNION ALL SELECT 1 FROM calls c WHERE c.execution='unknown' AND (${scope.call}) LIMIT 1`).get())
+    throw new ContractError('HARNESS_RESTORE_UNSETTLED', 'Resolve the original operation or plugin write in this workspace before switching to an earlier recovery point.')
 }
 
 /** A restore is a new workspace generation; executable permissions from the snapshot expire. */

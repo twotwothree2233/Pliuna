@@ -8,6 +8,8 @@ import { startLocalWebServer } from '../../src/main/web-server'
 import { ContractError } from '../../src/shared/validation'
 import type { ExecutionFlowQuery, FlowDetail, FlowOverview, FlowTarget } from '../../src/shared/execution-flow'
 import { executionFlow } from '../../src/runtime/harness/execution-flow'
+import { assertHarnessRestoreReady } from '../../src/runtime/harness/recovery'
+import { learningExecutionFlow } from '../../src/runtime/learning/execution-flow'
 
 const fixtures: { root: string; store: RuntimeStore }[] = []
 afterEach(() => { for (const { root, store } of fixtures.splice(0)) { store.close(); rmSync(root, { recursive: true, force: true }) } })
@@ -214,7 +216,9 @@ it('preserves each work outcome beside a formal receipt and an unresolved effect
     if (code) bind.run(owner.id, `work-error:${id}`, JSON.stringify({ code, message: 'PRIVATE_MODEL_DRAFT' }))
   }
   const query = (kind: FlowTarget['kind'], id: string) => ({ type: 'host.execution.flow', mode: 'locate', task_id: s.task, target: { kind, id } } as const)
-  const read = (kind: FlowTarget['kind'], id: string) => executionFlow(s.db, query(kind, id), s.store.epoch) as FlowDetail
+  const read = (kind: FlowTarget['kind'], id: string) => learningExecutionFlow(s.db, query(kind, id), s.store.epoch, {
+    resolveResult: (ref, receipt) => ref.kind === 'message' && ref.id === receipt ? { kind: 'message', id: ref.id, version: Number(ref.version) } : undefined,
+  }) as FlowDetail
   const before = read('run', owner.id)
   expect(before).toMatchObject({ request: { state: 'running', running: 1, delivered: 1, undeclared: 1, unknown: 1 },
     delivery: { items: [{ confirmed: true, result: { id: 'formal-answer' } }] }, operations: { items: [{ id: action, state: 'unknown' }] } })
@@ -230,7 +234,30 @@ it('preserves each work outcome beside a formal receipt and an unresolved effect
   expect(ended.request).toMatchObject({ state: 'failed', running: 0, undeclared: 1, unknown: 1 })
   expect(read('run', owner.id)).toEqual(ended)
   expect(s.overview().groups.active.items).toContainEqual(ended.request)
-  expect(() => executionFlow(s.db, query('message', 'formal-answer'), s.store.epoch, { resolveResult: () => undefined })).toThrow(expect.objectContaining({ code: 'EXECUTION_FLOW_UNAVAILABLE' }))
+  expect(() => learningExecutionFlow(s.db, query('message', 'formal-answer'), s.store.epoch, { resolveResult: () => undefined })).toThrow(expect.objectContaining({ code: 'EXECUTION_FLOW_UNAVAILABLE' }))
+})
+
+it('projects and fences another variant without installing learning tables or labels', () => {
+  const s = setup(), run = s.run('paper-review', 'running')
+  s.db.exec('DROP TABLE learning_form_practice_owners; DROP TABLE learning_answer_intents')
+  s.db.prepare("UPDATE harness_runs SET variant_id='paper-review',variant_version=1 WHERE id=?").run(run.id)
+  replyFixture(s, run, 'paper-result')
+  s.db.prepare(`UPDATE harness_delivery_receipts SET result_ref='{"kind":"paper","id":"paper-result"}' WHERE run_id=?`).run(run.id)
+  s.db.prepare("UPDATE harness_work SET kind='practice-feedback' WHERE run_id=?").run(run.id)
+  const approval = approvalFixture(s, run, 'paper-approval')
+  const options = { variant: { id: 'paper-review', version: 1 }, resolveResult: (ref: { kind: string; id: string }) =>
+    ref.kind === 'paper' ? { kind: 'message' as const, id: ref.id, version: 1 } : undefined }
+  const base = { type: 'host.execution.flow', task_id: s.task } as const
+  const overview = executionFlow(s.db, { ...base, mode: 'overview' }, s.store.epoch, options) as FlowOverview
+  expect(overview.groups.attention.items).toMatchObject([{ run_id: run.id, delivered: 1, todo_count: 1 }])
+  const detail = executionFlow(s.db, { ...base, mode: 'locate', target: { kind: 'history', id: 'paper-result' } }, s.store.epoch, options) as FlowDetail
+  expect(detail.located_result).toMatchObject({ id: 'paper-result' })
+  expect(detail.work.items[0]).not.toHaveProperty('label')
+  expect(detail.delivery.items[0]).not.toHaveProperty('label')
+  s.db.prepare("UPDATE actions SET state='ended',result='unknown' WHERE id=?").run(approval)
+  expect(() => assertHarnessRestoreReady(s.db, { action: '0', call: '0' })).not.toThrow()
+  expect(() => assertHarnessRestoreReady(s.db, { action: `a.id='${approval}'`, call: '0' }))
+    .toThrow(expect.objectContaining({ code: 'HARNESS_RESTORE_UNSETTLED' }))
 })
 
 it('keeps the same structured operation address after the host learns the result', () => {

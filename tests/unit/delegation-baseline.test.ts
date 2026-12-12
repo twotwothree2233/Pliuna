@@ -75,15 +75,16 @@ it('keeps ordinary learning effects stable and hands off ordinary work with fewe
           expect(JSON.stringify(result(messages, 'recall_learning_history'))).toContain(fixtures.original)
           return text('还是 20 枚；20 ÷ 5 = 4，每人 4 枚。')
         }
-        if (parent === fixtures.seed) return call('publish_learning_material', { title: '水的变化', blocks: [{ kind: 'markdown', text: original }, { kind: 'markdown', text: keep }], after: 'finish' })
+        if (parent === fixtures.seed) return result(messages, 'publish_learning_material') ? call('finish_work', {})
+          : call('publish_learning_material', { title: '水的变化', blocks: [{ kind: 'markdown', text: original }, { kind: 'markdown', text: keep }] })
         if (parent === fixtures.edit) {
+          const changed = result(messages, 'content_submit')
+          if (changed) { expect(changed.status).toBe('ok'); return call('finish_work', {}) }
           const current = fragment(), address = { documentId: current.document_id, version: current.version }, blockId = current.blocks[0]!.id
           const read = result(messages, 'content_read')
           if (!read) return call('content_read', { ...address, blockId })
           expect(JSON.parse(read.data.body).block.text).toBe(original)
-          const changed = result(messages, 'content_submit')
-          if (changed) { expect(changed.status).toBe('ok'); return text('') }
-          return call('content_submit', { ...address, readRefs: [read.data.readRef], edits: [{ type: 'replace', blockId, body: target }], after: 'finish' })
+          return call('content_submit', { ...address, readRefs: [read.data.readRef], edits: [{ type: 'replace', blockId, body: target }] })
         }
         expect(parent).toBe(fixtures.delegate)
         if (!result(messages, 'register_work')) return call('register_work', { items: [{ key: 'review', instruction: 'Independently verify 3 divided by 12.', grants: [] }] })

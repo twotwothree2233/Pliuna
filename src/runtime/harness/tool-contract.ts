@@ -28,6 +28,8 @@ export type ToolContract = Readonly<{
   evidence?(data: unknown, input: ToolInput): ToolEvidence
   delivery?: Readonly<{
     location: string
+    /** An artifact receipt confirms the effect; it cannot end the work. */
+    receiptOnly?: true
     allows?(after: DeliveryAfter, input: ToolInput): boolean
     answerEvent?(result: ToolEvidence): WaitKey | undefined
   }>
@@ -64,6 +66,8 @@ export function deliveryControlError(name: string, code: string, message: string
 export function authorizeDelivery(name: string, contract: ToolContract, input: ToolInput, canWait: boolean): void {
   const after = deliveryAfter(contract, input)
   if (!after) return
+  if (contract.delivery?.receiptOnly && after === 'finish')
+    throw deliveryControlError(name, 'HARNESS_DELIVERY_AFTER_INVALID', 'Submit the artifact without a finish action. Review its receipt, then use finish_work if no work remains.')
   if (contract.controlsWork?.(input) || after === 'wait_for_answer' && (!canWait || !contract.delivery?.answerEvent) || contract.delivery?.allows?.(after, input) === false)
     throw deliveryControlError(name, 'HARNESS_DELIVERY_AFTER_INVALID', 'Use a supported after action for this destination and omit any other finish or wait argument.')
 }
@@ -71,8 +75,8 @@ export function authorizeDelivery(name: string, contract: ToolContract, input: T
 export function deliverySchema(parameters: unknown, contract: ToolContract): object {
   const schema = parameters as { properties?: Record<string, object> }
   if (!contract.delivery) return schema
-  return { ...schema, properties: { ...schema.properties, after: { enum: ['continue', 'finish', ...(contract.delivery.answerEvent ? ['wait_for_answer'] : [])],
-    description: 'Omit to continue. finish ends this work only after this delivery is confirmed.' +
+  return { ...schema, properties: { ...schema.properties, after: { enum: ['continue', ...(contract.delivery.receiptOnly ? [] : ['finish']), ...(contract.delivery.answerEvent ? ['wait_for_answer'] : [])],
+    description: (contract.delivery.receiptOnly ? 'Omit to receive the result and continue.' : 'Omit to continue. finish ends this work only after this delivery is confirmed.') +
       (contract.delivery.answerEvent ? ' For a clarification, wait_for_answer waits for that exact question when confirmed.' : '') } } }
 }
 

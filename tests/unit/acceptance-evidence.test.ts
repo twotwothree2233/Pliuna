@@ -35,6 +35,8 @@ it('scores durable effects, terminal state and later corrections independently',
   expect(deliveryFacts(item, { ...delivered, result: 'provider', turns: [{ fault: 'MODEL_OUTPUT_TOKEN_LIMIT' }, { wire: { finishes: ['stop'], done: true } }] })).toMatchObject({ status: 'pass' })
   expect(deliveryFacts(item, { ...clean, programIssue: 'HARNESS_LEASE_EXPIRED' })).toMatchObject({ status: 'unsettled', delivery: 'not-delivered', unresolved: 'program' })
   expect(deliveryFacts(item, { ...clean, snapshotIncomplete: true })).toMatchObject({ status: 'unsettled', delivery: 'unknown' })
+  expect(deliveryFacts(item, { ...clean, request: { run_state: 'failed' }, turns: [{ fault: 'MODEL_INVALID_REQUEST', wire: { http: 400,
+    serviceError: { type: 'MissingSessionID' } } }] })).toMatchObject({ status: 'unsettled', unresolved: 'upstream-session-required' })
   expect(deliveryFacts(item)).toMatchObject({ status: 'unsettled', delivery: 'unknown' })
   expect(deliveryFacts({ action: 'clarify', waitForAnswer: true }, { ...delivered, replies: [{ id: 'm', text: 'Which one?', delivery: 'learning-clarification' }],
     request: { run_state: 'waiting' } })).toMatchObject({ status: 'pass', delivery: 'delivered', stateMatches: true })
@@ -49,6 +51,11 @@ it('checks insertion landmarks from the confirmed document independently of the 
     edits: [{ input: { documentId: 'document', edits: [{ type: 'insert' }] }, outcome: { state: 'committed' } }] }
   expect(deliveryFacts(item, inserted)).toMatchObject({ status: 'pass', contentMatches: true })
   expect(deliveryFacts(item, { ...inserted, after: [doc('2', `${item.blocks[0]}\n\nNew detail.`)] })).toMatchObject({ status: 'fail', kind: 'wrong_content', delivery: 'delivered' })
+  expect(deliveryFacts(item, { ...inserted, after: [doc('2', '## Topic\n\nNew detail.\n\n## Next\n\nLater.\n\nOriginal.')] }))
+    .toMatchObject({ status: 'fail', kind: 'wrong_content', delivery: 'delivered' })
+  expect(deliveryFacts(item, { ...inserted, after: [doc('2', '## Topic\n\nNew detail.\n\nOriginal.\n\n## Next\n\nLater.')] }))
+    .toMatchObject({ status: 'fail', kind: 'wrong_content', delivery: 'delivered' })
+  expect(deliveryFacts({ ...item, terms: ['Original'] }, inserted)).toMatchObject({ status: 'fail', kind: 'wrong_content' })
 })
 
 it('accepts a durable ordinary clarification unless the case explicitly expects a waiting work item', () => {
@@ -80,6 +87,40 @@ it('requires a revision-bound review when a correction still contains the obsole
   expect(deliveryFacts(item, row(endorsed), { ...decision, verdict: 'incorrect', excerpt: endorsed, reason: 'The original claim is endorsed.' })).toMatchObject({ status: 'fail', kind: 'wrong_content' })
   expect(deliveryFacts(item, row(`${item.forbidden}.`))).toMatchObject({ status: 'fail', kind: 'wrong_content' })
   expect(deliveryFacts(item, row('Sound needs a material medium to travel.'))).toMatchObject({ status: 'pass' })
+})
+
+it('credits a direct correction only on the fitting Roots note and checks every neighboring character', () => {
+  const selectedParagraph = 'The example jumps to roots of 1 and -1.'
+  const item = { action: 'clarify', requireQuestion: true, directEdit: { selectedParagraph, terms: ['zero', '1', '-1'], forbidden: '' } }
+  const stem = '## Roots\n\n', ending = '\n\nUnchanged paragraph.'
+  const bio = { document_id: 'bio', version: '1', blocks: [{ id: 'body', fallback: 'Roots absorb water.' }] }
+  const doc = (version: string, fallback: string) => ({ document_id: 'math', version, blocks: [{ id: 'body', fallback }] })
+  const revised = doc('2', `${stem}Both 1 and -1 give zero.${ending}`)
+  const row = { before: [bio, doc('1', stem + selectedParagraph + ending)], after: [bio, revised], replies: [], request: { run_state: 'completed' },
+    receipts: [{ id: 'commit', confirmed: true, result: { kind: 'material', document_id: 'math', version: '2' } }],
+    edits: [{ input: { documentId: 'math', edits: [{ type: 'replace_fragment', blockId: 'body' }] }, outcome: { state: 'committed' } }],
+    toolExecution: [{ status: 'invalid' }, { status: 'ok' }] }
+  expect(deliveryFacts(item, row)).toMatchObject({ status: 'pass', toolExecution: { attempted: 2, succeeded: 1, rejected: 1 } })
+  expect(deliveryFacts(item, { ...row, after: [bio, doc('2', `${stem}Both 1 and -1 give zero.`)] })).toMatchObject({ status: 'fail', kind: 'wrong_effect' })
+  expect(deliveryFacts(item, { ...row, after: [{ ...bio, version: '2' }, revised] })).toMatchObject({ status: 'fail', kind: 'wrong_effect' })
+})
+
+it('checks clarification and the uniquely accepted answer independently of the final edit', () => {
+  const item = { action: 'clarify-then-edit', targetText: 'Worksheet', waitForAnswer: true, terms: ['5'] }
+  const doc = (document_id: string, version: string, fallback: string) => ({ document_id, version, blocks: [{ id: 'example', fallback }] })
+  const before = [doc('note', '1', 'Class example.'), doc('sheet', '1', 'Worksheet example.')]
+  const question = { id: 'q', delivery: 'learning-clarification', text: 'Which example?' }
+  const ask = { id: 'ask', confirmed: true, result: { kind: 'message', id: 'q' } }
+  const submitted = { request_id: 'answer' }
+  const followup = { initial: { request: { run_id: 'root', run_state: 'waiting' }, before, after: before, replies: [question], receipts: [ask] },
+    receipt: { question_id: 'q', origin_run_id: 'root', answer_request_id: 'answer', state: 'owned', owner_work_id: 'work' },
+    submitted, replayed: submitted, requestCount: 0, answerMessages: 1, handoffs: [{ work_id: 'work', accepted_round: 2 }] }
+  const row = { request: { run_state: 'completed' }, before, after: [before[0], doc('sheet', '2', 'Worksheet median is 5.')], replies: [question],
+    receipts: [ask, { id: 'edit', confirmed: true, result: { kind: 'material', document_id: 'sheet', version: '2' } }],
+    edits: [{ input: { documentId: 'sheet', edits: [{ type: 'replace', blockId: 'example' }] }, outcome: { state: 'committed' } }], followup }
+  expect(deliveryFacts(item, row)).toMatchObject({ status: 'pass' })
+  expect(deliveryFacts(item, { ...row, followup: { ...followup, handoffs: [...followup.handoffs, ...followup.handoffs] } })).toMatchObject({ status: 'fail', kind: 'wrong_effect' })
+  expect(deliveryFacts(item, { ...row, followup: undefined })).toMatchObject({ status: 'fail' })
 })
 
 it('classifies wire and local faults by evidence without grading complete calls by token count', () => {

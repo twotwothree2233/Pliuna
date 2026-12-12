@@ -54,12 +54,22 @@ markdown.renderer.rules.learning_source = (tokens, index, _options, env: Content
 }
 
 export type ContentHeading = { key: string; title: string; depth: number; line: number; before?: number; start?: number; end?: number }
+export type MarkdownFragment = { id: string; kind: 'paragraph' | 'list-item'; start: number; end: number; line: number }
 export const structuredTitleKey = 'block-title'
 
 export function parseContentMarkup(source: string, env: ContentMarkup = {}) {
   const tokens = markdown.parse(source, env)
   const lines = [0, ...Array.from(source.matchAll(/\r\n?|\n/g), match => match.index + match[0].length)]
   const occurrences = new Map<string, number>()
+  const fragments = new Map<(typeof tokens)[number], MarkdownFragment>()
+  for (const token of tokens) {
+    if (!token.map || !(token.type === 'paragraph_open' && token.level === 0 || token.type === 'list_item_open' && token.level === 1)) continue
+    const [from, to] = token.map, start = lines[from]!, following = lines[to] ?? source.length
+    const end = start + source.slice(start, following).trimEnd().length
+    if (end <= start) continue
+    const kind = token.type === 'paragraph_open' ? 'paragraph' : 'list-item'
+    fragments.set(token, { id: `${kind}:${from + 1}`, kind, start, end, line: from + 1 })
+  }
   const entries = tokens.flatMap((token, i) => {
     if (token.type !== 'heading_open' || !token.map) return []
     const depth = Number(token.tag[1]), inside = tokens[i + 1]!
@@ -77,15 +87,27 @@ export function parseContentMarkup(source: string, env: ContentMarkup = {}) {
     heading.end = source.length
     parents.push({ token, heading })
   }
-  return { headings: entries.map(({ heading }) => heading), render(headingOffset = false, anchor?: (heading: ContentHeading) => string) {
+  const outside = (id: string) => {
+    const start = tokens.findIndex(token => fragments.get(token)?.id === id)
+    if (start < 0) return
+    const open = tokens[start]!, end = tokens.findIndex((token, index) => index > start && token.level === open.level && token.nesting === -1 && token.tag === open.tag)
+    if (end < 0) return
+    // Source coordinates can shift. Inline links, lists and other parsed data cannot.
+    return JSON.stringify([...tokens.slice(0, start), ...tokens.slice(end + 1)], (key, value: unknown) => key === 'map' ? undefined : value)
+  }
+  return { headings: entries.map(({ heading }) => heading), fragments: [...fragments.values()], outside, render(headingOffset = false, anchor?: (heading: ContentHeading) => string, markFragments = false) {
     const indexed = anchor ? new Map(entries.map(({ token, heading }) => [token, heading])) : undefined
     const shift = headingOffset && entries.some(({ heading }) => heading.depth === 1)
-    const projected = indexed || shift ? tokens.map(token => {
-      if (!indexed?.has(token) && !(shift && (token.type === 'heading_open' || token.type === 'heading_close'))) return token
+    const projected = indexed || shift || markFragments ? tokens.map(token => {
+      const fragment = markFragments ? fragments.get(token) : undefined
+      const shifting = shift && (token.type === 'heading_open' || token.type === 'heading_close')
+      if (!indexed?.has(token) && !shifting && !fragment) return token
       const next = Object.assign(Object.create(Object.getPrototypeOf(token)) as typeof token, token)
-      if (shift) next.tag = `h${Math.min(6, Number(token.tag[1]) + 1)}`
+      if (shifting) next.tag = `h${Math.min(6, Number(token.tag[1]) + 1)}`
       const heading = indexed?.get(token)
-      if (heading && anchor) { next.attrs = [...(token.attrs ?? [])]; next.attrSet('id', anchor(heading)); next.attrSet('tabindex', '-1'); next.attrSet('data-learning-section', heading.key) }
+      next.attrs = [...(token.attrs ?? [])]
+      if (heading && anchor) { next.attrSet('id', anchor(heading)); next.attrSet('tabindex', '-1'); next.attrSet('data-learning-section', heading.key) }
+      if (fragment) next.attrSet('data-learning-edit-fragment', fragment.id)
       return next
     }) : tokens
     return markdown.renderer.render(projected, markdown.options, env)

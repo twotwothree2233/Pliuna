@@ -15,12 +15,12 @@ const denied = (): never => contentError('CONTENT_ACCESS_DENIED', 'The requested
 const changed = (): never => contentError('CONTENT_VERSION_UNAVAILABLE', 'The requested version is unavailable; reopen the document')
 const invalidCursor = (): never => contentError('CONTENT_CURSOR_INVALID', 'Use the continuation from this work and the same selection')
 type Cursor = { kind: 'list'; offset: number; refs: ReturnType<typeof documentRef>[]; limit: number }
-  | { kind: 'find'; offset: number; limit: number; documentId: string; version: string; parentId: string; query?: string }
-  | { kind: 'read'; offset: number; documentId: string; version: string; blockId: string; bytes: number; operationKey?: string }
-export type ReadEvidence = { documentId: string; version: string; block: BlockMetadata }
+  | { kind: 'find'; offset: number; limit: number; documentId: string; version: string; parentId: string; query?: string; fragments?: boolean; positions?: boolean }
+  | { kind: 'read'; offset: number; documentId: string; version: string; blockId: string; fragmentId?: string; bytes: number; operationKey?: string }
+export type ReadEvidence = { documentId: string; version: string; block: BlockMetadata; fragment?: import('./structured-content').ContentFragment }
 type Operation = { principal: string; input: PositionedSubmission; dependencies: ContentDependencies; outcome: ContentOutcome }
 type ContentExecution = ContentPhase & { operationKey: string; signal: AbortSignal }
-type ContentWriteOptions = { operations: readonly ContentSubmission['edits'][number]['type'][]; bodySchema: object; encodeBody(value: unknown): string; sectionInsert?: boolean;
+type ContentWriteOptions = { operations: readonly ContentSubmission['edits'][number]['type'][]; bodySchema: object; encodeBody(value: unknown): string; positionRefOnly?: boolean;
   delivery?: { location: string; result: (outcome: Extract<ContentOutcome, { state: 'committed' }>) => ToolResultRef } }
 const recompile = () => new ContractError('CONTENT_RECOMPILE', 'Content candidate needs the latest version')
 const editReceipt = (input: ContentSubmission | PositionedSubmission) => input.edits.some(edit => edit.type === 'insert' || edit.type === 'move') ? { edits: input.edits.map(edit => edit.type) } : {}
@@ -93,7 +93,7 @@ export class ContentService {
     return id
   }
 
-  private positions(authority: ContentAuthority, snapshot: ContentSnapshot, graph: ReturnType<typeof contentBlocks>, block: BlockMetadata, inline: boolean) {
+  private positionChoices(snapshot: ContentSnapshot, block: BlockMetadata, inline: boolean): ContentPosition[] {
     const canInsert = snapshot.operations.includes('insert')
     if (!canInsert && !snapshot.operations.includes('move')) return []
     const describe = (side: 'before' | 'after') => `${side === 'before' ? 'Before' : 'After'} ${clip(block.title ?? block.locator ?? block.kind)}`
@@ -101,6 +101,10 @@ export class ContentService {
       label: describe(side), placement: { parentId: block.parentId!, anchorId: block.id, position: side },
     })) : (['start', 'end'] as const).map(position => ({ label: position === 'start' ? 'Start of document' : 'End of document', placement: { parentId: block.id, position } }))
     if (inline && canInsert) choices.push(...(this.adapter(snapshot).positions?.(snapshot, block) ?? []))
+    return choices
+  }
+
+  private positions(authority: ContentAuthority, snapshot: ContentSnapshot, graph: ReturnType<typeof contentBlocks>, block: BlockMetadata, choices: ContentPosition[]) {
     const lookup = this.db.prepare(`SELECT id FROM harness_content_positions WHERE task_id=? AND principal=? AND document_id=? AND version=? AND placement=?`).pluck()
     const insert = this.db.prepare(`INSERT INTO harness_content_positions VALUES (?,?,?,?,?,?) ON CONFLICT(task_id,principal,document_id,version,placement) DO NOTHING`)
     const visible = (node: BlockMetadata) => this.canReadPath(authority, snapshot, graph, node)
@@ -110,7 +114,8 @@ export class ContentService {
       if (id === undefined) { insert.run(randomUUID(), ...binding); id = lookup.get(...binding) as string }
       const gap = 'boundaryId' in placement ? null : gapAt(graph, placement)
       const context = gap ? gapContext(graph, gap, visible) : inlineContext(block, location, visible)
-      return { positionRef: id, label: clip(label), side: placement.position, scope: context.kind, document: documentRef(snapshot), context }
+      return { positionRef: id, label: clip(label), side: placement.position, scope: context.kind, document: documentRef(snapshot),
+        context: this.previewPosition(authority, snapshot, graph, context, 120, true) }
     })
   }
 
@@ -152,30 +157,42 @@ export class ContentService {
     return { items, nextCursor: this.continuation(authority, offset < from.refs.length ? { ...from, offset } : null) }
   }
 
-  find(authority: ContentAuthority, input: { documentId?: string; version?: string; parentId?: string; query?: string; cursor?: string; limit?: number }, includePositions = true) {
+  find(authority: ContentAuthority, input: { documentId?: string; version?: string; parentId?: string; query?: string; cursor?: string; limit?: number; fragments?: boolean; positions?: boolean }, includePositions = true) {
     const saved = input.cursor ? this.cursor(authority, input.cursor, 'find') : undefined
-    if (saved && !matches(input, saved, ['documentId', 'version', 'parentId', 'query', 'limit'])) return invalidCursor()
+    if (saved && !matches(input, saved, ['documentId', 'version', 'parentId', 'query', 'limit', 'fragments', 'positions'])) return invalidCursor()
     const documentId = saved?.documentId ?? input.documentId ?? invalidCursor()
     const snapshot = this.snapshot(authority, documentId, saved?.version ?? input.version), graph = contentBlocks(snapshot)
     const parentId = saved?.parentId ?? input.parentId ?? snapshot.rootId, parent = graph.byId.get(parentId)
     if (!parent || !this.canReadPath(authority, snapshot, graph, parent)) return denied()
     const q = saved?.query ?? input.query, limit = saved?.limit ?? input.limit ?? defaults.list.default_items, offset = saved?.offset ?? 0
+    if (saved?.fragments ?? input.fragments) {
+      const block = this.readable(authority, snapshot, parentId)
+      const parts = this.adapter(snapshot).fragments?.(snapshot, block)
+      const matches = parts?.fragments.filter(({ range }) => q === undefined || parts.body.slice(range.start, range.end).toLocaleLowerCase().includes(q.toLocaleLowerCase())) ?? []
+      return { document: documentRef(snapshot), parentId, items: [], positions: undefined, fragments: matches.slice(offset, offset + limit), nextCursor: this.continuation(authority, offset + limit < matches.length
+        ? { kind: 'find', documentId, version: snapshot.version, parentId, query: q, offset: offset + limit, limit, fragments: true } : null) }
+    }
     const visible = (block: BlockMetadata) => {
       for (let current: BlockMetadata | undefined = block; current && current.id !== parentId; current = graph.byId.get(current.parentId ?? ''))
         if (!authority.allows('read', snapshot, current)) return false
       return true
     }
+    if (includePositions && (saved?.positions ?? input.positions)) {
+      const term = q?.trim().toLocaleLowerCase()
+      const candidates = [parent, ...graph.subtree(parentId).filter(block => block.id !== parentId && visible(block))]
+        .flatMap(block => this.positionChoices(snapshot, block, true).filter(choice => !term || choice.label.toLocaleLowerCase().includes(term))
+          .map(choice => ({ block, choice })))
+      const positions = candidates.slice(offset, offset + limit).flatMap(({ block, choice }) => this.positions(authority, snapshot, graph, block, [choice]))
+      return { document: documentRef(snapshot), parentId, items: [], positions, nextCursor: this.continuation(authority, offset + limit < candidates.length
+        ? { kind: 'find', documentId, version: snapshot.version, parentId, query: q, offset: offset + limit, limit, positions: true } : null) }
+    }
     const candidates = (q !== undefined ? graph.subtree(parentId).filter(block => `${block.title ?? ''} ${block.locator ?? ''}`.toLocaleLowerCase().includes(q.toLocaleLowerCase())) : graph.children.get(parentId) ?? []).filter(visible)
-    // A focused search can show short excerpts without expanding an entire directory page.
-    const withExcerpts = !!q?.trim() && candidates.length === 1 && this.adapters.get(snapshot.adapter)?.previewText !== undefined
     const items = candidates.slice(offset, offset + limit).map(block => ({
       ...blockRef(snapshot, block), parentId: block.parentId, kind: clip(block.kind),
       ...(block.title !== undefined ? { title: clip(block.title) } : {}), ...(block.locator !== undefined ? { locator: clip(block.locator) } : {}),
-      hasChildren: (graph.children.get(block.id) ?? []).some(visible), ...(includePositions ? { positions: this.positions(authority, snapshot, graph, block, false)
-        .map(position => withExcerpts && block.parentId !== null
-          ? { ...position, context: this.previewPosition(authority, snapshot, graph, position.context, 240) } : position) } : {}),
+      hasChildren: (graph.children.get(block.id) ?? []).some(visible), ...(includePositions ? { positions: this.positions(authority, snapshot, graph, block, this.positionChoices(snapshot, block, false)) } : {}),
     }))
-    return { document: documentRef(snapshot), ...(includePositions ? { parentId, positions: this.positions(authority, snapshot, graph, parent, false) } : {}), items, nextCursor: this.continuation(authority, offset + limit < candidates.length
+    return { document: documentRef(snapshot), ...(includePositions ? { parentId, positions: this.positions(authority, snapshot, graph, parent, this.positionChoices(snapshot, parent, false)) } : {}), items, nextCursor: this.continuation(authority, offset + limit < candidates.length
       ? { kind: 'find', documentId, version: snapshot.version, parentId, query: q, offset: offset + limit, limit } : null) }
   }
 
@@ -214,8 +231,9 @@ export class ContentService {
       context: this.previewPosition(authority, snapshot, graph, context, Math.floor(defaults.read.content_default_chars / 2)) }
   }
 
-  private previewPosition(authority: ContentAuthority, snapshot: ContentSnapshot, graph: ReturnType<typeof contentBlocks>, context: ContentPositionContext, budget: number): ContentPositionContext {
+  private previewPosition(authority: ContentAuthority, snapshot: ContentSnapshot, graph: ReturnType<typeof contentBlocks>, context: ContentPositionContext, budget: number, previewOnly = false): ContentPositionContext {
     const adapter = this.adapter(snapshot)
+    if (previewOnly && !adapter.previewText) return context
     const preview = (side: ContentPositionSide, preceding: boolean): ContentPositionSide => {
       if (side.kind !== 'content') return side
       const block = graph.byId.get(side.node.blockId)!
@@ -256,12 +274,17 @@ export class ContentService {
     return nodes[0]!
   }
 
-  read(authority: ContentAuthority, input: { documentId?: string; version?: string; blockId?: string; bytes?: number; cursor?: string }, operationKey?: string, includePositions = true) {
+  read(authority: ContentAuthority, input: { documentId?: string; version?: string; blockId?: string; fragmentId?: string; bytes?: number; cursor?: string }, operationKey?: string, includePositions = true) {
     const saved = input.cursor ? this.cursor(authority, input.cursor, 'read') : undefined
-    if (saved && !matches(input, saved, ['documentId', 'version', 'blockId', 'bytes'])) return invalidCursor()
+    if (saved && !matches(input, saved, ['documentId', 'version', 'blockId', 'fragmentId', 'bytes'])) return invalidCursor()
     const documentId = saved?.documentId ?? input.documentId ?? invalidCursor(), blockId = saved?.blockId ?? input.blockId ?? invalidCursor()
     const snapshot = this.snapshot(authority, documentId, saved?.version ?? input.version), block = this.readable(authority, snapshot, blockId)
-    const { body, format } = this.adapter(snapshot).read(snapshot, block)
+    const fragmentId = saved?.fragmentId ?? input.fragmentId, adapter = this.adapter(snapshot)
+    if (fragmentId && !saved && input.version === undefined) return contentError('CONTENT_FRAGMENT_UNAVAILABLE', 'Use the exact version from content_find with the fragmentId.')
+    const parts = fragmentId ? adapter.fragments?.(snapshot, block) : undefined
+    const fragment = parts?.fragments.find(part => part.id === fragmentId)
+    if (fragmentId && !fragment) return contentError('CONTENT_FRAGMENT_UNAVAILABLE', 'Use content_find with fragments enabled at the requested block and version.')
+    const { body, format } = fragment && parts ? { body: parts.body.slice(fragment.range.start, fragment.range.end), format: parts.format } : adapter.read(snapshot, block)
     const bytes = saved?.bytes ?? input.bytes ?? defaults.read.content_default_chars, offset = saved?.offset ?? 0
     let end = offset, size = 0
     for (const char of body.slice(offset)) {
@@ -270,10 +293,15 @@ export class ContentService {
       end += char.length; size += step
     }
     const complete = end === body.length, ownerKey = saved?.operationKey ?? operationKey
-    const ref = complete ? this.recordRead(authority, { documentId, version: snapshot.version, block }, ownerKey) : undefined
+    const ref = complete ? this.recordRead(authority, { documentId, version: snapshot.version, block, ...(fragment ? { fragment } : {}) }, ownerKey) : undefined
+    const choices = ref && includePositions && !fragment ? this.positionChoices(snapshot, block, true) : undefined
+    const positionLimit = defaults.list.default_items
     return { source: blockRef(snapshot, block), format, body: body.slice(offset, end), complete,
-      ...(ref ? { readRef: ref, ...(includePositions ? { positions: this.positions(authority, snapshot, contentBlocks(snapshot), block, true) } : {}) } : {}), nextCursor: this.continuation(authority, complete ? null : {
-        kind: 'read', documentId, version: snapshot.version, blockId, bytes, offset: end, operationKey: ownerKey
+      ...(fragment ? { fragment } : {}), ...(ref ? { readRef: ref } : {}), ...(choices ? {
+        positions: this.positions(authority, snapshot, contentBlocks(snapshot), block, choices.slice(0, positionLimit)),
+        ...(choices.length > positionLimit ? { positionCursor: this.continuation(authority, { kind: 'find', documentId, version: snapshot.version, parentId: block.id,
+          offset: positionLimit, limit: positionLimit, positions: true }) } : {}) } : {}), nextCursor: this.continuation(authority, complete ? null : {
+        kind: 'read', documentId, version: snapshot.version, blockId, fragmentId, bytes, offset: end, operationKey: ownerKey
       }) }
   }
 
@@ -325,6 +353,13 @@ export class ContentService {
     }
   }
 
+  private mapFragment(current: ContentSnapshot, dependency: NonNullable<ContentDependencies['fragments']>[number]) {
+    const baseline = this.index.get(current, dependency.version), now = current.blocks.find(block => block.id === dependency.block.id)
+    if (!baseline || !now || now.parentId !== dependency.block.parentId || now.positionRevision !== dependency.block.positionRevision) return
+    if (now.revision === dependency.block.revision) return dependency.fragment
+    return this.adapter(current).remapFragment?.(baseline, current, dependency.block, now, dependency.fragment)
+  }
+
   private authorizeOperation(authority: ContentAuthority, operation: Operation | null): Operation {
     authority.valid()
     if (!operation || operation.principal !== authority.principal) return denied()
@@ -337,7 +372,7 @@ export class ContentService {
       return operation
     }
     this.writable(authority, snapshot, input)
-    if (operation.dependencies.reads.some(block => !authority.allows('read', snapshot, block))) return denied()
+    if ([...operation.dependencies.reads, ...(operation.dependencies.fragments ?? []).map(item => item.block)].some(block => !authority.allows('read', snapshot, block))) return denied()
     if (operation.outcome.state === 'committed') {
       const result = this.snapshot(authority, operation.outcome.document.documentId, operation.outcome.document.version)
       const updated = new Set([...input.edits.flatMap(edit => 'blockId' in edit ? [edit.blockId] : []), ...(operation.outcome.landings ?? []).map(landing => landing.blockId)])
@@ -427,7 +462,7 @@ export class ContentService {
     this.reconcileInterrupted(current.taskId, current.documentId)
     const rows = this.db.prepare(`SELECT dependencies FROM harness_content_operations
       WHERE task_id=? AND document_id=? AND state IN ('committing','unknown') AND id!=?`).all(current.taskId, current.documentId, own) as { dependencies: string }[]
-    if (rows.some(row => dependenciesOverlap(current, dependencies, JSON.parse(row.dependencies))))
+    if (rows.some(row => dependenciesOverlap(current, dependencies, JSON.parse(row.dependencies), part => this.mapFragment(current, part))))
       contentError('CONTENT_OPERATION_PENDING', 'An overlapping operation must be reconciled before this edit')
   }
 
@@ -468,7 +503,7 @@ export class ContentService {
       return !!block && this.canReadSubtree(authority, baseline, baselineGraph, block)
     })
     if (inferTargets) this.writable(authority, baseline, input)
-    if (dependencies.reads.some(block => !authority.allows('read', baseline, block))) return denied()
+    if ([...dependencies.reads, ...(dependencies.fragments ?? []).map(item => item.block)].some(block => !authority.allows('read', baseline, block))) return denied()
     if (!saved) this.db.prepare('INSERT INTO harness_content_operations VALUES (?,?,?,?,?,?,?,?,?)').run(operationId,
       authority.taskId, input.documentId, authority.principal, execution.operationKey, JSON.stringify(supplied), JSON.stringify(dependencies), JSON.stringify({ operationId, state: 'registered' }), 'registered')
     if (this.inFlight.has(operationId)) return this.status(authority, operationId)
@@ -480,7 +515,14 @@ export class ContentService {
       checkDependencies(current, dependencies)
       this.writable(authority, current, input)
       const graph = contentBlocks(current)
-      if (dependencies.reads.some(read => !authority.allows('read', current, graph.byId.get(read.id)))) return denied()
+      if ([...dependencies.reads, ...(dependencies.fragments ?? []).map(item => item.block)].some(read => {
+        const live = graph.byId.get(read.id)
+        return live && !this.canReadPath(authority, current, graph, live)
+      })) return denied()
+      for (const part of dependencies.fragments ?? []) if (!this.mapFragment(current, part)) {
+        const location = `${part.block.id}/${part.fragment.id}`
+        throw new ContentConflict([location], [{ location, reason: part.write ? 'target' : 'dependency' }])
+      }
       this.checkPending(current, operationId, dependencies)
       return current
     }
@@ -503,7 +545,14 @@ export class ContentService {
       active = bind(execution)
       let current = currentVersion(active)
       for (;;) {
-        const makeIntent = (phase: ContentPhase): ContentIntent => ({ ...phase, operationId, principal: authority.principal, submission: input,
+        const liveInput = { ...input, edits: input.edits.map(edit => {
+          if (edit.type !== 'replace_fragment') return edit
+          const part = dependencies.fragments?.find(part => part.block.id === edit.blockId && part.fragment.id === edit.fragmentId && part.write)
+          const live = part && this.mapFragment(current, part)
+          if (!live) throw new ContentConflict([edit.blockId], [{ location: edit.blockId, reason: 'target' }])
+          return { ...edit, fragmentId: live.id }
+        }) }
+        const makeIntent = (phase: ContentPhase): ContentIntent => ({ ...phase, operationId, principal: authority.principal, submission: liveInput,
           baseline, current, signal: execution.signal, dependencies: dependencies.reads })
         const initial = active, intent = makeIntent(initial)
         if (adapter.publish) {
@@ -577,21 +626,33 @@ export class ContentService {
     const edit = (type: string, fields: object, required: string[]) => contentArgs({ type: { const: type }, ...fields }, ['type', ...required])
     const body = { ...(options?.bodySchema ?? { type: 'string' }), ...(bodyDescription ? { description: bodyDescription } : {}) }, placement = { parentId: key, position: { enum: ['before','after','start','end'] }, anchorId: key }
     const variants = { replace: edit('replace', { blockId: key, body }, ['blockId', 'body']), remove: edit('remove', { blockId: key }, ['blockId']),
+      replace_fragment: edit('replace_fragment', { blockId: key, fragmentId: key, body: { type: 'string', description: 'Replacement Markdown for just this fragment, including its list marker if any.' } }, ['blockId', 'fragmentId', 'body']),
       insert: edit('insert', { body, ...placement }, ['body', 'parentId', 'position']), move: edit('move', { blockId: key, ...placement }, ['blockId', 'parentId', 'position']) }
     const section = edit('insert', { blockId: key, boundaryId: key, position: { enum: ['start', 'end'] }, body: { type: 'string', description: 'Markdown to add at the section boundary.' } }, ['blockId', 'boundaryId', 'position', 'body'])
-    const positioned = edit('insert', { positionRef: key, body }, ['positionRef', 'body'])
+    const positioned = edit('insert', { positionRef: { ...key, description: 'Use the exact reference from content_find with positions:true or content_read. For an insertion within Markdown, use a Markdown string as the body.' }, body }, ['positionRef', 'body'])
     const positionedMove = edit('move', { blockId: key, positionRef: { ...key, description: 'A between-blocks destination from content_find or content_read.' } }, ['blockId', 'positionRef'])
     const target = (value: Readonly<Record<string, unknown>>) => typeof value.documentId === 'string' && !value.cursor ? `document:${value.documentId}` : undefined
+    const shape = (referencesOnly = false) => contentArgs({ documentId: key, version: key, readRefs: { type: 'array', items: key, uniqueItems: true },
+      edits: { type: 'array', minItems: 1, items: { oneOf: [
+        ...(options ? options.operations.filter(type => !referencesOnly || type !== 'insert').map(type => variants[type]) : Object.entries(variants).filter(([type]) => type !== 'replace_fragment').map(([, schema]) => schema)),
+        ...(options?.positionRefOnly && !referencesOnly ? [section] : []), ...(includePositions && (!options || options.operations.includes('insert')) ? [positioned] : []),
+        ...(includePositions && (!options || options.operations.includes('move')) ? [positionedMove] : []),
+      ] } },
+    }, ['documentId', 'version', 'edits'])
     return [{
       definition: contentTool('content_submit', (options ? 'Commit edits to one document as one version. readRefs identify complete baseline reads.'
         : 'Submit a new authorized single-document edit. Include any required complete baseline readRefs.') +
-        (includePositions ? ' For insertion use a positionRef from content_find or content_read. A move can use a between-blocks positionRef. Read the position when the surrounding text is needed; verify both sides against the committed landing.' : '') + ' Only committed means applied.',
-        contentArgs({ documentId: key, version: key, readRefs: { type: 'array', items: key, uniqueItems: true },
-          edits: { type: 'array', minItems: 1, items: { oneOf: [...(options ? options.operations.map(type => variants[type]) : Object.values(variants)),
-            ...(options?.sectionInsert ? [section] : []), ...(includePositions && (!options || options.operations.includes('insert')) ? [positioned] : []),
-            ...(includePositions && (!options || options.operations.includes('move')) ? [positionedMove] : [])] } },
-        }, ['documentId', 'version', 'edits'])),
-      contract: { version: 1, effect: 'content-write', ...(options?.delivery ? { delivery: { location: options.delivery.location } } : {}), evidence: value => {
+        (options?.operations.includes('replace_fragment') ? ' Use replace_fragment to change only one paragraph or list item, with the readRef from reading that exact fragment. Use replace to replace an entire block.' : '') +
+        (includePositions ? ' For insertion use a positionRef from content_find or content_read. A move can use a between-blocks positionRef. Compare both sides and the position type; a longer preview is optional.' : '') + ' Only committed means applied.', shape()),
+      ...(options?.positionRefOnly ? { offerParameters: shape(true), enforceOfferParameters: true,
+        argumentHint: (value: Readonly<Record<string, unknown>>) => {
+          const edits = value.edits as PositionedSubmission['edits'] | undefined
+          const index = Array.isArray(edits) ? edits.findIndex(item => item?.type === 'insert' &&
+            (!('positionRef' in item) || !item.positionRef || ['parentId', 'anchorId', 'position', 'boundaryId', 'blockId'].some(field => field in item))) : -1
+          return index < 0 ? undefined : { path: `/arguments/edits/${index}/positionRef`,
+            fix: 'Use content_find with positions:true or content_read to get a positionRef at this version. For this insert supply only type, positionRef and body.' }
+        } } : {}),
+      contract: { version: 1, effect: 'content-write', ...(options?.delivery ? { delivery: { location: options.delivery.location, receiptOnly: true as const } } : {}), evidence: value => {
         const outcome = value as ContentOutcome
         const { operationId } = outcome
         if (outcome.state === 'committed') return { state: 'confirmed', operationId, results: [
@@ -646,9 +707,9 @@ export class ContentService {
           if (item.planEditOperations?.length && !authority.canPlanEdit?.(snapshot)) return denied()
         } }
     }, {
-      definition: contentTool('content_find', 'Find exact block IDs by heading or locator. Omit query to list children. Start with a documentId from content_list, or continue with nextCursor.' +
-        (includePositions ? ' Position references describe the immediate previous and next content in document order. For supported documents, a single search match includes short excerpts around its gaps.' : ''),
-        { ...contentArgs({ documentId: key, version: key, parentId: key, query, cursor: key, limit: positive(defaults.list.max_items) }), anyOf: [{ required: ['documentId'] }, { required: ['cursor'] }] }),
+      definition: contentTool('content_find', 'Find exact block IDs by heading or locator. Omit query to list children. Set fragments:true and parentId to a block ID to list its editable fragments or search their text. Use a documentId from content_list, or continue with nextCursor.' +
+        (includePositions ? ' Set positions:true to find exact insertion locations, including within Markdown sections; query can match their heading or label. Each position shows its immediate previous and next sides. Continue using nextCursor.' : ''),
+        { ...contentArgs({ documentId: key, version: key, parentId: key, query, cursor: key, fragments: { type: 'boolean' }, ...(includePositions ? { positions: { type: 'boolean' } } : {}), limit: positive(defaults.list.max_items) }), anyOf: [{ required: ['documentId'] }, { required: ['cursor'] }] }),
       interruptibleRead: true, parallelTarget: target, run: (input, _signal, scope) => { scope.valid(); return this.find(authority, input, includePositions) },
       validateReplay: (input, previous) => {
         authority.valid(); if (input.cursor) this.cursor(authority, input.cursor as string, 'find')
@@ -657,6 +718,7 @@ export class ContentService {
         const snapshot = this.snapshot(authority, result.document.documentId, result.document.version), graph = contentBlocks(snapshot)
         const parent = graph.byId.get(result.parentId ?? snapshot.rootId)
         if (!parent || !this.canReadPath(authority, snapshot, graph, parent)) return denied()
+        if (result.fragments) this.readable(authority, snapshot, parent.id)
         for (const item of result.items) {
           const node = graph.byId.get(item.blockId)
           if (!node || !this.canReadPath(authority, snapshot, graph, node)) return denied()
@@ -665,9 +727,9 @@ export class ContentService {
         this.validatePositionReplay(authority, snapshot, [...(result.positions ?? []), ...result.items.flatMap(item => item.positions ?? [])].map(position => position.context).filter(Boolean))
       }
     }, {
-      definition: contentTool('content_read', 'Read one block or subtree. Start with documentId and a blockId from content_find, or continue with nextCursor. A complete read returns the edit baseline.' +
-        (includePositions ? ' Optionally give only positionRef to preview the text on either side without obtaining a readRef.' : ''),
-        { ...contentArgs({ documentId: key, version: key, blockId: key, bytes: { type: 'integer', minimum: 6, maximum: defaults.read.content_max_chars }, cursor: key,
+      definition: contentTool('content_read', 'Read one block or subtree. Add fragmentId and its exact version to read only a listed fragment. Use a documentId and blockId from content_find, or continue with nextCursor. A complete read returns the edit baseline for that exact scope.' +
+        (includePositions ? ' Optionally give only positionRef for a longer preview on both sides. Continue more positions with content_find using positionCursor.' : ''),
+        { ...contentArgs({ documentId: key, version: key, blockId: key, fragmentId: key, bytes: { type: 'integer', minimum: 6, maximum: defaults.read.content_max_chars }, cursor: key,
           ...(includePositions ? { positionRef: key } : {}) }), anyOf: [
             { required: ['documentId', 'blockId'], not: { required: ['positionRef'] } }, { required: ['cursor'], not: { required: ['positionRef'] } },
             ...(includePositions ? [{ required: ['positionRef'], maxProperties: 1 }] : []),

@@ -63,8 +63,9 @@ test('exports the fixed, authorized version of a new learning material to standa
           { kind: 'image', label: 'Offline diagram', fallback: 'A static diagram.', material_key: imageKey },
           { kind: 'exercise', label: 'Practice', question: 'Find the value of x.', rubric: 'PRIVATE_RUBRIC', solution: 'PRIVATE_SOLUTION' },
           { kind: 'prediction', label: 'Predict', fallback: 'Which will go farther?', choices: [{ label: 'Red', feedback: 'PRIVATE_RED' }, { label: 'Blue', feedback: 'PRIVATE_BLUE' }] },
-        ], finish: true }, '', 'publish-doc')
+        ] }, '', 'publish-doc')
       }
+      if (last.tool_call_id === 'publish-doc') return toolStream(response, 'finish_work', {})
       if (last.tool_call_id === 'read-before-edit') return toolStream(response, 'content_submit', { documentId: target.documentId, version: target.version,
         edits: [{ type: 'replace', blockId: target.blockId, body: '## Revised explanation\n\nThe new text stays in the current version.' },
           { type: 'replace', blockId: exerciseId, body: { kind: 'exercise', label: 'Revised exercise', question: 'Find the value of y.' } }] }, '', 'edit-doc')
@@ -277,9 +278,10 @@ test('keeps a frozen version readable when only a later revision used the withdr
       return toolStream(response, 'content_submit', { documentId: target.documentId, version: target.version,
         edits: [{ type: 'replace', blockId: target.blockId, body: { kind: 'markdown', text: `NEW_SOURCED_TEXT [[${source_key}]]`, source_keys: [source_key] } }] }, '', 'edit-doc')
     }
+    if (last.tool_call_id === 'publish-doc') return toolStream(response, 'finish_work', {})
     if (last.role === 'tool') return textStream(response, '')
     const goal = body.messages.findLast((item: { role: string; content?: string }) => item.role === 'user' && [first, revise].includes(item.content ?? ''))?.content
-    if (goal === first) return toolStream(response, 'publish_learning_material', { title: 'Independent material', blocks: [{ kind: 'markdown', text: 'OLD_INDEPENDENT_TEXT' }], finish: true }, '', 'publish-doc')
+    if (goal === first) return toolStream(response, 'publish_learning_material', { title: 'Independent material', blocks: [{ kind: 'markdown', text: 'OLD_INDEPENDENT_TEXT' }] }, '', 'publish-doc')
     if (goal === revise) return toolStream(response, 'list_request_materials', {}, '', 'list-inputs')
     textStream(response, '')
   })
@@ -341,8 +343,9 @@ test('reports oversized and unsupported images and saves their text alternatives
       return toolStream(response, 'publish_learning_material', { title: 'Material with images', blocks: [
         { kind: 'markdown', text: 'The explanation remains exportable.' },
         ...images.map(({ name, fallback }) => ({ kind: 'image', label: name, fallback, material_key: items.find(item => item.display_name === name)!.material_key })),
-      ], finish: true }, '', 'publish-doc')
+      ] }, '', 'publish-doc')
     }
+    if (last.tool_call_id === 'publish-doc') return toolStream(response, 'finish_work', {})
     if (last.role === 'user') return toolStream(response, 'list_request_materials', {}, '', 'list-inputs')
     textStream(response, '')
   })

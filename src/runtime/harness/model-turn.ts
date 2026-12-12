@@ -38,6 +38,8 @@ export type HarnessTool = Readonly<{
   modelDescription?(): string
   /** New turns may offer a narrower schema than the registered replay contract. */
   offerParameters?: ToolDefinition['function']['parameters']
+  enforceOfferParameters?: boolean
+  argumentHint?(input: ToolInput): { path: string; fix: string } | undefined
   contract?: ToolContract
   leaseMs?: number
   interruptibleRead?: boolean
@@ -54,6 +56,8 @@ export type HarnessTool = Readonly<{
   reconcile?(key: string, workId?: string): Reconciliation
   /** A trusted control tool can declare a transition without a business write. */
   workOutcome?(input: ToolInput): Omit<Extract<DeliveryFollowup, { kind: 'finish' }>, 'ordinal'> | Omit<Extract<DeliveryFollowup, { kind: 'wait' }>, 'ordinal'>
+  /** The model must receive the other tool results before requesting this transition. */
+  afterToolResults?: true
   run(input: ToolInput, signal: AbortSignal, scope: ToolScope): unknown | Promise<unknown>
 }>
 export type CallReceipt = Readonly<{ callId: string; tool: string; status: 'ok' | 'invalid' | 'reused' | 'blocked' | 'failed'; code?: string; evidence?: ToolEvidence; resultJson?: string }>
@@ -66,6 +70,7 @@ type ModelTurnHost = {
   acceptText?(text: string): { text: string } | { code: string; correction: string } | { blocked: string }
   stageTerminalText?(text: string, round: number): void
   outcome?: 'declared' | 'bound-reply' | 'internal' | 'delegated'
+  optionalSilentFinish?: boolean
   resolveOutcomeWait?(eventId: string): WaitKey
   authorizeInternalOutcome?(): void
   deliveryComplete?(round?: number, needsAttention?: boolean): boolean
@@ -95,19 +100,21 @@ export type ModelCheckpoint = {
   unsuccessful: [string, number][]
   results: [string, { index: number; hits: number }][]
   terminal?: Exclude<ModelWorkOutcome, { state: 'waiting' }>
-  group?: { calls: ToolCall[]; callIssues?: Record<number, InputIssue>; toolNames?: string[]; historyQueryVersion?: 2; failures?: string[]; newDiagnostic?: true; blockedCause?: string; next: number; started: boolean; advanced: boolean; reachedLimit: boolean; unknownWrite: boolean; needsAttention?: true;
+  group?: { calls: ToolCall[]; callIssues?: Record<number, InputIssue>; toolNames?: string[]; strictOfferSchemas?: string[]; historyQueryVersion?: 2; failures?: string[]; newDiagnostic?: true; blockedCause?: string; next: number; started: boolean; advanced: boolean; reachedLimit: boolean; unknownWrite: boolean; needsAttention?: true;
     parallel?: Record<number, { status: 'ok' | 'failed' | 'blocked'; content: string; code?: string }>; parallelStarted?: number[]; followup?: DeliveryFollowup }
 }
 export type ModelWorkOutcome = { state: 'completed'; text?: string } | { state: 'blocked'; reason: string; cause?: string } | { state: 'waiting' }
 export const outcomeUndeclared = 'HARNESS_OUTCOME_UNDECLARED'
-export const workOutcomeGuidance = 'Use tools for actions. When no further action is needed, use finish_work to end this work without another delivery. Use after on a delivery to finish or wait when that delivery is confirmed.'
+export const finishWorkGuidance = 'Call finish_work by itself only after reviewing tool results and completing everything the user requested, when no further reply is needed.'
+export const workOutcomeGuidance = `${finishWorkGuidance} To wait after asking a question, use the wait option on that delivery or wait_for_event with its event ID.`
 
 export function workOutcomeTools(host: Pick<ModelTurnHost, 'authorizeInternalOutcome' | 'resolveOutcomeWait' | 'afterDeliveryWait'>): HarnessTool[] {
   const internal = host.authorizeInternalOutcome
   const result: HarnessTool[] = [{
-    definition: { type: 'function', function: { name: 'finish_work', description: internal ? 'End this work. Put any authorized result for your parent in internal_result.' : 'End this work without another public delivery. Already confirmed deliveries remain available.',
+    definition: { type: 'function', function: { name: 'finish_work', description: internal ? 'End this work. Put any authorized result for your parent in internal_result.' : finishWorkGuidance,
       parameters: { type: 'object', properties: internal ? { internal_result: { type: 'string', pattern: '\\S' } } : {}, additionalProperties: false } } },
     contract: { version: 1, effect: 'internal', delegatedInternal: true, authorize: input => { if (input.internal_result !== undefined) internal!() } }, interruptibleRead: true,
+    ...(!internal ? { afterToolResults: true as const } : {}),
     workOutcome: input => ({ kind: 'finish', ...(typeof input.internal_result === 'string' ? { internalResult: input.internal_result } : {}) }), run: () => ({ declared: 'finish' }),
   }]
   const resolve = host.resolveOutcomeWait
@@ -182,11 +189,13 @@ function validateToolShape(schema: object): ValidateFunction {
 // response per correlatable call before another model request is made.
 export async function runModelWork(initial: readonly ChatMessage[], provided: readonly HarnessTool[], host: ModelTurnHost, signal: AbortSignal,
   limits: { repetitions?: number }, checkpoint?: ModelCheckpoint): Promise<ModelWorkOutcome> {
-  const controlsOffered = host.outcome && host.outcome !== 'delegated' ? workOutcomeTools(host) : []
+  const controlsOffered = host.outcome && host.outcome !== 'delegated' ? workOutcomeTools(host)
+    : host.optionalSilentFinish ? workOutcomeTools({}) : []
   const tools = new Map([...provided, ...controlsOffered].map(tool => {
     const name = tool.definition.function.name, contract = registeredTool(tool)
     const argumentSchema = deliverySchema(tool.definition.function.parameters, contract)
     return [name, { ...tool, contract, registered: !!tool.contract, validate: validateToolShape(argumentSchema),
+      validateOffer: tool.enforceOfferParameters && tool.offerParameters ? validateToolShape(deliverySchema(tool.offerParameters, contract)) : undefined,
       run: (input: ToolInput, signal: AbortSignal, scope: ToolScope) => {
         const check = (guard: ToolScope['valid']) => (attemptId?: string) => { guard(attemptId); authorizeTool(name, contract, input, 'commit') }
         const after = deliveryAfter(contract, input)
@@ -204,6 +213,8 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
   if (tools.size !== provided.length + controlsOffered.length) throw new ContractError('HARNESS_TOOL_INVALID', 'Tool names must be distinct')
   const history = checkpoint?.history ?? [], unsuccessful = new Map(checkpoint?.unsuccessful), results = new Map(checkpoint?.results)
   let group = checkpoint?.group, finishRetryUsed = checkpoint?.finishRetryUsed
+  const validator = (tool: HarnessTool & { validate: ValidateFunction; validateOffer?: ValidateFunction }) =>
+    group?.strictOfferSchemas?.includes(tool.definition.function.name) && tool.validateOffer ? tool.validateOffer : tool.validate
   const corrections = new Set(checkpoint?.corrections), previousTextRetry = checkpoint?.textRetryUsed
   if (checkpoint?.terminal) { signal.throwIfAborted(); host.guard(); return checkpoint.terminal }
   let noProgressRounds = checkpoint?.noProgressRounds ?? 0
@@ -305,15 +316,16 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       if (response.finish !== 'tool_calls' || !response.calls.length) throw new ContractError('HARNESS_TURN_INVALID', 'Incomplete model turn')
       history.push({ role: 'assistant', content: host.retainToolPreamble === false ? null : response.text || null, tool_calls: response.calls })
       group = { calls: response.calls, callIssues: response.callIssues, toolNames: offered.map(tool => tool.function.name),
+        strictOfferSchemas: offered.map(tool => tool.function.name).filter(name => tools.get(name)?.validateOffer),
         next: 0, started: false, advanced: false, reachedLimit: false, unknownWrite: false }
       accept(state(round), 'tool_calls')
     }
     const controls = group.calls.flatMap((call, ordinal) => {
       if (group!.callIssues?.[ordinal]) return []
       const tool = !group!.toolNames || group!.toolNames.includes(call.function.name) ? tools.get(call.function.name) : undefined
-      if (!tool) return []
+      if (!tool || group!.calls.length > 1 && tool.afterToolResults) return []
       const parsed = normalizeToolInputJson(call.function.arguments, false, false)
-      if (parsed.kind !== 'parsed' || !object(parsed.value) || !tool.validate(parsed.value)) return []
+      if (parsed.kind !== 'parsed' || !object(parsed.value) || !validator(tool)(parsed.value)) return []
       const selected = control(tool, parsed.value)
       return selected.explicit || selected.legacy ? [{ ordinal, ...selected }] : []
     })
@@ -328,7 +340,7 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
         if (batch.callIssues?.[ordinal]) return []
         const tool = !batch.toolNames || batch.toolNames.includes(call.function.name) ? tools.get(call.function.name) : undefined
         const parsed = normalizeToolInputJson(call.function.arguments, false, false)
-        if (!tool || conflicting.has(ordinal) || parsed.kind !== 'parsed' || !object(parsed.value) || !tool.validate(parsed.value) || host.singletonTools?.includes(call.function.name)) return []
+        if (!tool || tool.afterToolResults || conflicting.has(ordinal) || parsed.kind !== 'parsed' || !object(parsed.value) || !validator(tool)(parsed.value) || host.singletonTools?.includes(call.function.name)) return []
         return [{ call, ordinal, tool, input: parsed.value, target: tool.parallelTarget?.(parsed.value) }]
       })
       await Promise.all(candidates.map(async item => {
@@ -388,6 +400,7 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       let failureShape: string[] | undefined
       let content: string | undefined
       const name = call.function.name, tool = !group.toolNames || group.toolNames.includes(name) ? tools.get(name) : undefined
+      const validate = tool && validator(tool)
       const input = normalizeToolInputJson(call.function.arguments, false, false)
       let evidence: ToolEvidence | undefined, resultJson: string | undefined
       const structural = group.callIssues?.[ordinal]
@@ -396,6 +409,11 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
         diagnostic = inputDiagnostic(diagnosticContext(name, 'tool_batch', 'resubmit_tool_call'), [structural])
       } else if (group.unknownWrite && limits.repetitions !== undefined) {
         status = 'blocked'; code = 'HARNESS_OPERATION_PENDING'; fields = [{ path: '/name', fix: 'Wait for the previous operation to be reconciled.' }]
+      } else if (group.calls.length > 1 && tool?.afterToolResults) {
+        code = 'HARNESS_TOOL_REQUIRES_SINGLE_CALL'
+        fields = [{ path: '/name', fix: 'Review the other tool results first. Call finish_work by itself only when no work or reply remains.' }]
+        diagnostic = inputDiagnostic(diagnosticContext(name, 'tool_batch', 'resubmit_tool_call'),
+          [issue(code, '/name', 'A standalone finish call after the tool results', fields[0]!.fix)])
       } else if (group.calls.length > 1 && host.singletonTools?.includes(name)) {
         code = 'HARNESS_TOOL_REQUIRES_SINGLE_CALL'; fields = [{ path: '/name', fix: 'Submit exactly one call to this tool, by itself.' }]
       } else if (!tool) {
@@ -403,8 +421,8 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
         message = `The tool ${name} was not offered to this work in this turn.`
       } else if (input.kind !== 'parsed' || !object(input.value)) {
         code = 'HARNESS_TOOL_ARGUMENTS'; ({ fields, message, diagnostic } = argumentJsonFeedback(name, call.function.arguments, input))
-      } else if (!tool.validate(input.value)) {
-        const errors = tool.validate.errors ?? []
+      } else if (!validate!(input.value)) {
+        const errors = validate!.errors ?? []
         failureShape = errors.map(error => `${error.schemaPath}:${fieldPattern(error.instancePath)}${error.keyword === 'required' ? '/' + pointer(error.params.missingProperty) : ''}`)
         code = 'HARNESS_TOOL_ARGUMENTS'; fields = errors.slice(0, 8).map(error => ({
           path: '/arguments' + error.instancePath + (error.keyword === 'required' ? '/' + pointer(error.params.missingProperty) :
@@ -412,7 +430,11 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
           fix: error.message ?? 'Use the declared tool parameter type.',
         }))
         message = 'The tool was not run because its arguments did not match the declared parameters.'
-        diagnostic = argumentSchemaDiagnostic(name, tool.validate, input.value)
+        const hint = tool.argumentHint?.(input.value)
+        if (hint && validate === tool.validateOffer) {
+          fields = [hint, ...fields.filter(field => field.path !== hint.path)].slice(0, 8)
+          diagnostic = inputDiagnostic(diagnosticContext(name, 'tool_arguments', 'resubmit_tool_call'), [issue(code, hint.path, 'A positionRef issued by the current document query', hint.fix)])
+        } else diagnostic = argumentSchemaDiagnostic(name, validate!, input.value)
       } else if (conflicting.has(ordinal)) {
         code = 'HARNESS_DELIVERY_AFTER_CONFLICT'
         message = 'Choose at most one finish or wait instruction in this tool batch. Independent calls can stay in the batch.'

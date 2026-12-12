@@ -3,7 +3,11 @@ import { currentLearningRunSql } from './harness-identity'
 // The release index is only a locator. The formal receipt binds a version to
 // its recorded publication, request, document and current learning protocol.
 export function materialVersionSql(task: string, document: string, version: string, options: { receipt?: string; initialRequest?: string } = {}): string {
-  return `EXISTS (SELECT 1 FROM harness_content_versions material_version
+  return `EXISTS (${confirmedMaterialVersionsSql(task, document, version, options)})`
+}
+
+export function confirmedMaterialVersionsSql(task: string, document: string, version: string, options: { receipt?: string; initialRequest?: string } = {}): string {
+  return `SELECT publication.sequence,delivery.slot_key FROM harness_content_versions material_version
     JOIN records publication ON publication.task_id=material_version.task_id AND publication.kind='harness.answer' AND json_valid(publication.payload_json)
       AND json_extract(publication.payload_json,'$.delivery')='learning-material'
       AND json_extract(publication.payload_json,'$.fragment_id')=material_version.document_id
@@ -25,7 +29,7 @@ export function materialVersionSql(task: string, document: string, version: stri
       AND (json_type(publication.payload_json,'$.revision_operation_id') IS NULL OR EXISTS (
         SELECT 1 FROM learning_material_revisions edit WHERE edit.task_id=publication.task_id AND edit.document_id=material_version.document_id
           AND edit.version=material_version.version AND edit.request_id=owner.request_id AND edit.receipt_id=publication.id
-          AND edit.operation_id=json_extract(publication.payload_json,'$.revision_operation_id'))))`
+          AND edit.operation_id=json_extract(publication.payload_json,'$.revision_operation_id')))`
 }
 
 export function materialReleaseSql(alias: string): string {

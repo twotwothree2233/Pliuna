@@ -18,11 +18,12 @@ const note = { type: 'string', maxLength: 240 }, answer = { type: 'string', patt
 const revision = { type: 'integer', minimum: 1 }, due = { type: 'integer', minimum: 0, maximum: 8_640_000_000_000_000 }
 const plan = { plan_id: ident, revision }
 const command = (action: LearningContinuityRequest['action'], properties: Record<string, unknown> = {}, mutate = true) => {
-  const fields = { type: { const: 'host.learning.continuity' }, task_id: ident, action: { const: action }, ...(mutate ? { operation_key: ident } : {}), ...properties }
+  const fields = { type: { const: 'host.learning.continuity' }, task_id: ident, action: { const: action },
+    ...(mutate || action === 'status' ? { operation_key: ident, expected_epoch: ident } : {}), ...properties }
   return { type: 'object', additionalProperties: false, properties: fields, required: Object.keys(fields) }
 }
 const validRequest = new Ajv().compile<LearningContinuityRequest>({ oneOf: [
-  command('view', {}, false), command('status', { operation_key: ident }, false), command('attempt-status', { request_key: ident }, false), command('review.open', { ...plan, mode: { enum: ['direct', 'recall'] } }, false),
+  command('view', {}, false), command('status', {}, false), command('attempt-status', { request_key: ident }, false), command('review.open', { ...plan, mode: { enum: ['direct', 'recall'] } }, false),
   command('resume.source', { object_id: ident }, false),
   command('resume.save', { object_id: ident, note }), command('resume.remove'), command('resume.open', { object_id: ident }), command('preference.save', { mode: { enum: [...helpModes, null] } }),
   command('review.schedule', { object_id: ident, label: note, due_at: due }), command('review.reschedule', { ...plan, due_at: due }),
@@ -65,8 +66,9 @@ export class LearningContinuity {
     return this.db.prepare('SELECT input,receipt FROM learning_continuity_receipts WHERE task_id=? AND operation_key=?').get(task, key) as { input: string; receipt: string } | undefined
   }
 
-  handle(raw: unknown, assertWrite: () => void) {
+  handle(raw: unknown, assertWrite: () => void, assertEpoch: (expected: string) => void) {
     if (!validRequest(raw)) return fail('INVALID_REQUEST', 'Invalid learning continuity action.')
+    if ('expected_epoch' in raw) assertEpoch(raw.expected_epoch)
     const { type: _type, task_id: task, action } = raw
     if (action === 'status') return JSON.parse(this.status(task, raw.operation_key)?.receipt ?? 'null') as LearningContinuityReceipt | null
     if (action === 'attempt-status') return this.db.prepare(`SELECT id AS run_id,request_id,state FROM harness_runs
@@ -97,7 +99,7 @@ export class LearningContinuity {
       return { available: true, point, ...(question ? { question } : {}), ...(explanation !== undefined ? { explanation } : {}), ...(attempted ? { attempted: true } : {}) }
     }
     assertWrite()
-    const { operation_key, ...input } = raw
+    const { operation_key, expected_epoch: _epoch, ...input } = raw
     const body = JSON.stringify(Object.keys(input).sort().map(field => [field, input[field as keyof typeof input]]))
     return this.db.transaction(() => {
       const prior = this.status(task, operation_key)

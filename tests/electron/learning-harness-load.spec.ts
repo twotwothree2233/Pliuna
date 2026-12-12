@@ -69,7 +69,8 @@ test('mixed learning drains across one desktop and two local web clients', async
       if (attempt) return JSON.parse(attempt.content).submission === 'not_submitted'
         ? toolStream(response, 'await_learning_answer', {}, '', 'wait-exact-answer')
         : toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: 'The debit must roll back.', finish: true }, '', 'give-feedback')
-      const deliver = (text: string) => toolStream(response, 'publish_learning_material', { title: 'Load explanation', text, finish: true }, '', 'explain')
+      if (last?.tool_call_id === 'explain' || last?.tool_call_id === 'transfer-question') return toolStream(response, 'finish_work', {})
+      const deliver = (text: string) => toolStream(response, 'publish_learning_material', { title: 'Load explanation', text }, '', 'explain')
       if (last?.tool_call_id === 'read-tail' && receipt?.data?.citation) return deliver(`${tail} ${receipt.data.citation}`)
       if (last?.tool_call_id === 'order-units' && receipt?.data?.mode === 'material') return toolStream(response, 'publish_learning_unit', { unit: 2, text: 'Transfer transaction' }, '', 'unit-two')
       if (last?.tool_call_id === 'unit-two' && receipt?.data?.unit === 2) return toolStream(response, 'publish_learning_unit', { unit: 1, text: 'Initial balances' }, '', 'unit-one')
@@ -78,9 +79,9 @@ test('mixed learning drains across one desktop and two local web clients', async
       if (modeOf(index) === 0) return deliver('Atomicity means all operations succeed or roll back.')
       if (modeOf(index) === 1) return toolStream(response, 'read_request_material', { resource_id: materials.get(index), tail: true }, '', 'read-tail')
       if (modeOf(index) === 2) return toolStream(response, 'plan_learning_material', { title: 'Load handout', units: ['Starting state', 'After the transaction'] }, '', 'order-units')
-      return toolStream(response, 'publish_learning_material', { title: 'Transfer question', finish: true, blocks: [
+      return toolStream(response, 'publish_learning_material', { title: 'Transfer question', blocks: [
         { kind: 'exercise', label: 'Transfer question', question: 'What happens after a failed transfer?' },
-      ] })
+      ] }, '', 'transfer-question')
     } finally { active-- }
   })
   const browserConnections = [new Agent({ keepAlive: true }), new Agent({ keepAlive: true })]
@@ -207,7 +208,7 @@ test('mixed learning drains across one desktop and two local web clients', async
       const times = finished.map(result => result.ms)
       await expect.poll(async () => await counts()).toMatchObject({ attempts: 0, work: 0, waits: parked.length })
       expect(peak).toBe(defaults.queues.model_active_channel + 1)
-      expect(dispatches - priorDispatches).toBe(size / 4 * 8)
+      expect(dispatches - priorDispatches).toBe(size / 4 * 11)
       const front = times.filter((_, i) => modeOf(i) < 2).sort((a, b) => a - b)
       const back = times.filter((_, i) => modeOf(i) >= 2)
       const source = await published(taskIds[1]!, requests[1]!.request_id, 2)
@@ -260,6 +261,7 @@ test('mixed learning drains across one desktop and two local web clients', async
     const practice = () => call<PracticeState>({ type: 'host.learning.practice', task_id: reviewTask, question: reviewQuestion, action: 'view' }, 1)
     const { object_id } = await call<{ object_id: string }>({ type: 'host.learning.practice', task_id: reviewTask, question: reviewQuestion, action: 'review' }, 1)
     const operation = { type: 'host.learning.continuity' as const, task_id: reviewTask, action: 'review.schedule' as const,
+      expected_epoch: (await call<{ runtime_epoch: string }>({ type: 'task.snapshot', task_id: reviewTask }, 1)).runtime_epoch,
       operation_key: randomUUID(), object_id, label: 'Zero in a scale', due_at: 0 }
     const reviewStart = performance.now()
     const [firstReview, replay] = await Promise.all([call(operation, 1), call(operation, 2)])

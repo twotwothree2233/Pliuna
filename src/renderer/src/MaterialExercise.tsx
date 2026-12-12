@@ -178,7 +178,9 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer, 
       {hint?.text && <div aria-label="题目提示">{markup(hint.text)}</div>}{solution?.text && <div aria-label="题目解法">{markup(solution.text)}</div>}
       {openedTransfer && <MaterialExerciseBlock key={questionKey(openedTransfer)} task={task} question={openedTransfer} modelId={modelId} active={active} onAnswer={onAnswer} locateRequest={locateRequest} onExportFeedback={onExportFeedback} />}
       {review && <div className="inline-actions"><label>复习时间 <input type="datetime-local" value={when} onChange={e => setWhen(e.target.value)} /></label><button type="button" disabled={locked || reviewCommand.busy || !!reviewCommand.pending || !Number.isFinite(Date.parse(when))} onClick={() => void schedule()}>确认安排</button></div>}
-      {reviewCommand.pending && <button type="button" disabled={reviewCommand.busy} onClick={() => void reviewCommand.check()}>核对复习安排</button>}
+      {reviewCommand.pending && <button type="button" disabled={reviewCommand.busy} onClick={() => void reviewCommand.check().then(confirmed => {
+        if (confirmed) { setReview(false); reload() }
+      })}>核对复习安排</button>}
     </details>
     {(failed || submission.notice || notice || reviewCommand.notice) && <p role="status">{failed ? '暂时无法重新读取原题。' : submission.notice || notice || reviewCommand.notice}</p>}
   </section>

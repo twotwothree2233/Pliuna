@@ -3,10 +3,11 @@ import { ContractError, structuredError } from '../../shared/validation'
 import { diagnosticContext, issue } from '../../shared/input-diagnostic'
 import { contentBlocks } from './content-index'
 import type { ReadEvidence } from './content-service'
-import type { BlockMetadata, ContentEdit, ContentSnapshot, Placement } from './structured-content'
+import type { BlockMetadata, ContentEdit, ContentFragment, ContentSnapshot, Placement } from './structured-content'
 
 type Gap = Readonly<{ parentId: string; before: string | null; after: string | null }>
 export type ContentDependencies = Readonly<{ reads: readonly BlockMetadata[]; targets: readonly string[]; gaps: readonly { placement: Placement; gap: Gap }[];
+  fragments?: readonly { block: BlockMetadata; fragment: ContentFragment; version: string; write: boolean }[];
   subtrees?: readonly { id: string; nodes: readonly string[] }[] }>
 export class ContentConflict extends ContractError {
   constructor(readonly locations: string[], reasons: { location: string; reason: 'target' | 'position' | 'dependency' }[]) {
@@ -45,18 +46,35 @@ export function gapAt(graph: ReturnType<typeof contentBlocks>, placement: Placem
 export function editDependencies(baseline: ContentSnapshot, edits: readonly ContentEdit[], reads: readonly ReadEvidence[], inferTargets = false,
   canRead: (id: string) => boolean = () => true): ContentDependencies {
   const graph = contentBlocks(baseline), used = new Map<string, BlockMetadata>(), targets = new Set<string>(), gaps: ContentDependencies['gaps'][number][] = []
+  const fragmentReads = reads.flatMap(read => read.fragment ? [{ block: read.block, fragment: read.fragment, version: read.version, write: false }] : [])
+  const touched = new Set<string>()
   for (const read of reads) {
     if (read.documentId !== baseline.documentId || read.version !== baseline.version) required(baseline)
+    if (read.fragment) continue
     for (const block of graph.subtree(read.block.id)) used.set(block.id, block)
   }
   for (const [index, edit] of edits.entries()) {
     const path = `/edits/${index}`
     if (!baseline.operations.includes(edit.type)) invalid(`${path}/type`, `Use a supported operation: ${baseline.operations.join(', ')}.`)
+    if (edit.type === 'replace_fragment') {
+      const dependency = fragmentReads.find(read => read.block.id === edit.blockId && read.fragment.id === edit.fragmentId)
+      if (!dependency || !canRead(edit.blockId)) {
+        const code = 'CONTENT_READ_REQUIRED'
+        const action = `content_read(${JSON.stringify({ documentId: baseline.documentId, version: baseline.version, blockId: edit.blockId, fragmentId: edit.fragmentId })})`
+        throw structuredError(code, diagnosticContext('content_submit', 'operation_input', 'resubmit_tool_call'),
+          [issue(code, '/readRefs', 'A complete read of the exact fragment', `Complete ${action} and include its readRef.`)])
+      }
+      if (touched.has(edit.blockId)) invalid(`${path}/blockId`, 'Submit edits of separate fragments in the same block as separate operations.')
+      dependency.write = true
+      touched.add(edit.blockId)
+      continue
+    }
     if ('blockId' in edit) {
       if (!graph.byId.has(edit.blockId) || edit.blockId === baseline.rootId && edit.type !== 'replace') invalid(`${path}/blockId`, 'Use a valid target ID from content_find.')
       if (inferTargets && !('boundaryId' in edit)) for (const block of graph.subtree(edit.blockId)) used.set(block.id, block)
       if (!used.has(edit.blockId)) required(baseline, index, [edit.blockId].filter(canRead))
-      if (targets.has(edit.blockId)) invalid(`${path}/blockId`, 'Combine changes to the same block into one edit.')
+      if (touched.has(edit.blockId)) invalid(`${path}/blockId`, 'Do not combine overlapping changes to the same block.')
+      touched.add(edit.blockId)
       targets.add(edit.blockId)
     }
     if ('parentId' in edit) {
@@ -71,9 +89,9 @@ export function editDependencies(baseline: ContentSnapshot, edits: readonly Cont
       gaps.push({ placement: edit, gap })
     }
   }
-  for (const target of targets) if (graph.subtree(target).slice(1).some(block => targets.has(block.id))) invalid('/edits', 'Submit a single edit for an overlapping parent and child.')
-  const subtrees = [...new Set([...reads.map(read => read.block.id), ...(inferTargets ? targets : [])])].map(id => ({ id, nodes: graph.subtree(id).map(block => block.id) }))
-  return { reads: [...used.values()], targets: [...targets], gaps, subtrees }
+  for (const target of targets) if (graph.subtree(target).slice(1).some(block => touched.has(block.id))) invalid('/edits', 'Submit a single edit for an overlapping parent and child.')
+  const subtrees = [...new Set([...reads.filter(read => !read.fragment).map(read => read.block.id), ...(inferTargets ? targets : [])])].map(id => ({ id, nodes: graph.subtree(id).map(block => block.id) }))
+  return { reads: [...used.values()], targets: [...targets], gaps, subtrees, ...(fragmentReads.length ? { fragments: fragmentReads } : {}) }
 }
 
 export function checkDependencies(current: ContentSnapshot, dependencies: ContentDependencies): void {
@@ -90,14 +108,24 @@ export function checkDependencies(current: ContentSnapshot, dependencies: Conten
   if (conflicts.size) throw new ContentConflict([...conflicts.keys()], [...conflicts].map(([location, reason]) => ({ location, reason })))
 }
 
-export function dependenciesOverlap(snapshot: ContentSnapshot, a: ContentDependencies, b: ContentDependencies): boolean {
+export function dependenciesOverlap(snapshot: ContentSnapshot, a: ContentDependencies, b: ContentDependencies,
+  mapFragment?: (candidate: NonNullable<ContentDependencies['fragments']>[number]) => ContentFragment | undefined): boolean {
   const graph = contentBlocks(snapshot)
   const touches = (x: ContentDependencies, y: ContentDependencies) => {
-    const observed = new Set(y.reads.map(block => block.id))
+    const observed = new Set([...y.reads.map(block => block.id), ...(y.fragments ?? []).map(item => item.block.id)])
     for (const node of x.targets) {
       const affected = new Set([node, ...graph.subtree(node).map(block => block.id)])
       if ([...affected].some(id => observed.has(id))) return true
       if (y.gaps.some(({ gap }) => [gap.parentId, gap.before, gap.after].some(id => id && affected.has(id)))) return true
+    }
+    for (const part of x.fragments ?? []) {
+      if (!part.write) continue
+      if (y.reads.some(block => block.id === part.block.id)) return true
+      for (const other of y.fragments ?? []) {
+        if (other.block.id !== part.block.id) continue
+        const left = mapFragment?.(part), right = mapFragment?.(other)
+        if (!left || !right || left.range.start < right.range.end && right.range.start < left.range.end) return true
+      }
     }
     return x.gaps.some(({ gap }) => observed.has(gap.parentId) || y.gaps.some(other => isDeepStrictEqual(other.gap, gap)))
   }

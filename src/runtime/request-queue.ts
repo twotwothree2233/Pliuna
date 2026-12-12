@@ -10,11 +10,11 @@ import type { Admission, HarnessKernel, HarnessRun, VariantIdentity } from './ha
 import { assertNewFormPractice, formFeedbackProtocol, formPracticeBinding, registerFormPractice, type LearningFeedback } from './learning/practice'
 import type { BoundGuidance, Preparation } from './learning/guidance'
 import type { GuidanceSelection } from '../shared/learning-guidance'
-import { learningQuestion, learningQuestionAnswer, matchedReplyFrom } from './learning/clarifications'
+import { clarificationInputKind, clarificationReceipt, initializeClarificationReceipts, learningQuestion, learningQuestionAnswer, matchedReplyFrom, type ClarificationReceipt } from './learning/clarifications'
 import { captureHarnessConversation } from './runner/conversation-query'
 import { requestMaterialScope, selectedRequestMaterials, type RequestMaterialScope } from './learning/request-material-scope'
 type Row=Record<string,any>
-type Ingress = { kernel: HarnessKernel; variant: VariantIdentity; turnProtocol?: Admission['turnProtocol']; preflight(): void; feedback?(model: string, task: string, feedback: LearningFeedback, text: string): { target: string }; guidance?(task: string, request: string, text: string, selection?: GuidanceSelection, independent?: boolean): BoundGuidance | undefined; start(run: HarnessRun, config: string, attachments: Row[]): string | Promise<string> }
+type Ingress = { kernel: HarnessKernel; variant: VariantIdentity; turnProtocol?: Admission['turnProtocol']; preflight(): void; clarificationAvailable?(task: string, question: string): boolean; feedback?(model: string, task: string, feedback: LearningFeedback, text: string): { target: string }; guidance?(task: string, request: string, text: string, selection?: GuidanceSelection, independent?: boolean): BoundGuidance | undefined; start(run: HarnessRun, config: string, attachments: Row[]): string | Promise<string> }
 const pending="state IN ('queued','confirmation_required')"
 export function acceptedLearningRequestSql(alias: string): string {
  return `json_extract(${alias}.input_json,'$.binding_version')=1 AND (EXISTS (SELECT 1 FROM harness_runs h
@@ -32,7 +32,7 @@ export class RequestQueue {
  private checking=new Set<string>()
  busy():boolean{return this.checking.size>0}
  checkingRequest(id:string):boolean{return this.checking.has(id)}
- constructor(private db:Database.Database,private epoch:string,private selection:(id:string)=>Row,private validateResource:(task:string,id:string)=>Row,private available:()=>boolean,private preflight:(task:string,resources:Row[])=>Promise<void>,private canAdmit:(task:string,request:string)=>boolean,private receive:(task:string,request:string,input:Row)=>Row,private ingress:Ingress){this.schedule()}
+ constructor(private db:Database.Database,private epoch:string,private selection:(id:string)=>Row,private validateResource:(task:string,id:string)=>Row,private available:()=>boolean,private preflight:(task:string,resources:Row[])=>Promise<void>,private canAdmit:(task:string,request:string)=>boolean,private receive:(task:string,request:string,input:Row)=>Row,private ingress:Ingress){initializeClarificationReceipts(db);this.schedule()}
  close():void{this.closed=true;clearTimeout(this.timer)}
  enqueuePreparation(task: string, origin: string, model: string, prep: Preparation, key: string, record: (payload: Row) => string): string {
   const ingress=this.ingress
@@ -56,13 +56,16 @@ export class RequestQueue {
  locate(task: string, id: string) {
   const row = this.row(task, id)
   const matched = this.matchedReply(row)
-  return { requestId: matched?.origin_request_id ?? id, matched }
+  return { requestId: this.ingress.kernel.byRequest(task, id) ? id : matched?.origin_request_id ?? id, matched }
  }
  private matchedReply(row: Row) {
   if (!JSON.parse(row.input_json).clarification_event_key) return
   const value = this.db.prepare(`SELECT (SELECT json_object('message_id',reply.id,'question_id',question.id,'origin_request_id',origin.request_id) ${matchedReplyFrom('q')})
     FROM requests q WHERE q.id=? AND q.task_id=?`).pluck().get(row.id,row.task_id) as string|null|undefined
-  return value ? JSON.parse(value) as { message_id: string; question_id: string; origin_request_id: string } : undefined
+  if (!value) return
+  const matched = JSON.parse(value) as { message_id: string; question_id: string; origin_request_id: string }
+  const formal = clarificationReceipt(this.db,row.task_id,matched.question_id)
+  return { ...matched, ...(formal ? { state: this.clarificationState(formal) } : {}) }
  }
  private action(task:string,id:string):Row{const row=this.db.prepare("SELECT * FROM actions WHERE id=? AND task_id=? AND json_extract(request_json,'$.type')='material.import'").get(id,task) as Row|undefined;if(!row)fail('REQUEST_IMPORT_INVALID');return row!}
  private inputs(row:Row):Row{const input=JSON.parse(row.input_json);if(input.epoch!==this.epoch)fail('REQUEST_SOURCE_INVALID');return input}
@@ -180,17 +183,17 @@ export class RequestQueue {
     if(Buffer.byteLength(r.text)>defaults.data.object_bytes||!hasGoal&&(workspace.delivery!=='material'||r.learning_guidance||r.learning_feedback))fail('INVALID_INPUT')
     if(workspace.delivery==='sidebar'&&r.learning_feedback)fail('LEARNING_WORKSPACE_UNAVAILABLE')
     const question=workspace?.clarification_id ? learningQuestion(this.db,r.task_id,workspace.clarification_id) : undefined
-    if(workspace?.clarification_id&&(!question||!hasGoal||r.learning_feedback||r.learning_guidance||learningQuestionAnswer(this.db,r.task_id,question.id)
-      ||question.waits&&!isCurrentLearningRun(ingress.kernel.run(r.task_id,question.run_id))
-      ||question.waits&&(!['queued','running','waiting'].includes(question.state)||question.reason==='paused')))fail('LEARNING_CLARIFICATION_UNAVAILABLE')
-    const event=question?.waits===1
-    if(event&&(workspace.delivery!=='material'||workspace.focus||original.resource_ids.length||original.import_ids.length))fail('LEARNING_CLARIFICATION_SCOPE')
+    const route=question && this.clarificationRoute(question)
+    if(workspace?.clarification_id&&(!question||!route||!hasGoal||r.learning_feedback||r.learning_guidance||learningQuestionAnswer(this.db,r.task_id,question.id)
+      ||ingress.clarificationAvailable?.(r.task_id,question.id)===false))fail('LEARNING_CLARIFICATION_UNAVAILABLE')
+    const event=route==='owned'||!!(question&&this.clarificationUncertain(question.work_id))
+    if(question&&(workspace.focus||original.resource_ids.length||original.import_ids.length))fail('LEARNING_CLARIFICATION_SCOPE')
     const formPractice=formPracticeBinding(r.learning_feedback)
     if(formPractice)assertNewFormPractice(this.db,r.task_id,formPractice)
     const feedback=r.learning_feedback ? ingress.feedback?.(r.model_config_id,r.task_id,r.learning_feedback,r.text) ?? fail('LEARNING_FEEDBACK_UNAVAILABLE') : undefined
     const config=this.selection(r.model_config_id),id=randomUUID()
     if(r.conversation_reference_id!==undefined&&workspace.clarification_id)fail('CONVERSATION_REFERENCE_INVALID')
-    const conversation=captureHarnessConversation(this.db,r.task_id,r.conversation_reference_id??(!event?workspace.clarification_id:undefined))
+    const conversation=captureHarnessConversation(this.db,r.task_id,r.conversation_reference_id??workspace.clarification_id)
     if(r.learning_guidance&&(!ingress.guidance||feedback))fail('LEARNING_GUIDANCE_UNAVAILABLE')
     const guidance=!feedback&&hasGoal&&r.learning_guidance?ingress.guidance?.(r.task_id,id,r.text,r.learning_guidance,true):undefined
     const {resource_ids:resourceIds,import_ids:importIds}=original
@@ -198,7 +201,7 @@ export class RequestQueue {
     if(resourceIds.length&&this.db.prepare(`SELECT 1 FROM task_resources t WHERE t.task_id=?
       AND t.resource_id IN (SELECT value FROM json_each(?)) AND NOT ${workspaceResourceSql('t.task_id', 't.resource_id')}`)
       .get(r.task_id,JSON.stringify(resourceIds)))fail('REQUEST_MATERIAL_UNAVAILABLE')
-    const count=this.db.prepare(`SELECT count(*) n FROM requests q WHERE task_id=? AND ${visible} AND ${pending}`).get(r.task_id) as Row;if(count.n>=defaults.queues.task_pending)fail('REQUEST_QUEUE_FULL')
+    const count=this.db.prepare(`SELECT count(*) n FROM requests q WHERE task_id=? AND ${visible} AND ${pending}`).get(r.task_id) as Row;if(!event&&count.n>=defaults.queues.task_pending)fail('REQUEST_QUEUE_FULL')
     const effective:RequestMaterialScope=resourceIds.length||importIds.length ? selectedRequestMaterials(resourceIds,importIds) : {mode:'task-library'}
     if(!hasGoal){
      const valid=effective.mode==='task-library' ? this.taskHasMaterials(r.task_id) : this.inspect({task_id:r.task_id,input_json:JSON.stringify({effective_materials:effective})}).items.some((item:Row)=>item.state==='success'||item.state==='waiting')
@@ -206,10 +209,21 @@ export class RequestQueue {
     }
     const input={binding_version:1,epoch:this.epoch,...submitted,effective_materials:effective,code:null,
      ...(r.learning_feedback&&!('material_question' in r.learning_feedback)?{form_feedback_protocol:formFeedbackProtocol}:{}),
-     ...(event?{clarification_event_key:key}:{}),...(guidance?{learning_guidance:guidance}:{}),conversation}
+     ...(question?{clarification_event_key:key}:{}),...(guidance?{learning_guidance:guidance}:{}),conversation}
     const received:Row={...input,...this.receive(r.task_id,id,input)}
     this.db.prepare('INSERT INTO requests VALUES (?,?,?,?,?,?)').run(id,r.task_id,event?'started':'queued',JSON.stringify(config),JSON.stringify(received),new Date().toISOString())
-    if(!event){
+    if(question&&route){
+     this.db.prepare('INSERT INTO learning_clarification_receipts VALUES (?,?,?,?,?,?,?)')
+      .run(r.task_id,question.id,id,received.user_record_id,question.run_id,question.work_id,'owned')
+     const formal=clarificationReceipt(this.db,r.task_id,question.id)!
+     if(event&&route==='owned'){
+      const run=ingress.kernel.run(r.task_id,question.run_id), work=ingress.kernel.work(r.task_id,run.id).find(item=>item.id===question.work_id)
+       ?? fail('LEARNING_CLARIFICATION_UNAVAILABLE')
+      // An already parked wait registers the handoff when it wakes. While the
+      // owner is running, register it now without altering its active attempt.
+      if(!question.waits||work.state!=='waiting') ingress.kernel.recordInputHandoff(run,work,{kind:clarificationInputKind,subject:question.id,inputId:formal.message_id})
+     }else if(!event)this.linkClarification(formal,key)
+    }else{
      if(typeof received.user_record_id!=='string')fail('HARNESS_INPUT_INVALID')
      const run=ingress.kernel.accept({taskId:r.task_id,requestId:id,inputRecordId:received.user_record_id,requestKey:key,
       targetId:id,generation:1,engine:'harness',variant:ingress.variant,turnProtocol:ingress.turnProtocol,entry:learningWorkspaceWork})
@@ -257,6 +271,67 @@ export class RequestQueue {
    this.tickTask(row.task_id);return this.public(this.row(row.task_id,row.id))
   }
   return fail('UNSUPPORTED_OPERATION')
+ }
+
+ private clarificationRoute(question: NonNullable<ReturnType<typeof learningQuestion>>): 'owned'|'linked'|undefined {
+  if(question.work_state==='completed'&&['queued','running','waiting','completed'].includes(question.state))return 'linked'
+  if(['queued','running','waiting'].includes(question.state)&&['ready','running','waiting'].includes(question.work_state))return 'owned'
+ }
+
+ private clarificationAccepted(receipt:ClarificationReceipt):boolean{
+  return !!this.db.prepare(`SELECT 1 FROM harness_input_handoffs WHERE work_id=? AND kind=? AND subject=? AND input_id=? AND accepted_round IS NOT NULL`)
+   .get(receipt.owner_work_id,clarificationInputKind,receipt.question_id,receipt.message_id)
+ }
+
+ private clarificationUncertain(work:string):boolean{
+  return !!this.db.prepare(`SELECT 1 FROM harness_operation_state WHERE work_id=? AND effect IS NOT 'read'
+   AND (state IN ('dispatched','unknown') OR json_extract(evidence_json,'$.state') IN ('pending','unknown')) LIMIT 1`).get(work)
+ }
+
+ private clarificationState(receipt:ClarificationReceipt){
+  if(receipt.state==='unavailable')return receipt.state
+  if(this.clarificationUncertain(receipt.owner_work_id))return 'pending' as const
+  if(this.clarificationAccepted(receipt))return 'processed' as const
+  return receipt.state==='owned'?'pending' as const:receipt.state
+ }
+
+ reconcileClarifications(scope: {runId:string}|{taskId:string}|undefined = undefined):void{
+  this.db.transaction(()=>{
+   const filter=scope&&('runId' in scope?'(f.origin_run_id=? OR w.run_id=?)':'f.task_id=?')
+   const bindings=scope?('runId' in scope?[scope.runId,scope.runId]:[scope.taskId]):[]
+   const rows=this.db.prepare(`SELECT f.*,w.state owner_state,w.run_id owner_run,t.state task_state,r.state run_state,
+    json_extract(q.input_json,'$.clarification_event_key') request_key FROM learning_clarification_receipts f
+    JOIN tasks t ON t.id=f.task_id JOIN requests q ON q.id=f.answer_request_id AND q.task_id=f.task_id
+    LEFT JOIN harness_work w ON w.id=f.owner_work_id LEFT JOIN harness_runs r ON r.id=w.run_id
+    WHERE f.state!='unavailable'${filter?` AND ${filter}`:''} AND NOT EXISTS (
+      SELECT 1 FROM harness_input_handoffs h WHERE h.work_id=f.owner_work_id AND h.kind='learning.clarification'
+      AND h.subject=f.question_id AND h.input_id=f.message_id AND h.accepted_round IS NOT NULL)`).all(...bindings) as (ClarificationReceipt & {
+     owner_state:string|null; owner_run:string|null; task_state:string; run_state:string|null; request_key:string })[]
+   for(const row of rows){
+    const question=learningQuestion(this.db,row.task_id,row.question_id)
+    const invalid=row.task_state!=='active'||!question||question.run_id!==row.origin_run_id||
+     !row.owner_state||['cancelled','failed','blocked'].includes(row.owner_state)||
+     !row.run_state||['cancelled','failed','blocked','partial'].includes(row.run_state)||
+     this.ingress.clarificationAvailable?.(row.task_id,row.question_id)===false
+    if(invalid){
+     this.db.prepare("UPDATE learning_clarification_receipts SET state='unavailable' WHERE task_id=? AND question_id=? AND owner_work_id=?")
+      .run(row.task_id,row.question_id,row.owner_work_id)
+     if(row.state==='linked'&&row.owner_run)this.ingress.kernel.cancel(row.task_id,row.owner_run,'LEARNING_CLARIFICATION_UNAVAILABLE')
+    }else if(row.state==='owned'&&this.clarificationRoute(question)==='linked'&&!this.clarificationUncertain(row.owner_work_id)){
+     this.linkClarification(row,row.request_key)
+    }
+   }
+  }).immediate()
+ }
+
+ private linkClarification(receipt:ClarificationReceipt,key:string):void{
+  const { task_id:task, answer_request_id:id }=receipt, { kernel, variant, turnProtocol }=this.ingress
+  const run=kernel.accept({taskId:task,requestId:id,inputRecordId:receipt.message_id,requestKey:key,targetId:id,generation:1,engine:'harness',variant,turnProtocol,entry:learningWorkspaceWork})
+  const work=kernel.work(task,run.id).find(item=>item.key===learningWorkspaceWork) ?? fail('HARNESS_INPUT_INVALID')
+  if(!this.db.prepare("UPDATE learning_clarification_receipts SET state='linked',owner_work_id=? WHERE task_id=? AND question_id=? AND state='owned' AND owner_work_id=?")
+   .run(work.id,task,receipt.question_id,receipt.owner_work_id).changes)fail('HARNESS_REQUEST_CONFLICT')
+  this.db.prepare(`UPDATE requests SET state='queued',input_json=json_set(input_json,'$.epoch',?) WHERE id=? AND task_id=?`).run(this.epoch,id,task)
+  kernel.recordInputHandoff(run,work,{kind:clarificationInputKind,subject:receipt.question_id,inputId:receipt.message_id})
  }
  private update(row:Row,state:string,input:Row):void{this.db.prepare(`UPDATE requests SET state=?,input_json=? WHERE id=? AND ${pending}`).run(state,JSON.stringify(input),row.id)}
  private cancel(row:Row,input:Row,code:string):void{this.db.transaction(()=>{

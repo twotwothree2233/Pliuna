@@ -592,7 +592,7 @@ it.each([2, 6])('persists a 34-work concurrency matrix with %i tool slots', asyn
             expect(JSON.parse(messages.at(-1)!.content!).data.code).toBe('CONTENT_EDIT_CONFLICT')
             return response(['competing-1', 'finish_work', {}], ['competing-2', 'finish_work', {}])
           }
-          expect(messages.slice(-2).map(message => JSON.parse(message.content!).code)).toEqual(['HARNESS_DELIVERY_AFTER_CONFLICT', 'HARNESS_DELIVERY_AFTER_CONFLICT'])
+          expect(messages.slice(-2).map(message => JSON.parse(message.content!).code)).toEqual(['HARNESS_TOOL_REQUIRES_SINGLE_CALL', 'HARNESS_TOOL_REQUIRES_SINGLE_CALL'])
           return response(['one-finish', 'finish_work', {}])
         },
         acceptModelTurn: (state, source) => kernel.acceptModelTurn(owner, work, modelAttempt!.id, state, source, () => ledger.authorizeResult(owner, work, modelAttempt!)),

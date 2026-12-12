@@ -435,6 +435,22 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
     for (const match of matches) insert.run(randomUUID(), workId, waitId, match.kind, match.subject, match.inputId)
   }
 
+  /** Deliver an exact input to the next eligible turn without starting or interrupting a work. */
+  recordInputHandoff(run: HarnessRun, work: HarnessWork, reference: InputReference): void {
+    const kind = 'harness.input.receipt', id = randomUUID()
+    this.db.transaction(() => {
+      const target = this.db.prepare(`SELECT 1 FROM harness_work w JOIN harness_runs r ON r.id=w.run_id JOIN tasks t ON t.id=r.task_id
+        WHERE w.id=? AND r.id=? AND r.task_id=? AND r.generation=? AND w.state IN ('ready','running','waiting')
+        AND r.state IN ('queued','running','waiting') AND t.state='active' AND NOT EXISTS (
+          SELECT 1 FROM harness_runs n WHERE n.task_id=r.task_id AND n.target_id=r.target_id AND n.generation>r.generation)`).get(work.id, run.id, run.taskId, run.generation)
+      if (!target) fail('HARNESS_RUN_FENCED', 'The input owner cannot receive this answer.')
+      this.db.prepare(`INSERT INTO harness_waits(id,work_id,kind,subject,state) VALUES (?,?,?,?,'resolved') ON CONFLICT(work_id,kind,subject) DO NOTHING`)
+        .run(id, work.id, kind, reference.subject)
+      const receipt = this.db.prepare('SELECT id FROM harness_waits WHERE work_id=? AND kind=? AND subject=?').pluck().get(work.id, kind, reference.subject) as string
+      this.registerInputHandoffs(work.id, receipt, [reference])
+    }).immediate()
+  }
+
   inputHandoffs(run: HarnessRun, work: HarnessWork): InputHandoff[] {
     this.guard(run, work)
     return this.db.prepare(`SELECT id,wait_id AS waitId,kind,subject,input_id AS inputId,accepted_round AS acceptedRound

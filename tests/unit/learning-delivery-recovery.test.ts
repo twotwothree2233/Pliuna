@@ -47,7 +47,7 @@ it.each(['before-commit', 'after-commit', 'handoff', 'unowned'])('recovers only 
   } finally { rmSync(root, { recursive: true, force: true }) }
 }, 22_000)
 
-it.each(['submission-before-commit', 'submission-after-commit', 'default-stop-accepted', 'independent-form-before-commit',
+it.each(['submission-before-commit', 'submission-after-commit', 'default-stop-accepted', 'optional-silent-finish', 'independent-form-before-commit',
   'independent-form-after-commit', 'independent-material-before-commit', 'independent-material-after-commit'])('preserves the lifecycle facts after SIGKILL at %s', async point => {
   const root = mkdtempSync(join(tmpdir(), 'pliuna-lifecycle-crash-'))
   type Facts = { task: string; request: string; run?: string; result?: unknown }
@@ -67,6 +67,11 @@ it.each(['submission-before-commit', 'submission-after-commit', 'default-stop-ac
     if (point === 'default-stop-accepted') {
       expect(stopped).toMatchObject({ calls: 2, peer: expect.any(String) })
       expect(reopened).toMatchObject({ run: stopped.run, calls: 0, finishes: 1, replies: 0, receipts: [] })
+    } else if (point === 'optional-silent-finish') {
+      const visible = { replies: [], documents: [expect.objectContaining({ title: 'Silent publication' })], receipts: [expect.any(Object)] }
+      expect(stopped).toMatchObject({ calls: 2, finishes: 0, ...visible })
+      expect(reopened).toMatchObject({ run: stopped.run, calls: 0, finishes: 1, ...visible })
+      expect(reopened).toEqual({ ...stopped, calls: 0, finishes: 1 })
     } else if (point.startsWith('independent-')) {
       const committed = point.endsWith('after-commit'), form = point.includes('-form-')
       expect(stopped).toMatchObject({ counts: { answers: 1, receipts: Number(committed), facts: 1, form_events: Number(form), wakes: 0 } })
@@ -91,7 +96,7 @@ it.each(['staged', 'replied', 'published', 'waiting', 'reply-tool', 'before-disp
   'practice-staged', 'practice-confirmed', 'practice-cancelled'])('recovers a real learning request after SIGKILL at %s', async point => {
   const root = mkdtempSync(join(tmpdir(), 'pliuna-delivery-crash-'))
   type Evidence = { point: string; task: string; run: string; work: string; request: string; calls: number; candidate?: string; pending?: string;
-    original?: { state: string; input: string }; followup?: string; declaration?: string; protocol?: boolean; answers?: number;
+    original?: { state: string; input: string }; followup?: string | null; declaration?: string; protocol?: boolean; answers?: number;
     receipts: { slot_key: string; business_ref: string }[]; active?: number; clarification?: string; consumed?: number;
     messages?: { id: string; request_id: string; text: string; delivery: string }[]; materials?: { document_id: string; version: string }[];
     handoff?: { handoffs: { id: string; accepted_round: number | null }[]; privateCandidates: number;
@@ -117,7 +122,9 @@ it.each(['staged', 'replied', 'published', 'waiting', 'reply-tool', 'before-disp
     const handoffCrash = point.startsWith('handoff-')
     const handoffPoint = point.replace('handoff-direct-', 'handoff-')
     const historyCrash = point.startsWith('history-')
-    expect(stopped).toMatchObject({ point, calls: handoffCrash || historyCrash ? expect.any(Number) : point.startsWith('practice-') || ['reply-tool', 'parallel-tool-wait'].includes(point) ? 2 : 1 })
+    const callsBeforeCrash = handoffCrash || historyCrash ? expect.any(Number) : point.startsWith('practice-') ? 3
+      : ['reply-tool', 'parallel-tool-wait', 'declared-before-finish'].includes(point) ? 2 : 1
+    expect(stopped).toMatchObject({ point, calls: callsBeforeCrash })
     const reopened = await run('reopen', stopped)
     expect(reopened).toMatchObject({ run: stopped.run, request: stopped.request, active: 0 })
     if (point === 'handoff-direct-revoked' || point === 'handoff-direct-parent-ended') {
@@ -205,7 +212,7 @@ it.each(['staged', 'replied', 'published', 'waiting', 'reply-tool', 'before-disp
       expect(stopped).toMatchObject({ active: 0, receipts: [], wait: { state: 'open', operation_key: '1:0' },
         ownOperation: { state: 'dispatched', operation_key: '1:0' }, parallel: { operation: { state: 'dispatched', operation_key: '1:0' } } })
       expect(stopped.parallel!.receipts).toHaveLength(1)
-      expect(reopened).toMatchObject({ calls: 2, wait: { ...stopped.wait, state: 'resolved' }, ownOperation: { state: 'confirmed', operation_key: '1:0' },
+      expect(reopened).toMatchObject({ calls: 4, wait: { ...stopped.wait, state: 'resolved' }, ownOperation: { state: 'confirmed', operation_key: '1:0' },
         materials: [{ document_id: stopped.run, version: expect.any(String) }],
         parallel: { run: stopped.parallel!.run, operation: { ...stopped.parallel!.operation, state: 'confirmed' }, receipts: stopped.parallel!.receipts,
           materials: [{ document_id: stopped.parallel!.run, version: expect.any(String) }] },
@@ -215,7 +222,7 @@ it.each(['staged', 'replied', 'published', 'waiting', 'reply-tool', 'before-disp
       expect(reopened.receipts).toHaveLength(1)
     } else if (point === 'unknown-after-dispatch') {
       expect(stopped).toMatchObject({ original: { state: 'dispatched', input: '{}' }, externalDispatches: 1, receipts: [] })
-      expect(reopened).toMatchObject({ externalDispatches: 1, calls: 2, recovered: { state: 'unknown', operation_key: '1:0', call_id: 'send-once' },
+      expect(reopened).toMatchObject({ externalDispatches: 1, calls: 3, recovered: { state: 'unknown', operation_key: '1:0', call_id: 'send-once' },
         materials: [{ document_id: stopped.run, version: expect.any(String) }] })
       expect(reopened.receipts).toHaveLength(1)
     } else if (point === 'declared-wait' || point === 'declared-wait-early') {
@@ -228,7 +235,8 @@ it.each(['staged', 'replied', 'published', 'waiting', 'reply-tool', 'before-disp
       expect(reopened.receipts[0]).toEqual(stopped.receipts[0])
     } else if (point.startsWith('declared-')) {
       const before = point === 'declared-before-registration'
-      expect(reopened).toMatchObject({ protocol: true, calls: before ? 1 : 0, materials: [{ document_id: stopped.run, version: expect.any(String) }] })
+      expect(reopened).toMatchObject({ protocol: true, calls: before ? 2 : point === 'declared-before-finish' ? 0 : 1,
+        materials: [{ document_id: stopped.run, version: expect.any(String) }] })
       expect(reopened.receipts).toHaveLength(1)
       if (before) expect(stopped.declaration).toBeUndefined()
       else expect(JSON.parse(stopped.declaration!)).toMatchObject({ source: 'tool_calls', attemptId: expect.any(String) })
@@ -252,15 +260,15 @@ it.each(['staged', 'replied', 'published', 'waiting', 'reply-tool', 'before-disp
       expect(reopened.receipts).toEqual(stopped.receipts)
       expect(reopened.receipts.map(item => item.business_ref)).toEqual(reopened.messages!.map(item => item.id))
     } else if (point === 'before-dispatch' || point === 'after-unsettled') {
-      expect(reopened).toMatchObject({ calls: 0, materials: [{ document_id: stopped.run, version: expect.any(String) }] })
+      expect(reopened).toMatchObject({ calls: 1, materials: [{ document_id: stopped.run, version: expect.any(String) }] })
       expect(reopened.receipts).toHaveLength(1)
-      expect(JSON.parse(stopped.original!.input).after).toBe('finish')
+      expect(JSON.parse(stopped.original!.input)).not.toHaveProperty('after')
       if (point === 'before-dispatch') {
         expect(stopped.original!.state).toBe('prepared')
         expect(stopped.receipts).toEqual([])
       } else {
         expect(stopped.original!.state).toBe('confirmed')
-        expect(stopped.followup).toBe('finish')
+        expect(stopped.followup).toBeNull()
         expect(reopened.receipts).toEqual(stopped.receipts)
       }
     } else if (point === 'confirmed-no-reply') {

@@ -89,6 +89,7 @@ export class StructuredHandouts {
 
 export function handoutOperation(edit: ContentEdit): ContentOperation {
   if ('boundaryId' in edit) throw new ContractError('CONTENT_EDIT_INVALID', 'Section boundaries are only available in Markdown learning blocks.')
+  if (edit.type === 'replace_fragment') throw new ContractError('CONTENT_EDIT_INVALID', 'This adapter does not provide editable fragment references.')
   if (edit.type === 'replace') return { type: 'replace', node_ids: [edit.blockId], html: edit.body }
   if (edit.type === 'remove') return { type: 'delete', node_ids: [edit.blockId] }
   const placement = edit.position === 'before' || edit.position === 'after' ? { position: edit.position, anchor_id: edit.anchorId! } : { position: edit.position }

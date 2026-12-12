@@ -491,6 +491,7 @@ focus?: {
 document_id: string
 version: string
 block_id: string
+fragment_id?: string
 }
 }
 request_key: string

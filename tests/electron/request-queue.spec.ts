@@ -467,10 +467,11 @@ test('orders same-key admission and maintenance across desktop and two Web clien
       if (messages.some(item => item.tool_call_id === 'matrix-await-exact')) return toolStream(response, 'read_learning_attempt', {}, '', 'matrix-read-exact')
       return toolStream(response, 'await_learning_answer', {}, '', 'matrix-await-exact')
     }
+    if (messages.at(-1)?.tool_call_id === 'practice-seed') return toolStream(response, 'finish_work', {})
     if (messages.at(-1)?.role === 'tool') return textStream(response, '')
     const prompt = [...messages].reverse().find(item => item.role === 'user')?.content
     if (prompt === 'Publish the matrix exercise.')
-      return toolStream(response, 'publish_learning_material', { title: 'Admission exercise', finish: true, blocks: [{ kind: 'exercise', label: 'Original question', question: 'Which mark is nearer?', choices: ['First', 'Second'] }] }, '', 'practice-seed')
+      return toolStream(response, 'publish_learning_material', { title: 'Admission exercise', blocks: [{ kind: 'exercise', label: 'Original question', question: 'Which mark is nearer?', choices: ['First', 'Second'] }] }, '', 'practice-seed')
     if (prompt === 'Publish the managed matrix question.') return toolStream(response, 'publish_learning_pages', { pages: [{ slot: 'form', bundle: { ...reflectionBundle, export: reflectionBundle.export.map(fragment => ({ ...fragment, category: 'learning' })) } }] }, '', 'managed-matrix-form')
     const ordered = messages.find(item => item.content && formGates.has(item.content))?.content
     if (ordered) {

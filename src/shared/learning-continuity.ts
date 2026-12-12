@@ -20,10 +20,10 @@ export type LearningContinuityCommand =
   | { action: 'self-assess'; object_id: string; response: string }
 export type LearningContinuityRequest = { type: 'host.learning.continuity'; task_id: string } & (
   | { action: 'view' }
-  | { action: 'status'; operation_key: string }
+  | { action: 'status'; operation_key: string; expected_epoch: string }
   | { action: 'attempt-status'; request_key: string }
   | { action: 'resume.source'; object_id: string }
   | { action: 'review.open'; plan_id: string; revision: number; mode: 'direct' | 'recall' }
-  | (LearningContinuityCommand & { operation_key: string })
+  | (LearningContinuityCommand & { operation_key: string; expected_epoch: string })
 )
 export type LearningContinuityReceipt = { operation_key: string; state: 'confirmed'; plan?: { id: string; revision: number }; fact_id?: string }

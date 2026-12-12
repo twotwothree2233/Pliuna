@@ -10,13 +10,13 @@ import { runtimeFeatures } from '../../src/runtime/features'
 import { ChatAdapter, ModelError, type ChatMessage, type Completion } from '../../src/runtime/model/adapter'
 import { ModelService } from '../../src/runtime/model/service'
 import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
+import { acceptanceGatewayUrl } from '../helpers/acceptance-gateway'
 import type { LearningMaterialPage } from '../../src/shared/learning-presentation'
 import type { TaskMessagePage } from '../../src/shared/types'
 
 const key = process.env.PLIUNA_REVIEW_GATEWAY_KEY, output = process.env.PLIUNA_DELEGATION_LIVE_RESULT
 const live = process.env.PLIUNA_DELEGATION_LIVE === '1' && !!key && !!output
 const models = ['gettokens/deepseek-v4.1-flash', 'gettokens/gpt-6-luna']
-const base_url = 'http://127.0.0.1:3425/v1'
 const limit = 2, observationMs = 480_000
 const cases = {
   daily: '为什么冰融化时温度能暂时不升高？用两三句话在对话里说清楚。',
@@ -65,9 +65,10 @@ function establishWaits(messages: readonly ChatMessage[], tools: Parameters<Chat
 }
 
 it.skipIf(!live)('records real delegated questions, routing and recovery through the production Harness', async () => {
+  const base_url = acceptanceGatewayUrl()
   const rows: object[] = []
   let inFlight = 0, peak = 0
-  const save = () => writeFileSync(output!, JSON.stringify({ models, cases, unrelated, answer, limit, observationMs, peak, rows }, null, 2), { mode: 0o600 })
+  const save = () => writeFileSync(output!, JSON.stringify({ models, base_url, cases, unrelated, answer, limit, observationMs, peak, rows }, null, 2), { mode: 0o600 })
   const wireTurn = new AsyncLocalStorage<Turn>()
   const auditFetch: typeof fetch = async (input, init) => {
     const turn = wireTurn.getStore()

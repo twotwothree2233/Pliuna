@@ -12,9 +12,8 @@ import type { SourceRef } from '../../shared/types'
 import { ContractError,structuredError } from '../../shared/validation'
 import type { ExportResource } from '../export-control'
 import type { ContentService } from '../harness/content-service'
-import { executionFlow } from '../harness/execution-flow'
 import { HarnessKernel,hostToolWait,type HarnessRun,type HostToolResult,type HostToolWait,type InputOwner,type InputReference,type InputReply,type Lane,type WaitKey } from '../harness/kernel'
-import { runModelWork,ToolWorkSuspended,workOutcomeGuidance,workOutcomeTools,type HarnessTool,type ModelCheckpoint,type ToolScope,type ToolWaitScope } from '../harness/model-turn'
+import { finishWorkGuidance,runModelWork,ToolWorkSuspended,workOutcomeGuidance,workOutcomeTools,type HarnessTool,type ModelCheckpoint,type ToolScope,type ToolWaitScope } from '../harness/model-turn'
 import { operationStatusTool } from '../harness/operation-tools'
 import { QueryCursors } from '../harness/query-cursors'
 import { SegmentLedger } from '../harness/segments'
@@ -30,10 +29,11 @@ import { normalizeToolInputJson } from '../model/json-normalization'
 import type { ModelLease,ModelService } from '../model/service'
 import { confirmedHarnessAnswerSql,type ConversationBinding } from '../runner/conversation'
 import { exportImageByteLimit } from '../view-resources'
-import { learningClarificationResult,learningQuestion,learningQuestionAnswer } from './clarifications'
+import { clarificationReceipt, learningClarificationResult, learningQuestion } from './clarifications'
 import { LearningContinuity } from './continuity'
+import { learningExecutionFlow } from './execution-flow'
 import { LearningGuidance,type BoundGuidance,type GuidanceEvidence,type Preparation } from './guidance'
-import { isCurrentLearningRun } from './harness-identity'
+import { isCurrentLearningRun, workspaceActionSql } from './harness-identity'
 import { authorityLearningVariant,explicitPreparationWork,learningContext,learningWorkspacePublicationWork,learningWorkspaceWork,tutoringReplySlot } from './harness-variant'
 import type { ExportLearningBody, ExportLearningMaterial, ExportMaterialBinding, ExportPracticeQuestion, ReadableExportBlock } from './material-export'
 import { MaterialPractice,materialPracticeContext, type QuestionSnapshot } from './material-practice'
@@ -180,6 +180,7 @@ export class LearningHarnessRuntime {
   readonly practice: MaterialPractice
   enqueueHelp?: (task: string, origin: string, model: string, value: Preparation, key: string) => string
   workEnded?: (run: HarnessRun, workId?: string) => void
+  settleClarifications?: (run: HarnessRun) => void
   hostWaitTool?: (run: HarnessRun, materials: () => readonly string[], name: string) => HarnessTool | undefined
   private readonly hostWaiting = new Map<string, { wait: HostToolWait; controller: AbortController }>()
   private closed = false
@@ -432,10 +433,15 @@ export class LearningHarnessRuntime {
   }
 
   validateMaterialFocus(task: string, focus: LearningMaterialFocus): void {
-    this.fragmentOwner(task, { material_id: focus.document_id })
+    const owner = this.fragmentOwner(task, { material_id: focus.document_id })
     const snapshot = this.presentation.snapshot(task, focus.document_id, focus.version)
     if (!snapshot?.blocks.some(block => block.id === focus.block_id && block.parentId === snapshot.rootId && this.canReadMaterialBlock(task, focus.document_id, block)))
       throw new ContractError('CONTENT_VERSION_UNAVAILABLE', '请重新关联要追问的段落。')
+    if (focus.fragment_id) {
+      const { body } = this.presentation.read(owner, focus.version, focus.block_id, true)
+      if (body.kind !== 'markdown' || !parseContentMarkup(body.text).fragments.some(part => part.id === focus.fragment_id))
+        throw new ContractError('CONTENT_FRAGMENT_UNAVAILABLE', '请重新选择要追问的段落。')
+    }
   }
 
   private mediaAvailable(task: string, resource: LearningMediaResource): boolean {
@@ -519,11 +525,11 @@ export class LearningHarnessRuntime {
   materialForExport(task: string, ref: LearningFragmentRef, historical = false) {
     const owner = this.fragmentOwner(task, { material_id: ref.document_id }, historical)
     if (!historical) this.presentation.assertVersion(owner, ref.version)
-    const release = this.presentation.releaseOwner(task, ref.document_id)!
+    const exported = this.presentation.exportVersion(owner, ref.version)
     const resources = new Map<string, ExportResource>()
-    const material: ExportLearningMaterial = { ...ref, title: release.title, publication_pending: release.published_units < release.required_units, blocks: [] }
+    const material: ExportLearningMaterial = { ...ref, title: exported.title, publication_pending: exported.publicationPending, blocks: [] }
     const binding: ExportMaterialBinding = { ...ref, omitted_block_ids: [], image_ids: [] }
-    for (const { id, title, value, sources } of this.presentation.exportBlocks(owner, ref.version)) {
+    for (const { id, title, value, sources } of exported.blocks) {
       if (!value) { binding.omitted_block_ids.push(id); material.blocks.push({ id }); continue }
       const { body, resource } = value
       const visible: ExportLearningBody = body.kind === 'exercise' ? publicExercise(body)
@@ -638,8 +644,8 @@ export class LearningHarnessRuntime {
     const lane = work.lane
     if (lane === 'background' && (active.filter(run => run.lane === 'background').length >= residentWork.app - residentWork.appForegroundReserve
       || local.filter(run => run.lane === 'background').length >= residentWork.task - residentWork.taskForegroundReserve)) return false
-    return !this.db.prepare(`SELECT 1 FROM runs WHERE task_id=@task AND state IN ('running','waiting')
-      UNION ALL SELECT 1 FROM actions WHERE task_id=@task AND result='unknown' AND call_id IS NULL AND json_extract(source_json,'$.harness.run_id') IS NOT @run
+    return !this.db.prepare(`SELECT 1 FROM actions a WHERE task_id=@task AND result='unknown' AND call_id IS NULL
+        AND ${workspaceActionSql('a')} AND json_extract(source_json,'$.harness.run_id') IS NOT @run
         AND COALESCE(json_extract(source_json,'$.type'),'') NOT IN ('learning.content','learning.publication','host_import')
       UNION ALL SELECT 1 FROM cleanup_jobs WHERE task_id=@task AND necessary=1 AND state!='done' AND owner_kind!='plugin_instance' LIMIT 1`).get({ task: taskId, run: runId })
   }
@@ -704,6 +710,7 @@ export class LearningHarnessRuntime {
         // Guidance can restrict source reads without making the user's conversation private.
         const terminalReply = work.key === learningWorkspaceWork && !delegated && !prep
         const declaredOutcome = this.kernel.declaredTurnOutcome(run)
+        const optionalSilentFinish = terminalReply && !feedbackBinding && !guidance && !declaredOutcome
         const practiceTools = !delegated ? feedbackBinding : undefined
         const canAwaitPracticeAnswer = practiceTools && (materialBinding ? !materialBinding.formative : 'view_id' in practiceTools)
         // A practice request can end with an explicit in-place delivery and no sidebar reply.
@@ -752,7 +759,7 @@ export class LearningHarnessRuntime {
         const context = learningContext(this.db, run.taskId, { text: delegated ? instructions : prep ? (target!.row.goal || `Prepare optional ${prep.purpose}.`) : instructions, conversation,
           ...(!delegated ? { origin: { request_id: run.requestId, message_id: run.inputRecordId } } : {}) }, lease.config,
           delegated ? directDelegation ? 'Return your result as ordinary text for your parent. If blocked, use ask_parent to ask and wait.'
-            : 'If you need information or a decision, use ask_parent. You can keep working or wait for the exact answer.' : [helpRules, terminalReply ? practiceTools ? finalReplyGuidance : workspaceReplyGuidance : '', workspaceInstructions, declaredOutcome ? workOutcomeGuidance : '', practiceRules, prep ? 'Use deliver_learning_reply with candidate to save optional help privately. Saving does not end the work.' : ''].filter(Boolean).join('\n') || undefined,
+            : 'If you need information or a decision, use ask_parent. You can keep working or wait for the exact answer.' : [helpRules, terminalReply ? practiceTools ? finalReplyGuidance : workspaceReplyGuidance : '', workspaceInstructions, declaredOutcome ? workOutcomeGuidance : optionalSilentFinish ? finishWorkGuidance : '', practiceRules, prep ? 'Use deliver_learning_reply with candidate to save optional help privately. Saving does not end the work.' : ''].filter(Boolean).join('\n') || undefined,
           delegated || !!target?.restricted, delegated,
           !delegated ? { work: work.id, guard: () => { this.kernel.guard(run, work); this.kernel.assertParentWork(run, work) },
             pinLive: (operation, boundary) => this.kernel.bind(run, `history-boundary:${work.id}:${operation}`, boundary),
@@ -785,8 +792,7 @@ export class LearningHarnessRuntime {
               JOIN tasks t ON t.id=h.task_id AND t.state='active' WHERE h.task_id=? AND h.request_id=? AND (m.sequence<=? OR h.id=?)`)
               .get(run.taskId, request_id, conversation.through_sequence, run.id)) throw new ContractError('EXECUTION_FLOW_UNAVAILABLE', 'This request is outside the available conversation.',
                 'Omit request_id for the current request, or use an exact request ID from this conversation.')
-            const result = executionFlow(this.db, { type: 'host.execution.flow', task_id: run.taskId, mode: 'locate', target: { kind: 'request', id: request_id } }, '', {
-              variant: authorityLearningVariant.identity,
+            const result = learningExecutionFlow(this.db, { type: 'host.execution.flow', task_id: run.taskId, mode: 'locate', target: { kind: 'request', id: request_id } }, '', {
               resolveResult: (ref, receipt) => this.resolveFlowResult(run.taskId, ref, receipt),
             }) as FlowDetail
             return { request_id, run_id: result.request.run_id, state: result.request.state, reply: result.request.reply ?? null,
@@ -811,7 +817,9 @@ export class LearningHarnessRuntime {
         if (!delegated && !target?.restricted) {
           const readClarification = (args: Readonly<Record<string, unknown>>) => {
             const id = String(args.clarification_id), question = learningQuestion(this.db, run.taskId, id)
-            if (!question || (question.work_id !== work.id && id !== saved.learning_workspace?.clarification_id)
+            const received = learningClarificationResult(this.db, { ...run, runId: run.id, workId: work.id }, id)
+            const receipt = clarificationReceipt(this.db, run.taskId, id)
+            if (!question || (!received && (question.work_id !== work.id || receipt?.state === 'unavailable' || receipt && receipt.owner_work_id !== work.id))
               || !this.resolveFlowResult(run.taskId, { kind: 'message', id }, id))
               throw new ContractError('LEARNING_CLARIFICATION_UNAVAILABLE', 'The clarification does not belong to this request.')
             let selected: LearningMaterialFocus | undefined
@@ -820,9 +828,9 @@ export class LearningHarnessRuntime {
               try { this.validateMaterialFocus(run.taskId, focus); selected = focus }
               catch (error) { if (!(error instanceof ContractError)) throw error }
             }
-            return { clarification_id: id, question: question.question, ...(selected ? { selected_paragraph: selected } : {}), answer: learningQuestionAnswer(this.db, run.taskId, id) ?? null }
+            return { clarification_id: id, question: question.question, ...(selected ? { selected_paragraph: selected } : {}), answer: received?.answer ?? null }
           }
-          tools.push({ definition: { type: 'function', function: { name: 'read_learning_clarification', description: 'Look up a formal clarification and answer by its ID. Answers to waits are also supplied when work resumes.',
+          tools.push({ definition: { type: 'function', function: { name: 'read_learning_clarification', description: 'Look up this work’s formal clarification and answer by ID. A matched answer is also supplied to its owner in model context.',
             parameters: { type: 'object', additionalProperties: false, required: ['clarification_id'], properties: { clarification_id: { type: 'string', minLength: 1 } } } } },
             interruptibleRead: true, refreshResult: true, run: readClarification, validateReplay: args => { readClarification(args) } })
         }
@@ -878,7 +886,7 @@ export class LearningHarnessRuntime {
             : { current_material_status: 'unavailable' }
           return { role: 'user' as const, content: JSON.stringify({ delivery_context: { ...data,
             ...materialContext,
-            ...(status === 'available' ? { selected_paragraph: selectedFocus } : status ? { selected_paragraph_status: status } : {}),
+            ...(status === 'available' ? { selected_paragraph: selectedFocus, selected_paragraph_scope: selectedFocus?.fragment_id ? 'fragment' : 'block' } : status ? { selected_paragraph_status: status } : {}),
             ...(!delegated && !target?.restricted ? { attachments: materials.inventory(explicit),
               selected_resources: explicit.map(id => ({ resource_id: id, state: this.materials.available(run.taskId, id) ? 'available' : 'unavailable' })),
               imports: access.importIds().map(id => this.materials.importStatus(run.taskId, id)) } : {}),
@@ -1040,11 +1048,10 @@ export class LearningHarnessRuntime {
           tools.push({
             refreshResult: true,
             contract: { version: 1, effect: 'content-write', available: () => canWriteMaterials && (!delegated || grants().includes('learning:publish')),
-              authorize: assertPublicationGrant, evidence: materialProof, controlsWork: input => input.finish === true,
-              delivery: { location: 'The complete material opens in the reading area and adds one learning directory entry.' } },
+              authorize: assertPublicationGrant, evidence: materialProof,
+              delivery: { location: 'The complete material opens in the reading area and adds one learning directory entry.', receiptOnly: true } },
             definition: { type: 'function', function: { name: materialPublishTool, description: 'Publish a separate learning material with a title and one body. To edit existing material, use content_submit.',
-              parameters: declaredOutcome ? parameters : { ...parameters, properties: { ...parameters.properties, finish: { type: 'boolean' } } } } },
-            offerParameters: parameters,
+              parameters } },
             reconcile: reconcileMaterialEffect,
             validateReplay: validateMaterialEffect,
             run: (args, _signal, scope) => workspaceEffect(scope, () => {
@@ -1067,7 +1074,6 @@ export class LearningHarnessRuntime {
                 try { prepareParagraph(creation.document, selection) }
                 catch (error) { warning = helpWarning(error instanceof ContractError && error.code === 'LEARNING_PARAGRAPH_UNAVAILABLE' ? '/arguments/prepare_paragraph/block' : '/arguments/prepare_paragraph', selection.purpose, error) }
               }
-              if (args.finish === true) this.kernel.bind(run, `explicit-finish:${work.id}:${scope.operationKey.split(':')[0]}`, () => true)
               return { mode: 'material', receipt: receipt.businessRef, document: creation.document, version: receipt.result?.version,
                 publication_key: key ?? null, ...(warning ? { warnings: [warning] } : {}) }
             }),
@@ -1299,7 +1305,7 @@ export class LearningHarnessRuntime {
         if (orderedPublishing) tools.push({
           refreshResult: true,
           ...({ contract: { version: 1, effect: 'content-write', authorize: assertPublicationGrant, evidence: materialProof,
-            delivery: { location: 'The unit opens at its position in the planned material. Units share one directory entry.' } } as const,
+            delivery: { location: 'The unit opens at its position in the planned material. Units share one directory entry.', receiptOnly: true } } as const,
             validateReplay: validateMaterialEffect }),
           definition: { type: 'function', function: { name: materialUnitTool, description: 'Publish one unit at its declared position using the key returned by the plan (omit it for the default). Each confirmed unit is immediately visible.',
             parameters: { type: 'object', additionalProperties: false, required: ['unit'], ...(singleBodyShape()),
@@ -1367,16 +1373,24 @@ export class LearningHarnessRuntime {
         const deliveryData: ChatMessage | undefined = Object.keys(deliveryContext).length
           ? { role: 'user', content: JSON.stringify({ delivery_context: deliveryContext }) } : undefined
         if (delegated) tools.splice(0, tools.length, ...tools.flatMap(tool => { const scoped = delegatedTool(tool); return scoped ? [scoped] : [] }))
-        return { context, work, tools, savedCheckpoint, delegated, directDelegation, deliveryData, deliveryContext, publishReply, evidence, terminalReply, declaredOutcome, grants, validateReplySources, unresolvedMainReply,
+        return { context, work, tools, savedCheckpoint, delegated, directDelegation, deliveryData, deliveryContext, publishReply, evidence, terminalReply, declaredOutcome, optionalSilentFinish, grants, validateReplySources, unresolvedMainReply,
           currentDeliveryData, attemptData, selectSource: (item?: GuidanceEvidence) => { selectedSource = item } }
       }).immediate()
-      const { context, work, tools: activeTools, savedCheckpoint, delegated, directDelegation, deliveryData, currentDeliveryData, attemptData, deliveryContext, publishReply, evidence, selectSource, terminalReply, declaredOutcome, grants, validateReplySources, unresolvedMainReply } = execution
+      const { context, work, tools: activeTools, savedCheckpoint, delegated, directDelegation, deliveryData, currentDeliveryData, attemptData, deliveryContext, publishReply, evidence, selectSource, terminalReply, declaredOutcome, optionalSilentFinish, grants, validateReplySources, unresolvedMainReply } = execution
       const inputOwner: InputOwner = { taskId: run.taskId, requestId: run.requestId, inputRecordId: run.inputRecordId, runId: run.id, workId: work.id, generation: run.generation }
+      const continuation = !delegated ? input.learning_workspace?.clarification_id : undefined
       let resultAttempt: Awaited<ReturnType<SegmentLedger['acquire']>> | undefined
       let receivedHandoffs: string[] = []
       let seenQuestions: string[] = [], seenWorkResults: string[] = []
       const saveSeenQuestions = () => { if (seenQuestions.length) { this.kernel.noteParentQuestions(run, work, seenQuestions); seenQuestions = [] } }
-      const guard = () => { controller.signal.throwIfAborted(); this.kernel.guard(run, work); if (!delegated && prep) this.guidance.target(run.taskId, prep); if (!delegated && materialBinding) this.practice.read(run.taskId, materialBinding.material_question) }
+      const guard = () => {
+        controller.signal.throwIfAborted(); this.kernel.guard(run, work)
+        if (continuation && (!this.resolveFlowResult(run.taskId, { kind: 'message', id: continuation }, continuation)
+          || clarificationReceipt(this.db, run.taskId, continuation) && !learningClarificationResult(this.db, inputOwner, continuation)))
+          throw new ContractError('LEARNING_CLARIFICATION_UNAVAILABLE', 'This work no longer has access to the formal answer.')
+        if (!delegated && prep) this.guidance.target(run.taskId, prep)
+        if (!delegated && materialBinding) this.practice.read(run.taskId, materialBinding.material_question)
+      }
       const controls = {
         afterDeliveryWait: (operation: string, target: WaitKey, state: ModelCheckpoint) => this.kernel.acceptOutcomeWait(run, work, operation, target, state),
         resolveOutcomeWait: declaredOutcome && !delegated ? (event: string): WaitKey => {
@@ -1389,7 +1403,7 @@ export class LearningHarnessRuntime {
         } : undefined,
         authorizeInternalOutcome: delegated ? () => { this.kernel.authorizeWorkResult(run, work, new Set(grants())) } : undefined,
       }
-      const replayTools = (delegated ? !directDelegation : declaredOutcome) ? [...activeTools, ...workOutcomeTools(controls)] : activeTools
+      const replayTools = (delegated ? !directDelegation : declaredOutcome || optionalSilentFinish) ? [...activeTools, ...workOutcomeTools(controls)] : activeTools
       const account = (model: ModelLease, valid: () => void) => {
         model.lane = work.lane
         model.parallelChannel = true
@@ -1426,6 +1440,7 @@ export class LearningHarnessRuntime {
       }
       return runModelWork([], activeTools, {
         ...controls,
+        optionalSilentFinish,
         outcome: delegated ? directDelegation ? 'delegated' : 'internal' : declaredOutcome ? terminalReply ? 'bound-reply' : 'declared' : undefined,
         deliveryComplete: (round, needsAttention) => !needsAttention && (round === undefined
           ? this.kernel.binding<boolean>(run, `explicit-finish:${work.id}`) === true
@@ -1457,7 +1472,7 @@ export class LearningHarnessRuntime {
             const resumedInput: ChatMessage | undefined = replies.length ? { role: 'user', content: JSON.stringify({
               resumed_input: replies.map(({ acceptedRound, ...reply }) => ({ ...reply, phase: acceptedRound === null ? 'current' : 'history' })),
             }) } : undefined
-            const handoffs = replies.filter(reply => reply.acceptedRound === null).map(reply => reply.id)
+            const handoffs = replies.filter(reply => reply.acceptedRound === null && (reply.kind !== 'learning.clarification' || reply.state === 'answered')).map(reply => reply.id)
             return { handoffs, inbox, messages: context.messages(history, tools, inputContext, minimum, resumedInput) }
           }
           const initial = compose()
@@ -1658,6 +1673,7 @@ export class LearningHarnessRuntime {
             this.kernel.bind(run, `work-result:${work.id}`, () => ({ text: outcome.text, grants: sourceGrants }))
           }
           this.kernel.finish(run, work, outcome)
+          this.settleClarifications?.(run)
         }).immediate()
       }).catch(error => {
         if (!this.db.open || controller.signal.aborted) return
@@ -1665,8 +1681,11 @@ export class LearningHarnessRuntime {
         if (current?.state !== 'running') return
         const reason = error instanceof ContractError || error instanceof ModelError ? error.code : 'HARNESS_EXECUTION_FAILED'
         const message = error instanceof ContractError || error instanceof ModelError ? error.message : 'An unexpected host error ended this work.'
-        this.kernel.finish(run, work, { state: 'failed', reason, message }, (error instanceof ModelError && !!error.capacity
-          || ['MODEL_CONTEXT_LENGTH_EXCEEDED', 'MODEL_OUTPUT_TOKEN_LIMIT', 'MODEL_OUTPUT_LIMIT_REQUIRED'].includes(reason)))
+        this.db.transaction(() => {
+          this.kernel.finish(run, work, { state: 'failed', reason, message }, (error instanceof ModelError && !!error.capacity
+            || ['MODEL_CONTEXT_LENGTH_EXCEEDED', 'MODEL_OUTPUT_TOKEN_LIMIT', 'MODEL_OUTPUT_LIMIT_REQUIRED'].includes(reason)))
+          this.settleClarifications?.(run)
+        }).immediate()
       }).finally(() => {
         this.active.delete(work.id); lease.release()
         if (suspendedHostTool) this.startHostToolWait(suspendedHostTool)

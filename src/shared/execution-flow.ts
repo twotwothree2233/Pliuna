@@ -39,6 +39,6 @@ export type FlowPage<T> = { items: T[]; total: number; next_cursor: string | nul
 type FlowScope = { task_id: string; runtime_epoch: string }
 export type FlowOverview = FlowScope & { mode: 'overview'; groups: Record<FlowGroup, FlowPage<FlowSummary>> }
 export type FlowDetail = FlowScope & { mode: 'detail' | 'locate'; request: FlowSummary; target: FlowTarget; located_todo?: FlowTodo; located_result?: FlowResult; approval_summary?: FlowApprovalSummary; content_operation?: FlowContentOperation;
-  matched_reply?: { message_id: string; question_id: string; origin_request_id: string };
+  matched_reply?: { message_id: string; question_id: string; origin_request_id: string; state?: 'pending' | 'processed' | 'linked' | 'unavailable' };
   work: FlowPage<FlowWork>; waits: FlowPage<FlowWait>; todo: FlowPage<FlowTodo>; delivery: FlowPage<FlowDelivery>;
   dependencies: FlowPage<FlowDependency>; operations: FlowPage<FlowOperation> }

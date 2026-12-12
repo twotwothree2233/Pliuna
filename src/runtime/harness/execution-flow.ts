@@ -39,28 +39,7 @@ const validApproval = `${ownsAction} AND a.state='waiting' AND a.wait_reason='ap
   AND json_extract(p.binding_json,'$.action_id')=a.id AND json_extract(p.binding_json,'$.harness.run_id')=h.id
   AND json_extract(p.binding_json,'$.harness.request_id')=h.request_id
   AND json_extract(p.binding_json,'$.harness.operation_key')=json_extract(a.source_json,'$.harness.operation_key')`
-const openWaits = `harness_work w JOIN harness_waits x ON x.work_id=w.id AND x.state='open' AND w.state='waiting'`
-const practiceFields = {
-  view: `json_extract(q.input_json,'$.learning_feedback.view_id')`, revision: `json_extract(q.input_json,'$.learning_feedback.view_revision')`,
-  form: `json_extract(q.input_json,'$.learning_feedback.form_id')`, intent: `json_extract(q.input_json,'$.learning_feedback.intent_key')`,
-}
-const practice = `${openWaits} JOIN learning_form_practice_owners po ON po.work_id=w.id AND po.task_id=h.task_id AND po.request_id=h.request_id
-  AND po.intent_key=${practiceFields.intent} AND po.form_id=${practiceFields.form}
-  JOIN surfaces ps ON ps.task_id=h.task_id JOIN views pv ON pv.surface_id=ps.id
-  AND pv.id=${practiceFields.view} AND pv.revision=${practiceFields.revision}
-  WHERE w.run_id=h.id AND x.kind='harness.input' AND h.reason IS NOT 'paused' AND po.view_id=pv.id AND po.view_revision=pv.revision
-  AND EXISTS (SELECT 1 FROM harness_input_awaits i WHERE i.work_id=w.id AND i.kind='learning.form.answer'
-    AND i.subject=h.request_id AND i.operation_key LIKE substr(x.subject,length(w.id)+2)||':%')
-  AND json_type(q.input_json,'$.learning_feedback.form_id')='text'
-  AND NOT EXISTS(SELECT 1 FROM learning_answer_intents i WHERE i.task_id=h.task_id AND i.intent_key=${practiceFields.intent})`
-const clarification = `${openWaits} JOIN harness_input_awaits i ON i.work_id=w.id AND i.kind='learning.clarification'
-  JOIN records question ON question.id=i.subject AND question.task_id=h.task_id AND question.kind='harness.answer'
-  WHERE w.run_id=h.id AND x.kind='harness.input'
-  AND json_extract(question.payload_json,'$.delivery')='learning-clarification'
-  AND json_extract(question.payload_json,'$.request_id')=h.request_id AND h.reason IS NOT 'paused'
-  AND EXISTS (SELECT 1 FROM harness_delivery_receipts d WHERE d.run_id=h.id AND d.business_ref=question.id)
-  AND NOT EXISTS(SELECT 1 FROM records reply WHERE reply.task_id=h.task_id AND reply.kind='message.user'
-    AND json_extract(reply.payload_json,'$.clarification_id')=question.id)`
+export const openWaits = `harness_work w JOIN harness_waits x ON x.work_id=w.id AND x.state='open' AND w.state='waiting'`
 const queueConfirmation = `q.state='confirmation_required' AND json_extract(q.input_json,'$.epoch')=@epoch`
 const surfaceConfirmation = `${ownsAction} AND a.state='waiting' AND a.wait_reason='surface_host' AND a.commit_valid=1
   AND EXISTS (SELECT 1 FROM json_each(@surface) s WHERE s.value=a.id)`
@@ -74,12 +53,13 @@ const unknownTool = `w.run_id=h.id AND (json_extract(s.evidence_json,'$.state')=
   AND (s.effect IN ('communication','content-write','external') OR NOT EXISTS(SELECT 1 FROM harness_work_inputs i WHERE i.work_id=w.id))
   AND NOT EXISTS(SELECT 1 FROM harness_content_operations o WHERE o.task_id=h.task_id AND o.id=json_extract(s.evidence_json,'$.operationId'))
   AND NOT EXISTS(SELECT 1 FROM calls c WHERE c.task_id=h.task_id AND c.id=json_extract(s.evidence_json,'$.operationId'))`
-const classified = `
+const classify = (projection?: FlowProjection) => `
   WITH board AS MATERIALIZED (
     SELECT h.id,h.created_at, CASE
       WHEN (${current}) AND ((${queueConfirmation})
         OR EXISTS (SELECT 1 FROM actions a JOIN approvals p ON p.action_id=a.id WHERE ${validApproval} AND p.handling='awaiting_human')
-        OR EXISTS (SELECT 1 FROM ${practice}) OR EXISTS (SELECT 1 FROM ${clarification}) OR EXISTS (SELECT 1 FROM actions a WHERE ${surfaceConfirmation})) THEN 'attention'
+        ${projection?.todos?.map(({ from }) => `OR EXISTS (SELECT 1 FROM ${from})`).join(' ') ?? ''}
+        OR EXISTS (SELECT 1 FROM actions a WHERE ${surfaceConfirmation})) THEN 'attention'
       WHEN h.state IN ('queued','running','waiting') AND q.state NOT IN ('cancelled','rejected')
         OR EXISTS (SELECT 1 FROM actions a WHERE ${unknownAction}) OR EXISTS (SELECT 1 FROM calls c WHERE ${unknownCall})
         OR EXISTS (SELECT 1 FROM harness_content_operations o WHERE ${unknownContent})
@@ -99,10 +79,6 @@ const targets: Record<FlowTarget['kind'], string> = {
   history: 'h.id IN (SELECT run_id FROM harness_delivery_receipts WHERE business_ref=@id)',
 }
 
-// UI metadata is optional; other variants still use the same ownership and receipt checks.
-const phases = new Map(Object.entries({ publication: '准备学习内容', 'practice-feedback': '反馈练习' }))
-const labels = new Map(Object.entries({ reply: '答复', summary: '总结', 'practice-feedback': '练习反馈' }))
-const label = (slot: string) => labels.get(slot) ?? (slot.startsWith('artifact:') ? `内容 ${slot.slice(9)}` : /^(page|unit)\//.test(slot) ? `内容 ${slot.slice(5)}` : slot.startsWith('material/') ? `章节 ${slot.split('/').at(-1)}` : slot.startsWith('edit/') ? '正文更新' : undefined)
 const safeCode = (value: string | null) => value && /^[a-z0-9_.-]{1,100}$/i.test(value) ? value : undefined
 const workErrors = `LEFT JOIN harness_bindings err ON err.run_id=w.run_id AND err.binding_key='work-error:'||w.id`
 const workReason = `CASE WHEN w.state IN ('failed','blocked') AND NOT EXISTS(SELECT 1 FROM harness_work_inputs i WHERE i.work_id=w.id)
@@ -131,25 +107,19 @@ function page<R extends { at: number; id: string }, T>(rows: R[], total: number,
   return { items: rows.slice(0, size).map(project), total, next_cursor: last && rows.length > size ? writeCursor(scope, last.at, last.id) : null, reset }
 }
 
-const todos = `
-  SELECT h.id owner,a.rowid at,p.id,'approval' kind,a.id action_id,p.expires_at,NULL view_id,NULL revision,NULL form_id,NULL intent_key
+const todoRows = (projection?: FlowProjection) => `
+  SELECT h.id owner,a.rowid at,p.id,'approval' kind,json_object('action_id',a.id,'expires_at',p.expires_at) detail
     FROM ${admitted} JOIN actions a ON (${ownsAction}) JOIN approvals p ON p.action_id=a.id
     WHERE ${owned} AND h.id IN (SELECT value FROM json_each(@ids)) AND (${current}) AND ${validApproval} AND p.handling='awaiting_human'
-  UNION ALL SELECT h.id,0,h.request_id,'queue',NULL,NULL,NULL,NULL,NULL,NULL FROM ${admitted}
+  UNION ALL SELECT h.id,0,h.request_id,'queue',NULL FROM ${admitted}
     WHERE ${owned} AND h.id IN (SELECT value FROM json_each(@ids)) AND (${current}) AND (${queueConfirmation})
-  UNION ALL SELECT h.id,a.rowid,a.id,'surface',NULL,NULL,NULL,NULL,NULL,NULL FROM ${admitted} JOIN actions a ON (${surfaceConfirmation})
+  UNION ALL SELECT h.id,a.rowid,a.id,'surface',NULL FROM ${admitted} JOIN actions a ON (${surfaceConfirmation})
     WHERE ${owned} AND h.id IN (SELECT value FROM json_each(@ids)) AND (${current})
-  UNION ALL SELECT h.id,x.rowid,x.id,'practice',NULL,NULL,${practiceFields.view},${practiceFields.revision},${practiceFields.form},${practiceFields.intent}
-    FROM ${admitted} CROSS JOIN ${practice} AND ${owned} AND h.id IN (SELECT value FROM json_each(@ids)) AND (${current})
-  UNION ALL SELECT DISTINCT h.id,question.sequence,question.id,'clarification',NULL,NULL,NULL,NULL,NULL,NULL
-    FROM ${admitted} CROSS JOIN ${clarification} AND ${owned} AND h.id IN (SELECT value FROM json_each(@ids)) AND (${current})`
-type TodoRow = FlowTodo & { owner: string; at: number; id: string }
-function todo(row: TodoRow): FlowTodo {
-  switch (row.kind) {
-    case 'approval': return { kind: row.kind, id: row.id, action_id: row.action_id, expires_at: row.expires_at }
-    case 'practice': return { kind: row.kind, id: row.id, view_id: row.view_id, form_id: row.form_id, intent_key: row.intent_key, revision: row.revision }
-    default: return { kind: row.kind, id: row.id }
-  }
+  ${projection?.todos?.map(({ at, id, kind, detail, from, distinct }) => `UNION ALL SELECT ${distinct ? 'DISTINCT ' : ''}h.id,${at},${id},'${kind}',${detail ?? 'NULL'}
+    FROM ${admitted} CROSS JOIN ${from} AND ${owned} AND h.id IN (SELECT value FROM json_each(@ids)) AND (${current})`).join('\n') ?? ''}`
+type TodoRow = { owner: string; at: number; id: string; kind: FlowTodo['kind']; detail: string | null }
+function todo({ kind, id, detail }: TodoRow): FlowTodo {
+  return { ...(detail ? JSON.parse(detail) : {}), kind, id }
 }
 const operations = `SELECT h.id owner,a.rowid at,a.id,'action' kind,json_extract(a.source_json,'$.harness.operation_key') operation_key
   FROM harness_runs h JOIN actions a ON (${unknownAction}) WHERE ${owned} AND h.id IN (SELECT value FROM json_each(@ids))
@@ -160,48 +130,33 @@ const operations = `SELECT h.id owner,a.rowid at,a.id,'action' kind,json_extract
   UNION ALL SELECT h.id,s.rowid,w.id||':'||s.operation_key,'tool',s.operation_key FROM harness_runs h JOIN harness_work w ON w.run_id=h.id
   JOIN harness_operation_state s ON s.work_id=w.id WHERE (${unknownTool}) AND ${owned} AND h.id IN (SELECT value FROM json_each(@ids))`
 
-const deliveries = `SELECT s.run_id owner,s.rowid at,s.slot_key id,s.required,
-  CASE WHEN candidate.id IS NOT NULL AND (d.result_ref IS NOT NULL OR h.variant_id!='learning' OR m.id IS NOT NULL OR v.id IS NOT NULL) THEN 1 ELSE 0 END confirmed,
-  m.id message_id,v.id history_id,v.view_id,d.business_version version,d.business_ref,d.result_ref
+const deliveryRows = (projection?: FlowProjection) => `SELECT s.run_id owner,s.rowid at,s.slot_key id,s.required,
+  CASE WHEN candidate.id IS NOT NULL AND (${projection?.receipt?.confirmed ?? '1'}) THEN 1 ELSE 0 END confirmed,
+  d.business_ref,${projection?.receipt?.resultRef ?? 'd.result_ref'} result_ref
   FROM harness_slots s JOIN harness_runs h ON h.id=s.run_id
   LEFT JOIN harness_delivery_receipts d ON d.run_id=s.run_id AND d.slot_key=s.slot_key
   LEFT JOIN harness_candidates candidate ON candidate.id=d.candidate_id AND candidate.run_id=h.id AND candidate.slot_key=s.slot_key
     AND EXISTS(SELECT 1 FROM harness_work w WHERE w.id=candidate.work_id AND w.run_id=h.id)
-  LEFT JOIN records m ON candidate.id IS NOT NULL AND m.id=d.business_ref AND m.task_id=h.task_id AND m.kind='harness.answer'
-    AND ((d.business_version=1 AND (json_extract(d.result_ref,'$.kind')='message' AND json_extract(d.result_ref,'$.id')=m.id
-      OR s.slot_key IN ('reply','summary','practice-feedback') OR s.slot_key LIKE 'artifact:%' OR s.slot_key='edit/'||json_extract(m.payload_json,'$.revision_operation_id')
-      OR (s.slot_key LIKE 'reply:%' AND d.candidate_id=candidate.id AND substr(s.slot_key,7,length(candidate.work_id)+1)=candidate.work_id||':')))
-      OR (json_extract(m.payload_json,'$.delivery')='learning-material' AND (s.slot_key='unit/'||d.business_version
-        OR s.slot_key='material/'||json_extract(m.payload_json,'$.fragment_id')||'/unit/'||d.business_version)))
-    AND json_extract(m.payload_json,'$.request_id')=h.request_id AND json_extract(m.payload_json,'$.run_id')=h.id AND json_extract(m.payload_json,'$.reply_to')=h.input_record_id
-  LEFT JOIN view_history v ON candidate.id IS NOT NULL AND (s.slot_key LIKE 'page/%' OR s.slot_key LIKE 'artifact:%') AND v.id=d.business_ref
-    AND v.task_id=h.task_id AND v.view_revision=d.business_version
-    AND EXISTS (SELECT 1 FROM actions a JOIN json_each(a.result_json,'$.learning.pages') j
-      WHERE a.task_id=h.task_id AND json_extract(a.source_json,'$.type')='learning.publication'
-        AND json_extract(a.source_json,'$.harness.run_id')=h.id AND json_extract(a.source_json,'$.harness.request_id')=h.request_id
-        AND a.result='success' AND (json_extract(j.value,'$.slot')=s.slot_key OR 'artifact:'||json_extract(j.value,'$.slot')=s.slot_key) AND json_extract(j.value,'$.history_id')=v.id
-        AND json_extract(j.value,'$.view_id')=v.view_id AND json_extract(j.value,'$.view_revision')=v.view_revision)
+  ${projection?.receipt?.joins ?? ''}
   WHERE s.run_id IN (SELECT value FROM json_each(@ids))`
-type DeliveryRow = { id: string; at: number; required: number; confirmed: number; message_id: string | null; history_id: string | null; view_id: string | null;
-  version: number; business_ref: string; result_ref: string | null }
-function delivery(row: DeliveryRow, resolve?: (ref: ToolResultRef, receipt: string) => FlowResult | undefined): FlowDelivery {
-  if (row.result_ref && row.confirmed) {
-    const ref = JSON.parse(row.result_ref) as ToolResultRef
-    const result = ref.kind === 'message' && ref.id !== row.message_id ? undefined : resolve?.(ref, row.business_ref)
-    return { id: row.id, label: label(row.id), required: !!row.required, confirmed: true, ...(result ? { result } : {}) }
-  }
-  const message = row.message_id && (resolve ? resolve({ kind: 'message', id: row.message_id, version: row.version }, row.business_ref)
-    : { kind: 'message' as const, id: row.message_id, version: row.version })
-  const history = row.history_id && row.view_id && (resolve ? resolve({ kind: 'content-page', id: row.history_id, locator: row.view_id, version: row.version }, row.business_ref)
-    : { kind: 'history' as const, id: row.history_id, view_id: row.view_id, version: row.version })
-  const result = message || history
-  return { id: row.id, label: label(row.id), required: !!row.required, confirmed: !!row.confirmed,
-    ...(result ? { result } : {}) }
+type DeliveryRow = { id: string; at: number; required: number; confirmed: number; business_ref: string; result_ref: string | null }
+function delivery(row: DeliveryRow, { projection, resolveResult }: FlowOptions): FlowDelivery {
+  const label = projection?.slotLabel?.(row.id)
+  const result = row.confirmed && row.result_ref && resolveResult?.(JSON.parse(row.result_ref) as ToolResultRef, row.business_ref)
+  return { id: row.id, ...(label ? { label } : {}), required: !!row.required, confirmed: !!row.confirmed, ...(result ? { result } : {}) }
 }
 
-interface FlowOptions { checking?(id: string): boolean; surface?: readonly string[]; variant?: VariantIdentity; resolveResult?(ref: ToolResultRef, receipt: string): FlowResult | undefined }
+// Host-registered SQL fragments operate on the run (h) and request (q) for
+// waits, and on the slot (s), receipt (d), run and candidate for deliveries.
+export interface FlowProjection {
+  todos?: readonly { kind: FlowTodo['kind']; at: string; id: string; from: string; detail?: string; distinct?: boolean }[]
+  receipt?: { confirmed: string; resultRef: string; joins: string }
+  workLabel?(kind: string): string | undefined
+  slotLabel?(key: string): string | undefined
+}
+export interface FlowOptions { projection?: FlowProjection; checking?(id: string): boolean; surface?: readonly string[]; variant?: VariantIdentity; resolveResult?(ref: ToolResultRef, receipt: string): FlowResult | undefined }
 type Params = { task: string; epoch: string; now: string; surface: string; variant: string | null; version: number | null }
-function summaries(db: Database.Database, params: Params, ids: string[], groups: ReadonlyMap<string, FlowGroup>, options: FlowOptions): Map<string, FlowSummary> {
+function summaries(db: Database.Database, params: Params, ids: string[], groups: ReadonlyMap<string, FlowGroup>, options: FlowOptions, todos: string, deliveries: string): Map<string, FlowSummary> {
   if (!ids.length) return new Map()
   const bound = { ...params, ids: JSON.stringify(ids) }
   type Row = { run_id: string; request_id: string; message_id: string; created_at: string; excerpt: string | null; run_state: FlowState; queue_state: string; reason: string | null; queue_reason: string | null; evaluating: number; material_wait: number; running: number; waiting: number; can_pause: number; can_resume: number;
@@ -222,7 +177,7 @@ function summaries(db: Database.Database, params: Params, ids: string[], groups:
     EXISTS(SELECT 1 FROM harness_input_awaits i JOIN harness_waits x ON x.work_id=i.work_id AND x.kind='harness.input' AND x.state='open'
       WHERE i.work_id=td.work_id) reply_wait,
     CASE WHEN dr.business_ref IS NOT NULL THEN json_object('id',dr.id,'required',dr.required,'confirmed',dr.confirmed,
-      'result_ref',dr.result_ref,'business_ref',dr.business_ref,'message_id',dr.message_id,'history_id',dr.history_id,'view_id',dr.view_id,'version',dr.version) END reply_receipt
+      'result_ref',dr.result_ref,'business_ref',dr.business_ref) END reply_receipt
     FROM ${admitted} LEFT JOIN (SELECT w.run_id,sum(w.state='running') running,sum(w.state='waiting') waiting,
       sum((${workReason})='${outcomeUndeclared}') undeclared FROM harness_work w ${workErrors}
       WHERE w.run_id IN (SELECT value FROM json_each(@ids)) GROUP BY w.run_id) ws ON ws.run_id=h.id
@@ -246,7 +201,7 @@ function summaries(db: Database.Database, params: Params, ids: string[], groups:
       : row.run_state === 'waiting' && row.reason === 'paused' ? 'paused' : queue && (row.material_wait || row.queue_state === 'confirmation_required') ? 'waiting' : row.run_state
     const reason = queue ? safeCode(row.queue_reason) ?? (row.material_wait ? 'materials_pending' : options.checking?.(row.request_id) ? 'checking_input' : undefined) : row.evaluating ? 'approval_evaluating' : safeCode(row.reason)
     const receipt = row.reply_receipt ? JSON.parse(row.reply_receipt) as DeliveryRow : undefined
-    const readable = () => receipt && delivery(receipt, options.resolveResult).result ? 'confirmed' : 'unavailable'
+    const readable = () => receipt && delivery(receipt, options).result ? 'confirmed' : 'unavailable'
     const reply: FlowSummary['reply'] = !row.terminal_slot ? undefined : ['deleting', 'stopping'].includes(row.task_state) ? 'unavailable'
       : receipt?.id === row.terminal_slot ? readable()
       : row.pending_reply || unknown ? 'pending'
@@ -260,6 +215,8 @@ function summaries(db: Database.Database, params: Params, ids: string[], groups:
 }
 
 export function executionFlow(db: Database.Database, query: ExecutionFlowQuery, epoch: string, options: FlowOptions = {}): FlowOverview | FlowDetail {
+  const { projection } = options
+  const classified = classify(projection), todos = todoRows(projection), deliveries = deliveryRows(projection)
   return db.transaction((): FlowOverview | FlowDetail => {
     const scope = { task_id: query.task_id, runtime_epoch: epoch }
     const params: Params = { task: query.task_id, epoch, now: new Date().toISOString(), surface: JSON.stringify(options.surface ?? []),
@@ -278,7 +235,7 @@ export function executionFlow(db: Database.Database, query: ExecutionFlowQuery, 
       const totals = new Map(rows.filter(row => row.total !== null).map(row => [row.bucket, row.total!]))
       const listed = gathered.map(group => ({ ...group, rows: rows.filter(row => row.bucket === group.bucket && row.total === null) }))
       const groups = new Map(listed.flatMap(({ bucket, rows }) => rows.slice(0, overviewSize).map(row => [row.id, bucket] as const)))
-      const details = summaries(db, params, [...groups.keys()], groups, options)
+      const details = summaries(db, params, [...groups.keys()], groups, options, todos, deliveries)
       const output = Object.fromEntries(listed.map(({ bucket, bound, reset, rows }) => [bucket,
         page(rows, totals.get(bucket) ?? 0, overviewSize, bound, reset, row => details.get(row.id)!)])) as FlowOverview['groups']
       return { ...scope, mode: 'overview', groups: output }
@@ -289,7 +246,7 @@ export function executionFlow(db: Database.Database, query: ExecutionFlowQuery, 
     if (!owner) return unavailable()
     const bound = { ...params, ids: JSON.stringify([owner.id]), run: owner.id }
     const group = (db.prepare(`${classified.replace('/*owner*/','AND h.id=@run')} SELECT bucket FROM board`).get(bound) as { bucket: FlowGroup }).bucket
-    const request = summaries(db, params, [owner.id], new Map([[owner.id, group]]), options).get(owner.id)!
+    const request = summaries(db, params, [owner.id], new Map([[owner.id, group]]), options, todos, deliveries).get(owner.id)!
     const cursors = query.mode === 'detail' ? query.cursors : undefined
     function readPage<R extends { at: number; id: string }, T>(key: typeof flowDetailPages[number], select: string, project: (row: R) => T) {
       const scope = cursorScope(key, owner!.id), token = cursors?.[key], cursor = readCursor(token, scope)
@@ -301,29 +258,32 @@ export function executionFlow(db: Database.Database, query: ExecutionFlowQuery, 
     const target = query.target
     const located = target.kind === 'approval' || target.kind === 'wait' || target.kind === 'operation' || target.kind === 'message'
       ? (db.prepare(`SELECT * FROM (${todos}) WHERE id=@id`).get({ ...bound, id: target.id }) as TodoRow | undefined) : undefined
-    const approval = located?.kind === 'approval' ? db.prepare(`SELECT json_extract(request_json,'$.type') type,
+    const locatedTodo = located && todo(located)
+    const approval = locatedTodo?.kind === 'approval' ? db.prepare(`SELECT json_extract(request_json,'$.type') type,
       substr(coalesce(json_extract(source_json,'$.edit_target_label'),json_extract(request_json,'$.capability'),json_extract(request_json,'$.id')),1,160) target,
       coalesce(json_extract(source_json,'$.approval_operations'),CASE WHEN json_extract(request_json,'$.type')='surface.update'
         THEN (SELECT json_group_array(DISTINCT json_extract(value,'$.type')) FROM json_each(request_json,'$.operations')) END) operations
-      FROM actions WHERE id=? AND task_id=?`).get(located.action_id, params.task) as { type: string; target: string | null; operations: string | null } | undefined : undefined
+      FROM actions WHERE id=? AND task_id=?`).get(locatedTodo.action_id, params.task) as { type: string; target: string | null; operations: string | null } | undefined : undefined
     // A message or version only locates a run if its exact formal receipt still exists.
     let locatedResult: FlowResult | undefined
     if (target.kind === 'history' || (target.kind === 'message' && target.id !== request.message_id)) {
-      const reference = db.prepare(`SELECT * FROM (${deliveries}) WHERE history_id=@id OR message_id=@id OR business_ref=@id`).get({ ...bound, id: target.id }) as DeliveryRow | undefined
-      locatedResult = reference && delivery(reference, options.resolveResult).result
+      const reference = db.prepare(`SELECT * FROM (${deliveries}) WHERE business_ref=@id`).get({ ...bound, id: target.id }) as DeliveryRow | undefined
+      locatedResult = reference && delivery(reference, options).result
       if (!locatedResult) return unavailable()
     }
-    const variant = db.prepare('SELECT variant_id FROM harness_runs WHERE id=?').pluck().get(owner.id)
     const operation = target.kind === 'operation' && !located ? db.prepare(`SELECT id,state,operation_key FROM harness_content_operations
       WHERE id=@id AND task_id=@task AND (principal=@run OR EXISTS(SELECT 1 FROM harness_work w WHERE w.run_id=@run AND w.id=principal))`)
       .get({ id: target.id, task: params.task, run: owner.id }) as FlowContentOperation | undefined : undefined
-    return { ...scope, mode: query.mode, request, target, ...(locatedResult ? { located_result: locatedResult } : {}), ...(located ? { located_todo: todo(located) } : {}), ...(operation ? { content_operation: operation } : {}),
+    return { ...scope, mode: query.mode, request, target, ...(locatedResult ? { located_result: locatedResult } : {}), ...(locatedTodo ? { located_todo: locatedTodo } : {}), ...(operation ? { content_operation: operation } : {}),
       ...(approval ? { approval_summary: { type: approval.type, ...(approval.target ? { target: approval.target } : {}), ...(approval.operations ? { operations: JSON.parse(approval.operations) } : {}) } } : {}),
       work: readPage('work', `SELECT w.id,w.rowid at,w.kind,w.lane,w.state,${workReason} reason FROM harness_work w ${workErrors} WHERE w.run_id=@run`,
-        ({ id, kind, lane, state, reason }: Omit<FlowWork, 'reason'> & { at: number; kind: string; reason: string | null }): FlowWork => ({ id, lane, state, ...(safeCode(reason) ? { reason: safeCode(reason) } : {}), ...(variant === 'learning' && phases.has(kind) ? { label: phases.get(kind) } : {}) })),
+        ({ id, kind, lane, state, reason }: Omit<FlowWork, 'reason'> & { at: number; kind: string; reason: string | null }): FlowWork => {
+          const label = projection?.workLabel?.(kind)
+          return { id, lane, state, ...(safeCode(reason) ? { reason: safeCode(reason) } : {}), ...(label ? { label } : {}) }
+        }),
       waits: readPage('waits', `SELECT x.id,x.rowid at,x.work_id,x.kind reason FROM ${openWaits} WHERE w.run_id=@run`,
         ({ id, work_id, reason }: FlowWait & { at: number }): FlowWait => ({ id, work_id, reason: safeCode(reason) ?? 'waiting' })),
-      todo: readPage('todo', todos, todo), delivery: readPage('delivery', deliveries, (row: DeliveryRow) => delivery(row, options.resolveResult)),
+      todo: readPage('todo', todos, todo), delivery: readPage('delivery', deliveries, (row: DeliveryRow) => delivery(row, options)),
       dependencies: readPage('dependencies', `SELECT s.rowid at,s.slot_key || ':' || j.key id,s.slot_key slot,j.value needs
         FROM harness_slots s JOIN json_each(s.prerequisites_json) j JOIN harness_slots p ON p.run_id=s.run_id AND p.slot_key=j.value WHERE s.run_id=@run`,
         ({ id, slot, needs }: FlowDependency & { at: number }): FlowDependency => ({ id, slot, needs })),

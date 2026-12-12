@@ -7,7 +7,7 @@ import { ContractError, structuredError } from '../../shared/validation'
 import { diagnosticContext, issue, schemaIssues, type InputIssue } from '../../shared/input-diagnostic'
 import { parseContentMarkup } from '../../shared/formatted-content'
 import { ContentService } from '../harness/content-service'
-import { materialReleaseSql, materialVersionSql } from './material-publication'
+import { confirmedMaterialVersionsSql, materialReleaseSql, materialVersionSql } from './material-publication'
 import type { BlockMetadata, ContentAdapter, ContentInlineContext, ContentIntent, ContentLanding, ContentRange, ContentSnapshot } from '../harness/structured-content'
 
 export const learningFragmentAdapter = 'learning-fragment'
@@ -59,7 +59,7 @@ const alternatives = (body: LearningBlock) => {
   return body.fallback
 }
 export const presentationText = (blocks: readonly LearningBlock[]) => blocks.map(alternatives).join('\n\n')
-export const learningMaterialEdits = ['replace', 'insert', 'remove', 'move'] as const
+export const learningMaterialEdits = ['replace', 'replace_fragment', 'insert', 'remove', 'move'] as const
 const editError = (index: number, field: string, code: string, message: string): never => {
   throw structuredError(code, diagnosticContext('content_submit', 'operation_input', 'resubmit_tool_call'),
     [issue(code, `/edits/${index}/${field}`, 'A supported edit of an authorized block', message)])
@@ -72,6 +72,10 @@ const locator = (body: LearningBlock, index: number) => body.kind === 'markdown'
 type RevisionInputs = { resolve(key: string, kind: 'image' | 'audio'): LearningMediaResource | undefined; sources: Map<string, SourceRef> }
 const markdownBoundaries = (text: string, revision: number) => parseContentMarkup(text).headings.flatMap(heading =>
   heading.before === undefined || heading.start === undefined || heading.end === undefined ? [] : [{ id: `section-${revision}-${heading.line}`, title: heading.title, depth: heading.depth, line: heading.line, before: heading.before, start: heading.start, end: heading.end }])
+const markdownFragments = (parsed: ReturnType<typeof parseContentMarkup>) => parsed.fragments.map(({ id, kind, start, end, line }) => ({
+  id, kind, range: { start, end, unit: 'utf16' as const }, label: `${kind === 'paragraph' ? 'Paragraph' : 'List item'} at line ${line}`,
+}))
+type FragmentChange = { start: number; old_end: number; new_end: number }
 
 function markdownLocations(text: string, sections: ReturnType<typeof markdownBoundaries>) {
   const ancestors: typeof sections = []
@@ -114,7 +118,11 @@ export class LearningPresentation {
       CREATE TABLE IF NOT EXISTS learning_material_revisions (
         task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, document_id TEXT NOT NULL, operation_id TEXT NOT NULL,
         request_id TEXT NOT NULL, version TEXT NOT NULL, receipt_id TEXT NOT NULL, PRIMARY KEY(task_id,operation_id));
-      CREATE INDEX IF NOT EXISTS learning_material_revision_request ON learning_material_revisions(task_id,request_id);`)
+      CREATE INDEX IF NOT EXISTS learning_material_revision_request ON learning_material_revisions(task_id,request_id);
+      CREATE TABLE IF NOT EXISTS learning_material_fragment_changes (
+        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, document_id TEXT NOT NULL, block_id TEXT NOT NULL,
+        revision INTEGER NOT NULL, start INTEGER NOT NULL, old_end INTEGER NOT NULL, new_end INTEGER NOT NULL,
+        PRIMARY KEY(task_id,document_id,block_id,revision));`)
     const fields = db.pragma('table_info(learning_material_revisions)') as { name: string }[]
     if (!fields.some(field => field.name === 'landings')) db.exec('ALTER TABLE learning_material_revisions ADD COLUMN landings TEXT')
     this.content = new ContentService(db, [])
@@ -141,6 +149,21 @@ export class LearningPresentation {
         try { parsed = JSON.parse(edit.body) } catch { return editError(index, 'body', 'LEARNING_FRAGMENT_INVALID', 'Supply Markdown or structured blocks.') }
         const bodies = Array.isArray(parsed) ? parsed : [parsed]
         const next = this.validate(bodies, resolve, sources, { tool: 'content_submit', path: `/edits/${index}/body`, single: !Array.isArray(parsed) })
+        if (edit.type === 'replace_fragment') {
+          const prior = this.stored(current, old!.id, old!.revision), replacement = next[0]?.body
+          if (prior.body.kind !== 'markdown' || replacement?.kind !== 'markdown' || next.length !== 1) return editError(index, 'body', 'CONTENT_EDIT_INVALID', 'Supply only the replacement Markdown for this fragment.')
+          const source = prior.body.text, before = parseContentMarkup(source)
+          const fragment = before.fragments.find(part => part.id === edit.fragmentId)
+          if (!fragment) return editError(index, 'fragmentId', 'CONTENT_FRAGMENT_UNAVAILABLE', 'Find and read the current fragment before replacing it.')
+          const changed = replacement.text.trimEnd(), newEnd = fragment.start + changed.length
+          const text = source.slice(0, fragment.start) + changed + source.slice(fragment.end), after = parseContentMarkup(text)
+          const part = after.fragments.find(part => part.start === fragment.start && part.end === newEnd && part.kind === fragment.kind)
+          const outside = before.outside(fragment.id)
+          if (!part || outside === undefined || outside !== after.outside(part.id))
+            return editError(index, 'body', 'CONTENT_FRAGMENT_BOUNDARY_CHANGED', 'Keep this a single fragment of the same type, including a list marker if needed. To replace the whole block, use replace.')
+          const fragmentChange: FragmentChange = { start: fragment.start, old_end: fragment.end, new_end: newEnd }
+          return { edit, old, next: [{ ...next[0]!, body: { ...prior.body, text } }], retained: prior.sources, fragmentChange }
+        }
         if ('boundaryId' in edit) {
           if (!old) return editError(index, 'blockId', 'CONTENT_EDIT_INVALID', 'Choose the Markdown block containing this section.')
           const prior = this.stored(current, old.id, old.revision)
@@ -164,7 +187,26 @@ export class LearningPresentation {
       })
       return { edits }
     }
-    return { id: adapter, operations: snapshot => snapshot.operations.length ? learningMaterialEdits : [], positions: (snapshot, block) => {
+    return { id: adapter, operations: snapshot => snapshot.operations.length ? learningMaterialEdits : [], fragments: (snapshot, block) => {
+      if (block.parentId !== root || block.kind !== 'markdown') return
+      const { body } = this.stored(snapshot, block.id, block.revision)
+      if (body.kind !== 'markdown') return
+      return { fragments: markdownFragments(parseContentMarkup(body.text)), body: body.text, format: 'text/markdown' }
+    }, remapFragment: (baseline, current, block, now, fragment) => {
+      const old = this.stored(baseline, block.id, block.revision).body, live = this.stored(current, now.id, now.revision).body
+      if (old.kind !== 'markdown' || live.kind !== 'markdown' || now.revision <= block.revision) return
+      const changes = this.db.prepare(`SELECT start,old_end,new_end FROM learning_material_fragment_changes
+        WHERE task_id=? AND document_id=? AND block_id=? AND revision>? AND revision<=? ORDER BY revision`)
+        .all(current.taskId, current.documentId, now.id, block.revision, now.revision) as FragmentChange[]
+      if (changes.length !== now.revision - block.revision) return
+      let { start, end } = fragment.range
+      for (const item of changes) {
+        if (item.old_end <= start) { const delta = item.new_end - item.old_end; start += delta; end += delta }
+        else if (item.start < end) return
+      }
+      if (live.text.slice(start, end) !== old.text.slice(fragment.range.start, fragment.range.end)) return
+      return markdownFragments(parseContentMarkup(live.text)).find(part => part.kind === fragment.kind && part.range.start === start && part.range.end === end)
+    }, positions: (snapshot, block) => {
       if (block.parentId !== root || block.kind !== 'markdown') return []
       const { body } = this.stored(snapshot, block.id, block.revision)
       if (body.kind !== 'markdown') return []
@@ -225,7 +267,7 @@ export class LearningPresentation {
       const blocks = [...current.blocks]
       const insertedAfter = new Map<string, string>()
       const landings: ContentLanding[] = []
-      for (const [sequence, { edit, old, next, retained, range }] of edits.entries()) {
+      for (const [sequence, { edit, old, next, retained, range, fragmentChange }] of edits.entries()) {
         let at = 'blockId' in edit ? blocks.findIndex(block => block.id === edit.blockId) : -1
         if ('blockId' in edit && at < 1) return editError(sequence, 'blockId', 'CONTENT_EDIT_INVALID', 'The target must exist at this step.')
         if (edit.type === 'remove') { blocks.splice(at, 1); continue }
@@ -237,11 +279,13 @@ export class LearningPresentation {
           const anchorIndex = anchor ? blocks.findIndex(block => block.id === anchor) : -1
           at = anchorIndex >= 0 ? anchorIndex + Number(!!follows) : edit.position === 'end' ? blocks.length : 1
         }
-        const inplace = edit.type === 'replace' || 'boundaryId' in edit
+        const inplace = edit.type === 'replace' || edit.type === 'replace_fragment' || 'boundaryId' in edit
         const entries = moved ? [{ ...moved, positionRevision: moved.positionRevision + 1 }] : next.map((block, i) => inplace && old && i === 0
           ? { ...persist(block, old.id, old.revision + 1, at - 1, sequence, old.title, retained), positionRevision: old.positionRevision }
           : persist(block, `revision-${operationId}-${sequence}-${i}`, 1, at + i - 1, sequence))
         blocks.splice(at, inplace ? 1 : 0, ...entries)
+        if (fragmentChange && old) this.db.prepare('INSERT INTO learning_material_fragment_changes VALUES (?,?,?,?,?,?,?)')
+          .run(taskId, documentId, old.id, old.revision + 1, fragmentChange.start, fragmentChange.old_end, fragmentChange.new_end)
         if (edit.type === 'insert' || edit.type === 'move') for (const entry of entries) landings.push({ edit: sequence, blockId: entry.id, ...(range === undefined ? {} : { offset: range.start, range }) })
         if (follows && entries.length) insertedAfter.set(follows, entries.at(-1)!.id)
       }
@@ -464,8 +508,19 @@ export class LearningPresentation {
     return this.stored(snapshot, block.id, block.revision)
   }
 
-  *exportBlocks(owner: Owner, version: string) {
+  exportVersion(owner: Owner, version: string) {
     const snapshot = this.publishedVersion(owner, version)
+    const { taskId: task, documentId: document } = owner
+    // An edit can remove unit blocks without undoing their publication. Count the
+    // formal unit receipts that existed when this particular version was recorded.
+    const publicationPending = !!this.db.prepare(`SELECT l.required_units > (
+      SELECT count(DISTINCT unit.slot_key) FROM (${confirmedMaterialVersionsSql('@task', '@document', '*', { initialRequest: 'l.request_id' })}) unit
+      WHERE unit.sequence <= (SELECT min(selected.sequence) FROM (${confirmedMaterialVersionsSql('@task', '@document', '@version')}) selected)
+    ) FROM learning_material_releases l WHERE l.task_id=@task AND l.document_id=@document`).pluck().get({ task, document, version })
+    return { title: snapshot.title, publicationPending, blocks: this.exportBlocks(owner, snapshot) }
+  }
+
+  private *exportBlocks(owner: Owner, snapshot: ContentSnapshot) {
     for (const block of snapshot.blocks) {
       if (block.parentId !== snapshot.rootId) continue
       if (owner.readable && !owner.readable(block)) { yield { id: block.id }; continue }

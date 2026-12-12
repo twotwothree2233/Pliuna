@@ -37,6 +37,13 @@ const readKey = (slot: string) => { try { return storage().getItem(slot) } catch
 const writeKey = (slot: string, key: string | null) => {
   try { if (key) storage().setItem(slot, key); else storage().removeItem(slot) } catch { /* Keep the in-window identity. */ }
 }
+export function submissionFailure(error: unknown) {
+  const { code, requestDispatch } = (error ?? {}) as { code?: string; requestDispatch?: 'unknown' | 'not_dispatched' }
+  if (code === 'WORKSPACE_CHANGED') return 'workspace_changed'
+  if (requestDispatch === 'unknown') return 'unknown'
+  if (requestDispatch === 'not_dispatched') return 'not_dispatched'
+  return code ? 'rejected' : 'unknown'
+}
 const subscribeManagedForms = (update: () => void) => {
   managedFormListeners.add(update)
   return () => { managedFormListeners.delete(update) }
@@ -188,11 +195,12 @@ export function useLearningSubmission(task: string, scope: SubmissionScope, opti
     } catch (error) {
       if (!owns()) return false
       const { code, requestDispatch } = (error ?? {}) as { code?: string; requestDispatch?: 'unknown' | 'not_dispatched' }
+      const failure = submissionFailure(error)
       if (mode === 'check' || mode === 'abandon') notice = mode === 'check' ? '暂时无法核对原请求，请连接后重试。' : '暂时无法确认是否已放弃，请再核对原请求。'
-      else if (code === 'WORKSPACE_CHANGED') notice = '工作区已变化。请刷新后在原工作区核对。'
-      else if (mode === 'submit' && requestDispatch === 'not_dispatched') {
+      else if (failure === 'workspace_changed') notice = '工作区已变化。请刷新后在原工作区核对。'
+      else if (mode === 'submit' && failure === 'not_dispatched') {
         release(); notice = '未送出。草稿已保留，连接后可重新发送。'
-      } else if (mode === 'submit' && code && requestDispatch !== 'unknown') {
+      } else if (mode === 'submit' && failure === 'rejected') {
         release(); notice = latest.current.explain?.(error) ?? String(error)
       } else if (mode === 'retry' && requestDispatch !== 'unknown' && latest.current.verifyRetry
         && ['LEARNING_ANSWER_UNAVAILABLE', 'VERSION_CONFLICT', 'NOT_FOUND', 'REQUEST_TASK_INACTIVE', 'HARNESS_REQUEST_ABANDONED', 'ANSWER_INTENT_CONFLICT'].includes(code ?? '')) {

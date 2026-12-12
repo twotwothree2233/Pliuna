@@ -13,7 +13,7 @@ import { digest,resourceBody } from './resources'
 import { describeDatabase,flushFile,RestoreJournal,verifyDatabase } from './restore-journal'
 import { assertCurrentBusinessFormat,readBusinessSchema,upgradeCandidate,type BusinessSchema } from './schema-upgrade'
 import { validateRunnerResourceReferences } from './runner/resource-references'
-import { assertHarnessRestoreReady, fenceRestoredHarness } from './harness/recovery'
+import { fenceRestoredHarness } from './harness/recovery'
 import { currentFormFeedbackLayout } from './learning/answer-intents'
 
 type Row = Record<string, any>
@@ -49,7 +49,7 @@ export class RecoveryManager {
   private operation?: Promise<unknown>
   private folder: string
   private recoverablePointId: string | null = null
-  constructor(private db: Database.Database, private root: string, private busy: () => boolean, private pause: (held: boolean) => void, private settings: () => Record<string, unknown>, private journal: RestoreJournal, private rebind: (file: string) => Database.Database, private pluginCopies: () => PluginCopy[] = () => [], private beforeRebind: () => Promise<void> = async () => {}) {
+  constructor(private db: Database.Database, private root: string, private busy: () => boolean, private pause: (held: boolean) => void, private settings: () => Record<string, unknown>, private journal: RestoreJournal, private rebind: (file: string) => Database.Database, private pluginCopies: () => PluginCopy[] = () => [], private beforeRebind: () => Promise<void> = async () => {}, private assertRestoreReady?: (db: Database.Database) => void) {
     this.folder = join(root, 'recovery')
     try {
       if (existsSync(this.folder) && !lstatSync(this.folder).isDirectory()) throw new Error()
@@ -248,7 +248,7 @@ export class RecoveryManager {
     if (!this.state.active || this.state.active.id !== pointId || this.state.active.database_sha256 !== sha256) fail('RECOVERY_CHANGED', 'Refresh and personally confirm the current recovery point')
     if (this.recoverablePointId !== pointId || !this.supported(this.state.active!)) fail('SCHEMA_VERSION', 'This recovery point uses an unsupported pre-release format')
     this.journal.assertRecoverySafe(this.db)
-    assertHarnessRestoreReady(this.db)
+    this.assertRestoreReady?.(this.db)
     if (this.busy()) fail('MAINTENANCE_EXECUTION_ACTIVE', 'Wait for all executions before restoration')
     this.reservation!.phase = 'restoring'; clearTimeout(this.timer)
     this.operation = this.restorePoint(token)

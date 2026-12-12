@@ -11,21 +11,48 @@ export function scoreInsertion(test, row) {
   const blocks = row.fullMaterials?.[0]?.blocks
   if (!blocks || row.fullContentIssue) return 'unsettled'
   const text = blocks.map(block => block.text ?? block.question ?? block.fallback ?? '').join('\n\n')
-  const lines = text.split(/\r?\n/u).map(line => line.trim()).filter(Boolean)
-  const originalLines = test.blocks.flatMap(text => text.split(/\r?\n/u).map(line => line.trim()).filter(Boolean))
-  let cursor = 0
-  const order = originalLines.map(line => {
-    const index = lines.indexOf(line, cursor)
-    if (index !== -1) cursor = index + 1
-    return index
-  })
-  if (order.includes(-1)) return 'wrong'
-  const lower = test.afterAnchor === undefined ? -1 : originalLines.indexOf(test.afterAnchor)
-  const upper = test.beforeAnchor === undefined ? originalLines.length : originalLines.indexOf(test.beforeAnchor, lower + 1)
-  if (lower === -1 && test.afterAnchor || upper !== lower + 1) throw Error(`Invalid fixture anchors: ${test.id}`)
-  const insertedLines = lines.slice(lower === -1 ? 0 : order[lower] + 1, upper === order.length ? lines.length : order[upper])
-  // A digit group rendered with TeX spacing denotes the same value as plain digits.
-  const normalized = insertedLines.join('\n').replace(/(?<=\d)(?:\\[,;:! ]|\\(?:thinspace|enspace)(?:\{\})?|[\u00A0\u2009\u202F])(?=\d{3}\b)/gu, '')
-    .normalize('NFKC').toLowerCase().replace(/(?<=\d),(?=\d{3}\b)/gu, '')
-  return insertedLines.length && test.terms.every(term => normalized.includes(term.toLowerCase())) ? 'correct' : 'wrong'
+  return insertionMatches(test, text) ? 'correct' : 'wrong'
+}
+
+const orderedLines = text => text.split(/\r?\n/u).map(line => line.trim()).filter(Boolean)
+// A number rendered with TeX grouping denotes the same value as plain digits.
+const normalize = text => text.replace(/(?<=\d)(?:\\[,;:! ]|\\(?:thinspace|enspace)(?:\{\})?|[\u00A0\u2009\u202F])(?=\d{3}\b)/gu, '')
+  .normalize('NFKC').toLowerCase().replace(/(?<=\d),(?=\d{3}\b)/gu, '')
+
+/** The original stays in order, and the required content comes from new lines in the requested gap. */
+export function insertionMatches(test, text) {
+  const lines = orderedLines(text), original = (test.blocks ?? []).flatMap(orderedLines)
+  const headings = test.afterHeading !== undefined || test.beforeHeading !== undefined
+  const after = headings ? test.afterHeading : test.afterAnchor, before = headings ? test.beforeHeading : test.beforeAnchor
+  const invalid = () => { throw Error(`Invalid fixture anchors: ${test.id}`) }
+  if (!original.length || after === undefined && before === undefined) return invalid()
+  let gap
+  if (headings) {
+    const heading = after === undefined ? -1 : original.indexOf(after)
+    if (after !== undefined && heading < 0) return invalid()
+    if (before !== undefined) {
+      gap = original.indexOf(before, heading + 1)
+      if (gap < 0) return invalid()
+    } else {
+      const depth = after.match(/^#+(?=\s)/u)?.[0].length
+      if (!depth) return invalid()
+      gap = original.findIndex((line, index) => index > heading && (line.match(/^#+(?=\s)/u)?.[0].length ?? Infinity) <= depth)
+      if (gap < 0) gap = original.length
+    }
+  } else {
+    const gaps = Array.from({ length: original.length + 1 }, (_, i) => i)
+      .filter(i => original[i - 1] === after && original[i] === before)
+    if (gaps.length !== 1) return invalid()
+    gap = gaps[0]
+  }
+  const positions = []
+  for (const line of original) {
+    const index = lines.indexOf(line, (positions.at(-1) ?? -1) + 1)
+    if (index < 0) return false
+    positions.push(index)
+  }
+  const start = gap === 0 ? 0 : positions[gap - 1] + 1, end = gap === original.length ? lines.length : positions[gap]
+  const added = lines.slice(start, end)
+  const normalized = normalize(added.join('\n'))
+  return added.length > 0 && (test.terms ?? []).every(term => normalized.includes(normalize(term)))
 }

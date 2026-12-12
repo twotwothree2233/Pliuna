@@ -23,14 +23,16 @@ import { runtimeFeatures,type RuntimeFeatures } from './features'
 import { newTestIdentityEncoding } from './file-format'
 import { RestrictedGc } from './gc'
 import { contentBlocks } from './harness/content-index'
-import { executionFlow,parseExecutionFlow } from './harness/execution-flow'
+import { parseExecutionFlow } from './harness/execution-flow'
+import { assertHarnessRestoreReady } from './harness/recovery'
 import { ToolOutcomeError } from './harness/tool-feedback'
 import type { HarnessRun } from './harness/kernel'
 import type { HarnessTool,ReviewRequest,ToolScope,ToolWaitScope } from './harness/model-turn'
 import { harnessCursor,harnessEvents,harnessTaskProjection } from './harness/projection'
 import type { ContentAdapter,ContentAuthority } from './harness/structured-content'
 import { answerReceipt,saveAnswerReceipt } from './learning/answer-intents'
-import { currentLearningPageSql,currentLearningRunSql,currentWorkspacePageSql,isCurrentLearningRun,learningPageReceiptBindingSql,workspaceActionSql,workspaceAnswerEventSql,workspaceCallSql,workspaceResourceRowSql } from './learning/harness-identity'
+import { currentLearningPageSql,currentLearningRunSql,currentWorkspacePageSql,isCurrentLearningRun,learningPageReceiptBindingSql,learningRestoreScope,workspaceActionSql,workspaceAnswerEventSql,workspaceCallSql,workspaceResourceRowSql } from './learning/harness-identity'
+import { learningExecutionFlow } from './learning/execution-flow'
 import { filterWorkspaceLayout,workspaceViewIds } from './workspace-layout'
 import { LearningToolGrant } from './learning/harness-permissions'
 import { LearningHarnessRuntime } from './learning/harness-runtime'
@@ -216,7 +218,7 @@ export class RuntimeStore {
     this.db = prepareBusinessDatabase(directory, this.journal, () => [], true)
     this.storage = new StorageLifecycle(this.db, this.root, this.epoch, (action, task) => this.storageOwner(action, task))
     const { pluginReceiptProviders: _hostOnly, ...businessFeatures } = this.features
-    this.recovery = new RecoveryManager(this.db, this.root, () => this.executionBusy(), held => this.storage.pause(held), () => ({ models: this.models.recoverySettings(), approval: { mode: this.approvalMode, model_id: this.approvalModel }, features: businessFeatures }), this.journal, file => this.rebindDatabase(file), () => this.plugins.list(), () => this.pluginProcesses.stopForRebind())
+    this.recovery = new RecoveryManager(this.db, this.root, () => this.executionBusy(), held => this.storage.pause(held), () => ({ models: this.models.recoverySettings(), approval: { mode: this.approvalMode, model_id: this.approvalModel }, features: businessFeatures }), this.journal, file => this.rebindDatabase(file), () => this.plugins.list(), () => this.pluginProcesses.stopForRebind(), db => assertHarnessRestoreReady(db, learningRestoreScope))
     this.gc = new RestrictedGc(this.root, () => this.db, () => this.journal.selected(), () => this.journal.retainedDatabases(), key => this.exports.protects(key) || this.journal.resourceRetired(key) || this.recovery.protects(key), () => this.recovery.retainedPointIds(), file => this.journal.retired(file), file => this.journal.released(file), this.journal.identityEncoding)
     this.resourceCleanup = new ResourceCleanupManager(this.root, () => this.db, this.journal, this.recovery, this.gc)
     this.replicas = new ReplicaRetirement(this.root, this.journal, this.recovery, (exclude?: string) => this.gc.assertDependencies(exclude))
@@ -257,6 +259,7 @@ export class RuntimeStore {
       retireOldFormFeedback(this.db, this.learningHarness.kernel)
       this.learningHarness.kernel.restore(this.epoch, ['approval'], authorityLearningVariant.identity,
         (run, workId, operation, tool) => this.learningHarness.observeRetiredDelegatedEffect(run, workId, operation, tool))
+      this.requests.reconcileClarifications()
       this.restoreStagedPluginApprovals()
       this.learningHarness.wakeInputWaits()
       this.learningHarness.resumeHostToolWaits()
@@ -600,6 +603,7 @@ export class RuntimeStore {
       kernel: this.learningHarness.kernel, variant: authorityLearningVariant.identity,
       ...(this.features.declaredTurnOutcome ? { turnProtocol: 'declared-v1' as const } : {}),
       preflight: () => this.assertAuthorityPreflight(),
+      clarificationAvailable: (task, question) => !!this.learningHarness.resolveFlowResult(task, { kind: 'message', id: question }, question),
       guidance: (task, request, text, selection, independent) => this.learningHarness.guidance.bind(task, request, text, selection, undefined, independent),
       feedback: (_model, task, binding, text) => {
         if (!this.learningPreflight) fail('LEARNING_FEEDBACK_UNAVAILABLE', 'Learning feedback is unavailable for new requests.')
@@ -609,7 +613,11 @@ export class RuntimeStore {
       start: (run, config, attachments) => this.learningHarness.start(run, config, attachments.map(item => ({ id: item.id }))),
     })
     this.learningHarness.enqueueHelp = (task, ...input) => this.requests.enqueuePreparation(task, ...input, payload => this.record(task, 'learning.help.input', payload))
-    this.learningHarness.workEnded = (run, workId) => this.revokeStagedPluginApprovals(run.taskId, run.id, workId)
+    this.learningHarness.settleClarifications = run => this.requests.reconcileClarifications({runId:run.id})
+    this.learningHarness.workEnded = (run, workId) => {
+      this.requests.reconcileClarifications({runId:run.id})
+      this.revokeStagedPluginApprovals(run.taskId, run.id, workId)
+    }
     if (this.closing) this.requests.close()
   }
   private assertAuthorityPreflight(): void {
@@ -643,7 +651,7 @@ export class RuntimeStore {
     const reads = service.readTools(authority, true).map(tool => ({ ...tool, refreshResult: true }))
     if (materialWrite) {
       return [...reads, ...service.writeTools(authority, 'Markdown text, one structured learning block, or an array of blocks.', {
-        operations: learningMaterialEdits, sectionInsert: true, bodySchema: { anyOf: [{ type: 'string' }, learningBlockInput, { type: 'array', items: learningBlockInput, minItems: 1 }] }, encodeBody: encodeLearningEditBody,
+        operations: learningMaterialEdits, positionRefOnly: true, bodySchema: { anyOf: [{ type: 'string' }, learningBlockInput, { type: 'array', items: learningBlockInput, minItems: 1 }] }, encodeBody: encodeLearningEditBody,
         delivery: { location: 'Replaces or inserts at the chosen location in the existing material. Keeps its directory entry.', result: outcome => {
           const anchor = this.db.prepare(`SELECT json_extract(result_ref,'$.anchor') FROM harness_delivery_receipts WHERE run_id=? AND slot_key=? AND business_ref=?`)
             .pluck().get(run.id, `edit/${outcome.operationId}`, outcome.businessRef) as string | null | undefined
@@ -2378,7 +2386,7 @@ export class RuntimeStore {
       const { task_id } = raw as Row
       if (typeof task_id !== 'string' || !task_id || task_id.length > 200) fail('INVALID_REQUEST', 'Invalid learning task')
       this.task(task_id)
-      return this.learningHarness.continuity.handle(raw, () => this.recovery.assertWrite())
+      return this.learningHarness.continuity.handle(raw, () => this.recovery.assertWrite(), expected => this.assertSubmissionEpoch(expected))
     }
     if (raw && typeof raw === 'object' && ['host.learning.fragment', 'host.learning.fragment.export', 'host.learning.block', 'host.learning.media', 'host.learning.predict'].includes((raw as Row).type)) {
       const r = raw as Row, ident = (value: unknown) => typeof value === 'string' && value.length > 0 && value.length <= 200
@@ -2426,7 +2434,7 @@ export class RuntimeStore {
           throw error
         }
       }
-      const flow = executionFlow(this.db, requested?.matched && query.mode !== 'overview' ? { ...query, target: { kind: 'request', id: requested.requestId } } : query, this.epoch, { variant: authorityLearningVariant.identity, checking: id => this.requests.checkingRequest(id),
+      const flow = learningExecutionFlow(this.db, requested?.matched && query.mode !== 'overview' ? { ...query, target: { kind: 'request', id: requested.requestId } } : query, this.epoch, { checking: id => this.requests.checkingRequest(id),
         resolveResult: (ref, receipt) => this.learningHarness.resolveFlowResult(task, ref, receipt),
         surface: [...this.surfaceWaiters].filter(([, wait]) => wait.taskId === query.task_id && wait.reset && Date.parse(wait.expires) > Date.now()).map(([id]) => id) })
       return requested?.matched && flow.mode !== 'overview' && query.mode !== 'overview' ? { ...flow, target: query.target, matched_reply: requested.matched } : flow
@@ -2561,7 +2569,10 @@ export class RuntimeStore {
       const task = (r as Row).task_id
       this.task(task)
       const result = this.materials.handle(r)
-      if (r.type === 'material.delete') this.learningHarness.guidance.invalidate(task)
+      if (r.type === 'material.delete') {
+        this.learningHarness.guidance.invalidate(task)
+        this.requests.reconcileClarifications({taskId:task})
+      }
       if (['material.cancel', 'material.delete', 'material.internal.fail', 'material.internal.finish'].includes(r.type) && this.learningStorageReady) {
         if (result instanceof Promise) return result.finally(() => { if (this.db.open) this.learningHarness.wakeInputWaits(task) })
         this.learningHarness.wakeInputWaits(task)

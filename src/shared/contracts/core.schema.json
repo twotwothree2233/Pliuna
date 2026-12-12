@@ -3844,7 +3844,8 @@
                   "properties": {
                     "document_id": { "type": "string", "minLength": 1, "maxLength": 200 },
                     "version": { "type": "string", "minLength": 1, "maxLength": 200 },
-                    "block_id": { "type": "string", "minLength": 1, "maxLength": 200 }
+                    "block_id": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "fragment_id": { "type": "string", "minLength": 1, "maxLength": 200 }
                   }
                 }
               }

@@ -1,4 +1,5 @@
 import type { HarnessRun } from '../harness/kernel'
+import type { HarnessRestoreScope } from '../harness/recovery'
 
 export const learningIdentity = { id: 'learning', version: 2 } as const
 
@@ -45,6 +46,11 @@ export function workspaceActionSql(action: string): string {
       AND json_extract(${action}.source_json,'$.owner.run_id') IS NULL))
     AND (${action}.call_id IS NULL OR EXISTS (SELECT 1 FROM calls call_owner WHERE call_owner.id=${action}.call_id
       AND call_owner.task_id=${action}.task_id AND ${workspaceCallSql('call_owner')})))`
+}
+
+export const learningRestoreScope: HarnessRestoreScope = {
+  action: `EXISTS (SELECT 1 FROM harness_runs h WHERE h.task_id=a.task_id AND h.id=json_extract(a.source_json,'$.harness.run_id') AND ${currentLearningRunSql('h')})`,
+  call: workspacePluginWriteSql('c'),
 }
 
 export function learningPageReceiptBindingSql(receipt: string, history: string): string {
