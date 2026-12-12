@@ -112,6 +112,7 @@ function durableFacts(item, row, review) {
       } else if (!replace) {
         const assessment = insertionAssessment(item, row)
         insertionPlacement = assessment.placement
+        unintended ||= !!assessment.unintended
         contentMatches = assessment.delivery === 'unsettled' ? null : assessment.delivery === 'correct'
       }
       break

@@ -21,9 +21,11 @@ function commandState(slot: string) {
 }
 
 export function useLearningCommand(task: string) {
-  const { generation, epoch: expected_epoch } = useSubmissionWorkspace()
+  const { generation, epoch: expected_epoch, locateResume } = useSubmissionWorkspace()
   const slot = commandKey(generation, task), entry = generation && expected_epoch ? commandState(slot) : undefined
   const current = useRef({ entry, expected_epoch }); current.current = { entry, expected_epoch }
+  const mounted = useRef(false)
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false } }, [])
   const state = useSyncExternalStore(update => {
     entry?.listeners.add(update)
     return () => { entry?.listeners.delete(update) }
@@ -71,7 +73,7 @@ export function useLearningCommand(task: string) {
       return false
     } finally { update({ busy: false }) }
   }
-  async function check() {
+  async function check(locate = locateResume) {
     if (!entry || entry.state.busy) return false
     const operation_key = entry.state.pending ?? savedKey(slot)
     if (!operation_key) return false
@@ -80,6 +82,18 @@ export function useLearningCommand(task: string) {
       const original = await hostRequest<LearningContinuityReceipt | null>({ ...identity, operation_key, action: 'status' })
       if (original !== null && (original.operation_key !== operation_key || original.state !== 'confirmed')) {
         notice('回执无法关联，请继续核对。'); return false
+      }
+      if (original?.resume_object_id) {
+        const { resume } = await hostRequest<LearningContinuityView>({ type: identity.type, task_id: task, action: 'view' })
+        if (!mounted.current || entry !== current.current.entry || expected_epoch !== current.current.expected_epoch || entry.state.pending !== operation_key) return false
+        if (!resume?.available || resume.object_id !== original.resume_object_id) {
+          settle(operation_key, true)
+          notice('原操作已确认，续学点已变化或不可用。')
+          return true
+        }
+        if (!locate) return false
+        try { await locate(resume) }
+        catch { notice('原操作已确认，暂时无法定位。请再次核对。'); return false }
       }
       const confirmed = settle(operation_key, !!original)
       notice(original ? '原操作已确认。' : '宿主未收到原操作，可以重新选择。')
@@ -166,13 +180,12 @@ export function LearningContinuityPanel({ taskId, enabled, locate, revision }: {
       catch { if (version === navigation.current) setNavigationError(true) }
       finally { setLocating(false) }
     }
-    if (resume) await command.run({ action: 'resume.open', object_id: point.object_id }, () => void jump())
-    else await jump()
+    if (!resume || await command.run({ action: 'resume.open', object_id: point.object_id })) await jump()
   }
   return <div className="learning-continuity-body">
       {(error || command.notice) && <p role="status">{error || command.notice}</p>}
       {navigationError && <p role="status">暂时无法定位原学习内容。</p>}
-      {command.pending && <button disabled={command.busy} onClick={() => void command.check().then(reload)}>核对原操作</button>}
+      {command.pending && <button disabled={command.busy} onClick={() => void command.check(locate).then(reload)}>核对原操作</button>}
       {value && <>
         <label>本任务的辅导偏好 <select value={value.preference ?? ''} disabled={!enabled || command.busy} onChange={event => void act({ action: 'preference.save', mode: (event.target.value || null) as typeof value.preference })}>
           <option value="">无已保存偏好</option>{Object.entries(modeLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}

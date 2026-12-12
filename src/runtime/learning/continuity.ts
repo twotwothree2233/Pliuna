@@ -114,7 +114,7 @@ export class LearningContinuity {
     }).immediate()
   }
 
-  private apply(task: string, input: LearningContinuityCommand & { operation_key: string }): Pick<LearningContinuityReceipt, 'plan' | 'fact_id'> {
+  private apply(task: string, input: LearningContinuityCommand & { operation_key: string }): Omit<LearningContinuityReceipt, 'operation_key' | 'state'> {
     if (input.action === 'preference.save') {
       if (input.mode === null) this.db.prepare('DELETE FROM learning_preferences WHERE task_id=?').run(task)
       else this.db.prepare('INSERT INTO learning_preferences VALUES (?,?) ON CONFLICT(task_id) DO UPDATE SET mode=excluded.mode').run(task, input.mode)
@@ -127,7 +127,7 @@ export class LearningContinuity {
       if (input.action === 'resume.open') {
         if (!this.db.prepare('SELECT 1 FROM learning_resume WHERE task_id=? AND object_id=?').get(task, input.object_id)) return unavailable()
         this.guidance.resume(task, input.object_id)
-        return {}
+        return { resume_object_id: input.object_id }
       }
       if (input.action === 'self-assess') {
         const id = `self:${input.operation_key}`

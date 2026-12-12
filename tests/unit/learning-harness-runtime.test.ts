@@ -5198,6 +5198,27 @@ it.each([true, false])('retains the exact material attempt across linked clarifi
   expect(session.db().prepare('SELECT count(*) FROM learning_material_feedback').pluck().get()).toBe(1)
 })
 
+it('tracks and stops a later clarification of an earlier feedback request for the same answer', async () => {
+  const session = await practiceReplyFixture(), intent_key = randomUUID()
+  const { answer_id } = session.practice(session.question, { action: 'submit', intent_key, response: { text: 'Two gaps.' } }) as { answer_id: string }
+  session.complete.mockResolvedValueOnce(askForDetail())
+  const origin = session.feedback(session.question, 'Check my reasoning.', false, intent_key)
+  await session.ended(origin)
+  session.complete.mockResolvedValueOnce(practiceReplyStep('attach', 'deliver_learning_reply', { delivery: 'practice_feedback', text: 'Saved feedback.' }))
+    .mockResolvedValueOnce(text(''))
+  const second = session.host('request.submit', { request_key: randomUUID(), model_config_id: config.id, text: 'Check the answer.', resource_ids: [], import_ids: [],
+    learning_feedback: { material_question: session.question, intent_key, answer_id } }) as Status
+  await session.ended(second)
+  session.complete.mockResolvedValueOnce(practiceReplyStep('clarify', 'deliver_learning_reply', { delivery: 'clarification', text: 'Which gap?', after: 'wait_for_answer' }))
+  const linked = answerDetail(session, origin, 'The last step.')
+  await vi.waitFor(() => expect(session.status(linked).run_state).toBe('waiting'))
+  session.reopen()
+  const saved = { feedback: 'Saved feedback.', feedback_request_id: second.request_id }
+  expect(session.practice(session.question)).toMatchObject({ attempts: [{ ...saved, in_progress: true, latest_request: { request_id: linked.request_id, state: 'waiting' } }] })
+  session.practice(session.question, { action: 'stop' })
+  expect(session.practice(session.question)).toMatchObject({ attempts: [{ ...saved, in_progress: false, latest_request: { request_id: linked.request_id, state: 'cancelled' } }] })
+})
+
 it('keeps linked feedback on the frozen form answer without creating another submission or wait', async () => {
   const session = setup(), { selection, draft, view } = await practiceForm(session)
   const { answer_id } = session.host('answer.submit', { ...selection, expected_state_revision: draft('My answer', view.state_revision).state_revision }) as { answer_id: string }

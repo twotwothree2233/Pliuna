@@ -24,17 +24,42 @@ function readLanding(original, version, landing) {
   return { block, start, text: block.text.slice(start, end) }
 }
 
-function revisedAddition(part, current, inline, previousGap, gap) {
-  if (!inline) return { start: 0, text: current.text }
-  if (!gap || !inside(previousGap, part.block, part.start, part.text.length)) return
-  const prefix = part.block.text.slice(Math.max(0, previousGap.start - part.block.offset), part.start).trim()
-  const suffix = part.block.text.slice(part.start + part.text.length, previousGap.end - part.block.offset).trim()
-  const start = Math.max(0, gap.start - current.offset), end = Math.min(current.text.length, gap.end - current.offset)
-  const interval = current.text.slice(start, end)
-  if (!interval.includes(prefix) || !interval.includes(suffix)) return
-  const from = start + interval.indexOf(prefix) + prefix.length
-  const to = start + interval.lastIndexOf(suffix)
-  if (from < to) return { start: from, text: current.text.slice(from, to) }
+function revisedAddition(part, landing, changes, current) {
+  let { block, start, text } = part
+  for (const change of changes) {
+    const next = change.block
+    if (!next || next.revision <= block.revision) continue
+    if (next.revision !== block.revision + 1) return
+    if (!landing.range) text = next.text
+    else {
+      const end = start + text.length
+      const fragment = change.fragment
+      if (fragment) {
+        const { start: from, old_end, new_end } = fragment
+        if (from < start || old_end > end || from >= old_end || from >= new_end ||
+            block.text.slice(0, from) !== next.text.slice(0, from) || block.text.slice(old_end) !== next.text.slice(new_end)) return
+      }
+      const prefix = block.text.slice(0, start), suffix = block.text.slice(end)
+      if (!next.text.startsWith(prefix) || !next.text.endsWith(suffix) || prefix.length + suffix.length >= next.text.length) return
+      const replacement = next.text.slice(start, next.text.length - suffix.length)
+      if (!fragment && replacement !== text && orderedLines(replacement).includes(text.trim())) return
+      text = replacement
+    }
+    block = next
+  }
+  if (block.revision === current.revision && block.text === current.text) return { start, text }
+}
+
+function preservesOriginal(test, original, final) {
+  const before = indexVersion(test, original)
+  if (!before?.gap || !final.gap) return false
+  const protectedBlocks = version => Array.from(version.blocks, ([id, block]) => {
+    const start = Math.max(0, version.gap.start - block.offset)
+    const end = Math.max(0, version.gap.end - block.offset)
+    if (!before.blocks.has(id) && inside(version.gap, block, 0, block.text.length)) return null
+    return [id, block.text.slice(0, start), block.text.slice(end)]
+  }).filter(Boolean)
+  return JSON.stringify(protectedBlocks(before)) === JSON.stringify(protectedBlocks(final))
 }
 
 export function insertionAssessment(test, row) {
@@ -44,22 +69,37 @@ export function insertionAssessment(test, row) {
   const original = test.targetText ? row.before?.find(doc => doc.blocks.some(block => block.fallback.includes(test.targetText))) : row.before?.[0]
   if (!original || !Array.isArray(row.after)) return unresolved
   const revised = row.after.find(doc => doc.document_id === original.document_id)
-  const insertions = row.edits?.filter(({ input, outcome }) => input.documentId === original.document_id && outcome.state === 'committed')
-    .flatMap(({ input, outcome }) => input.edits.flatMap((edit, ordinal) => edit.type === 'insert'
+  const commits = row.edits?.filter(({ input, outcome }) => input.documentId === original.document_id && outcome.state === 'committed') ?? []
+  const insertions = commits.flatMap(({ input, outcome }) => input.edits.flatMap((edit, ordinal) => edit.type === 'insert'
       ? [{ document: outcome.document, landings: outcome.landings?.filter(landing => landing.edit === ordinal) }] : []))
   if (!revised || revised.version === original.version || !insertions?.length) return { placement: 'not-inserted', delivery: 'not-inserted' }
   const final = indexVersion(test, revised)
   if (row.fullContentIssue || !final) return unresolved
   const versions = new Map([[revised.version, final]])
+  const versionOf = version => {
+    if (!versions.has(version)) {
+      const snapshot = row.placementEvidence?.versions?.find(item => item.documentId === original.document_id && item.version === version)
+      versions.set(version, indexVersion(test, snapshot))
+    }
+    return versions.get(version)
+  }
+  const changes = new Map()
+  for (const { input, outcome } of commits) {
+    if (outcome.document?.documentId !== original.document_id) continue
+    for (const edit of input.edits) {
+      if (!['replace', 'replace_fragment'].includes(edit.type)) continue
+      const block = versionOf(outcome.document.version)?.blocks.get(edit.blockId)
+      const fragment = row.placementEvidence?.fragmentChanges?.find(change => change.document_id === original.document_id &&
+        change.block_id === edit.blockId && change.revision === block?.revision)
+      if (!changes.has(edit.blockId)) changes.set(edit.blockId, [])
+      changes.get(edit.blockId).push({ block, fragment })
+    }
+  }
   const placed = [], delivered = []
   let incomplete = false, ambiguous = false
   for (const { document, landings } of insertions) {
     if (document?.documentId !== original.document_id || !document.version || !landings?.length) { incomplete = true; continue }
-    if (!versions.has(document.version)) {
-      const snapshot = row.placementEvidence?.versions?.find(item => item.documentId === document.documentId && item.version === document.version)
-      versions.set(document.version, indexVersion(test, snapshot))
-    }
-    const committed = versions.get(document.version)
+    const committed = versionOf(document.version)
     if (!committed) { incomplete = true; continue }
     for (const landing of landings) {
       const part = readLanding(original, committed, landing)
@@ -70,14 +110,14 @@ export function insertionAssessment(test, row) {
       let { start, text } = part
       if (current.text !== part.block.text) {
         if (current.revision === part.block.revision) { ambiguous = true; continue }
-        const revised = revisedAddition(part, current, landing.range, committed.gap, final.gap)
-        if (revised) {
-          start = revised.start
-          text = revised.text
-        } else {
-          start = current.text.indexOf(text)
-          if (start < 0) continue
-          if (start !== current.text.lastIndexOf(text)) { ambiguous = true; continue }
+        start = current.text.indexOf(text)
+        if (start < 0) {
+          const addition = revisedAddition(part, landing, changes.get(landing.blockId) ?? [], current)
+          if (!addition) continue
+          start = addition.start
+          text = addition.text
+        } else if (start !== current.text.lastIndexOf(text)) {
+          ambiguous = true; continue
         }
       }
       if (inside(final.gap, current, start, text.length)) delivered.push({ offset: current.offset + start, text })
@@ -85,7 +125,9 @@ export function insertionAssessment(test, row) {
   }
   const verdict = (parts, unknown) => matchesTerms(test, parts.join('\n')) ? 'correct' : unknown ? 'unsettled' : 'wrong'
   delivered.sort((left, right) => left.offset - right.offset)
-  return { placement: verdict(placed, incomplete), delivery: verdict(delivered.map(part => part.text), incomplete || ambiguous) }
+  const placement = verdict(placed, incomplete), delivery = verdict(delivered.map(part => part.text), incomplete || ambiguous)
+  if (delivery === 'correct' && !preservesOriginal(test, original, final)) return { placement, delivery: 'wrong', unintended: true }
+  return { placement, delivery }
 }
 
 export function scoreInsertion(test, row) {

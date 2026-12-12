@@ -26,4 +26,4 @@ export type LearningContinuityRequest = { type: 'host.learning.continuity'; task
   | { action: 'review.open'; plan_id: string; revision: number; mode: 'direct' | 'recall' }
   | (LearningContinuityCommand & { operation_key: string; expected_epoch: string })
 )
-export type LearningContinuityReceipt = { operation_key: string; state: 'confirmed'; plan?: { id: string; revision: number }; fact_id?: string }
+export type LearningContinuityReceipt = { operation_key: string; state: 'confirmed'; plan?: { id: string; revision: number }; fact_id?: string; resume_object_id?: string }

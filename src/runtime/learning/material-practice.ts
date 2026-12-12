@@ -11,7 +11,7 @@ import type { LearningContinuity } from './continuity'
 import type { LearningGuidance } from './guidance'
 import { publicExercise } from './presentation'
 import type { LearningFeedback } from './practice'
-import { feedbackProgress } from './feedback-progress'
+import { activeMaterialFeedbackRuns, feedbackProgress } from './feedback-progress'
 
 export type MaterialFeedback = Extract<LearningFeedback, { material_question: MaterialQuestion }>
 export type QuestionSnapshot = { body: MaterialExercise; current: boolean; retired?: boolean; version: string; origin: string }
@@ -224,15 +224,7 @@ export class MaterialPractice {
       if (raw.action === 'stop') {
         const object = this.object(task, q, target, false)
         if (object) this.guidance.stopMaterial(task, object)
-        const runs = this.db.prepare(`SELECT h.id FROM learning_material_attempts a JOIN requests q ON q.task_id=a.task_id
-          AND json_extract(q.input_json,'$.learning_feedback.intent_key')=a.intent_key
-          AND json_extract(q.input_json,'$.learning_feedback.material_question.document_id')=a.document_id
-          AND json_extract(q.input_json,'$.learning_feedback.material_question.block_id')=a.block_id
-          AND json_extract(q.input_json,'$.learning_feedback.material_question.question_revision')=a.question_revision
-          JOIN requests work ON work.task_id=q.task_id AND COALESCE(json_extract(work.input_json,'$.practice_request_id'),work.id)=q.id
-          JOIN harness_runs h ON h.task_id=work.task_id AND h.request_id=work.id
-          WHERE a.task_id=? AND a.document_id=? AND a.block_id=? AND a.question_revision=? AND h.state IN ('queued','running','waiting')`)
-          .pluck().all(...identity(task, q)) as string[]
+        const runs = activeMaterialFeedbackRuns(this.db, task, q)
         for (const run of runs) this.cancel(task, run)
         return { stopped: true }
       }
@@ -263,7 +255,7 @@ export class MaterialPractice {
     return { question: publicExercise(target.body), current: target.current, history: this.versions(task, q), help,
       ...(object ? { review_object: object } : {}), draft: this.draft(task, q), attempts: rows.map(row => {
         const confirmed = this.feedback(task, row.intent_key)
-        const latest_request = row.request_id ? feedbackProgress(this.db, task, { requestId: row.request_id }) : null
+        const latest_request = row.request_id ? feedbackProgress(this.db, task, { question: q, intentKey: row.intent_key }) : null
         return { kind: row.kind, intent_key: row.intent_key, response: JSON.parse(row.body!), state: latest_request?.state ?? 'submitted', latest_request,
         in_progress: ['queued','confirmation_required','running','waiting'].includes(latest_request?.state ?? ''),
         ...(row.request_id ? { request_id: row.request_id } : {}), ...(row.answer_id ? { answer_id: row.answer_id } : {}),

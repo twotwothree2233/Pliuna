@@ -250,16 +250,38 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     await expect(panel().getByLabel('未提交的补充')).toHaveValue('另外检查方向。')
     await expect(panel().getByRole('button', { name: '记录回忆并对照' })).toHaveCount(0)
     expect((await history()).facts.filter(fact => fact.kind === 'recall')).toMatchObject([{ response: '看刻度的零点。' }])
-    const resume = await dropAfterCommit(input => input.type === 'host.learning.continuity' && input.action === 'resume.open')
-    await panel().getByRole('button', { name: '回到续学点' }).click()
-    await expect.poll(() => resume.result?.ok).toBe(true)
-    await panel().getByRole('button', { name: '核对原操作' }).click()
-    await expect(panel()).toBeHidden()
-    await expect(content().getByRole('article', { name: '学习请求' }).filter({ hasText: topic })).toBeFocused()
+    for (const recovery of ['same-panel', 'reopen', 'reload']) {
+      if (recovery !== 'same-panel') await openPanel()
+      const resume = await dropAfterCommit(input => input.type === 'host.learning.continuity' && input.action === 'resume.open')
+      await panel().getByRole('button', { name: '回到续学点' }).click()
+      await expect.poll(() => resume.result?.ok).toBe(true)
+      await expect(panel().getByRole('button', { name: '核对原操作' })).toBeEnabled()
+      if (recovery !== 'same-panel') {
+        await panel().getByRole('button', { name: '关闭弹窗' }).click()
+        if (recovery === 'reload') {
+          await page.reload()
+          if (!(await content().isVisible())) await page.getByRole('button', { name: /接续与回执验收/ }).click()
+        }
+        await openPanel()
+      }
+      await panel().getByRole('button', { name: '核对原操作' }).click()
+      await expect(panel()).toBeHidden()
+      await expect(content().getByRole('article', { name: '学习请求' }).filter({ hasText: topic })).toBeFocused()
+    }
     await expect(content()).toContainText(original)
     await expect(content()).not.toContainText(secret)
     await expect.poll(async () => (await dueNow()).id).toBe(object_id)
     await expect.poll(async () => (await state(parked.request_id)).run_state).toBe('waiting')
+
+    await openPanel()
+    const removed = await dropAfterCommit(input => input.type === 'host.learning.continuity' && input.action === 'resume.open')
+    await panel().getByRole('button', { name: '回到续学点' }).click()
+    await expect.poll(() => removed.result?.ok).toBe(true)
+    await call({ type: 'host.learning.continuity', task_id: task, action: 'resume.remove', expected_epoch: runtime_epoch, operation_key: randomUUID() })
+    await panel().getByRole('button', { name: '核对原操作' }).click()
+    await expect(panel()).toContainText('续学点已变化或不可用')
+    await expect(panel().getByRole('button', { name: '回到续学点' })).toHaveCount(0)
+    await panel().getByRole('button', { name: '关闭弹窗' }).click()
 
     const secondDraft = await draft(response, firstDraft.state_revision)
     await page.getByRole('tab', { name: '执行流程', exact: true }).click()
