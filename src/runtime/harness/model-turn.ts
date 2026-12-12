@@ -430,11 +430,11 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
           fix: error.message ?? 'Use the declared tool parameter type.',
         }))
         message = 'The tool was not run because its arguments did not match the declared parameters.'
-        const hint = tool.argumentHint?.(input.value)
-        if (hint && validate === tool.validateOffer) {
+        const hint = validate === tool.validateOffer ? tool.argumentHint?.(input.value) : undefined
+        if (hint) {
           fields = [{ path: hint.path, fix: hint.fix }, ...fields.filter(field => field.path !== hint.path)].slice(0, 8)
-          diagnostic = inputDiagnostic(diagnosticContext(name, 'tool_arguments', 'resubmit_tool_call'), [issue(code, hint.path, hint.expected, hint.fix)])
-        } else diagnostic = argumentSchemaDiagnostic(name, validate!, input.value)
+        }
+        diagnostic = argumentSchemaDiagnostic(name, validate!, input.value, hint && issue(code, hint.path, hint.expected, hint.fix))
       } else if (conflicting.has(ordinal)) {
         code = 'HARNESS_DELIVERY_AFTER_CONFLICT'
         message = 'Choose at most one finish or wait instruction in this tool batch. Independent calls can stay in the batch.'

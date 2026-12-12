@@ -1,5 +1,6 @@
 import { expect, it } from 'vitest'
-import { insertionMatches, scoreInsertion } from '../../scripts/insertion-position-score.mjs'
+import { insertionAssessment, insertionMatches, scoreInsertion } from '../../scripts/insertion-position-score.mjs'
+import { deliveryFacts } from '../../scripts/turn-outcome-facts.mjs'
 
 it('counts only new content between the ordered anchors, including repeated headings', () => {
   const test = { id: 'two-sections', blocks: ['## Check\n\nMeasure the width.\n\n## Note\n\nWidth goes first.', '## Check\n\nMeasure the height.\n\n## Note\n\nHeight goes second.'],
@@ -46,15 +47,51 @@ it('checks only the insert landing in the requested gap, not neighboring edits o
   expect(scoreInsertion(fixture, sample)).toBe('correct')
 })
 
-it('credits an earlier insertion only while its recorded block revision survives later edits', () => {
+it('keeps the original landing separate from a later move and the final delivery', () => {
   const fixture = { id: 'versions', blocks: ['First', 'Second'], afterAnchor: 'First', beforeAnchor: 'Second', terms: ['example'] }
   const first = { id: 'first', fallback: 'First' }, second = { id: 'second', fallback: 'Second' }
   const sample = { request: { run_state: 'completed' }, before: [{ document_id: 'doc', version: '1', blocks: [first, second] }],
     after: [{ document_id: 'doc', version: '3', blocks: [first, { id: 'added', revision: 1, fallback: 'Example' }, second, { id: 'end', fallback: 'Summary' }] }],
     edits: [{ input: { documentId: 'doc', edits: [{ type: 'insert' }] }, outcome: { state: 'committed', document: { documentId: 'doc', version: '2' },
       landings: [{ edit: 0, blockId: 'added' }] } }] }
-  const evidence = (revision: number) => ({ versions: [{ documentId: 'doc', version: '2', blocks: [{ id: 'added', revision }] }] })
+  const added = { id: 'added', revision: 1, body: { text: 'Example' }, positionRevision: 1 }
+  const evidence = (blocks: object[]) => ({ versions: [{ documentId: 'doc', version: '2', blocks }] })
   expect(scoreInsertion(fixture, sample)).toBe('unsettled')
-  expect(scoreInsertion(fixture, { ...sample, placementEvidence: evidence(1) })).toBe('correct')
-  expect(scoreInsertion(fixture, { ...sample, placementEvidence: evidence(2) })).toBe('unsettled')
+  expect(scoreInsertion(fixture, { ...sample, placementEvidence: evidence([first, added, second]) })).toBe('correct')
+  expect(scoreInsertion(fixture, { ...sample, placementEvidence: evidence([{ id: 'added', revision: 1 }]) })).toBe('unsettled')
+  const moved = { ...sample, placementEvidence: evidence([first, second, added]),
+    edits: [...sample.edits, { input: { documentId: 'doc', edits: [{ type: 'move', blockId: 'added' }] },
+      outcome: { state: 'committed', document: { documentId: 'doc', version: '3' }, landings: [{ edit: 0, blockId: 'added' }] } }],
+    replies: [], receipts: [{ id: 'move', confirmed: true, result: { kind: 'material', document_id: 'doc', version: '3' } }] }
+  expect(scoreInsertion(fixture, moved)).toBe('wrong')
+  expect(deliveryFacts({ ...fixture, action: 'insert' }, moved)).toMatchObject({ status: 'pass', insertionPlacement: 'wrong' })
+  const movedAway = { ...sample, placementEvidence: evidence([first, added, second]),
+    after: [{ document_id: 'doc', version: '3', blocks: [first, second, { ...added, positionRevision: 2 }] }] }
+  expect(insertionAssessment(fixture, movedAway)).toEqual({ placement: 'correct', delivery: 'wrong' })
+})
+
+it('combines the exact inserted parts inside the gap across edits and versions', () => {
+  const fixture = { id: 'split', blocks: ['First', 'Second'], afterAnchor: 'First', beforeAnchor: 'Second', terms: ['40', '800'] }
+  const first = { id: 'first', fallback: 'First' }, second = { id: 'second', fallback: 'Second' }
+  const sample = { id: 'sample', fallback: 'Ask 40 students.', revision: 1 }, population = { id: 'population', fallback: 'The school has 800 students.', revision: 1 }
+  const insert = (version: string, blocks: string[]) => ({ input: { documentId: 'doc', edits: blocks.map(() => ({ type: 'insert' })) },
+    outcome: { state: 'committed', document: { documentId: 'doc', version }, landings: blocks.map((blockId, edit) => ({ blockId, edit })) } })
+  const row = { request: { run_state: 'completed' }, before: [{ document_id: 'doc', version: '1', blocks: [first, second] }],
+    after: [{ document_id: 'doc', version: '3', blocks: [first, sample, population, second] }], edits: [insert('3', ['sample', 'population'])] }
+  expect(insertionAssessment(fixture, row)).toEqual({ placement: 'correct', delivery: 'correct' })
+  expect(scoreInsertion(fixture, { ...row, after: [{ ...row.after[0], blocks: [first, sample, second, population] }] })).toBe('wrong')
+  const split = { ...row, edits: [insert('2', ['sample']), insert('3', ['population'])],
+    placementEvidence: { versions: [{ documentId: 'doc', version: '2', blocks: [first, sample, second] }] } }
+  expect(insertionAssessment(fixture, split)).toEqual({ placement: 'correct', delivery: 'correct' })
+})
+
+it('tracks a surviving inline addition after unrelated edits shift its UTF-16 range', () => {
+  const fixture = { id: 'inline', blocks: ['First', 'Second'], afterAnchor: 'First', beforeAnchor: 'Second', terms: ['example'] }
+  const doc = (revision: number, fallback: string) => ({ document_id: 'doc', version: String(revision), blocks: [{ id: 'body', revision, fallback }] })
+  const row = { request: { run_state: 'completed' }, before: [doc(1, 'First\nSecond')], after: [doc(3, 'Note\nFirst\nExample\nSecond')],
+    placementEvidence: { versions: [{ ...doc(2, 'First\nExample\nSecond'), documentId: 'doc' }] },
+    edits: [{ input: { documentId: 'doc', edits: [{ type: 'insert' }] }, outcome: { state: 'committed', document: { documentId: 'doc', version: '2' },
+      landings: [{ edit: 0, blockId: 'body', range: { start: 6, end: 13, unit: 'utf16' } }] } }] }
+  expect(insertionAssessment(fixture, row)).toEqual({ placement: 'correct', delivery: 'correct' })
+  expect(insertionAssessment(fixture, { ...row, after: [doc(3, 'First\nReplaced\nSecond')] })).toEqual({ placement: 'correct', delivery: 'wrong' })
 })

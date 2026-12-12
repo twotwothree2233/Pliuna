@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { scoreInsertion } from './insertion-position-score.mjs'
+import { insertionAssessment } from './insertion-position-score.mjs'
 
 const [casesPath, output] = process.argv.slice(2)
 if (!casesPath || !output) throw Error('Usage: node scripts/report-insertion-position.mjs FROZEN-CASES OUTPUT')
@@ -106,11 +106,11 @@ const comparison = models.map(model => {
       throw Error(`Incomplete or mismatched collection: ${model} ${variant}`)
     const rows = cases.map(test => {
       const row = file.rows.find(row => row.id === test.id)
-      const verdict = scoreInsertion(test, row), placements = audit(row)
+      const { placement: verdict, delivery } = insertionAssessment(test, row), placements = audit(row)
       const calls = row?.turns?.flatMap(turn => turn.calls ?? []) ?? []
       const reads = calls.filter(call => call.function.name === 'content_read')
       const previews = reads.filter(call => { try { return typeof JSON.parse(call.function.arguments).positionRef === 'string' } catch { return false } })
-      return { id: test.id, verdict, placements, reads: reads.length, previews: previews.length, elapsedMs: row?.elapsedMs,
+      return { id: test.id, verdict, delivery, placements, reads: reads.length, previews: previews.length, elapsedMs: row?.elapsedMs,
         ...(verdict === 'wrong' ? { attribution: placements.some(placement => placement.write === 'mismatch') ? 'tool-write' :
           placements.length && placements.every(placement => placement.write === 'matched') ? 'agent-choice-or-content' : 'unknown' } : {}),
         ...(verdict === 'unsettled' ? { reason: row?.providerIssue ?? row?.observationIssue ?? row?.result ?? 'missing' } : {}) }

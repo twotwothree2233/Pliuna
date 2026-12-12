@@ -1,5 +1,5 @@
 import defaults from '../../shared/contracts/development-defaults.json'
-import { diagnosticContext, inputDiagnostic, issue, schemaIssues, type InputDiagnostic } from '../../shared/input-diagnostic'
+import { diagnosticContext, inputDiagnostic, issue, schemaIssues, type InputDiagnostic, type InputIssue } from '../../shared/input-diagnostic'
 import { ContractError } from '../../shared/validation'
 import { ModelError } from '../model/adapter'
 import { jsonIssue, jsonLocation } from '../model/json-diagnostic'
@@ -59,10 +59,11 @@ export function argumentJsonFeedback(name: string, raw: string, parsed: ReturnTy
   }
 }
 
-export function argumentSchemaDiagnostic(name: string, validator: ValidateFunction, input: unknown): InputDiagnostic {
+export function argumentSchemaDiagnostic(name: string, validator: ValidateFunction, input: unknown, hint?: InputIssue): InputDiagnostic {
   const errors = validator.errors ?? []
   const problems = schemaIssues(errors, { schema: validator.schema, input, path: path => '/arguments' + path })
-  return inputDiagnostic(diagnosticContext(name, 'tool_arguments', 'resubmit_tool_call'), problems)
+  const issues = hint ? [hint, ...problems.filter(problem => problem.path !== hint.path)] : problems
+  return inputDiagnostic(diagnosticContext(name, 'tool_arguments', 'resubmit_tool_call'), issues)
 }
 
 export function resultLimit(bytes: number, read: boolean) {

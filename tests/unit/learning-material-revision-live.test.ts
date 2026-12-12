@@ -229,7 +229,10 @@ it.skipIf(!live)('records tool choices and actual document outcomes on the froze
               .pluck().get(task_id, input.documentId, version) as string | undefined
             if (!snapshot) return { version, documentId: input.documentId }
             const { blocks, rootId } = JSON.parse(snapshot) as { blocks: { id: string; parentId: string | null; revision: number }[]; rootId: string }
+            const manifest = call<LearningFragment>('host.learning.fragment', { material_id: input.documentId, version })
+            const visible = new Map(manifest.blocks.map(block => [block.id, block.fallback]))
             return { version, documentId: input.documentId, rootId, blocks: blocks.filter(block => block.id !== rootId).map(block => ({ ...block,
+              fallback: visible.get(block.id),
               body: call<LearningBlock>('host.learning.block', { material_id: input.documentId, document_id: input.documentId, version, block_id: block.id }),
             })) }
           })),

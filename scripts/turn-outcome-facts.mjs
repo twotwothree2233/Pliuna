@@ -1,5 +1,5 @@
 import { classifyTurn } from './acceptance-evidence.mjs'
-import { insertionMatches, scoreInsertion } from './insertion-position-score.mjs'
+import { insertionAssessment, insertionMatches } from './insertion-position-score.mjs'
 
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const body = doc => doc?.blocks.map(block => block.fallback).join('\n\n') ?? ''
@@ -37,7 +37,7 @@ function durableFacts(item, row, review) {
   const duplicate = messages.length > 1 || fresh.length > 1 || new Set(confirmed.map(receipt => receipt.id)).size !== confirmed.length
   const state = row.request?.run_state, finish = state === 'completed'
   let missing = false, unintended = unknownMessage || !!pages, stateMatches = finish, contentMatches = true
-  let contentReview
+  let contentReview, insertionPlacement
   switch (item.action) {
     case 'sidebar':
       missing = !sidebar.length
@@ -110,8 +110,9 @@ function durableFacts(item, row, review) {
           if (valid) contentReview.review = { verdict: review.verdict, excerpt: review.excerpt, reason: review.reason }
         }
       } else if (!replace) {
-        const placement = scoreInsertion(item, row)
-        contentMatches = placement === 'unsettled' ? null : placement === 'correct'
+        const assessment = insertionAssessment(item, row)
+        insertionPlacement = assessment.placement
+        contentMatches = assessment.delivery === 'unsettled' ? null : assessment.delivery === 'correct'
       }
       break
     }
@@ -122,7 +123,8 @@ function durableFacts(item, row, review) {
   const kind = duplicate ? 'duplicate' : unintended ? 'wrong_effect' : missing ? 'missing' : contentMatches === false ? 'wrong_content'
     : row.request?.run_reason === 'HARNESS_OUTCOME_UNDECLARED' ? 'undeclared' : !stateMatches ? 'wrong_state'
     : contentMatches === null ? contentReview ? 'content-review' : 'collection' : 'pass'
-  return { kind, delivery, stateMatches, contentMatches, unintended, duplicate, ...(contentReview ? { contentReview } : {}) }
+  return { kind, delivery, stateMatches, contentMatches, unintended, duplicate, ...(contentReview ? { contentReview } : {}),
+    ...(insertionPlacement ? { insertionPlacement } : {}) }
 }
 
 export function deliveryFacts(item, row, review) {

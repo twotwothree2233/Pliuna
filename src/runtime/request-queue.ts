@@ -12,7 +12,7 @@ import type { BoundGuidance, Preparation } from './learning/guidance'
 import type { GuidanceSelection } from '../shared/learning-guidance'
 import { clarificationInputKind, clarificationReceipt, initializeClarificationReceipts, learningQuestion, learningQuestionAnswer, matchedReplyFrom, type ClarificationReceipt } from './learning/clarifications'
 import { captureHarnessConversation } from './runner/conversation-query'
-import { effectiveRequestMaterials, requestMaterialScope, selectedRequestMaterials, type RequestMaterialScope } from './learning/request-material-scope'
+import { requestMaterialScope, selectedRequestMaterials, type RequestMaterialScope } from './learning/request-material-scope'
 type Row=Record<string,any>
 type Ingress = { kernel: HarnessKernel; variant: VariantIdentity; turnProtocol?: Admission['turnProtocol']; preflight(): void; clarificationAvailable?(task: string, question: string): boolean; feedback?(model: string, task: string, feedback: LearningFeedback, text: string): { target: string }; guidance?(task: string, request: string, text: string, selection?: GuidanceSelection, independent?: boolean): BoundGuidance | undefined; start(run: HarnessRun, config: string, attachments: Row[]): string | Promise<string> }
 const pending="state IN ('queued','confirmation_required')"
@@ -194,16 +194,21 @@ export class RequestQueue {
     const config=this.selection(r.model_config_id),id=randomUUID()
     if(r.conversation_reference_id!==undefined&&workspace.clarification_id)fail('CONVERSATION_REFERENCE_INVALID')
     const conversation=captureHarnessConversation(this.db,r.task_id,r.conversation_reference_id??workspace.clarification_id)
-    if(r.learning_guidance&&(!ingress.guidance||feedback))fail('LEARNING_GUIDANCE_UNAVAILABLE')
-    const guidance=!feedback&&hasGoal&&r.learning_guidance?ingress.guidance?.(r.task_id,id,r.text,r.learning_guidance,true):undefined
+    const origin = question ? JSON.parse(this.row(r.task_id, ingress.kernel.run(r.task_id, question.run_id).requestId).input_json) : undefined
+    const bound: BoundGuidance | undefined = origin?.learning_guidance
+    const selection: GuidanceSelection | undefined = bound
+      ? { kind: 'continue', object_id: bound.object_id, mode: bound.mode }
+      : r.learning_guidance
+    if(selection&&(!ingress.guidance||feedback))fail('LEARNING_GUIDANCE_UNAVAILABLE')
+    const guidance = selection ? ingress.guidance?.(r.task_id,id,r.text,selection,true) ?? fail('LEARNING_GUIDANCE_UNAVAILABLE') : undefined
     const {resource_ids:resourceIds,import_ids:importIds}=original
     if(resourceIds.length+importIds.length>50||new Set(resourceIds).size!==resourceIds.length||new Set(importIds).size!==importIds.length)fail('REQUEST_MATERIAL_LIMIT')
     if(resourceIds.length&&this.db.prepare(`SELECT 1 FROM task_resources t WHERE t.task_id=?
       AND t.resource_id IN (SELECT value FROM json_each(?)) AND NOT ${workspaceResourceSql('t.task_id', 't.resource_id')}`)
       .get(r.task_id,JSON.stringify(resourceIds)))fail('REQUEST_MATERIAL_UNAVAILABLE')
     const count=this.db.prepare(`SELECT count(*) n FROM requests q WHERE task_id=? AND ${visible} AND ${pending}`).get(r.task_id) as Row;if(!event&&count.n>=defaults.queues.task_pending)fail('REQUEST_QUEUE_FULL')
-    const effective:RequestMaterialScope=question
-     ? effectiveRequestMaterials(this.db,r.task_id,ingress.kernel.run(r.task_id,question.run_id).requestId)
+    const effective:RequestMaterialScope=origin
+     ? requestMaterialScope(origin)
      : resourceIds.length||importIds.length ? selectedRequestMaterials(resourceIds,importIds) : {mode:'task-library'}
     if(!hasGoal){
      const valid=effective.mode==='task-library' ? this.taskHasMaterials(r.task_id) : this.inspect({task_id:r.task_id,input_json:JSON.stringify({effective_materials:effective})}).items.some((item:Row)=>item.state==='success'||item.state==='waiting')

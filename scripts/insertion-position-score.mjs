@@ -1,49 +1,76 @@
-/** Placement is scored from original ordered anchors and the final material. */
-export function scoreInsertion(test, row) {
+function indexVersion(test, snapshot) {
+  if (!Array.isArray(snapshot?.blocks)) return
+  const blocks = new Map()
+  let text = ''
+  for (const block of snapshot.blocks) {
+    const value = block.fallback ?? block.body?.text ?? block.body?.question ?? block.body?.fallback
+    if (!block.id || blocks.has(block.id) || typeof value !== 'string') return
+    if (blocks.size) text += '\n\n'
+    blocks.set(block.id, { offset: text.length, text: value, revision: block.revision })
+    text += value
+  }
+  return { blocks, gap: insertionGap(test, text) }
+}
+
+function inside(gap, block, start, length) {
+  return gap && block.offset + start >= gap.start && block.offset + start + length <= gap.end
+}
+
+function readLanding(original, version, landing) {
+  const block = version.blocks.get(landing.blockId)
+  if (!block || !landing.range && original.blocks.some(item => item.id === landing.blockId)) return
+  const { start, end, unit } = landing.range ?? { start: 0, end: block.text.length, unit: 'utf16' }
+  if (unit !== 'utf16' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end || end > block.text.length) return
+  return { block, start, text: block.text.slice(start, end) }
+}
+
+export function insertionAssessment(test, row) {
+  const unresolved = { placement: 'unsettled', delivery: 'unsettled' }
   if (!row || ['program', 'provider', 'observation', 'collection', 'gateway_empty'].includes(row.result) ||
-      !['completed', 'failed', 'partial', 'blocked'].includes(row.request?.run_state)) return 'unsettled'
+      !['completed', 'failed', 'partial', 'blocked'].includes(row.request?.run_state)) return unresolved
   const original = test.targetText ? row.before?.find(doc => doc.blocks.some(block => block.fallback.includes(test.targetText))) : row.before?.[0]
-  if (!original || !Array.isArray(row.after)) return 'unsettled'
+  if (!original || !Array.isArray(row.after)) return unresolved
   const revised = row.after.find(doc => doc.document_id === original.document_id)
   const insertions = row.edits?.filter(({ input, outcome }) => input.documentId === original.document_id && outcome.state === 'committed')
     .flatMap(({ input, outcome }) => input.edits.flatMap((edit, ordinal) => edit.type === 'insert'
       ? [{ document: outcome.document, landings: outcome.landings?.filter(landing => landing.edit === ordinal) }] : []))
-  if (!revised || revised.version === original.version || !insertions?.length) return 'not-inserted'
-  if (row.fullContentIssue || !revised.blocks?.every(block => block.id && typeof block.fallback === 'string')) return 'unsettled'
-  const blocks = new Map()
-  let text = ''
-  for (const block of revised.blocks) {
-    if (blocks.size) text += '\n\n'
-    blocks.set(block.id, { offset: text.length, text: block.fallback })
-    text += block.fallback
-  }
-  const gap = insertionGap(test, text)
-  if (!gap) return 'wrong'
-  let incomplete = false
+  if (!revised || revised.version === original.version || !insertions?.length) return { placement: 'not-inserted', delivery: 'not-inserted' }
+  const final = indexVersion(test, revised)
+  if (row.fullContentIssue || !final) return unresolved
+  const versions = new Map([[revised.version, final]])
+  const placed = [], delivered = []
+  let incomplete = false, ambiguous = false
   for (const { document, landings } of insertions) {
     if (document?.documentId !== original.document_id || !document.version || !landings?.length) { incomplete = true; continue }
-    const earlier = document.version !== revised.version
-    const snapshot = earlier && row.placementEvidence?.versions?.find(item => item.documentId === document.documentId && item.version === document.version)
-    const parts = []
-    for (const { blockId, range } of landings) {
-      const block = blocks.get(blockId)
-      if (!block) break
-      if (earlier) {
-        const prior = snapshot?.blocks?.find(item => item.id === blockId)
-        const current = revised.blocks.find(item => item.id === blockId)
-        if (!Number.isSafeInteger(prior?.revision) || prior.revision !== current.revision) { incomplete = true; break }
-      }
-      if (!range && original.blocks?.some(item => item.id === blockId)) { incomplete = true; break }
-      const { start, end, unit } = range ?? { start: 0, end: block.text.length, unit: 'utf16' }
-      if (unit !== 'utf16' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end || end > block.text.length) {
-        incomplete = true; break
-      }
-      if (block.offset + start < gap.start || block.offset + end > gap.end) break
-      parts.push(block.text.slice(start, end))
+    if (!versions.has(document.version)) {
+      const snapshot = row.placementEvidence?.versions?.find(item => item.documentId === document.documentId && item.version === document.version)
+      versions.set(document.version, indexVersion(test, snapshot))
     }
-    if (parts.length === landings.length && matchesTerms(test, parts.join('\n'))) return 'correct'
+    const committed = versions.get(document.version)
+    if (!committed) { incomplete = true; continue }
+    for (const landing of landings) {
+      const part = readLanding(original, committed, landing)
+      if (!part) { incomplete = true; continue }
+      if (inside(committed.gap, part.block, part.start, part.text.length)) placed.push(part.text)
+      const current = final.blocks.get(landing.blockId)
+      if (!current) continue
+      let start = part.start
+      if (current.text !== part.block.text) {
+        if (current.revision === part.block.revision) { ambiguous = true; continue }
+        start = current.text.indexOf(part.text)
+        if (start < 0) continue
+        if (start !== current.text.lastIndexOf(part.text)) { ambiguous = true; continue }
+      }
+      if (inside(final.gap, current, start, part.text.length)) delivered.push({ offset: current.offset + start, text: part.text })
+    }
   }
-  return incomplete ? 'unsettled' : 'wrong'
+  const verdict = (parts, unknown) => matchesTerms(test, parts.join('\n')) ? 'correct' : unknown ? 'unsettled' : 'wrong'
+  delivered.sort((left, right) => left.offset - right.offset)
+  return { placement: verdict(placed, incomplete), delivery: verdict(delivered.map(part => part.text), incomplete || ambiguous) }
+}
+
+export function scoreInsertion(test, row) {
+  return insertionAssessment(test, row).placement
 }
 
 const orderedLines = text => text.split(/\r?\n/u).map(line => line.trim()).filter(Boolean)

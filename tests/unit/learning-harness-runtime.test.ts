@@ -182,14 +182,15 @@ const oneToolSlot = (s: ReturnType<typeof setup>) => Object.assign(s.runtime().s
 it('passes the offered tool’s own expected argument to the model', async () => {
   const session = setup(), run = vi.fn()
   session.fixtureTools(fixtureTool('lookup_example', run, {
-    offerParameters: { type: 'object', required: ['topic'], properties: { topic: { type: 'string' } } }, enforceOfferParameters: true,
+    offerParameters: { type: 'object', required: ['topic'], properties: { topic: { type: 'string' }, page: { type: 'integer' } } }, enforceOfferParameters: true,
     argumentHint: () => ({ path: '/arguments/topic', expected: 'A topic name', fix: 'Provide the topic.' }),
   }))
-  session.complete.mockResolvedValueOnce(group(tool('lookup', '{}', 'lookup_example'))).mockResolvedValueOnce(text('Done.'))
+  session.complete.mockResolvedValueOnce(group(tool('lookup', '{"page":"invalid"}', 'lookup_example'))).mockResolvedValueOnce(text('Done.'))
   const request = session.submit('Look up an example.')
   await vi.waitFor(() => expect(session.status(request).run_state).toBe('completed'))
   expect(result(session.complete.mock.calls.at(-1)![2], 'lookup')).toMatchObject({ status: 'invalid',
-    diagnostic: { issues: [{ path: '/arguments/topic', expected: 'A topic name', fix: 'Provide the topic.' }] } })
+    diagnostic: { issues: [{ path: '/arguments/topic', expected: 'A topic name', fix: 'Provide the topic.' },
+      { path: '/arguments/page', code: 'INVALID_TYPE', expected: 'must be integer' }] } })
   expect(run).not.toHaveBeenCalled()
 })
 
@@ -3075,7 +3076,7 @@ it('leaves edit recovery and target choice with the workspace Agent', async () =
   const { document_id, version } = material, base = { documentId: document_id, version }
   const manifest = () => s.host('host.learning.fragment', { material_id: document_id }) as LearningFragment
   const invalid = (id: string, placement: object) => step(id, 'content_submit', { ...base, edits: [{ type: 'insert', ...placement, body: 'Extra context.' }] })
-  const feedback = { status: 'invalid', code: 'HARNESS_TOOL_ARGUMENTS', diagnostic: { issues: [{ expected: expect.stringContaining('positionRef') }] },
+  const feedback = { status: 'invalid', code: 'HARNESS_TOOL_ARGUMENTS', diagnostic: { issues: expect.arrayContaining([expect.objectContaining({ expected: expect.stringContaining('positionRef') })]) },
     fields: expect.arrayContaining([expect.objectContaining({ path: '/arguments/edits/0/positionRef', fix: expect.stringContaining('content_find') })]) }
   const sameFocus = { document_id, version, block_id: 'block-1' }, samePrompt = 'Help me with this part.'
   for (const delivery of ['sidebar', 'clarification']) {
@@ -4438,6 +4439,31 @@ it('publishes ordinary text for a protected practice while keeping private help 
   expect(reply).toMatchObject([{ text: hint, delivery: 'learning-sidebar' }])
   expect(s.flow(run.run_id).delivery.items).toMatchObject([{ id: 'reply', confirmed: true, result: { kind: 'message', id: reply[0]!.id } }])
   expect(s.sync().snapshot!.answer_total).toBe(0)
+})
+
+it('keeps formal clarification continuations bound to the original protected question across restart', async () => {
+  const session = setup(), { view, selection } = await practiceForm(session)
+  const question = { view_id: view.id, revision: view.revision, form_id: selection.form_id }
+  session.material('Not part of the protected exercise')
+  session.complete.mockResolvedValueOnce(group(tool('clarify', '{"delivery":"clarification","text":"Which step?","after":"finish"}', 'deliver_learning_reply')))
+  const origin = session.host('request.submit', { request_key: randomUUID(), text: 'Help with this question.', model_config_id: config.id,
+    resource_ids: [], import_ids: [], learning_guidance: { kind: 'new', mode: 'hint', question }, learning_workspace: { delivery: 'material' } }) as Status
+  await vi.waitFor(() => expect(session.status(origin).run_state).toBe('completed'))
+  const clarification = session.messages().find(item => item.delivery === 'learning-clarification')!
+  const object = learningView(session)!.id
+  const restored = session.reopen()
+  restored.mockResolvedValueOnce(text('Consider the first step.'))
+  const input = { request_key: randomUUID(), text: 'The first one', model_config_id: config.id, resource_ids: [], import_ids: [],
+    learning_workspace: { delivery: 'material', clarification_id: clarification.id } }
+  const answer = session.host('request.submit', input) as Status
+  await vi.waitFor(() => expect(session.status(answer).run_state).toBe('completed'))
+  expect(session.host('request.submit', input)).toMatchObject({ request_id: answer.request_id })
+  expect(restored).toHaveBeenCalledOnce()
+  const offered = restored.mock.calls[0]![3]!.map(item => item.function.name)
+  expect(offered).toContain('use_learning_help')
+  for (const name of ['publish_learning_material', 'content_submit', 'list_request_materials']) expect(offered).not.toContain(name)
+  const saved = session.db().prepare('SELECT input_json FROM requests WHERE id=?').pluck().get(answer.request_id) as string
+  expect(JSON.parse(saved).learning_guidance).toEqual({ object_id: object, mode: 'hint', material_scope: 'target' })
 })
 
 it('gates a private answer behind the exact formal question, never the draft', async () => {
