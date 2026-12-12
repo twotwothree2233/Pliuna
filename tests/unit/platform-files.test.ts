@@ -126,7 +126,8 @@ it('checks asynchronous readers through the same file identity contract', async 
 })
 it('keeps an async read valid while another file is published in the same directory', async () => {
   const { root, target } = scene(); fs.writeFileSync(target, 'unchanged')
-  const stat = fs.promises.stat, folder = fs.realpathSync(root)
+  // Windows can spell the same temp directory differently in sync and native async realpath.
+  const stat = fs.promises.stat, folder = await fs.promises.realpath(root)
   let published = false
   vi.spyOn(fs.promises, 'stat').mockImplementation((async (...args: Parameters<typeof stat>) => {
     const current = await Reflect.apply(stat, fs.promises, args)

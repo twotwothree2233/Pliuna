@@ -87,8 +87,10 @@ jobs:
         run: pnpm exec vitest run --config vitest.process.config.ts tests/unit/platform-process-tree.test.ts tests/unit/monty-lifecycle.test.ts
       - name: Learning Harness execution and recovery (Node ABI)
         if: "!cancelled() && steps.build.outcome == 'success' && steps.portable.outcome == 'success'"
+        # These integration tests persist real SQLite transactions and restart
+        # hosts. The 34-work matrix alone takes ~10 s on hosted Windows.
         run: >-
-          pnpm exec vitest run --maxWorkers=1
+          pnpm exec vitest run --maxWorkers=1 --testTimeout=30000
           tests/unit/harness-kernel.test.ts tests/unit/learning-harness-runtime.test.ts
           tests/unit/request-queue-admission.test.ts tests/unit/harness-agent-delivery.test.ts
       # Independent checks keep running after a filesystem failure. No failure

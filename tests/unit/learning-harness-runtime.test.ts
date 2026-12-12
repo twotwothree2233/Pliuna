@@ -926,7 +926,7 @@ it.each([1, 2, 6])('runs the delegated communication acceptance matrix at %i mod
       if (!(error instanceof ContractError) || error.code !== 'SYNTHETIC_SHARD_FAILED') throw error
     }
     expect([parent, f1, f2].map(item => s.status(item).run_state)).toEqual(['completed', 'completed', 'completed'])
-  }, { timeout: 12_000 })
+  }, { timeout: 45_000 })
   expect(started.size).toBe(32); expect(resolved.size).toBe(12); expect(answered.size).toBe(12)
   expect(rootRuns.sort()).toEqual(['Foreground 1', 'Foreground 2'])
   expect(peak).toBe(slots)
@@ -941,7 +941,7 @@ it.each([1, 2, 6])('runs the delegated communication acceptance matrix at %i mod
   expect(s.messages().filter(item => item.role === 'assistant').map(item => item.text).sort()).toEqual(['Foreground 1 answered.', 'Foreground 2 answered.', 'Matrix complete.'])
   expect(JSON.stringify(s.flow(parent.run_id))).not.toMatch(/SYNTHETIC_SHARD_FAILED|Private failure diagnostic|Internal draft|Shared question/)
   console.info(JSON.stringify({ acceptance: 'delegated-communication', slots, peak, peakParents, workers: started.size, answers: resolved.size, candidates: 6, foreground: rootRuns.length, formalReplies: 3 }))
-}, 16_000)
+}, 60_000)
 
 it.each([1, 2, 6])('hands off simplified delegation at %i model slots', async slots => {
   const s = setup(candidateFeatures, { ...config, context_tokens: 96_000 })
@@ -1093,7 +1093,7 @@ it.each([1, 2, 6])('keeps on-demand history snapshots separate at %i model slots
   const complete = async (req: Status, task_id?: string) => vi.waitFor(() => {
     const status = s.host('request.status', { request_id: req.request_id, ...(task_id ? { task_id } : {}) }) as Status
     expect(status.run_state, status.run_reason).toBe('completed')
-  }, { timeout: 13_000 })
+  }, { timeout: 45_000 })
   peerStatus = send('Seed peer', peer); await complete(peerStatus, peer)
   for (const task of others) for (const n of [1, 2]) await complete(send(`Seed ${n} in ${task}`, task), task)
   for (const n of [1, 2, 3]) await complete(send(`Seed ${n}`))
@@ -1115,7 +1115,7 @@ it.each([1, 2, 6])('keeps on-demand history snapshots separate at %i model slots
   expect(peak).toBe(slots)
   expect(s.db().prepare('SELECT count(*) FROM harness_input_handoffs WHERE accepted_round IS NOT NULL').pluck().get()).toBe(1)
   console.info(JSON.stringify({ acceptance: 'history-snapshot', slots, peak, ordinary: 32, peer: 1, formal: waited.size, foreignRejections }))
-}, 22_000)
+}, 60_000)
 
 it('revalidates authorized history, result replay and an exact continuation after material removal', async () => {
   const s = setup(candidateFeatures, { ...config, context_tokens: 96_000 }), source = s.material('A reference for history.')
@@ -3206,7 +3206,7 @@ it.each([32, 33])('dispatches %d legal tool calls with a separately rejected str
   })
   const request = s.host('request.submit', { request_key: randomUUID(), text: 'Read all items', model_config_id: model,
     resource_ids: [source], import_ids: [], learning_workspace: { delivery: 'material' } }) as Status
-  await vi.waitFor(() => expect(s.status(request)).toMatchObject({ run_state: 'completed' }))
+  await vi.waitFor(() => expect(s.status(request)).toMatchObject({ run_state: 'completed' }), { timeout: 5_000 })
   expect(s.db().prepare('SELECT count(*) FROM harness_call_receipts c JOIN harness_work w ON c.work_id=w.id WHERE w.run_id=?').pluck().get(request.run_id)).toBe(count + 1)
 })
 
@@ -3225,7 +3225,7 @@ it('continues productive reads past the former turn and token caps and opens eac
   const keys = [...first.map((_, index) => `S1.${index + 1}`), ...Array.from({ length: 8 }, (_, index) => `S${index + 2}.1`)]
   s.complete.mockResolvedValueOnce(text(`Evidence: ${keys.map(key => `[[${key}]]`).join(' ')}`))
   const request = s.submit('Read and cite the material.', [source], [], serviceDefault)
-  await vi.waitFor(() => expect(s.status(request).run_state).toBe('completed'))
+  await vi.waitFor(() => expect(s.status(request).run_state).toBe('completed'), { timeout: 5_000 })
   expect(s.complete).toHaveBeenCalledTimes(10)
   expect(s.complete.mock.calls.every(call => call[6] === undefined)).toBe(true)
   expect(s.act('host.run.usage', request.run_id)).toMatchObject({ input_tokens: 180_080, output_tokens: 80 })
@@ -3977,7 +3977,7 @@ it('reads the original PDF page through the existing enabled PDF plugin and orig
   s.complete.mockResolvedValueOnce(group(tool('extract', JSON.stringify({ capability: pluginCapabilityId(installed.digest, 'extract'), arguments: { resource_id: pdf }, references: [{ name: 'pdf', target: { kind: 'resource', id: pdf } }] }), 'invoke_plugin')))
     .mockResolvedValueOnce(group(read('page-two', pdf, { page: 2 }))).mockImplementationOnce(async (_config, _key, messages) => group(tool('pdf-citation', JSON.stringify({ delivery: 'sidebar', text: `Page two was read ${result(messages, 'page-two').data.citation}` }), 'deliver_learning_reply'))).mockResolvedValueOnce(text(''))
   const request = s.submit('Read page two of the PDF', [pdf])
-  await vi.waitFor(() => expect(s.status(request).run_state).toBe('completed'), { timeout: 10000 })
+  await vi.waitFor(() => expect(s.status(request).run_state).toBe('completed'), { timeout: 30_000 })
   const history = s.complete.mock.calls.find(call => call[2].some(message => message.tool_call_id === 'page-two'))![2]
   const extracted = result(s.complete.mock.calls.find(call => call[2].some(message => message.tool_call_id === 'extract'))![2], 'extract')
   const page = result(history, 'page-two')
@@ -4000,7 +4000,7 @@ it('reads the original PDF page through the existing enabled PDF plugin and orig
   expect(await s.host('host.learning.continuity', { action: 'resume.source', object_id })).toMatchObject({
     original_pdf: { page: 2, resource_id: pdf, version: source.version }, text: expect.stringContaining('Pliuna PDF text two'),
   })
-}, 15000)
+}, 60_000)
 
 it('ignores a newer retired PDF index and keeps the original and valid independent derivation readable after restart', async () => {
   const s = setup(), pdf = await s.beginMaterial(pdfFixture(), 'source.pdf', 'application/octet-stream').finish()
