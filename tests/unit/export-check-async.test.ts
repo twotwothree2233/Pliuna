@@ -125,7 +125,7 @@ it('keeps formal preparation independent after a successful check', async () => 
   expect(store.handle({ type: 'export.list', task_id: task })).toEqual([])
 })
 it('clears checks on task deletion while the worker exits independently', async () => {
-  const check = start(publish())
+  start(publish())
   await store.handle({ type: 'task.delete', task_id: task })
   expect(pending[0]!.stop).toHaveBeenCalledTimes(1)
   pending[0]!.exit(); await Promise.resolve(); await Promise.resolve()

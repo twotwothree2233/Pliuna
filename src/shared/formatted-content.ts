@@ -121,21 +121,3 @@ export function renderContentMarkup(source: string, env: ContentMarkup = {}, hea
 export function renderInlineContentMarkup(source: string, env: ContentMarkup = {}): string {
   return markdown.renderInline(source, env)
 }
-
-export function plainContentPreview(source: string): string {
-  const env = {}
-  return markdown.parse(source, env).filter(token => token.type === 'inline')
-    .map(token => markdown.renderer.renderInlineAsText(token.children ?? [], markdown.options, env))
-    .join(' ').replace(/\s+/g, ' ').trim()
-}
-
-export function learningMarkdownSections(source: string): string[] {
-  const env: { references?: object } = {}, lines = source.split(/\r?\n/)
-  const headings = markdown.parse(source, env).flatMap(token => token.type === 'heading_open' && token.level === 0 && token.map ? [{ depth: Number(token.tag[1]), start: token.map[0] }] : [])
-  // Markdown reference definitions apply to the whole source.
-  if (env.references || headings.length < 2) return [source]
-  const depth = [...new Set(headings.map(heading => heading.depth))].sort().find(value => headings.filter(heading => heading.depth === value).length > 1)
-  if (!depth) return [source]
-  const starts = headings.filter(heading => heading.depth === depth).map(heading => heading.start)
-  return [0, ...starts.slice(1)].map((start, index) => lines.slice(start, starts[index + 1]).join('\n').trim()).filter(Boolean)
-}

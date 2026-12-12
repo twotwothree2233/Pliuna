@@ -60,7 +60,7 @@ import { modelReadOptions } from './model/tool-input'
 import { MontyCalls } from './monty/calls'
 import { MONTY_ID,montyContract } from './monty/contract'
 import { PluginActions,type PluginActionContext } from './plugins/actions'
-import { PluginCalls } from './plugins/calls'
+import { PluginCalls, type CallSource } from './plugins/calls'
 import { PluginControl } from './plugins/control'
 import { PluginDerivations } from './plugins/derivations'
 import { PluginDirectory,pluginCapabilityId } from './plugins/directory'
@@ -99,6 +99,7 @@ const now = () => new Date().toISOString()
 const json = JSON.stringify
 function fail(code: string, message: string): never { throw new ContractError(code, message) }
 type Row = Record<string, any>
+type PluginHarnessSource = NonNullable<CallSource['harness']>
 type SelectedExportAnswer = { binding: ExportAnswerBinding; input: ExportInput['answers'][number]; originalView?: { id: string; revision: number; history_id: string } }
 type ExecutionActionContext = PluginActionContext | { id: string; signal: AbortSignal; valid(): void; identity?: never; owner?: never; authorize?(request: unknown): void }
 type SurfaceWrite = Extract<ModelRequest, { type: 'write' }> & { input: Extract<Extract<ModelRequest, { type: 'write' }>['input'], { type: 'surface.update' }> }
@@ -269,7 +270,7 @@ export class RuntimeStore {
     this.derivations = new PluginDerivations(this.db, this.root)
     this.derivations.validateStored()
     this.pluginDrafts = new PluginDrafts(defaults.approval.ttl_ms, (identity, task) => this.qualifyPlugin(identity, task))
-    this.monty = new MontyCalls(this.db,this.root,this.storage,(task,run)=>{this.qualify(task,run)},(task,refs)=>this.validateDataReferences(task,refs),(task,kind,value)=>this.record(task,kind,value),this.appRuntime ?? process.execPath,!!this.features.monty)
+    this.monty = new MontyCalls(this.db,this.storage,(task,run)=>{this.qualify(task,run)},(task,refs)=>this.validateDataReferences(task,refs),(task,kind,value)=>this.record(task,kind,value),this.appRuntime ?? process.execPath,!!this.features.monty)
     this.pluginDirectory = new PluginDirectory(this.root, this.plugins, this.monty.available ? {id:MONTY_ID,description:montyContract.description,contract:montyContract} : undefined)
     this.pluginQueries = new PluginQueries(this.pluginDirectory)
     this.pluginProcesses = new PluginProcesses(this.root, async (copy, task) => {
@@ -510,7 +511,6 @@ export class RuntimeStore {
       const row = this.db.prepare('SELECT state,commit_valid FROM calls WHERE id=?').get(identity.call_id!) as Row | undefined
       if (!row?.commit_valid || row.state === 'ended' || active.controller.signal.aborted) fail('PLUGIN_SOURCE_INVALID', 'Parent call ended or was cancelled')
     }
-    const owner = active.source.owner
     return new Promise((resolve, reject) => {
       void this.pluginCalls.call(task, request.input.capability, request.input.arguments, request.input.references, {
         run_id: active.source.run_id, parent_call_id: identity.call_id!, instance_id: identity.instance_id, chain: active.source.chain, signal: active.controller.signal, valid, ...(active.source.owner ? { owner: active.source.owner } : {}), ...(active.source.authorize ? { authorize: active.source.authorize } : {}),
@@ -992,7 +992,7 @@ export class RuntimeStore {
     ]
   }
 
-  private assertStagedPluginOwner(task: string, action: string, harness: { run_id: string; request_id: string; operation_key: string; work_id?: string }, restoring = false) {
+  private assertStagedPluginOwner(task: string, action: string, harness: PluginHarnessSource, restoring = false) {
     this.recovery.assertWrite()
     const owner = this.learningHarness.kernel.run(task, harness.run_id)
     const work = this.learningHarness.kernel.work(task, owner.id).find(item => item.id === harness.work_id)
@@ -1009,7 +1009,7 @@ export class RuntimeStore {
     this.learningHarness.kernel.guard(owner, work, work.state === 'waiting')
   }
 
-  private prepareStagedPluginApproval(task: string, action: string, payload: unknown, harness: { run_id: string; request_id: string; operation_key: string; work_id?: string },
+  private prepareStagedPluginApproval(task: string, action: string, payload: unknown, harness: PluginHarnessSource,
     assess?: (approval: string, signal: AbortSignal) => Promise<void>): void {
     const approval = id(), expiry = new Date(Date.now() + defaults.approval.ttl_ms).toISOString()
     this.db.transaction(() => {
@@ -1901,7 +1901,7 @@ export class RuntimeStore {
       else { const context = this.pluginInvocationSources.get(p.action_id) ?? this.learningPublicationSources.get(p.action_id); if (context) context.valid(); else if (!this.pluginActions.owner(p.action_id, taskId)) fail('PLUGIN_SOURCE_INVALID', 'Independent action source ended') }
       if (actor === 'human' && p.handling !== 'awaiting_human') fail('APPROVAL_EVALUATING', 'Assisted evaluation is still in progress')
       this.db.prepare("UPDATE approvals SET decision=?,handling='resolved',evaluation_json=? WHERE id=?").run(decision, json({ ...(p.evaluation_json ? JSON.parse(p.evaluation_json) : {}), decided_by: actor, decided_at: now(), reason: reason ?? 'Explicit host UI choice' }), approvalId)
-      const record = this.record(taskId, 'approval.decided', { approval_id: approvalId, action_id: p.action_id, decision, actor })
+      this.record(taskId, 'approval.decided', { approval_id: approvalId, action_id: p.action_id, decision, actor })
       if (source.harness?.work_id) {
         if (decision === 'deny') this.finishStagedPluginApproval(approvalId, 'valid')
         else this.learningHarness.wakeInputWaits(taskId)

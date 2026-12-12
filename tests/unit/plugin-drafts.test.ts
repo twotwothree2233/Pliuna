@@ -35,7 +35,7 @@ it('revocation, stop and close invalidate drafts without deleting business data'
 it('bounds individual draft size', () => { expect(() => stage(setup(), { body: 'x'.repeat(1024 * 1024) })).toThrow() })
 it('binds a draft to one registered action while preserving its checks through commit', () => {
   const drafts = setup(), result = stage(drafts); let check!: () => void
-  expect(drafts.submit(identity, 'task', result.draft_id, (value, valid) => { check = valid; return { action_id: 'original' } })).toEqual({ action_id: 'original' })
+  expect(drafts.submit(identity, 'task', result.draft_id, (_value, valid) => { check = valid; return { action_id: 'original' } })).toEqual({ action_id: 'original' })
   expect(() => drafts.submit(identity, 'task', result.draft_id, () => 'duplicate')).toThrow()
   expect(check).not.toThrow(); drafts.revoke(identity.digest); expect(check).toThrow()
 })

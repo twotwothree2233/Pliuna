@@ -5,13 +5,14 @@ import Ajv from 'ajv'
 import type { LearningPracticeRequest, PracticeReceipt, PracticeResponse, PracticeState, ReadingAnchor } from '../../shared/learning-practice'
 import type { MaterialExercise, MaterialQuestion } from '../../shared/learning-presentation'
 import { ContractError } from '../../shared/validation'
-import type { HarnessKernel, HarnessRun } from '../harness/kernel'
+import type { HarnessRun } from '../harness/kernel'
 import type { ChatMessage } from '../model/adapter'
 import type { LearningContinuity } from './continuity'
 import type { LearningGuidance } from './guidance'
 import { publicExercise } from './presentation'
 import type { LearningFeedback } from './practice'
 import { activeMaterialFeedbackRuns, feedbackProgress } from './feedback-progress'
+import { practiceFeedbackJoinsSql } from './harness-identity'
 
 export type MaterialFeedback = Extract<LearningFeedback, { material_question: MaterialQuestion }>
 export type QuestionSnapshot = { body: MaterialExercise; current: boolean; retired?: boolean; version: string; origin: string }
@@ -35,7 +36,7 @@ export const validPractice = new Ajv().compile<LearningPracticeRequest>({ oneOf:
 ] })
 
 export class MaterialPractice {
-  constructor(private readonly db: Database.Database, private readonly kernel: HarnessKernel,
+  constructor(private readonly db: Database.Database,
     private readonly guidance: LearningGuidance, private readonly continuity: LearningContinuity,
     readonly read: (task: string, q: MaterialQuestion) => QuestionSnapshot,
     private readonly requestHelp: (task: string, object: string, purpose: 'hint' | 'solution' | 'transfer', model: string, open: boolean, selection: { candidateId?: string; operationKey?: string }) => { candidate_id?: string },
@@ -92,8 +93,7 @@ export class MaterialPractice {
 
   private feedback(task: string, intent: string, request?: string) {
     return this.db.prepare(`SELECT f.id,f.text,f.request_id FROM learning_material_feedback f
-      JOIN requests q ON q.task_id=f.task_id AND q.id=f.request_id
-      JOIN harness_runs h USING(task_id,request_id) JOIN harness_delivery_receipts d ON d.run_id=h.id AND d.slot_key='practice-feedback' AND d.business_ref=f.id
+      ${practiceFeedbackJoinsSql('f.id')}
       WHERE f.task_id=? AND f.intent_key=? AND (? IS NULL OR f.request_id=?) ORDER BY q.rowid DESC LIMIT 1`).get(task, intent, request ?? null, request ?? null) as { id: string; text: string; request_id: string } | undefined
   }
 
@@ -107,10 +107,8 @@ export class MaterialPractice {
 
   private exportFeedbackQuery = `FROM learning_material_feedback f
       JOIN learning_material_attempts a ON a.task_id=f.task_id AND a.intent_key=f.intent_key
-      JOIN requests q ON q.task_id=f.task_id AND q.id=f.request_id
-      JOIN harness_runs h ON h.task_id=f.task_id AND h.request_id=f.request_id AND h.engine='harness'
-      JOIN harness_delivery_receipts d ON d.run_id=h.id AND d.slot_key='practice-feedback' AND d.business_ref=f.id
-      WHERE f.task_id=? AND a.kind='formal' AND a.answer_id IS NOT NULL AND a.body IS NOT NULL`
+      ${practiceFeedbackJoinsSql('f.id')}
+      WHERE f.task_id=? AND h.engine='harness' AND a.kind='formal' AND a.answer_id IS NOT NULL AND a.body IS NOT NULL`
 
   exportFeedback(task: string, target: { answerId: string } | { feedbackId: string }) {
     return this.db.prepare(`SELECT a.answer_id,f.id AS message_id,f.text ${this.exportFeedbackQuery}

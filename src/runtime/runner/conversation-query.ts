@@ -4,7 +4,7 @@ import { ContractError } from '../../shared/validation'
 import { confirmedHarnessAnswerSql, conversationBoundary, type ConversationBinding, type ConversationResult } from './conversation'
 import { harnessRunProjection } from '../harness/projection'
 import { matchedReplyFrom } from '../learning/clarifications'
-import { currentLearningRunSql, learningIdentity } from '../learning/harness-identity'
+import { currentLearningRunSql, learningIdentity, learningPageReceiptBindingSql } from '../learning/harness-identity'
 import { materialMessageSql } from '../learning/material-publication'
 import { materialRemoved } from '../material-removals'
 import { learningFormFeedback } from '../learning/practice'
@@ -24,9 +24,7 @@ const visibleUser = `(${user} AND json_type(${payload},'$.text')='text' AND ((${
     AND json_extract(q.input_json,'$.user_record_id')=r.id AND json_type(q.input_json,'$.clarification_event_key')='text'
     AND EXISTS (SELECT 1 ${matchedReplyFrom('q')}))))`
 const visiblePageDelivery = `(r.kind='conversation.delivery' AND json_type(${payload},'$.text')='text' AND EXISTS (
-  SELECT 1 FROM view_history page JOIN harness_delivery_receipts receipt ON receipt.business_ref=page.id
-    AND receipt.business_version=page.view_revision AND json_extract(receipt.result_ref,'$.kind')='content-page'
-    AND json_extract(receipt.result_ref,'$.locator')=page.view_id
+  SELECT 1 FROM view_history page JOIN harness_delivery_receipts receipt ON ${learningPageReceiptBindingSql('receipt', 'page')}
   JOIN harness_runs owner ON owner.id=receipt.run_id AND owner.task_id=page.task_id AND ${currentLearningRunSql('owner')}
   WHERE page.task_id=r.task_id AND page.id=${field('learning_page.history_id')} AND page.view_revision=${field('learning_page.revision')}
     AND owner.request_id=${field('request_id')} AND owner.input_record_id=${field('reply_to')}))`

@@ -12,10 +12,9 @@ import { modelToolRequest } from '../../src/runtime/model/tool-input'
 import type { HarnessTaskProjection, TaskMessagePage } from '../../src/shared/types'
 import type { SyncCursor, SyncReply } from '../../src/runtime/sync'
 import { applySync } from '../../src/renderer/src/sync'
-import { harnessBlockedNotice } from '../../src/renderer/src/model-errors'
 import { pdfFixture } from '../helpers/pdf-fixture'
 import { pluginCapabilityId } from '../../src/runtime/plugins/directory'
-import { practice, publication } from '../fixtures/learning-harness/baseline-cases'
+import { practice } from '../fixtures/learning-harness/baseline-cases'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import type Database from 'better-sqlite3'
 import type { LearningHarnessRuntime } from '../../src/runtime/learning/harness-runtime'
@@ -3937,7 +3936,6 @@ it('closes the new route on a failed reference check while retaining old reads',
   expect(() => feedbackFor(s, { answer_id: (receipt as { answer_id: string }).answer_id })).toThrow(expect.objectContaining({ code: 'LEARNING_DB_PREFLIGHT' }))
 })
 
-const summaryText = '1. JSON 的名称使用双引号。\n2. WAL 把更改追加到日志。\n3. 检查点把 WAL 的更改复制回数据库。'
 
 it('awaits import, reads a bounded UTF-8 tail and hides removed and out-of-task materials', async () => {
   const s = setup(), content = '界'.repeat(90_000) + '\nFinal marker PLIUNA-L03', other = s.otherTask()

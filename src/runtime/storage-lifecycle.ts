@@ -82,7 +82,6 @@ export class StorageLifecycle {
       }
       return { assessment: 'review', reason: 'FORMAL_FACTS_REQUIRE_REVIEW', retained_bytes: bytes, files }
     }
-    const run = owner?.run_id ? this.db.prepare('SELECT * FROM runs WHERE id=?').get(owner.run_id) as Row | undefined : undefined
     if (s.runtime_epoch === this.epoch && owner && this.owner(owner.id, s.task_id)) return { assessment: 'pinned', reason: 'LIVE_OWNER', retained_bytes: bytes, files }
     if (!owner || owner.state !== 'ended' || owner.commit_valid || !['not_executed', 'failure', 'cancelled'].includes(owner.result)) return { assessment: 'review', reason: 'OWNER_UNCERTAIN', retained_bytes: bytes, files }
     this.db.prepare("UPDATE staging SET state='invalid' WHERE id=? AND state!='committed'").run(s.id)

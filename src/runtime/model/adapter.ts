@@ -52,6 +52,10 @@ function requiresOutputLimit(error: unknown): boolean {
   return field.test(String(error.param ?? '')) && (['missing_required_parameter', 'missing_parameter'].includes(error.code ?? error.type) || required.test(String(error.message ?? '')))
     || typeof error.message === 'string' && field.test(error.message) && required.test(error.message)
 }
+function providerCapacityError(error: unknown, outputLimit: number | undefined) {
+  if (contextOverflow(error)) return 'MODEL_CONTEXT_LENGTH_EXCEEDED'
+  if (outputLimit === undefined && requiresOutputLimit(error)) return 'MODEL_OUTPUT_LIMIT_REQUIRED'
+}
 function object(v: unknown): v is Record<string, any> { return !!v && typeof v === 'object' && !Array.isArray(v) }
 export function endpoint(base: string, route: string): string {
   let url: URL
@@ -149,9 +153,10 @@ export class ChatAdapter {
         if ([400, 413, 422].includes(response.status)) {
           let body: unknown
           try { body = JSON.parse(await boundedText(response, signal)) } catch { /* Never expose provider error bodies. */ }
-          if (object(body) && contextOverflow(body.error)) throw new ModelError('MODEL_CONTEXT_LENGTH_EXCEEDED')
-          if (outputLimit === undefined && object(body) && requiresOutputLimit(body.error)) throw new ModelError('MODEL_OUTPUT_LIMIT_REQUIRED')
-          if (toolChoice === 'required' && object(body) && object(body.error) && body.error.param === 'tool_choice')
+          const error = object(body) ? body.error : undefined
+          const capacity = providerCapacityError(error, outputLimit)
+          if (capacity) throw new ModelError(capacity)
+          if (toolChoice === 'required' && object(error) && error.param === 'tool_choice')
             throw new ModelError('MODEL_ACTION_CONSTRAINT_REJECTED')
         } else await response.body?.cancel()
         throw this.httpError(response.status)
@@ -181,8 +186,8 @@ export class ChatAdapter {
             ...(Number.isSafeInteger(cached) && cached >= 0 && cached <= u.prompt_tokens ? { cached_prompt_tokens: cached } : {}) }
         }
         if (chunk.error) {
-          if (contextOverflow(chunk.error)) throw new ModelError('MODEL_CONTEXT_LENGTH_EXCEEDED', partial, false, usage)
-          if (outputLimit === undefined && requiresOutputLimit(chunk.error)) throw new ModelError('MODEL_OUTPUT_LIMIT_REQUIRED', partial, false, usage)
+          const capacity = providerCapacityError(chunk.error, outputLimit)
+          if (capacity) throw new ModelError(capacity, partial, false, usage)
           const server = object(chunk.error) && (chunk.error.type === 'server_error' || chunk.error.code === 'internal_server_error')
           rejectAfterUsage(server ? 'MODEL_PROVIDER_SERVER_ERROR' : 'MODEL_PROVIDER_ERROR')
           continue

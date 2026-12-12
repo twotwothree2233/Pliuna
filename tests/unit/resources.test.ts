@@ -1,4 +1,4 @@
-import { closeStorageFixture, fixtureStorageAction, fixturePluginStorageAction, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
+import { fixtureStorageAction, fixturePluginStorageAction, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { mkdtempSync, rmSync, writeFileSync, unlinkSync, readFileSync, symlinkSync, readdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'

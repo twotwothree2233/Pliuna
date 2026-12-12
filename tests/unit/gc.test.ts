@@ -155,7 +155,8 @@ it('keeps independent GC results through old-data restoration and stale current 
   expect(store.snapshot(taskId).runs).toEqual([]); expect(db.prepare('SELECT * FROM staging').all()).toEqual([])
 })
 it.each(['target', 'rollback', 'point', 'distinct-key'])('keeps independent %s resource protection absent from current resources', mode => {
-  const s = seed(), token = begin(), p = preview(token)
+  const s = seed(), token = begin()
+  preview(token)
   // Add independent authority after preview without creating a formal current resource row.
   if (mode === 'point') {
     const control = new Database(join(root, 'recovery-control.sqlite')), state = JSON.parse((control.prepare('SELECT manifest FROM control').get() as any).manifest)

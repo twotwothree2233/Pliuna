@@ -1,7 +1,7 @@
 import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
 import { openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect } from '@playwright/test'
-import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'

@@ -1,11 +1,11 @@
 import { openTaskRecords } from '../helpers/workspace-ui'
-import { chooseModel, openSettings, closeSettings, addChannel, addModel } from '../helpers/settings-ui'
+import { chooseModel, closeSettings, addChannel, addModel } from '../helpers/settings-ui'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { modelServer, synthetic, toolStream } from '../helpers/model-server'
 import { demoProposal, enableDesktopDemoPlugin } from '../helpers/desktop-plugin'
 const electronPath: string = createRequire(import.meta.url)('electron')
 

@@ -1,4 +1,4 @@
-import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
+import { sendTestRequest } from '../helpers/submission-wire'
 import { pendingApprovals } from '../helpers/agent-ui'
 import { openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect, test } from '@playwright/test'

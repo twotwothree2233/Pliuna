@@ -33,7 +33,7 @@ import { clarificationReceipt, learningClarificationResult, learningQuestion } f
 import { LearningContinuity } from './continuity'
 import { learningExecutionFlow } from './execution-flow'
 import { LearningGuidance,type BoundGuidance,type GuidanceEvidence,type Preparation } from './guidance'
-import { currentLearningRunSql, isCurrentLearningRun, workspaceActionSql } from './harness-identity'
+import { currentLearningRunSql, isCurrentLearningRun, practiceFeedbackSlot, workspaceActionSql } from './harness-identity'
 import { authorityLearningVariant,explicitPreparationWork,learningContext,learningWorkspacePublicationWork,learningWorkspaceWork,tutoringReplySlot } from './harness-variant'
 import type { ExportLearningBody, ExportLearningMaterial, ExportMaterialBinding, ExportPracticeQuestion, ReadableExportBlock } from './material-export'
 import { MaterialPractice,materialPracticeContext, type QuestionSnapshot } from './material-practice'
@@ -205,7 +205,7 @@ export class LearningHarnessRuntime {
       return { text: presentationText([body]), refs: [], exercise: { transfer: 'transfer' in resolved, canReveal: body.reveal !== 'after_submit' || this.practice.hasFormal(task, question), solution: body.solution } }
     })
     this.continuity = new LearningContinuity(db, this.guidance)
-    this.practice = new MaterialPractice(db, this.kernel, this.guidance, this.continuity,
+    this.practice = new MaterialPractice(db, this.guidance, this.continuity,
       (task, question) => this.readQuestion(task, question), (task, object, purpose, model, open, selection) => this.requestHelp(task, object, purpose, model, open, selection),
       (task, run) => this.cancel(task, run, 'USER_CANCELLED'),
       (task, q) => q.block_id === 'transfer' ? [] : this.presentation.questionVersions(this.fragmentOwner(task, { material_id: q.document_id }), q.block_id, q.question_revision),
@@ -1195,9 +1195,9 @@ export class LearningHarnessRuntime {
                 return { candidate_id, state: 'ready' }
               })
               if (args.delivery === 'practice_feedback' && feedbackBinding && !delegated) return workspaceEffect(scope, () => {
-                if (this.kernel.delivery(run, 'practice-feedback')) throw new ContractError('HARNESS_DELIVERY_SLOT_CONFLICT', 'This feedback operation already has a result.')
-                if (!this.kernel.hasDeliverySlot(run, 'practice-feedback')) this.kernel.declareDelivery(run, work, [{ key: 'practice-feedback', required: false }])
-                const candidate = this.kernel.candidate(run, work, 'practice-feedback', scope.attemptId!, { text: String(args.text) }, scope.valid)
+                if (this.kernel.delivery(run, practiceFeedbackSlot)) throw new ContractError('HARNESS_DELIVERY_SLOT_CONFLICT', 'This feedback operation already has a result.')
+                if (!this.kernel.hasDeliverySlot(run, practiceFeedbackSlot)) this.kernel.declareDelivery(run, work, [{ key: practiceFeedbackSlot, required: false }])
+                const candidate = this.kernel.candidate(run, work, practiceFeedbackSlot, scope.attemptId!, { text: String(args.text) }, scope.valid)
                 const receipt = this.kernel.confirm<{ text: string }>(run, work, candidate, scope.valid, value => {
                   if (materialBinding) {
                     const question = materialBinding.material_question, target = this.practice.read(run.taskId, question)

@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { hostRequest } from './ModelSettings'
 import type { ExportFeedbackPage, ExportFeedbackReference, ExportFeedbackVersion, ExportSelection, Snapshot } from '../../shared/types'
 import type { LearningFragmentRef, LearningMaterial, LearningMaterialPage } from '../../shared/learning-presentation'

@@ -35,7 +35,7 @@ function flush(root: string, file: string): void {
 export class ExportControl {
   private db: Database.Database
   readonly encoding: IdentityEncoding
-  constructor(private root: string, established: boolean, reconcile = true, expectedEncoding?: IdentityEncoding) {
+  constructor(root: string, established: boolean, reconcile = true, expectedEncoding?: IdentityEncoding) {
     const createEncoding = expectedEncoding ?? newTestIdentityEncoding(root)
     const file = managedRegularFile(root, 'export-control.sqlite'), present = existsSync(file)
     if (established && !present) fail()

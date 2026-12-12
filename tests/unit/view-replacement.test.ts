@@ -55,12 +55,12 @@ function workspaceTasks(store: RuntimeStore, status: 'workspace_review' | 'works
 
 describe('Plugin View replacement', () => {
   it('rejects replacement when the capability is disabled', async () => {
-    const { store, task, run } = setup(false)
+    const { store, task } = setup(false)
     expect((await invoke(store, task)).error).toMatchObject({ code: 'CAPABILITY_DISABLED' })
     expect(store.snapshot(task.task.id).views[0]!.revision).toBe(1)
   })
   it('preserves compatible state, View ID and history after approval', async () => {
-    const { store, task, run, path } = setup(), before = store.snapshot(task.task.id).views[0]!
+    const { store, task, path } = setup(), before = store.snapshot(task.task.id).views[0]!
     const result = invoke(store, task)
     await tick()
     approve(store, task); await tick()
@@ -83,7 +83,7 @@ describe('Plugin View replacement', () => {
     expect(store.snapshot(task.task.id)).toMatchObject({ surface_updates: [], views: expect.arrayContaining([expect.objectContaining({ id: target.id, revision: 2 })]) })
   })
   it('requires approval after local edits and preserves the saved draft through its host check', async () => {
-    const { store, task, run } = setup(); save(store, task, '我的已保存答案')
+    const { store, task } = setup(); save(store, task, '我的已保存答案')
     const result = invoke(store, task); await tick()
     expect(store.snapshot(task.task.id).approvals).toMatchObject([{ decision: 'pending' }])
     expect(store.snapshot(task.task.id).surface_updates).toEqual([])
@@ -112,7 +112,7 @@ describe('Plugin View replacement', () => {
     expect(store.snapshot(task.task.id).views.find(item => item.id === view.id)?.revision).toBe(2)
   })
   it('requires a separate discard confirmation after approval and cancellation keeps the draft', async () => {
-    const { store, task, run } = setup(); save(store, task, '不能自动清除')
+    const { store, task } = setup(); save(store, task, '不能自动清除')
     const result = invoke(store, task, request(store, task, true)); await tick()
     approve(store, task); await tick()
     expect(workspaceTasks(store, 'workspace_review')).toMatchObject([{ id: task.task.id, phase: 'review' }])
@@ -125,7 +125,7 @@ describe('Plugin View replacement', () => {
     expect(store.snapshot(task.task.id).views[0]!.revision).toBe(1)
   })
   it('explicit reset installs initial but does not change old immutable answers', async () => {
-    const { store, task, run, path } = setup(); save(store, task, '旧题作答')
+    const { store, task, path } = setup(); save(store, task, '旧题作答')
     const view = store.snapshot(task.task.id).views[0]!
     const submit = { type: 'answer.submit', task_id: task.task.id, view_id: view.id, view_revision: 1, expected_state_revision: view.state_revision, form_id: 'form' }
     store.handle(submit); store.handle(submit)
@@ -150,7 +150,7 @@ describe('Plugin View replacement', () => {
     expect(replacementDraft(previous, next, { answer: '-' }, { type: 'preserve', compatibility_version: 'exercise-1' })).toEqual({ answer: '-' })
   })
   it('ends a host-check conflict rather than leaving a reusable confirmation', async () => {
-    const { store, task, run } = setup(), result = invoke(store, task); await tick(); approve(store, task); await tick()
+    const { store, task } = setup(), result = invoke(store, task); await tick(); approve(store, task); await tick()
     save(store, task, 'late draft')
     await expect(respond(store, task)).rejects.toMatchObject({ code: 'VERSION_CONFLICT' })
     expect((await result).error).toMatchObject({ code: 'VERSION_CONFLICT' })
@@ -158,7 +158,7 @@ describe('Plugin View replacement', () => {
     expect(store.snapshot(task.task.id).views[0]!.draft).toEqual({ answer: 'late draft' })
   })
   it('new formal submission while waiting invalidates the inspected replacement', async () => {
-    const { store, task, run } = setup(), result = invoke(store, task); await tick(); approve(store, task); await tick()
+    const { store, task } = setup(), result = invoke(store, task); await tick(); approve(store, task); await tick()
     const view = store.snapshot(task.task.id).views[0]!
     store.handle({ type: 'answer.submit', task_id: task.task.id, view_id: view.id, view_revision: 1, expected_state_revision: 1, form_id: 'form' })
     await expect(respond(store, task)).rejects.toMatchObject({ code: 'VERSION_CONFLICT' })
@@ -166,14 +166,14 @@ describe('Plugin View replacement', () => {
     expect(store.snapshot(task.task.id).views[0]!.revision).toBe(1)
   })
   it('rejects cross-task targets and repeated View targets before requesting approval', async () => {
-    const { store, task, run } = setup(), other = store.create('other'), input = request(store, task)
+    const { store, task } = setup(), other = store.create('other'), input = request(store, task)
     input.input.operations.push(structuredClone(input.input.operations[0]!))
     expect((await invoke(store, task, input)).error).toMatchObject({ code: 'INVALID_REQUEST' })
     expect(store.snapshot(task.task.id).approvals).toHaveLength(0)
     expect((await invoke(store, other, request(store, task))).error).toMatchObject({ code: 'NOT_FOUND' })
   })
   it('denied removal never reaches discard confirmation', async () => {
-    const { store, task, run } = setup(); save(store, task, 'draft')
+    const { store, task } = setup(); save(store, task, 'draft')
     const input = removeRequest(store, task), result = invoke(store, task, input); await tick()
     const approval = store.snapshot(task.task.id).approvals[0]!
     store.handle({ type: 'approval.decide', task_id: task.task.id, approval_id: approval.id, decision: 'deny' })
@@ -182,7 +182,7 @@ describe('Plugin View replacement', () => {
     expect(store.snapshot(task.task.id).surface_updates).toHaveLength(0)
   })
   it('does not renew original permission when the later host check outlives it', async () => {
-    const { store, task, run } = setup(); save(store, task, 'draft')
+    const { store, task } = setup(); save(store, task, 'draft')
     // Cancel the fixture timer while keeping this deterministic source Run active.
     vi.clearAllTimers()
     const result = invoke(store, task, removeRequest(store, task)); await tick(); approve(store, task); await tick()
@@ -192,7 +192,7 @@ describe('Plugin View replacement', () => {
     expect(store.snapshot(task.task.id).views[0]!.revision).toBe(1)
   })
   it('rolls back replacement, history and mixed creation together after DB failure', async () => {
-    const { store, task, run, path } = setup(), input = request(store, task)
+    const { store, task, path } = setup(), input = request(store, task)
     const mixed = { ...input, input: { ...input.input, operations: [{ type: 'view.create', client_ref: 'second', slot_id: 'main', bundle: { type: 'inline', bundle: bundle('second') } }, ...input.input.operations] } }
     const before = store.snapshot(task.task.id), result = invoke(store, task, mixed); await tick(); approve(store, task); await tick()
     const db = new Database(join(path, 'pliuna.sqlite'))
@@ -227,7 +227,7 @@ describe('Plugin View replacement', () => {
 
 describe('Surface removal and layout', () => {
   it('requires independent approval and discard confirmation; retains answers and history', async () => {
-    const { store, task, run, path } = setup(); save(store, task, 'retained answer')
+    const { store, task, path } = setup(); save(store, task, 'retained answer')
     let view = store.snapshot(task.task.id).views[0]!
     store.handle({ type: 'answer.submit', task_id: task.task.id, view_id: view.id, view_revision: view.revision, expected_state_revision: view.state_revision, form_id: 'form' })
     const result = invoke(store, task, removeRequest(store, task)); await tick()
@@ -238,16 +238,16 @@ describe('Surface removal and layout', () => {
     const db = new Database(join(path, 'pliuna.sqlite')); expect(db.prepare('SELECT count(*) n FROM view_history').get()).toEqual({ n: 1 }); expect(db.prepare('SELECT count(*) n FROM object_references').get()).toMatchObject({ n: 1 }); db.close()
   })
   it('cancelled removal retains the current draft and View', async () => {
-    const { store, task, run } = setup(); save(store, task, 'keep draft')
+    const { store, task } = setup(); save(store, task, 'keep draft')
     const result = invoke(store, task, removeRequest(store, task)); await tick(); approve(store, task); await tick(); await respond(store, task, false)
     expect((await result).error).toMatchObject({ code: 'SURFACE_NOT_CONFIRMED' }); expect(store.snapshot(task.task.id).views[0]!.draft).toEqual({ answer: 'keep draft' })
   })
   it('rejects stale removal after input changes during approval', async () => {
-    const { store, task, run } = setup(), result = invoke(store, task, removeRequest(store, task)); await tick(); save(store, task, 'newer draft'); approve(store, task)
+    const { store, task } = setup(), result = invoke(store, task, removeRequest(store, task)); await tick(); save(store, task, 'newer draft'); approve(store, task)
     expect((await result).error).toMatchObject({ code: 'VERSION_CONFLICT' }); expect(store.snapshot(task.task.id).views).toHaveLength(1)
   })
   it('publishes layout with current and newly-created references atomically', async () => {
-    const { store, task, run } = setup(), current = store.snapshot(task.task.id)
+    const { store, task } = setup(), current = store.snapshot(task.task.id)
     const result = invoke(store, task, { type: 'write', input: { type: 'surface.update', surface_id: current.surface.id, expected_revision: current.surface.revision, operations: [
       { type: 'view.create', client_ref: 'second', slot_id: 'main', bundle: { type: 'inline', bundle: bundle('second') } },
       { type: 'layout.set', layout: { slots: [{ slot_id: 'main', groups: [{ id: 'two-columns', mode: 'responsive_columns', views: [{ type: 'created', client_ref: 'second' }, { type: 'existing', view_id: current.views[0]!.id }], gap: 'large', align: 'start', column_weights: [1, 2] }] }] } }
@@ -282,7 +282,7 @@ describe('Surface removal and layout', () => {
   })
   it('rejects omitted, cross-task, duplicate and removed layout references before registration', async () => {
     for (const mode of ['omitted', 'foreign', 'duplicate', 'removed']) {
-      const { store, task, run } = setup(), current = store.snapshot(task.task.id), target = current.views[0]!
+      const { store, task } = setup(), current = store.snapshot(task.task.id), target = current.views[0]!
       const locators = mode === 'omitted' ? [] : [{ type: 'existing', view_id: mode === 'foreign' ? crypto.randomUUID() : target.id }]
       if (mode === 'duplicate') locators.push(locators[0]!)
       const operations: any[] = [{ type: 'layout.set', layout: { slots: [{ slot_id: 'main', groups: [{ id: 'g', mode: 'column', views: locators, gap: 'medium', align: 'stretch' }] }] } }]

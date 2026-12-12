@@ -18,9 +18,7 @@ const compactDiagnostic = diagnosticContext(publishTool, 'operation_input', 'res
 const bad = (code: string, path: string, fix: string): never => { throw structuredError(code, diagnostic, [issue(code, path, 'Valid publication input', fix)]) }
 // Reuse the host's common fields without sending the entire recursive contract
 // on each turn. The host still checks the full schema and cross-field bindings.
-const { bundle: bundleContract, state, local_schema, form, json_pointer } = core.$defs
-const { behavior, references, reference, target, export_fragment } = core.$defs
-const bundleDefinitions = { state, local_schema, form, json_pointer, behavior, references, reference, target, export_fragment }
+const { bundle: bundleContract, state, local_schema, form, json_pointer, behavior } = core.$defs
 const managedPageInput = { ...bundleContract, properties: {
   profile: bundleContract.properties.profile, html: bundleContract.properties.html, css: bundleContract.properties.css,
   state: { ...state, properties: { ...state.properties, schema: { type: 'object', required: ['type'], description: 'Object schemas require additionalProperties:false.', properties: {
@@ -83,7 +81,6 @@ export function reconcileLearningPublication(db: Database.Database, run: Harness
   throw new ContractError('HARNESS_OPERATION_UNKNOWN', 'Query the original page publication before taking any further action.')
 }
 
-type PageInput = { slot: string; bundle: unknown; source_keys: string[] }
 type LearningContent = { slot: string; title: string; body_markdown?: string; paragraphs?: string[]; question?: string; source_keys?: string[] }
 const normalizeSourceKeys = (keys: readonly string[]) => [...new Set(keys.map(key => key.startsWith('[[') ? key.slice(2, -2) : key))]
 const htmlText = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')

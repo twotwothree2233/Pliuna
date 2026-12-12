@@ -378,6 +378,15 @@ export class RequestQueue {
   if(this.closed||this.checking.has(row.id)||!this.available())return
   const task=row.task_id
   let deferred=false
+  const startRejected=(error:unknown)=>{
+   this.checking.delete(row.id)
+   this.startFailed(row,error)
+  }
+  const trackStart=(result:ReturnType<Ingress['start']>|undefined)=>{
+   if(!result||typeof result==='string')return
+   deferred=true
+   void result.then(()=>this.afterStart(row)).catch(startRejected)
+  }
   try{
    if(!this.canAdmit(task,row.id))return
    this.checking.add(row.id)
@@ -389,11 +398,8 @@ export class RequestQueue {
     if(JSON.stringify(saved)!==JSON.stringify(this.selection(saved.id)))fail('REQUEST_CONFIGURATION_CHANGED')
     const previous=this.ingress.kernel.binding<{attachments:string[]}>(owner,'execution-configuration')
     const effective=requestMaterialScope(input)
-    const result=this.ingress.start(owner,saved.id,(previous?.attachments??(effective.mode==='selected'?effective.resource_ids:[])).map(id=>({kind:'resource',id})))
-    if(typeof result!=='string'){
-     deferred=true
-     void result.then(()=>this.afterStart(row)).catch(error=>{this.checking.delete(row.id);this.startFailed(row,error)})
-    }
+    const attachments=previous?.attachments??(effective.mode==='selected'?effective.resource_ids:[])
+    trackStart(this.ingress.start(owner,saved.id,attachments.map(id=>({kind:'resource',id}))))
     return
    }
    const inspection=this.inspect(row)
@@ -420,14 +426,8 @@ export class RequestQueue {
     deferred=true
     void check.then(start).then(result=>{
      if(result)this.afterStart(row);else this.checking.delete(row.id)
-    }).catch(error=>{this.checking.delete(row.id);this.startFailed(row,error)})
-   }else {
-    const result=start()
-    if(result&&typeof result!=='string'){
-     deferred=true
-     void result.then(()=>this.afterStart(row)).catch(error=>{this.checking.delete(row.id);this.startFailed(row,error)})
-    }
-   }
+    }).catch(startRejected)
+   }else trackStart(start())
   }catch(error){this.startFailed(row,error)}finally{if(!deferred)this.checking.delete(row.id)}
  }
  private schedule():void{this.timer=setTimeout(()=>{if(this.closed)return;try{

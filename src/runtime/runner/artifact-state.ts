@@ -1,5 +1,5 @@
 import type Database from 'better-sqlite3'
-import type { ArtifactCandidate, ArtifactIndex, Outline, OutlineSection, WorkDependency } from '../../shared/contracts.generated'
+import type { ArtifactCandidate, ArtifactIndex, Outline, WorkDependency } from '../../shared/contracts.generated'
 import defaults from '../../shared/contracts/development-defaults.json'
 import { isBundleMediaType } from '../../shared/branding'
 import { validateArtifactCandidate, validateRunnerContract } from '../../shared/runner-validation'

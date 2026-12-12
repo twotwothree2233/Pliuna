@@ -5,7 +5,7 @@ import type { HarnessKernel, HarnessRun, InputOwner } from '../harness/kernel'
 import type { ChatMessage } from '../model/adapter'
 import type { AnswerIdentity } from './answer-intents'
 import type { LearningHelpUse } from '../../shared/learning-continuity'
-import { currentLearningRunSql, currentWorkspacePageSql, learningIdentity } from './harness-identity'
+import { currentLearningRunSql, currentWorkspacePageSql, learningIdentity, practiceFeedbackJoinsSql } from './harness-identity'
 
 export type LearningFeedback = NonNullable<Extract<IpcRequest, { type: 'request.submit' }>['learning_feedback']>
 export type FormPracticeBinding = Extract<LearningFeedback, { view_id: string }>
@@ -123,10 +123,8 @@ const formFeedbackQuery = `
     JOIN answers a ON a.id=f.answer_id AND a.task_id=f.task_id
     JOIN records submitted ON submitted.id=a.event_id AND submitted.task_id=a.task_id AND submitted.kind='answer.submitted'
     JOIN view_history v ON v.id=a.view_history_id AND v.task_id=a.task_id
-    JOIN requests q ON q.id=f.request_id AND q.task_id=f.task_id
-    JOIN harness_runs h ON h.request_id=q.id AND h.task_id=f.task_id AND h.engine='harness' AND h.variant_id='${learningIdentity.id}'
-    JOIN harness_delivery_receipts d ON d.run_id=h.id AND d.business_ref=m.id AND d.slot_key='practice-feedback'
-    WHERE f.task_id=?
+    ${practiceFeedbackJoinsSql('m.id')}
+    WHERE f.task_id=? AND h.engine='harness' AND h.variant_id='${learningIdentity.id}'
       AND json_extract(m.payload_json,'$.delivery')='learning-feedback' AND json_type(m.payload_json,'$.text')='text'
       AND json_extract(m.payload_json,'$.feedback_for.answer_id')=a.id
       AND json_extract(m.payload_json,'$.feedback_for.view_history_id')=v.id

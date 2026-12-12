@@ -142,7 +142,7 @@ export function modelToolRequest(name: string, raw: unknown, onNormalized?: (val
     options = { max_chars: value.max_chars ?? defaults.read.content_default_chars, selection: { ...selection, ...(view ? { view } : {}) }, explicit: { ...(value.max_chars !== undefined ? { max_chars: value.max_chars } : {}), ...(value.selection !== undefined ? { selection: value.selection } : {}) } }
     input = { target: { kind: value.kind, id: value.id, ...(selection.revision !== undefined ? { expected_revision: selection.revision } : {}) }, ...(value.cursor !== undefined ? { cursor: value.cursor } : {}) }
   } else if (name === 'write') {
-    const structured = Object.hasOwn(value, 'input'), encoded = Object.hasOwn(value, 'input_json')
+    const structured = Object.hasOwn(value, 'input')
     if (structured && value.operation !== 'resource.create') reject('/input', 'Structured input is supported only for resource.create', 'Encode the object once in input_json and omit input.', 'INVALID_FIELD', 'Structured input is supported only for resource.create')
     const operation = { ...diagnosticContext(`write.${value.operation}`, 'operation_input', 'resubmit_tool_call'), layer: 'operation_input' as const }
     const decoded = structured ? value.input : decodeToolInput(value.input_json, inputField, operation, onNormalized)

@@ -1,4 +1,4 @@
-import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
+import { sendTestRequest } from '../helpers/submission-wire'
 import { expectLatestLearningRun, openPublishedContent, test, reflectionModelId } from '../helpers/desktop-learning-model'
 import { answerDesktopConfirmation } from '../helpers/desktop-confirmation'
 import { openSettings } from '../helpers/settings-ui'

@@ -1,4 +1,4 @@
-import { sendTestRequest, type TestHostRequest as HostRequest, type TestHostRequest } from '../helpers/submission-wire'
+import { sendTestRequest, type TestHostRequest } from '../helpers/submission-wire'
 import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
 import { openTaskRecords } from '../helpers/workspace-ui'
 import { _electron as electron, expect } from '@playwright/test'

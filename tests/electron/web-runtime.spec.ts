@@ -3,14 +3,12 @@ import { _electron as electron, expect, test, type ElectronApplication, type Pag
 import { randomUUID } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { createServer, type ServerResponse } from 'node:http'
+import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { Bundle } from '../../src/shared/contracts.generated'
-import type { ArtifactCandidate, ArtifactIndex, CompositionBatch, ExecutionScope, Outline, OutlineSection, Snapshot, WorkDependency } from '../../src/shared/types'
 import { chooseModel, configureModel } from '../helpers/settings-ui'
-import { frame, hostToolStream, modelServer, ROUTE_WORK, synthetic, textStream } from '../helpers/model-server'
+import { modelServer, synthetic, textStream } from '../helpers/model-server'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
 interface ProviderMessage { role: string; content: string | null; tool_calls?: unknown[] }

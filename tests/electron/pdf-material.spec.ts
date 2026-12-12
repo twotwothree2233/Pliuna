@@ -1,4 +1,4 @@
-import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
+import { sendTestRequest } from '../helpers/submission-wire'
 import { openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp, writeFile, readFile } from 'node:fs/promises'

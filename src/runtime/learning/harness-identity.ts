@@ -2,6 +2,7 @@ import type { HarnessRun } from '../harness/kernel'
 import type { HarnessRestoreScope } from '../harness/recovery'
 
 export const learningIdentity = { id: 'learning', version: 2 } as const
+export const practiceFeedbackSlot = 'practice-feedback'
 
 export function currentLearningRunSql(alias: string): string {
   return `${alias}.engine='harness' AND ${alias}.variant_id='${learningIdentity.id}' AND ${alias}.variant_version=${learningIdentity.version}`
@@ -51,6 +52,14 @@ export function workspaceActionSql(action: string): string {
 export const learningRestoreScope: HarnessRestoreScope = {
   action: `EXISTS (SELECT 1 FROM harness_runs h WHERE h.task_id=a.task_id AND h.id=json_extract(a.source_json,'$.harness.run_id') AND ${currentLearningRunSql('h')})`,
   call: workspacePluginWriteSql('c'),
+}
+
+// Bind confirmed feedback to its accepting request. Each reader keeps its own
+// eligibility checks: historical feedback can outlive the active run protocol.
+export function practiceFeedbackJoinsSql(reference: 'f.id' | 'm.id'): string {
+  return `JOIN requests q ON q.task_id=f.task_id AND q.id=f.request_id
+    JOIN harness_runs h ON h.task_id=q.task_id AND h.request_id=q.id
+    JOIN harness_delivery_receipts d ON d.run_id=h.id AND d.slot_key='${practiceFeedbackSlot}' AND d.business_ref=${reference}`
 }
 
 export function learningPageReceiptBindingSql(receipt: string, history: string): string {
