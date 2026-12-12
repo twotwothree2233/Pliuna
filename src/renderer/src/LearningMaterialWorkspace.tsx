@@ -1,5 +1,5 @@
 import { Component, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import type { LearningMaterial, LearningFragment, LearningFragmentRef, LearningMaterialFocus, LearningMaterialPage } from '../../shared/learning-presentation'
+import type { LearningMaterial, LearningFragment, LearningFragmentRef, LearningMaterialFocus, LearningMaterialPage, MaterialQuestion } from '../../shared/learning-presentation'
 import type { LearningSource } from '../../shared/types'
 import { materialHelpPurposes, type GuidanceState, type MaterialHelpPurpose } from '../../shared/learning-guidance'
 import { parseContentMarkup, renderContentMarkup, structuredTitleKey } from '../../shared/formatted-content'
@@ -12,7 +12,7 @@ import { MaterialExerciseBlock, type SelectedExercise } from './MaterialExercise
 import { MaterialBinaryPreview } from './MaterialBinaryPreview'
 import { WorkspaceIcon } from './WorkspaceIcon'
 
-export type MaterialLocation = { requestId?: string; documentId?: string; version?: string; blockId?: string; sectionKey?: string; questionRevision?: number; passive?: boolean; receiptId?: string }
+export type MaterialLocation = { requestId?: string; documentId?: string; version?: string; blockId?: string; sectionKey?: string; questionRevision?: number; passive?: boolean; receiptId?: string; transfer?: MaterialQuestion }
 type OutlineHeading = { id: string; blockId: string; key: string; title: string; depth: number }
 type OutlineNode = OutlineHeading & { children: OutlineNode[] }
 
@@ -40,7 +40,7 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
   const pageMaterial = catalog?.materials.find(item => location.documentId ? item.document_id === location.documentId : location.requestId && item.request_id === location.requestId)
   const material = targetKey ? located?.key === targetKey ? pageMaterial && located.material ? pageMaterial : located.material : pageMaterial : catalog?.materials[0]
   const materials = [...new Map([...(catalog?.materials ?? []), ...(material && !pageMaterial && targetKey ? [material] : [])].map(entry => [entry.document_id, entry])).values()]
-  const documentId = ready ? material?.document_id : undefined
+  const documentId = ready && !location.transfer ? material?.document_id : undefined
   // Each new receipt waits for a fresh current fragment before locating the block it published.
   const fragment = useLearningFragment(taskId, { material_id: documentId ?? '' }, !!documentId, cursor, location.version, location.receiptId)
   const historical = !!(location.version && material && location.version !== material.version)
@@ -54,7 +54,7 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
       const restored = { documentId: anchor.document_id, blockId: anchor.block_id, sectionKey: anchor.section_key }
       reading.current.set(anchor.document_id, restored)
       saved.current = JSON.stringify(anchor)
-      setLocation(current => current.documentId || current.requestId ? current : { ...restored, passive: true })
+      setLocation(current => current.documentId || current.requestId || current.transfer ? current : { ...restored, passive: true })
     }, () => undefined).finally(() => { if (live) setReady(true) })
     return () => { live = false; clearTimeout(positionTimer.current) }
   }, [taskId])
@@ -141,6 +141,12 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
     setDirectoryOpen(false)
   }
   useLayoutEffect(() => {
+    if (visible && location.transfer && lastTarget.current !== location && scroll.current) {
+      lastTarget.current = location
+      scroll.current.scrollTop = 0
+      scroll.current.querySelector<HTMLElement>('[data-transfer-question]')?.focus()
+      return
+    }
     if (!visible || !documentId || !fragment || lastTarget.current === location) return
     const area = scroll.current
     const { blockId, sectionKey, questionRevision } = location.blockId || historical ? location : reading.current.get(documentId) ?? location
@@ -186,7 +192,9 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
       </nav></>}
       <div className="workspace-scroll learning-scroll" ref={scroll} onScroll={rememberReading}>
         <div className="learning-reading material-reading" aria-label="学习材料">
-          {documentId && material ? <MaterialDocument key={documentId} material={material} fragment={fragment} markup={parsed.markup} taskId={taskId} cursor={cursor} modelId={modelId} writable={writable && !historical} onAsk={historical ? undefined : onAsk} onAnswer={historical ? undefined : onAnswer} locateRequest={locateRequest} blockTarget={location} onExportFeedback={onExportFeedback} />
+          {location.transfer ? <article data-transfer-question tabIndex={-1} key={location.transfer.document_id}>
+            <MaterialExerciseBlock task={taskId} question={location.transfer} modelId={modelId} cursor={cursor} active={writable} onAnswer={onAnswer} locateRequest={locateRequest} onExportFeedback={onExportFeedback} />
+          </article> : documentId && material ? <MaterialDocument key={documentId} material={material} fragment={fragment} markup={parsed.markup} taskId={taskId} cursor={cursor} modelId={modelId} writable={writable && !historical} onAsk={historical ? undefined : onAsk} onAnswer={historical ? undefined : onAnswer} locateRequest={locateRequest} blockTarget={location} onExportFeedback={onExportFeedback} />
             : unavailable && <p role="status">这份材料已不可用。请从目录选择其他材料。</p>}
         </div>
       </div>

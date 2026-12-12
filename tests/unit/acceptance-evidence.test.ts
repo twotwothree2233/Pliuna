@@ -53,14 +53,14 @@ it('checks insertion landmarks from the confirmed document independently of the 
   expect(deliveryFacts(item, inserted)).toMatchObject({ status: 'pass', contentMatches: true })
   expect(deliveryFacts(item, { ...inserted, after: [doc('2', `${item.blocks[0]}\n\nNew detail.`)] })).toMatchObject({ status: 'fail', kind: 'wrong_content', delivery: 'delivered' })
   expect(deliveryFacts(item, { ...inserted, after: [doc('2', '## Topic\n\nNew detail.\n\n## Next\n\nLater.\n\nOriginal.')] }))
-    .toMatchObject({ status: 'fail', kind: 'wrong_content', delivery: 'delivered' })
+    .toMatchObject({ status: 'fail', kind: 'wrong_effect', unintended: true, delivery: 'delivered' })
   expect(deliveryFacts(item, { ...inserted, after: [doc('2', '## Topic\n\nNew detail.\n\nOriginal.\n\n## Next\n\nLater.')] }))
     .toMatchObject({ status: 'fail', kind: 'wrong_content', delivery: 'delivered' })
   expect(deliveryFacts({ ...item, terms: ['Original'] }, inserted)).toMatchObject({ status: 'fail', kind: 'wrong_content' })
   const mixed = { ...inserted, after: [doc('2', '## Topic\n\nOriginal.\n\nNew detail.\n\n## Next\n\nLater.\n\nOther.')],
     edits: [{ input: { documentId: 'document', edits: [{ type: 'replace' }, { type: 'insert' }] }, outcome: { state: 'committed',
       document: { documentId: 'document', version: '2' }, landings: [{ edit: 1, blockId: 'body', range: { start: 51, end: 57, unit: 'utf16' } }] } }] }
-  expect(deliveryFacts(item, mixed)).toMatchObject({ status: 'fail', kind: 'wrong_content' })
+  expect(deliveryFacts(item, mixed)).toMatchObject({ status: 'fail', kind: 'wrong_effect', unintended: true })
 })
 
 it('accepts a durable ordinary clarification unless the case explicitly expects a waiting work item', () => {

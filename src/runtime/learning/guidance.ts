@@ -9,11 +9,12 @@ import { ContentService } from '../harness/content-service'
 import type { ContentAuthority } from '../harness/structured-content'
 import { confirmedHarnessAnswerSql } from '../runner/conversation'
 import { currentWorkspacePageSql } from './harness-identity'
+import type { LearningResume } from '../../shared/learning-continuity'
 import type { LearningMaterials } from './materials'
 
 type Question = NonNullable<Extract<GuidanceSelection, { kind: 'new' }>['question']>
 type ObjectRow = { id: string; task_id: string; origin_request_id: string; generation: number; mode: HelpMode; goal: string; source: string | null; question: string | null; state: string }
-type MaterialTarget = { text: string; refs: SourceRef[]; exercise?: { canReveal: boolean; solution?: string } }
+type MaterialTarget = { text: string; refs: SourceRef[]; exercise?: { canReveal: boolean; solution?: string; transfer?: boolean } }
 type Candidate = { id: string; object_id: string; purpose: CandidatePurpose; request_id: string; opened: number; provided_at: number | null; opened_at: number | null; ready_at: number | null; run_state: string | null; request_state: string | null }
 export type BoundGuidance = { object_id: string; mode: HelpMode; material_scope?: 'target'; attempt?: 'chat' | 'transfer'; method?: string; transfer_question?: string }
 export type Preparation = { object_id: string; purpose: CandidatePurpose; candidate_id: string; explicit?: true }
@@ -147,7 +148,7 @@ export class LearningGuidance {
       ...(selected?.attempt ? { attempt: selected.attempt, ...(selected.method ? { method: selected.method } : {}), ...(transfer ? { transfer_question: transfer } : {}) } : {}) }
   }
 
-  resumePoint(task: string, object: string): { object_id: string; available: boolean; origin_request_id?: string; origin_message_id?: string; selection?: GuidanceSelection; material_question?: MaterialQuestion } {
+  resumePoint(task: string, object: string): Omit<LearningResume, 'note'> {
     const row = this.object(task, object)
     if (!row) return { object_id: object, available: false }
     try {
@@ -155,9 +156,11 @@ export class LearningGuidance {
       const selection: GuidanceSelection = { kind: 'new', mode: row.mode, ...(source ? { source: { resource_id: source.resource_id, version: source.version,
         start: source.start_offset, end: source.end_offset, ...(source.pdf ? { pdf: source.pdf } : {}) } } : {}), ...(row.question ? { question: JSON.parse(row.question) as Question } : {}) }
       const origin = this.db.prepare("SELECT json_extract(input_json,'$.user_record_id') FROM requests WHERE task_id=? AND id=?").pluck().get(task, row.origin_request_id) as string | undefined
-      const material_question = row.state === 'material' && this.materialTarget(row)?.exercise
+      const exercise = row.state === 'material' ? this.materialTarget(row)?.exercise : undefined
+      const question = exercise
         ? this.db.prepare('SELECT document_id,block_id,block_revision AS question_revision FROM learning_material_help_targets WHERE object_id=?').get(object) as MaterialQuestion | undefined : undefined
-      return { object_id: object, available: true, ...(material_question ? { material_question } : {}), origin_request_id: row.origin_request_id, ...(origin ? { origin_message_id: origin } : {}), selection }
+      const target = !question ? {} : exercise?.transfer ? { transfer_question: question } : { material_question: question }
+      return { object_id: object, available: true, ...target, origin_request_id: row.origin_request_id, ...(origin ? { origin_message_id: origin } : {}), selection }
     } catch { return { object_id: object, available: false } }
   }
 

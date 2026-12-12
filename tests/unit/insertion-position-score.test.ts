@@ -150,3 +150,51 @@ it('rejects edits outside the requested gap even when the inserted block is corr
     expect(deliveryFacts(fixture, { ...row, after })).toMatchObject({ status: 'fail', unintended: true, kind: 'wrong_effect', insertionPlacement: 'correct' })
   }
 })
+
+it('checks protected exercise data independently of visible text and placement keywords', () => {
+  const fixture = { id: 'protected', action: 'insert', blocks: ['First', 'Second', 'Keep'], afterAnchor: 'First', beforeAnchor: 'Second', terms: ['Example'] }
+  const first = { id: 'first', fallback: 'First' }, second = { id: 'second', fallback: 'Second' }
+  const keep = { id: 'exercise', kind: 'exercise', revision: 1, fallback: 'Keep', body: { label: 'Check', question: 'Keep' } }
+  const added = { id: 'added', fallback: 'Example' }
+  const version = { documentId: 'doc', version: '2', blocks: [first, added, second, keep] }
+  const row = { request: { run_state: 'completed' }, replies: [], before: [{ document_id: 'doc', version: '1', blocks: [first, second, keep] }],
+    receipts: [{ id: 'commit', confirmed: true, result: { kind: 'material', document_id: 'doc', version: '3' } }], placementEvidence: { versions: [version] },
+    edits: [{ input: { documentId: 'doc', edits: [{ type: 'insert' }] }, outcome: { state: 'committed', document: { documentId: 'doc', version: '2' }, landings: [{ edit: 0, blockId: 'added' }] } },
+      { input: { documentId: 'doc', edits: [{ type: 'replace', blockId: 'exercise' }] }, outcome: { state: 'committed', document: { documentId: 'doc', version: '3' } } }] }
+  for (const changed of [{ ...keep, revision: 2, body: { ...keep.body, label: 'Changed', reveal: 'after_submit' } },
+    { ...keep, revision: 2, fallback: 'Removed original' }, { ...keep, revision: 2, body: undefined }]) {
+    const after = [{ document_id: 'doc', version: '3', blocks: [first, added, second, changed] }]
+    expect(deliveryFacts(fixture, { ...row, after })).toMatchObject({ status: 'fail', kind: 'wrong_effect', unintended: true, insertionPlacement: 'correct' })
+    expect(deliveryFacts({ ...fixture, terms: ['missing'] }, { ...row, after })).toMatchObject({ kind: 'wrong_effect', unintended: true })
+  }
+})
+
+it('maps an inline insertion through another insertion before the confirmed fragment rewrite', () => {
+  const fixture = { id: 'chain', blocks: ['## First', '## Second'], afterHeading: '## First', beforeHeading: '## Second', terms: ['Example'] }
+  const doc = (revision: number, middle: string) => ({ document_id: 'doc', documentId: 'doc', version: String(revision),
+    blocks: [{ id: 'body', revision, fallback: `## First\n\n${middle}## Second` }] })
+  const inserted = doc(2, 'Placeholder\n\n'), shifted = doc(3, 'Context\n\nPlaceholder\n\n')
+  const insert = (snapshot: ReturnType<typeof doc>, text: string) => {
+    const start = snapshot.blocks[0]!.fallback.indexOf(text)
+    return { input: { documentId: 'doc', edits: [{ type: 'insert' }] }, outcome: { state: 'committed', document: { documentId: 'doc', version: snapshot.version },
+      landings: [{ edit: 0, blockId: 'body', range: { start, end: start + text.length, unit: 'utf16' } }] } }
+  }
+  const start = shifted.blocks[0]!.fallback.indexOf('Placeholder')
+  const row = { request: { run_state: 'completed' }, before: [doc(1, '')], after: [doc(4, 'Context\n\nExample\n\n')],
+    placementEvidence: { versions: [inserted, shifted], fragmentChanges: [{ document_id: 'doc', block_id: 'body', revision: 4, start, old_end: start + 11, new_end: start + 7 }] },
+    edits: [insert(inserted, 'Placeholder'), insert(shifted, 'Context'), { input: { documentId: 'doc', edits: [{ type: 'replace_fragment', blockId: 'body' }] },
+      outcome: { state: 'committed', document: { documentId: 'doc', version: '4' } } }] }
+  expect(insertionAssessment(fixture, row)).toEqual({ placement: 'wrong', delivery: 'correct' })
+  expect(insertionAssessment(fixture, { ...row, edits: [row.edits[0], row.edits[2]] }).delivery).not.toBe('correct')
+})
+
+it('does not attribute a peer’s identical wording at another position to the original insertion', () => {
+  const fixture = { id: 'peer', action: 'insert', blocks: ['First', 'Second', 'Keep'], afterAnchor: 'First', beforeAnchor: 'Second', terms: ['Example'] }
+  const doc = (revision: number, fallback: string) => ({ document_id: 'doc', documentId: 'doc', version: String(revision), blocks: [{ id: 'body', revision, fallback }] })
+  const original = doc(1, 'First\nSecond\nKeep'), inserted = doc(2, 'First\nSecond\nKeep\n\nExample'), peer = doc(3, 'First\n\nExample\n\nSecond\nKeep')
+  const row = { request: { run_state: 'completed' }, replies: [], before: [original], after: [peer], placementEvidence: { versions: [inserted] },
+    receipts: [{ id: 'final', confirmed: true, result: { kind: 'material', document_id: 'doc', version: '3' } }],
+    edits: [{ input: { documentId: 'doc', edits: [{ type: 'insert' }] }, outcome: { state: 'committed', document: { documentId: 'doc', version: '2' },
+      landings: [{ edit: 0, blockId: 'body', range: { start: 19, end: 26, unit: 'utf16' } }] } }] }
+  expect(deliveryFacts(fixture, row)).toMatchObject({ insertionPlacement: 'wrong', status: 'fail', contentMatches: false })
+})

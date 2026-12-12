@@ -1021,32 +1021,39 @@ function App() {
     if (!snapshot || !canLeave()) return
     setMaterialTarget({ task: snapshot.task.id, location }); navigateTab('learning')
   }
-  async function locateLearningPoint(point: LearningResume) {
-    if (!snapshot) return
-    const task_id = snapshot.task.id, turn = generation.current
-    const question = point.material_question
-    const page = !question && point.origin_request_id ? await request<LearningMaterialPage>({ type: 'host.learning.materials', task_id, request_id: point.origin_request_id }) : undefined
-    if (turn !== generation.current || installedSnapshot.current?.runtime_epoch !== snapshot.runtime_epoch) return
-    const material = page && point.origin_request_id ? page.materials[0] : undefined
-    if (question || material) {
-      if (!canLeave()) return
-      const location = question ? { documentId: question.document_id, blockId: question.block_id, questionRevision: question.question_revision } : { documentId: material!.document_id }
-      setMaterialTarget({ task: task_id, location }); navigateTab('learning')
-    } else if (point.origin_message_id) {
-      setAgentTarget({ key: flowKey, target: { messageId: point.origin_message_id } }); workspace.current?.showAgent()
-    } else throw Error('Learning location unavailable')
+  function beginLearningNavigation() {
+    const turn = ++navigation.current, selection = generation.current
+    return () => !!snapshot && turn === navigation.current && selection === generation.current &&
+      snapshot.task.id === selected.current && snapshot.runtime_epoch === installedSnapshot.current?.runtime_epoch
+  }
+  function beginLocate() {
+    const active = beginLearningNavigation()
+    return async (point: LearningResume) => {
+      if (!snapshot || !active()) return false
+      const task_id = snapshot.task.id, question = point.material_question, transfer = point.transfer_question
+      const page = !question && !transfer && point.origin_request_id ? await request<LearningMaterialPage>({ type: 'host.learning.materials', task_id, request_id: point.origin_request_id }) : undefined
+      if (!active()) return false
+      const material = page?.materials[0]
+      if (transfer || question || material) {
+        if (!canLeave()) return false
+        const location = transfer ? { transfer } : question ? { documentId: question.document_id, blockId: question.block_id, questionRevision: question.question_revision } : { documentId: material!.document_id }
+        setMaterialTarget({ task: task_id, location }); navigateTab('learning')
+      } else if (point.origin_message_id) {
+        setAgentTarget({ key: flowKey, target: { messageId: point.origin_message_id } }); workspace.current?.showAgent()
+      } else return false
+      return true
+    }
   }
   async function openLearningPage(page: NonNullable<TaskMessage['learning_page']>) {
     if (!snapshot || !canLeave()) return
-    const { task: {id: task_id}, runtime_epoch } = snapshot, turn = ++navigation.current, selection = generation.current
-    const active = () => turn === navigation.current && selection === generation.current && runtime_epoch === installedSnapshot.current?.runtime_epoch
+    const task_id = snapshot.task.id, active = beginLearningNavigation()
     try {
       const version = await request<PublishedFlowContent>({ type: 'host.learning.view', task_id, history_id: page.history_id, revision: page.revision })
       if (!active() || !canLeave()) return
       setFlowContent(version); navigateTab('flow-content')
     } catch (error) { if (active()) setError(String(error)) }
   }
-  return <SubmissionWorkspace.Provider value={{ epoch: snapshot?.runtime_epoch ?? '', generation: snapshot?.workspace_generation ?? '', locateResume: locateLearningPoint }}><WorkspaceLayout ref={workspace} nativeMac={desktopPlatform() === 'darwin' && Boolean(window.pliuna) && window.pliuna.transport !== 'web'}
+  return <SubmissionWorkspace.Provider value={{ epoch: snapshot?.runtime_epoch ?? '', generation: snapshot?.workspace_generation ?? '', beginLocate }}><WorkspaceLayout ref={workspace} nativeMac={desktopPlatform() === 'darwin' && Boolean(window.pliuna) && window.pliuna.transport !== 'web'}
     taskInert={Boolean(snapshot && organization?.archiveTaskId === snapshot.task.id)} agentPending={reviewCount}
     header={<><b className="window-brand">Pliuna</b><PaneToggle side="left" /><div className="window-tools"><SettingsShortcut open={() => void settings()} /><PaneToggle side="right" pending={reviewCount} /></div></>}
     sidebar={<>
@@ -1126,7 +1133,7 @@ function App() {
       {tab === 'execution' && <ExecutionHistory key={snapshot.task.id} snapshot={snapshot} />}
     </div></> : <div className="workspace-scroll"><section className="workspace-start"><header><span className="eyebrow">本地工作空间</span><h1>{tasks.length ? '选择任务' : '尚无任务'}</h1><p>{tasks.length ? '从左侧选择已有任务，或新建任务。打开任务不会自动运行 Agent。' : '先配置主模型，再创建任务并发送消息。内容、任务数据、作答和执行记录分别保存。'}</p></header><div className="start-actions"><button className="primary" onClick={newTask}>{tasks.length ? '新建任务' : '创建第一个任务'}</button><button onClick={() => void settings('models')}>配置模型与审批</button></div><dl className="workspace-readiness"><div><dt>主模型</dt><dd>{readyModels.length ? `${readyModels.length} 个已配置` : '未配置 · 不自动联网'}</dd></div><div><dt>审批</dt><dd>{models.approval.mode === 'manual' ? '手动批准具体动作' : '独立辅助审批'}</dd></div><div><dt>可用入口</dt><dd>任务内容 / 数据 / 材料 / 作答 / 请求与执行记录</dd></div><div><dt>计算能力</dt><dd>Monty · 通过工具发现可用性</dd></div></dl></section></div>}</>}
     agent={<><AgentPanel onOpenMaterial={openMaterial} onOpenPage={page => void openLearningPage(page)} onReplyToQuestion={snapshot ? id => { selectExercise(undefined); editComposerLinks(snapshot.task.id, { material: undefined, clarification: id }); focusComposer() } : undefined} key={flowKey || 'no-task'} snapshot={snapshot} run={run} locate={agentTarget?.key === flowKey ? agentTarget.target : undefined} queue={taskQueue} openQueue={openQueue} busy={busy} onOpenContent={openPublished} onFlow={openFlow} act={act} onConfirmSurface={update => void completeSurface(update, true)} onShowFlow={() => openFlow()} modelId={modelId} learning={snapshot && models.features?.learning_harness ? {
-      locate: locateLearningPoint, continueWith: object_id => { selectExercise(undefined); editComposerLinks(snapshot.task.id, { clarification: undefined, material: undefined, guidance: { kind: 'continue', object_id } }); focusComposer() },
+      continueWith: object_id => { selectExercise(undefined); editComposerLinks(snapshot.task.id, { clarification: undefined, material: undefined, guidance: { kind: 'continue', object_id } }); focusComposer() },
     } : undefined} />{requestComposer}</>}
     footer={<><span className={connected ? 'online' : ''}>{connected ? '● 运行时已连接' : '○ 未连接运行时'}</span><span>本地运行</span><span>{snapshot ? `${snapshot.views.length} 个内容单元 · ${snapshot.task_data.total} 个数据对象 · ${snapshot.answer_total} 份作答` : `${tasks.length} 个本地任务`}</span></>}
   >

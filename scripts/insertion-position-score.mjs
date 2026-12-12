@@ -1,3 +1,5 @@
+import { isDeepStrictEqual } from 'node:util'
+
 function indexVersion(test, snapshot) {
   if (!Array.isArray(snapshot?.blocks)) return
   const blocks = new Map()
@@ -6,7 +8,7 @@ function indexVersion(test, snapshot) {
     const value = block.fallback ?? block.body?.text ?? block.body?.question ?? block.body?.fallback
     if (!block.id || blocks.has(block.id) || typeof value !== 'string') return
     if (blocks.size) text += '\n\n'
-    blocks.set(block.id, { offset: text.length, text: value, revision: block.revision })
+    blocks.set(block.id, { offset: text.length, text: value, revision: block.revision, raw: block })
     text += value
   }
   return { blocks, gap: insertionGap(test, text) }
@@ -24,20 +26,56 @@ function readLanding(original, version, landing) {
   return { block, start, text: block.text.slice(start, end) }
 }
 
+function insertionOffsets(previous, next, range) {
+  const delta = next.length - previous.length
+  if (delta <= 0) return
+  let first = 0, last = previous.length
+  if (range) {
+    if (range.unit !== 'utf16' || !Number.isSafeInteger(range.start) || !Number.isSafeInteger(range.end) ||
+        range.start < 0 || range.start >= range.end || range.end > next.length || range.end - range.start > delta) return
+    first = Math.max(first, range.end - delta)
+    last = Math.min(last, range.start)
+  }
+  if (next.slice(0, first) !== previous.slice(0, first) || next.slice(last + delta) !== previous.slice(last)) return
+  const limit = last
+  while (last > first && previous[last - 1] === next[last - 1 + delta]) last--
+  let prefix = first
+  while (prefix < limit && previous[prefix] === next[prefix]) prefix++
+  if (last <= prefix) return { earliest: last, latest: prefix, delta }
+}
+
+function shiftPastInsertion(previous, next, start, end, range) {
+  const offsets = insertionOffsets(previous, next, range)
+  if (!offsets) return
+  if (offsets.latest <= start) return start + offsets.delta
+  if (offsets.earliest >= end) return start
+}
+
 function revisedAddition(part, landing, changes, current) {
   let { block, start, text } = part
+  if (block === current) return { start, text }
   for (const change of changes) {
     const next = change.block
     if (!next || next.revision <= block.revision) continue
     if (next.revision !== block.revision + 1) return
-    if (!landing.range) text = next.text
+    if (change.range) {
+      const shifted = shiftPastInsertion(block.text, next.text, start, start + text.length, change.range)
+      if (shifted === undefined) return
+      start = shifted
+    } else if (!landing.range) text = next.text
     else {
       const end = start + text.length
       const fragment = change.fragment
       if (fragment) {
         const { start: from, old_end, new_end } = fragment
-        if (from < start || old_end > end || from >= old_end || from >= new_end ||
+        if (from < 0 || from >= old_end || from >= new_end || old_end > block.text.length || new_end > next.text.length ||
             block.text.slice(0, from) !== next.text.slice(0, from) || block.text.slice(old_end) !== next.text.slice(new_end)) return
+        if (old_end <= start || from >= end) {
+          if (old_end <= start) start += new_end - old_end
+          block = next
+          continue
+        }
+        if (from < start || old_end > end) return
       }
       const prefix = block.text.slice(0, start), suffix = block.text.slice(end)
       if (!next.text.startsWith(prefix) || !next.text.endsWith(suffix) || prefix.length + suffix.length >= next.text.length) return
@@ -48,18 +86,33 @@ function revisedAddition(part, landing, changes, current) {
     block = next
   }
   if (block.revision === current.revision && block.text === current.text) return { start, text }
+  if (landing.range && current.revision === block.revision + 1) {
+    const shifted = shiftPastInsertion(block.text, current.text, start, start + text.length)
+    if (shifted !== undefined) return { start: shifted, text }
+  }
 }
 
-function preservesOriginal(test, original, final) {
+function preservesOriginal(test, original, final, misplaced) {
   const before = indexVersion(test, original)
   if (!before?.gap || !final.gap) return false
-  const protectedBlocks = version => Array.from(version.blocks, ([id, block]) => {
-    const start = Math.max(0, version.gap.start - block.offset)
-    const end = Math.max(0, version.gap.end - block.offset)
-    if (!before.blocks.has(id) && inside(version.gap, block, 0, block.text.length)) return null
-    return [id, block.text.slice(0, start), block.text.slice(end)]
-  }).filter(Boolean)
-  return JSON.stringify(protectedBlocks(before)) === JSON.stringify(protectedBlocks(final))
+  const originalIds = [...before.blocks.keys()]
+  if (!isDeepStrictEqual(originalIds, [...final.blocks.keys()].filter(id => before.blocks.has(id)))) return false
+  for (const [id, block] of final.blocks) {
+    const prior = before.blocks.get(id)
+    if (!prior) {
+      if (!misplaced.has(id) && !inside(final.gap, block, 0, block.text.length)) return false
+      continue
+    }
+    if (isDeepStrictEqual(prior.raw, block.raw)) continue
+    if ((prior.raw.kind ?? prior.raw.body?.kind ?? 'markdown') !== 'markdown' ||
+        (block.raw.kind ?? block.raw.body?.kind ?? 'markdown') !== 'markdown' || prior.raw.title !== block.raw.title) return false
+    if (misplaced.has(id) && insertionOffsets(prior.text, block.text)) continue
+    const start = before.gap.start - prior.offset, end = before.gap.end - prior.offset
+    if (start > prior.text.length || end < 0 || block.text.length <= prior.text.length) return false
+    if (prior.text.slice(0, Math.max(0, start)) !== block.text.slice(0, Math.max(0, final.gap.start - block.offset)) ||
+        prior.text.slice(Math.max(0, end)) !== block.text.slice(Math.max(0, final.gap.end - block.offset))) return false
+  }
+  return true
 }
 
 export function insertionAssessment(test, row) {
@@ -86,16 +139,18 @@ export function insertionAssessment(test, row) {
   const changes = new Map()
   for (const { input, outcome } of commits) {
     if (outcome.document?.documentId !== original.document_id) continue
-    for (const edit of input.edits) {
-      if (!['replace', 'replace_fragment'].includes(edit.type)) continue
-      const block = versionOf(outcome.document.version)?.blocks.get(edit.blockId)
+    for (const [ordinal, edit] of input.edits.entries()) {
+      const inline = edit.type === 'insert' && outcome.landings?.find(landing => landing.edit === ordinal && landing.range)
+      if (!inline && !['replace', 'replace_fragment'].includes(edit.type)) continue
+      const blockId = inline ? inline.blockId : edit.blockId
+      const block = versionOf(outcome.document.version)?.blocks.get(blockId)
       const fragment = row.placementEvidence?.fragmentChanges?.find(change => change.document_id === original.document_id &&
-        change.block_id === edit.blockId && change.revision === block?.revision)
-      if (!changes.has(edit.blockId)) changes.set(edit.blockId, [])
-      changes.get(edit.blockId).push({ block, fragment })
+        change.block_id === blockId && change.revision === block?.revision)
+      if (!changes.has(blockId)) changes.set(blockId, [])
+      changes.get(blockId).push({ block, fragment, range: inline?.range })
     }
   }
-  const placed = [], delivered = []
+  const placed = [], delivered = [], misplaced = new Set()
   let incomplete = false, ambiguous = false
   for (const { document, landings } of insertions) {
     if (document?.documentId !== original.document_id || !document.version || !landings?.length) { incomplete = true; continue }
@@ -107,26 +162,18 @@ export function insertionAssessment(test, row) {
       if (inside(committed.gap, part.block, part.start, part.text.length)) placed.push(part.text)
       const current = final.blocks.get(landing.blockId)
       if (!current) continue
-      let { start, text } = part
-      if (current.text !== part.block.text) {
-        if (current.revision === part.block.revision) { ambiguous = true; continue }
-        start = current.text.indexOf(text)
-        if (start < 0) {
-          const addition = revisedAddition(part, landing, changes.get(landing.blockId) ?? [], current)
-          if (!addition) continue
-          start = addition.start
-          text = addition.text
-        } else if (start !== current.text.lastIndexOf(text)) {
-          ambiguous = true; continue
-        }
-      }
+      if (current.revision === part.block.revision && current.text !== part.block.text) { ambiguous = true; continue }
+      const addition = revisedAddition(part, landing, changes.get(landing.blockId) ?? [], current)
+      if (!addition) continue
+      const { start, text } = addition
       if (inside(final.gap, current, start, text.length)) delivered.push({ offset: current.offset + start, text })
+      else misplaced.add(landing.blockId)
     }
   }
   const verdict = (parts, unknown) => matchesTerms(test, parts.join('\n')) ? 'correct' : unknown ? 'unsettled' : 'wrong'
   delivered.sort((left, right) => left.offset - right.offset)
   const placement = verdict(placed, incomplete), delivery = verdict(delivered.map(part => part.text), incomplete || ambiguous)
-  if (delivery === 'correct' && !preservesOriginal(test, original, final)) return { placement, delivery: 'wrong', unintended: true }
+  if (!preservesOriginal(test, original, final, delivered.length ? new Set() : misplaced)) return { placement, delivery: 'wrong', unintended: true }
   return { placement, delivery }
 }
 

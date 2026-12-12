@@ -8,6 +8,8 @@ import { join } from 'node:path'
 import type { HostResponse, LearningFormFeedbackPage, Snapshot, TaskMessagePage } from '../../src/shared/types'
 import type { LearningContinuityReceipt, LearningContinuityView } from '../../src/shared/learning-continuity'
 import type { GuidanceState } from '../../src/shared/learning-guidance'
+import type { LearningMaterialPage, MaterialQuestion } from '../../src/shared/learning-presentation'
+import type { PracticeState } from '../../src/shared/learning-practice'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { reflectionBundle } from '../helpers/desktop-learning-model'
 import { chooseModel } from '../helpers/settings-ui'
@@ -22,21 +24,26 @@ test('chat tutoring restores its review and exact form feedback after lost recei
   const formalPrompt = '生成可提交的原题。', question = '用自己的话解释计数的基准。', response = '从选定的零点计数。', draftOnly = '仅保存为草稿的内容。'
   const formalFeedback = '这条反馈对应正式提交的基准题。'
   const waitPrompt = '等我正式提交，然后只反馈原题。'
+  const exercisePrompt = '在学习材料里放一道练习。'
   const feedbackInputs: unknown[] = []
   const upstream = await modelServer(({ body }, res) => {
     if (synthetic(body, res)) return
     const entries = body.messages as { role: string; content?: string; tool_call_id?: string }[]
-    const known = [topic, attempt, added, formalPrompt, waitPrompt]
+    const known = [topic, attempt, added, formalPrompt, waitPrompt, exercisePrompt]
     const current = entries.filter(item => item.role === 'user' && known.includes(item.content ?? '')).at(-1)?.content
     const receipt = (id: string) => {
       const result = entries.find(item => item.role === 'tool' && item.tool_call_id === id)
       return result && JSON.parse(result.content ?? '{}')
     }
-    if (entries.some(item => item.role === 'system' && item.content?.includes('Prepare only the named optional help'))) {
+    if (entries.some(item => item.role === 'system' && item.content?.includes('Use deliver_learning_reply with candidate'))) {
       if (receipt('prep')) return textStream(res, '')
       const target = entries.find(item => item.role === 'user' && item.content?.startsWith('{"learning_target"'))?.content
       const purpose = target && JSON.parse(target).learning_target
       return toolStream(res, 'deliver_learning_reply', { delivery: 'candidate', text: purpose === 'transfer' ? transfer : purpose === 'hint' ? hint : secret }, '', 'prep')
+    }
+    if (current === exercisePrompt) {
+      if (receipt('exercise')) return textStream(res, '')
+      return toolStream(res, 'publish_learning_material', { title: '基准练习', blocks: [{ kind: 'exercise', label: '原练习', question }] }, '', 'exercise')
     }
     if (current === topic) {
       if (receipt('explain')) return textStream(res, '')
@@ -103,7 +110,7 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     const capture: { input?: HostRequest; result?: HostResponse } = {}
     await page.route('**/_pliuna/request', async route => {
       const input = route.request().postDataJSON()
-      if (capture.input || !matches(input)) return route.continue()
+      if (capture.input || !matches(input)) return route.fallback()
       capture.input = input
       capture.result = await (await route.fetch()).json()
       if (error) await route.fulfill({ status: 500, json: { ok: false, error } })
@@ -264,6 +271,26 @@ test('chat tutoring restores its review and exact form feedback after lost recei
         }
         await openPanel()
       }
+      if (recovery === 'reopen') {
+        let release!: () => void, pending = false
+        const gate = new Promise<void>(resolve => { release = resolve })
+        await page.route('**/_pliuna/request', async route => {
+          const input = route.request().postDataJSON()
+          if (input.type !== 'host.learning.materials' || !input.request_id || pending) return route.fallback()
+          pending = true
+          await gate
+          await route.fulfill({ response: await route.fetch() })
+        })
+        try {
+          await panel().getByRole('button', { name: '核对原操作' }).click()
+          await expect.poll(() => pending).toBe(true)
+          await panel().getByRole('button', { name: '关闭弹窗' }).click()
+          await page.locator('#tab-resources').click()
+        } finally { release() }
+        await openPanel()
+        await expect(panel().getByRole('button', { name: '核对原操作' })).toBeEnabled()
+        await expect(page.locator('#tab-resources')).toHaveAttribute('aria-selected', 'true')
+      }
       await panel().getByRole('button', { name: '核对原操作' }).click()
       await expect(panel()).toBeHidden()
       await expect(content().getByRole('article', { name: '学习请求' }).filter({ hasText: topic })).toBeFocused()
@@ -332,6 +359,49 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     await call({ type: 'host.learning.continuity', task_id: task, action: 'review.cancel', plan_id: prior.id, revision: prior.revision + 1, expected_epoch, operation_key: randomUUID() })
     expect((await history()).reviews).toMatchObject([{ revision: prior.revision + 2, status: 'cancelled', available: true }])
     expect((await history()).facts.map(fact => fact.kind).sort()).toEqual(['formal', 'recall', 'self-assessment', 'transfer'])
+    const published = await submit(exercisePrompt, { learning_workspace: { delivery: 'material' } })
+    await expect.poll(async () => (await state(published.request_id)).run_state).toBe('completed')
+    const catalog = () => call<LearningMaterialPage>({ type: 'host.learning.materials', task_id: task })
+    const material = (await catalog()).materials[0]!
+    const practice = { type: 'host.learning.practice' as const, task_id: task, question: { document_id: material.document_id, block_id: 'block-1', question_revision: 1 } }
+    const candidate_id = randomUUID()
+    await call({ ...practice, action: 'help', purpose: 'transfer', operation_key: candidate_id, model_config_id: model })
+    await expect.poll(async () => (await call<PracticeState>({ ...practice, action: 'view' })).help?.help.transfer?.state).toBe('opened')
+    const variant = await call<{ question: MaterialQuestion }>({ ...practice, action: 'transfer.open', candidate_id })
+    const reviewed = await call<{ object_id: string }>({ ...practice, ...variant, action: 'review' })
+    const command = { type: 'host.learning.continuity' as const, task_id: task, expected_epoch, object_id: reviewed.object_id }
+    await call({ ...command, action: 'review.schedule', label: '变式复习', due_at: 0, operation_key: randomUUID() })
+    await call({ ...command, action: 'resume.save', note: '回到变式', operation_key: randomUUID() })
+    await app!.close(); await start()
+    await page.getByRole('button', { name: /接续与回执验收/ }).first().click()
+    await openPanel()
+    const plan = panel().getByRole('listitem').filter({ hasText: '变式复习' })
+    await plan.getByRole('button', { name: '直接查看' }).click()
+    await plan.getByRole('button', { name: '定位原题' }).click()
+    const exercise = page.locator('#learning-panel').getByRole('region', { name: '变式练习' })
+    await expect(exercise).toContainText(transfer)
+    expect((await catalog()).materials.map(entry => entry.document_id)).toEqual([material.document_id])
+    await page.locator('#tab-surface').click()
+    let releaseSave!: () => void
+    const saved = new Promise<void>(resolve => { releaseSave = resolve })
+    await page.route('**/_pliuna/request', async route => {
+      if (route.request().postDataJSON().type === 'draft.save') await saved
+      await route.continue()
+    })
+    try {
+      await page.getByLabel('你的想法').fill('尚未保存的输入')
+      await openPanel()
+      const dropped = await dropAfterCommit(input => input.type === 'host.learning.continuity' && input.action === 'resume.open')
+      await panel().getByRole('button', { name: '回到续学点' }).click()
+      await expect.poll(() => dropped.result?.ok).toBe(true)
+      await panel().getByRole('button', { name: '核对原操作' }).click()
+      await expect(panel()).toContainText('请再次核对')
+      await expect(page.locator('#tab-surface')).toHaveAttribute('aria-selected', 'true')
+    } finally { releaseSave() }
+    await expect(page.locator('.managed').getByRole('status')).toContainText('已保存')
+    await panel().getByRole('button', { name: '核对原操作' }).click()
+    await expect(panel()).toBeHidden()
+    await expect(exercise).toBeVisible()
     await info.attach('form-and-continuity-submission', { contentType: 'application/json', body: JSON.stringify({
       abandoned_key: answers[0]!.request_key, accepted_key: request_key, intent_key: identity.intent_key,
       ui_submit_attempts: answers.length, explicit_late_probe: 1, feedback_inputs: feedbackInputs.length,

@@ -11,7 +11,6 @@ import { RecordBrowser, viewTitle } from './TaskInspector'
 import type { RequestQueueState } from './task-status'
 import { TaskReply } from './TaskReply'
 import { LearningContinuityPanel } from './LearningContinuity'
-import type { LearningResume } from '../../shared/learning-continuity'
 import type { MaterialLocation } from './LearningMaterialWorkspace'
 import { useAgentVisible } from './WorkspaceLayout'
 import { formatDeliveryNotice, harnessBlockedNotice, modelErrorMessage } from './model-errors'
@@ -43,7 +42,7 @@ export function AgentPanel({ snapshot, run, locate, busy, queue, openQueue, act,
   onOpenPage?(page: NonNullable<TaskMessage['learning_page']>): void
   onReplyToQuestion?(id: string): void
   modelId: string
-  learning?: { continueWith(objectId: string): void; locate(point: LearningResume): Promise<void> }
+  learning?: { continueWith(objectId: string): void }
   onFlow(target: FlowTarget): void
 }) {
   const visible = useAgentVisible()
@@ -143,8 +142,8 @@ export function AgentPanel({ snapshot, run, locate, busy, queue, openQueue, act,
     </div>
     {tool === 'usage' && snapshot && <TaskUsageAction taskId={snapshot.task.id} epoch={snapshot.runtime_epoch} closeDialog={() => setTool(null)} />}
     {tool === 'learning' && snapshot && learning && <AgentDialog title="学习记录与复习" close={() => setTool(null)}>
-      <LearningContinuityPanel taskId={snapshot.task.id} enabled={snapshot.task.state === 'active'} revision={snapshot.harness?.cursor} locate={async point => {
-        await learning.locate(point); setLearningRevision(value => value + 1); setTool(null)
+      <LearningContinuityPanel taskId={snapshot.task.id} enabled={snapshot.task.state === 'active'} revision={snapshot.harness?.cursor} onLocated={() => {
+        setLearningRevision(value => value + 1); setTool(null)
       }} />
     </AgentDialog>}
     {(tool === 'details' || tool === 'stop') && snapshot && <AgentDialog key={tool} title={titles[tool]} close={() => setTool(null)}>

@@ -201,8 +201,8 @@ export class LearningHarnessRuntime {
       const entry = this.presentation.snapshot(task, focus.document_id)?.blocks.find(block => block.id === focus.block_id)
       if (entry?.kind !== 'exercise' && focus.block_id !== 'transfer') return this.materialHelpInput(task, focus)
       const question = { document_id: focus.document_id, block_id: focus.block_id, question_revision }
-      const { body } = this.readQuestion(task, question)
-      return { text: presentationText([body]), refs: [], exercise: { canReveal: body.reveal !== 'after_submit' || this.practice.hasFormal(task, question), solution: body.solution } }
+      const resolved = this.readQuestion(task, question), { body } = resolved
+      return { text: presentationText([body]), refs: [], exercise: { transfer: 'transfer' in resolved, canReveal: body.reveal !== 'after_submit' || this.practice.hasFormal(task, question), solution: body.solution } }
     })
     this.continuity = new LearningContinuity(db, this.guidance)
     this.practice = new MaterialPractice(db, this.kernel, this.guidance, this.continuity,
@@ -229,7 +229,7 @@ export class LearningHarnessRuntime {
   private readQuestion(task: string, question: MaterialQuestion, historical = false) {
     if (question.block_id === 'transfer' && question.question_revision === 1) {
       const value = this.guidance.transferSnapshot(task, question.document_id)
-      if (value) return { body: { kind: 'exercise', label: '变式练习', question: value.text } as QuestionSnapshot['body'], sources: [], current: true, version: '1', origin: value.origin }
+      if (value) return { transfer: true, body: { kind: 'exercise', label: '变式练习', question: value.text } as QuestionSnapshot['body'], sources: [], current: true, version: '1', origin: value.origin }
     }
     const owner = this.fragmentOwner(task, { material_id: question.document_id }, historical)
     const release = this.presentation.releaseOwner(task, question.document_id)!
