@@ -33,7 +33,7 @@ import { clarificationReceipt, learningClarificationResult, learningQuestion } f
 import { LearningContinuity } from './continuity'
 import { learningExecutionFlow } from './execution-flow'
 import { LearningGuidance,type BoundGuidance,type GuidanceEvidence,type Preparation } from './guidance'
-import { isCurrentLearningRun, workspaceActionSql } from './harness-identity'
+import { currentLearningRunSql, isCurrentLearningRun, workspaceActionSql } from './harness-identity'
 import { authorityLearningVariant,explicitPreparationWork,learningContext,learningWorkspacePublicationWork,learningWorkspaceWork,tutoringReplySlot } from './harness-variant'
 import type { ExportLearningBody, ExportLearningMaterial, ExportMaterialBinding, ExportPracticeQuestion, ReadableExportBlock } from './material-export'
 import { MaterialPractice,materialPracticeContext, type QuestionSnapshot } from './material-practice'
@@ -49,7 +49,7 @@ type ExtraTools = (run: HarnessRun, materials: () => readonly string[], material
 type LearningConversationInput = { text: string; conversation: ConversationBinding }
 type WorkspaceReply = 'answer' | 'sidebar' | 'clarification' | 'coordination' | 'new_material'
 type ReplyBody = ReturnType<typeof answerEvidence> & { contentSources: BlockRef[] }
-type SavedLearningInput = LearningConversationInput & { learning_workspace?: { delivery: 'material' | 'sidebar'; current_material?: LearningFragmentRef; focus?: LearningMaterialFocus; clarification_id?: string }; learning_feedback?: LearningFeedback; learning_guidance?: BoundGuidance; learning_preparation?: Preparation; learning_preference?: HelpMode }
+type SavedLearningInput = LearningConversationInput & { learning_workspace?: { delivery: 'material' | 'sidebar'; current_material?: LearningFragmentRef; focus?: LearningMaterialFocus; clarification_id?: string }; learning_feedback?: LearningFeedback; practice_request_id?: string; learning_guidance?: BoundGuidance; learning_preparation?: Preparation; learning_preference?: HelpMode }
 const materialEditingGuidance = 'Choose whether to answer, edit, or ask based on the learner’s intent. A selected passage is context. When editing existing material, update it in place by default. To preserve the original, insert the addition where it belongs. For an insertion or move, check what is on both sides of the destination. If the intended location is still unclear, ask before changing it. Publish separate material for a separate result.'
 const finalReplyGuidance = 'Final text without tool calls is a reply in the Agent pane.'
 const workspaceReplyGuidance = `${finalReplyGuidance} Use the material tools to publish or change content in the learning area. Use the message tool when you need to send a message before continuing or wait for an answer.`
@@ -692,12 +692,22 @@ export class LearningHarnessRuntime {
         JOIN records r ON r.task_id=q.task_id AND r.id=? WHERE q.task_id=? AND q.id=?`).get(run.inputRecordId, run.taskId, run.requestId) as { input: string; message: string; kind: string } | undefined
       if (!row) throw new ContractError('HARNESS_INPUT_INVALID', 'Original request binding is unavailable')
       const input = JSON.parse(row.input) as SavedLearningInput, message = JSON.parse(row.message)
-      const prep = input.learning_preparation, guidance = input.learning_guidance
-      const feedbackBinding = input.learning_feedback
+      const practiceRequest = input.practice_request_id ?? run.requestId
+      let practiceInput = input
+      if (input.practice_request_id) {
+        const original = this.db.prepare(`SELECT q.input_json FROM requests q JOIN harness_runs h ON h.task_id=q.task_id AND h.request_id=q.id
+          WHERE q.task_id=? AND q.id=? AND ${currentLearningRunSql('h')}`).pluck().get(run.taskId, practiceRequest) as string | undefined
+        if (!original || !input.learning_workspace?.clarification_id) throw new ContractError('LEARNING_CLARIFICATION_UNAVAILABLE', 'Original practice unavailable.')
+        practiceInput = JSON.parse(original)
+        if (!practiceInput.learning_feedback && (!practiceInput.learning_guidance?.attempt || practiceInput.learning_guidance.object_id !== input.learning_guidance?.object_id))
+          throw new ContractError('LEARNING_CLARIFICATION_UNAVAILABLE', 'Original practice binding changed.')
+      }
+      const prep = input.learning_preparation, guidance = practiceInput.learning_guidance
+      const feedbackBinding = practiceInput.learning_feedback
       const materialBinding = feedbackBinding && 'material_question' in feedbackBinding ? feedbackBinding : undefined
       const target = prep || guidance ? this.guidance.target(run.taskId, (prep ?? guidance)!) : undefined
       if (message.request_id !== run.requestId || (prep ? row.kind !== 'learning.help.input' || message.origin_request_id !== target?.row.origin_request_id
-        : materialBinding ? row.kind !== 'learning.practice.input' || JSON.stringify(message.learning_feedback) !== JSON.stringify(materialBinding)
+        : materialBinding && !input.practice_request_id ? row.kind !== 'learning.practice.input' || JSON.stringify(message.learning_feedback) !== JSON.stringify(materialBinding)
         : row.kind !== 'message.user' || message.text !== input.text || JSON.stringify(message.learning_workspace) !== JSON.stringify(input.learning_workspace))) throw new ContractError('HARNESS_INPUT_INVALID', 'Original request binding changed')
       const execution = this.db.transaction(() => {
         const selection = this.kernel.bind(run, 'execution-configuration', () => ({ config: lease.config, revision: lease.revision, attachments: attachments.map(item => item.id) }))
@@ -712,7 +722,7 @@ export class LearningHarnessRuntime {
         const declaredOutcome = this.kernel.declaredTurnOutcome(run)
         const optionalSilentFinish = terminalReply && !feedbackBinding && !guidance && !declaredOutcome
         const practiceTools = !delegated ? feedbackBinding : undefined
-        const canAwaitPracticeAnswer = practiceTools && (materialBinding ? !materialBinding.formative : 'view_id' in practiceTools)
+        const canAwaitPracticeAnswer = practiceTools && !input.practice_request_id && (materialBinding ? !materialBinding.formative : 'view_id' in practiceTools)
         // A practice request can end with an explicit in-place delivery and no sidebar reply.
         if (terminalReply && !feedbackBinding && input.learning_workspace?.delivery === 'sidebar') this.kernel.bindTerminalDelivery(run, work, tutoringReplySlot)
         const saved = input, { text: originalInstructions, conversation } = saved
@@ -972,7 +982,7 @@ export class LearningHarnessRuntime {
           }
           const value = this.practice.input(run.taskId, materialBinding!)
           const current = value?.target ?? this.practice.read(run.taskId, materialBinding!.material_question)
-          const used = value && (value.attempt.answer_id ? this.continuity.formalById(run.taskId, value.attempt.answer_id) : this.continuity.attemptByRequest(run.taskId, run.requestId))
+          const used = value && (value.attempt.answer_id ? this.continuity.formalById(run.taskId, value.attempt.answer_id) : this.continuity.attemptByRequest(run.taskId, practiceRequest))
           return materialPracticeContext(current, value, used?.help.map(item => item.purpose))
         }
         if (practiceTools) {
@@ -1191,7 +1201,7 @@ export class LearningHarnessRuntime {
                 const receipt = this.kernel.confirm<{ text: string }>(run, work, candidate, scope.valid, value => {
                   if (materialBinding) {
                     const question = materialBinding.material_question, target = this.practice.read(run.taskId, question)
-                    const ref = this.practice.commit(run, materialBinding, value.text)
+                    const ref = this.practice.commit(run, materialBinding, value.text, practiceRequest)
                     // The current material anchor cannot open a transfer or a historical attempt.
                     const result = target.current && question.block_id !== 'transfer'
                       ? { kind: 'learning-material', id: question.document_id, version: target.version, anchor: question.block_id }
@@ -1263,7 +1273,7 @@ export class LearningHarnessRuntime {
                   try { prepareParagraph(delivered.document ?? run.id, selection) }
                   catch (error) { skipped(error instanceof ContractError && error.code === 'LEARNING_PARAGRAPH_UNAVAILABLE' ? '/arguments/prepare_paragraph/block' : '/arguments/prepare_paragraph', selection.purpose, error) }
                 }
-                if (!clarify && guidance?.attempt) this.continuity.feedback(run.taskId, `attempt:${run.requestId}`, delivered.receipt, args.attempt_result as LearningFact['result'])
+                if (!clarify && guidance?.attempt) this.continuity.feedback(run.taskId, `attempt:${practiceRequest}`, delivered.receipt, args.attempt_result as LearningFact['result'])
                 if (guidance && !target?.restricted) this.guidance.rememberEvidence(run.taskId, guidance.object_id, [...evidenceExcerpts(transcript).values()])
                 if (!clarify && guidance && this.prepareHelp && Array.isArray(args.optional_help)) for (const [index, purpose] of (args.optional_help as CandidatePurpose[]).entries()) {
                   try { this.requestHelp(run.taskId, guidance.object_id, purpose, config, false, {}) }
@@ -1429,13 +1439,14 @@ export class LearningHarnessRuntime {
           if (value) sharedEvidence.push({ ref, text: value.text })
         }
         selectSource(source || undefined)
-        boundData = { role: 'user', content: JSON.stringify(guidance?.attempt === 'transfer' ? { transfer_question: guidance.transfer_question, chosen_method: guidance.method,
-          actual_help: this.continuity.attemptByRequest(run.taskId, run.requestId)?.help ?? [] } : { learning_target: target.target, original_goal: target.row.goal,
+        const guidedAttempt = guidance?.attempt ? { chosen_method: guidance.method, actual_help: this.continuity.attemptByRequest(run.taskId, practiceRequest)?.help ?? [],
+          ...(input.practice_request_id ? { original_attempt: practiceInput.text } : {}) } : undefined
+        boundData = { role: 'user', content: JSON.stringify(guidance?.attempt === 'transfer' ? { transfer_question: guidance.transfer_question, ...guidedAttempt } : { learning_target: target.target, original_goal: target.row.goal,
           ...(target.question && (!target.restricted || prep && prep.purpose !== 'hint') ? { question: target.question } : {}),
           ...(target.material ? { paragraph: target.material.text } : {}),
           ...(source ? { selected_evidence: source.text, citation: '[[S0.1]]' } : target.source ? { selected_evidence: null } : {}),
           ...(prep && sharedEvidence.some(item => item !== source) ? { shared_evidence: sharedEvidence.filter(item => item !== source).map(item => ({ text: item.text, citation: `[[${item.ref.key}]]` })) } : {}),
-          ...(guidance?.attempt ? { chosen_method: guidance.method, actual_help: this.continuity.attemptByRequest(run.taskId, run.requestId)?.help ?? [] } : {}),
+          ...guidedAttempt,
           ...(deliveryData ? { delivery_context: deliveryContext } : {}) }) }
       }
       return runModelWork([], activeTools, {

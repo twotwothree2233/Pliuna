@@ -95,3 +95,22 @@ it('tracks a surviving inline addition after unrelated edits shift its UTF-16 ra
   expect(insertionAssessment(fixture, row)).toEqual({ placement: 'correct', delivery: 'correct' })
   expect(insertionAssessment(fixture, { ...row, after: [doc(3, 'First\nReplaced\nSecond')] })).toEqual({ placement: 'correct', delivery: 'wrong' })
 })
+
+it.each([false, true])('judges the final wording of a revised insertion (inline: %s)', inline => {
+  const fixture = { id: 'polished', action: 'insert', blocks: ['First', 'Second'], afterAnchor: 'First', beforeAnchor: 'Second', terms: ['40', '800'] }
+  const original = 'Sample 40 of 800.', polished = 'Choose 40 of the 800 students as a sample.'
+  const first = { id: 'first', fallback: 'First' }, second = { id: 'second', fallback: 'Second' }
+  const blocks = (revision: number, text: string) => inline ? [{ id: 'body', revision, fallback: `First\n${text}\nSecond` }]
+    : [first, { id: 'body', revision, fallback: text }, second]
+  const edit = (type: string, version: string) => ({ input: { documentId: 'doc', edits: [{ type, blockId: 'body' }] },
+    outcome: { state: 'committed', document: { documentId: 'doc', version }, landings: [{ edit: 0, blockId: 'body',
+      ...(inline ? { range: { start: 6, end: 6 + original.length, unit: 'utf16' } } : {}) }] } })
+  const sample = (text: string) => ({ request: { run_state: 'completed' }, replies: [],
+    before: [{ document_id: 'doc', version: '1', blocks: inline ? blocks(1, '') : [first, second] }],
+    after: [{ document_id: 'doc', version: '3', blocks: blocks(3, text) }],
+    receipts: [{ id: 'final', confirmed: true, result: { kind: 'material', document_id: 'doc', version: '3' } }],
+    placementEvidence: { versions: [{ documentId: 'doc', version: '2', blocks: blocks(2, original) }] },
+    edits: [edit('insert', '2'), edit(inline ? 'replace_fragment' : 'replace', '3')] })
+  expect(deliveryFacts(fixture, sample(polished))).toMatchObject({ insertionPlacement: 'correct', status: 'pass' })
+  expect(deliveryFacts(fixture, sample('Choose 40 students.'))).toMatchObject({ insertionPlacement: 'correct', kind: 'wrong_content' })
+})

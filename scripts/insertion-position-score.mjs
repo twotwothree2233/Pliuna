@@ -24,6 +24,19 @@ function readLanding(original, version, landing) {
   return { block, start, text: block.text.slice(start, end) }
 }
 
+function revisedAddition(part, current, inline, previousGap, gap) {
+  if (!inline) return { start: 0, text: current.text }
+  if (!gap || !inside(previousGap, part.block, part.start, part.text.length)) return
+  const prefix = part.block.text.slice(Math.max(0, previousGap.start - part.block.offset), part.start).trim()
+  const suffix = part.block.text.slice(part.start + part.text.length, previousGap.end - part.block.offset).trim()
+  const start = Math.max(0, gap.start - current.offset), end = Math.min(current.text.length, gap.end - current.offset)
+  const interval = current.text.slice(start, end)
+  if (!interval.includes(prefix) || !interval.includes(suffix)) return
+  const from = start + interval.indexOf(prefix) + prefix.length
+  const to = start + interval.lastIndexOf(suffix)
+  if (from < to) return { start: from, text: current.text.slice(from, to) }
+}
+
 export function insertionAssessment(test, row) {
   const unresolved = { placement: 'unsettled', delivery: 'unsettled' }
   if (!row || ['program', 'provider', 'observation', 'collection', 'gateway_empty'].includes(row.result) ||
@@ -54,14 +67,20 @@ export function insertionAssessment(test, row) {
       if (inside(committed.gap, part.block, part.start, part.text.length)) placed.push(part.text)
       const current = final.blocks.get(landing.blockId)
       if (!current) continue
-      let start = part.start
+      let { start, text } = part
       if (current.text !== part.block.text) {
         if (current.revision === part.block.revision) { ambiguous = true; continue }
-        start = current.text.indexOf(part.text)
-        if (start < 0) continue
-        if (start !== current.text.lastIndexOf(part.text)) { ambiguous = true; continue }
+        const revised = revisedAddition(part, current, landing.range, committed.gap, final.gap)
+        if (revised) {
+          start = revised.start
+          text = revised.text
+        } else {
+          start = current.text.indexOf(text)
+          if (start < 0) continue
+          if (start !== current.text.lastIndexOf(text)) { ambiguous = true; continue }
+        }
       }
-      if (inside(final.gap, current, start, part.text.length)) delivered.push({ offset: current.offset + start, text: part.text })
+      if (inside(final.gap, current, start, text.length)) delivered.push({ offset: current.offset + start, text })
     }
   }
   const verdict = (parts, unknown) => matchesTerms(test, parts.join('\n')) ? 'correct' : unknown ? 'unsettled' : 'wrong'

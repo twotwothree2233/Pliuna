@@ -194,8 +194,10 @@ export class RequestQueue {
     const config=this.selection(r.model_config_id),id=randomUUID()
     if(r.conversation_reference_id!==undefined&&workspace.clarification_id)fail('CONVERSATION_REFERENCE_INVALID')
     const conversation=captureHarnessConversation(this.db,r.task_id,r.conversation_reference_id??workspace.clarification_id)
-    const origin = question ? JSON.parse(this.row(r.task_id, ingress.kernel.run(r.task_id, question.run_id).requestId).input_json) : undefined
+    const originId = question && ingress.kernel.run(r.task_id, question.run_id).requestId
+    const origin = originId ? JSON.parse(this.row(r.task_id, originId).input_json) : undefined
     const bound: BoundGuidance | undefined = origin?.learning_guidance
+    const practiceRequest = origin?.practice_request_id ?? (origin?.learning_feedback || bound?.attempt ? originId : undefined)
     const selection: GuidanceSelection | undefined = bound
       ? { kind: 'continue', object_id: bound.object_id, mode: bound.mode }
       : r.learning_guidance
@@ -215,6 +217,7 @@ export class RequestQueue {
      if(!valid)fail('INVALID_INPUT')
     }
     const input={binding_version:1,epoch:this.epoch,...submitted,effective_materials:effective,code:null,
+     ...(practiceRequest ? { practice_request_id: practiceRequest } : {}),
      ...(r.learning_feedback&&!('material_question' in r.learning_feedback)?{form_feedback_protocol:formFeedbackProtocol}:{}),
      ...(question?{clarification_event_key:key}:{}),...(guidance?{learning_guidance:guidance}:{}),conversation}
     const received:Row={...input,...this.receive(r.task_id,id,input)}

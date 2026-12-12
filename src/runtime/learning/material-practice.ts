@@ -191,7 +191,7 @@ export class MaterialPractice {
     try { return !this.read(task, question).retired } catch (error) { if (error instanceof ContractError) return false; throw error }
   }
 
-  commit(run: HarnessRun, binding: MaterialFeedback, text: string) {
+  commit(run: HarnessRun, binding: MaterialFeedback, text: string, practiceRequest = run.requestId) {
     const q = binding.material_question
     this.read(run.taskId, q)
     const attempt = this.load(run.taskId, binding) ?? denied()
@@ -201,7 +201,7 @@ export class MaterialPractice {
     if (existing) return existing.id
     const id = randomUUID()
     this.db.prepare('INSERT INTO learning_material_feedback VALUES (?,?,?,?,?)').run(run.taskId, binding.intent_key, run.requestId, id, text)
-    this.continuity.feedback(run.taskId, attempt.answer_id ? `formal:${attempt.answer_id}` : `attempt:${run.requestId}`, id)
+    this.continuity.feedback(run.taskId, attempt.answer_id ? `formal:${attempt.answer_id}` : `attempt:${practiceRequest}`, id)
     return id
   }
 
@@ -229,7 +229,8 @@ export class MaterialPractice {
           AND json_extract(q.input_json,'$.learning_feedback.material_question.document_id')=a.document_id
           AND json_extract(q.input_json,'$.learning_feedback.material_question.block_id')=a.block_id
           AND json_extract(q.input_json,'$.learning_feedback.material_question.question_revision')=a.question_revision
-          JOIN harness_runs h ON h.task_id=q.task_id AND h.request_id=q.id
+          JOIN requests work ON work.task_id=q.task_id AND COALESCE(json_extract(work.input_json,'$.practice_request_id'),work.id)=q.id
+          JOIN harness_runs h ON h.task_id=work.task_id AND h.request_id=work.id
           WHERE a.task_id=? AND a.document_id=? AND a.block_id=? AND a.question_revision=? AND h.state IN ('queued','running','waiting')`)
           .pluck().all(...identity(task, q)) as string[]
         for (const run of runs) this.cancel(task, run)

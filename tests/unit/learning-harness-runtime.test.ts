@@ -5166,6 +5166,79 @@ async function practiceReplyFixture(options: Partial<RuntimeFeatures> = {}) {
   return { ...s, material, question, other, practice, feedback, ended, replies, receipts }
 }
 
+const askForDetail = () => practiceReplyStep('detail', 'deliver_learning_reply', { delivery: 'clarification', text: 'Which step?', after: 'finish' })
+function answerDetail(session: Pick<ReturnType<typeof setup>, 'host' | 'messages'>, origin: Status, value: string) {
+  const clarification_id = session.messages().find(message => message.request_id === origin.request_id && message.delivery === 'learning-clarification')!.id
+  const input = { request_key: randomUUID(), model_config_id: config.id, resource_ids: [], import_ids: [], text: value,
+    learning_workspace: { delivery: 'material', clarification_id } }
+  const answer = session.host('request.submit', input) as Status
+  expect(session.host('request.submit', input)).toMatchObject({ request_id: answer.request_id })
+  return answer
+}
+
+it.each([true, false])('retains the exact material attempt across linked clarifications and restart (formative: %s)', async formative => {
+  const session = await practiceReplyFixture(), intent_key = randomUUID(), response = { text: 'I counted the gaps.' }
+  if (!formative) session.practice(session.question, { action: 'submit', intent_key, response })
+  session.complete.mockResolvedValueOnce(askForDetail())
+  const origin = session.feedback(session.question, formative ? response.text : 'Check my response.', formative, intent_key)
+  await session.ended(origin)
+  session.complete.mockResolvedValueOnce(askForDetail())
+  const first = answerDetail(session, origin, 'At the start.')
+  await session.ended(first)
+  const restored = session.reopen()
+  restored.mockResolvedValueOnce(practiceReplyStep('inspect', 'read_learning_attempt'))
+    .mockResolvedValueOnce(practiceReplyStep('attach', 'deliver_learning_reply', { delivery: 'practice_feedback', text: 'Count each gap once.' }))
+    .mockResolvedValueOnce(text(''))
+  const answer = answerDetail(session, first, 'Between the first two marks.')
+  await session.ended(answer)
+  expect(result(restored.mock.calls[1]![2], 'inspect').data).toMatchObject({ submission: formative ? 'formative' : 'submitted', submitted_answer: response })
+  expect(session.practice(session.question)).toMatchObject({ attempts: [{ response, feedback: 'Count each gap once.', feedback_request_id: answer.request_id,
+    latest_request: { request_id: answer.request_id, state: 'completed' } }] })
+  expect(session.host('host.learning.continuity', { action: 'view' })).toMatchObject({ facts: [{ feedback_id: expect.any(String) }] })
+  expect(session.db().prepare('SELECT count(*) FROM learning_material_feedback').pluck().get()).toBe(1)
+})
+
+it('keeps linked feedback on the frozen form answer without creating another submission or wait', async () => {
+  const session = setup(), { selection, draft, view } = await practiceForm(session)
+  const { answer_id } = session.host('answer.submit', { ...selection, expected_state_revision: draft('My answer', view.state_revision).state_revision }) as { answer_id: string }
+  session.complete.mockResolvedValueOnce(askForDetail())
+  const origin = feedbackFor(session, { answer_id })
+  await vi.waitFor(() => expect(session.status(origin).run_state).toBe('completed'))
+  const restored = session.reopen()
+  restored.mockResolvedValueOnce(practiceReplyStep('read', 'read_learning_attempt'))
+    .mockResolvedValueOnce(practiceReplyStep('confirm', 'deliver_learning_reply', { delivery: 'practice_feedback', text: 'Review the first step.' }))
+    .mockResolvedValueOnce(text(''))
+  const answer = answerDetail(session, origin, 'The first step.')
+  await vi.waitFor(() => expect(session.status(answer).run_state).toBe('completed'))
+  expect(restored.mock.calls[0]![3]?.map(item => item.function.name)).not.toContain('await_learning_answer')
+  expect(result(restored.mock.calls[1]![2], 'read').data).toMatchObject({ answer_id, submitted_answer: { response: 'My answer' } })
+  expect(session.host('host.learning.form-feedback.status', { answer_id })).toMatchObject({ latest_request: { request_id: answer.request_id }, feedback: { request_id: answer.request_id } })
+  expect(session.db().prepare('SELECT count(*) FROM answers').pluck().get()).toBe(1)
+  expect(session.db().prepare('SELECT answer_id,request_id FROM learning_feedback_receipts').all()).toEqual([{ answer_id, request_id: answer.request_id }])
+})
+
+it('continues a transfer clarification with the frozen problem, method and one original attempt', async () => {
+  const session = setup(), question = 'How many units apart are the marks?'
+  session.complete.mockResolvedValueOnce(guidedReply('intro', 'Use the gaps between marks.'))
+  const start = guided(session, 'Teach measurement.', { kind: 'new', mode: 'explain' })
+  await vi.waitFor(() => expect(session.status(start).run_state).toBe('completed'))
+  const object_id = learningView(session)!.id
+  session.complete.mockResolvedValueOnce(helpReply(question))
+  session.host('host.learning.help', { object_id, purpose: 'transfer', model_config_id: config.id })
+  await vi.waitFor(() => expect(learningView(session)?.help.transfer?.text).toBe(question))
+  session.complete.mockResolvedValueOnce(askForDetail())
+  const origin = guided(session, 'Two units.', { kind: 'continue', object_id, attempt: 'transfer', method: 'count gaps' })
+  await vi.waitFor(() => expect(session.status(origin).run_state).toBe('completed'))
+  const restored = session.reopen()
+  restored.mockResolvedValueOnce(guidedReply('mark', 'Correct.', [], 'correct'))
+  const answer = answerDetail(session, origin, 'I started at zero.')
+  await vi.waitFor(() => expect(session.status(answer).run_state).toBe('completed'))
+  const context = restored.mock.calls[0]![2].find(message => message.content?.startsWith('{"transfer_question"'))
+  expect(JSON.parse(context!.content!)).toMatchObject({ transfer_question: question, chosen_method: 'count gaps', original_attempt: 'Two units.' })
+  expect(session.host('host.learning.continuity', { action: 'view' })).toMatchObject({ facts: [{ request_id: origin.request_id,
+    kind: 'transfer', response: 'Two units.', method: 'count gaps', result: 'correct', feedback_id: expect.any(String) }] })
+})
+
 it('delivers formative practice final text to the sidebar with a receipt', async () => {
   const s = await practiceReplyFixture()
   const answer = 'Compare the space between two adjacent marks.'
