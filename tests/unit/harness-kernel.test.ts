@@ -563,7 +563,7 @@ it.each([2, 6])('persists a 34-work concurrency matrix with %i tool slots', asyn
               : { state: 'not_applied' }
           },
         },
-        async run(_args, _signal, scope) {
+        async run(_args, signal, scope) {
           const valid = scope.valid
           if (kind === 'reply' || kind === 'published') {
             const slot = kind === 'reply' ? 'reply' : 'separate-document'
@@ -579,7 +579,7 @@ it.each([2, 6])('persists a 34-work concurrency matrix with %i tool slots', asyn
             if (kind === 'reply') expect(kernel.confirmTerminalDelivery(owner, work, valid, () => { throw Error('Duplicate reply') })).toEqual(confirmed)
             return result = { state: 'committed', operationId: confirmed.businessRef }
           }
-          return result = await service.submit(authority, submission, { operationKey: scope.operationKey, signal: controller.signal, valid })
+          return result = await service.submit(authority, submission, { operationKey: scope.operationKey, signal, valid })
         } }
       let inferences = 0, modelAttempt: ReturnType<SegmentLedger['claim']>
       const response = (...calls: [string, string, object][]): Completion => ({ text: '', finish: 'tool_calls', calls: calls.map(([id, name, args]) => ({ id, type: 'function', function: { name, arguments: JSON.stringify(args) } })) })
@@ -589,7 +589,7 @@ it.each([2, 6])('persists a 34-work concurrency matrix with %i tool slots', asyn
           ledger.dispatched(owner, work, modelAttempt); ledger.settle(modelAttempt)
           if (++inferences === 1) return response([work.id, name, input])
           if (inferences === 2) {
-            expect(JSON.parse(messages.at(-1)!.content!).data.code).toBe('CONTENT_EDIT_CONFLICT')
+            expect(JSON.parse(messages.at(-1)!.content!), work.key).toMatchObject({ data: { code: 'CONTENT_EDIT_CONFLICT' } })
             return response(['competing-1', 'finish_work', {}], ['competing-2', 'finish_work', {}])
           }
           expect(messages.slice(-2).map(message => JSON.parse(message.content!).code)).toEqual(['HARNESS_TOOL_REQUIRES_SINGLE_CALL', 'HARNESS_TOOL_REQUIRES_SINGLE_CALL'])
@@ -601,15 +601,19 @@ it.each([2, 6])('persists a 34-work concurrency matrix with %i tool slots', asyn
         }).immediate(),
         async execute(tool, args, signal, operationKey) {
           maxWaiting = Math.max(maxWaiting, ++waiting)
-          const attempt = await ledger.acquire(owner, work, { resource: 'tool', leaseMs: 5_000, estimatedInput: 0 }, signal)
+          // Like the runtime, renew the lease while disk-backed peers commit
+          // and the first foreground operation waits for the second receipt.
+          const claim = { resource: 'tool' as const, leaseMs: 30_000, estimatedInput: 0 }
+          const attempt = await ledger.acquire(owner, work, claim, signal)
+          const live = ledger.keepAlive(owner, work, attempt, claim.leaseMs, signal)
           --waiting; peak = Math.max(peak, ++active)
           const valid = () => ledger.qualify(owner, work, attempt)
-          ledger.dispatched(owner, work, attempt); kernel.dispatchOperation(owner, work, operationKey)
           try {
+            ledger.dispatched(owner, work, attempt); kernel.dispatchOperation(owner, work, operationKey)
             await delay(8)
             if (owner === unrelated) await nextEffect
-            return await tool.run(args, signal, immediateToolScope({ operationKey, attemptId: attempt.id }, valid))
-          } finally { --active; ledger.settle(attempt) }
+            return await tool.run(args, live.signal, immediateToolScope({ operationKey, attemptId: attempt.id }, valid))
+          } finally { live.close(); --active; ledger.settle(attempt) }
         },
         settle: (proof, round, ordinal, state) => {
           kernel.settleCall(owner, work, proof, round, ordinal, state)
@@ -660,7 +664,7 @@ it.each([2, 6])('persists a 34-work concurrency matrix with %i tool slots', asyn
       started: observed.length, confirmed: 32, conflicts: 1, competingOutcomesRejected: 2, foregroundReceipts,
       versions: [30, 2, 1], messages: 1, documents: 3, formalReceipts: 2, waitingRecoveredOnce: true }))
   } finally { if (db.open) db.close(); rmSync(dir, { recursive: true, force: true }) }
-})
+}, 60_000)
 
 it('atomically registers work with explicit dependencies and preserves children after their parent ends', () => {
   const db = database(); upgradeCandidate(db)
