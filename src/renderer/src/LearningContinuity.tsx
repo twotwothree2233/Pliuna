@@ -13,7 +13,7 @@ const savedKey = (key: string) => { try { return localStorage.getItem(key) } cat
 const saveKey = (key: string, value: string | null) => { try { if (value) localStorage.setItem(key, value); else localStorage.removeItem(key) } catch { /* Keep the in-window identity. */ } }
 type CommandState = { pending: string | null; busy: boolean }
 const idle: CommandState = { pending: null, busy: false }
-const commands = new Map<string, { state: CommandState; listeners: Set<() => void> }>()
+const commands = new Map<string, { state: CommandState; listeners: Set<() => void>; confirmed?: () => void }>()
 function commandState(slot: string) {
   let entry = commands.get(slot)
   if (!entry) { entry = { state: { ...idle, pending: savedKey(slot) }, listeners: new Set() }; commands.set(slot, entry) }
@@ -24,7 +24,6 @@ export function useLearningCommand(task: string) {
   const { generation, epoch: expected_epoch } = useSubmissionWorkspace()
   const slot = commandKey(generation, task), entry = generation && expected_epoch ? commandState(slot) : undefined
   const current = useRef({ entry, expected_epoch }); current.current = { entry, expected_epoch }
-  const sent = useRef<string>(undefined)
   const state = useSyncExternalStore(update => {
     entry?.listeners.add(update)
     return () => { entry?.listeners.delete(update) }
@@ -33,23 +32,37 @@ export function useLearningCommand(task: string) {
   const notice = (text: string) => { if (entry === current.current.entry && expected_epoch === current.current.expected_epoch) setFeedback({ slot, text }) }
   const update = (next: Partial<CommandState>) => {
     if (!entry) return
+    const previous = entry.state.pending
     entry.state = { ...entry.state, ...next }
-    if (next.pending !== undefined) saveKey(slot, next.pending)
+    if (next.pending !== undefined) {
+      if (next.pending || savedKey(slot) === previous) saveKey(slot, next.pending)
+      if (!next.pending) entry.confirmed = undefined
+    }
     for (const listener of entry.listeners) listener()
   }
   const identity = { type: 'host.learning.continuity' as const, task_id: task, expected_epoch }
-  async function run(action: LearningContinuityCommand) {
+  const settle = (key: string, confirmed: boolean) => {
+    if (!entry || entry.state.pending !== key) return false
+    const notify = entry.confirmed
+    update({ pending: null })
+    if (confirmed) notify?.()
+    return confirmed && entry === current.current.entry && expected_epoch === current.current.expected_epoch
+  }
+  async function run(action: LearningContinuityCommand, onConfirmed?: () => void) {
     if (!entry || entry.state.busy || entry.state.pending) return false
     const saved = savedKey(slot)
     if (saved) { update({ pending: saved }); return false }
     const operation_key = crypto.randomUUID()
-    sent.current = operation_key
+    entry.confirmed = () => {
+      if (entry !== current.current.entry || expected_epoch !== current.current.expected_epoch) return
+      notice('')
+      onConfirmed?.()
+    }
     update({ pending: operation_key, busy: true }); notice('')
     try {
       const receipt = await hostRequest<LearningContinuityReceipt>({ ...identity, operation_key, ...action })
       if (receipt?.operation_key !== operation_key || receipt.state !== 'confirmed') { notice('回执无法关联，请核对原操作。'); return false }
-      update({ pending: null })
-      return entry === current.current.entry && expected_epoch === current.current.expected_epoch
+      return settle(operation_key, true)
     } catch (error) {
       const failure = submissionFailure(error)
       if (failure === 'rejected' || failure === 'not_dispatched') update({ pending: null })
@@ -68,9 +81,9 @@ export function useLearningCommand(task: string) {
       if (original !== null && (original.operation_key !== operation_key || original.state !== 'confirmed')) {
         notice('回执无法关联，请继续核对。'); return false
       }
+      const confirmed = settle(operation_key, !!original)
       notice(original ? '原操作已确认。' : '宿主未收到原操作，可以重新选择。')
-      update({ pending: null })
-      return !!original && operation_key === sent.current && entry === current.current.entry && expected_epoch === current.current.expected_epoch
+      return confirmed
     } catch { notice('仍无法查询原操作。'); return false }
     finally { update({ busy: false }) }
   }
@@ -188,7 +201,6 @@ export function LearningPracticeActions({ taskId, objectId, modelId, transfer, r
   })
   const { form, response, method, time } = draft
   const [notice, setNotice] = useState('')
-  const sentDraft = useRef<number>(undefined)
   const command = useLearningCommand(taskId)
   const submission = useLearningSubmission(taskId, `continue:${objectId}`, {
     draftVersion,
@@ -211,11 +223,11 @@ export function LearningPracticeActions({ taskId, objectId, modelId, transfer, r
     const action: LearningContinuityCommand = form === 'save' ? { action: 'resume.save', object_id: objectId, note: response }
       : form === 'self' ? { action: 'self-assess', object_id: objectId, response }
         : { action: 'review.schedule', object_id: objectId, label: response, due_at: Date.parse(time) }
-    sentDraft.current = draftVersion()
-    if (await command.run(action)) {
-      if (sentDraft.current === draftVersion()) choose(undefined)
+    const sentDraft = draftVersion()
+    await command.run(action, () => {
+      if (sentDraft === draftVersion()) choose(undefined)
       setNotice('已保存。'); refresh?.()
-    }
+    })
   }
   return <div className="learning-practice-actions">
     <div className="inline-actions">
@@ -233,12 +245,7 @@ export function LearningPracticeActions({ taskId, objectId, modelId, transfer, r
         <button type="button" onClick={() => choose(undefined)}>取消</button></div>
     </div>}
     <SubmissionRecovery submission={submission} label="核对原尝试" />
-    {command.pending && <button type="button" disabled={command.busy} onClick={() => void command.check().then(confirmed => {
-      if (confirmed) {
-        if (sentDraft.current === draftVersion()) choose(undefined)
-        refresh?.()
-      }
-    })}>核对原操作</button>}
+    {command.pending && <button type="button" disabled={command.busy} onClick={() => void command.check()}>核对原操作</button>}
     {(submission.notice || notice || command.notice) && <p role="status">{submission.notice || notice || command.notice}</p>}
   </div>
 }

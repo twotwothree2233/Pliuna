@@ -128,9 +128,28 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     await expect.poll(async () => (await dueNow()).help.solution?.state).toBe('ready')
     await expect(content()).not.toContainText(secret)
     expect((await history()).reviews).toEqual([])
-    await content().getByRole('button', { name: '保存续学点', exact: true }).click()
-    await content().getByLabel('续学备注').fill('从零点继续')
-    await content().getByRole('button', { name: '确认保存', exact: true }).click()
+    for (const action of ['resume.save', 'self-assess'] as const) {
+      const saving = action === 'resume.save'
+      const dropped = await dropAfterCommit(input => input.type === 'host.learning.continuity' && input.action === action)
+      await content().getByRole('button', { name: saving ? '保存续学点' : '记录自评', exact: true }).click()
+      const draft = content().getByLabel(saving ? '续学备注' : '我理解了什么、哪里还有疑问')
+      await draft.fill(saving ? '从零点继续' : '已理解零点的含义')
+      await content().getByRole('button', { name: '确认保存', exact: true }).click()
+      await expect.poll(() => dropped.result?.ok).toBe(true)
+      await expect(content().getByRole('button', { name: '核对原操作' })).toBeEnabled()
+      if (saving) await draft.fill('更新后的草稿')
+      await openPanel()
+      await panel().getByRole('button', { name: '核对原操作' }).click()
+      await expect(panel()).toContainText('原操作已确认。')
+      await panel().getByRole('button', { name: '关闭弹窗' }).click()
+      if (saving) {
+        await expect(draft).toHaveValue('更新后的草稿')
+        await content().getByRole('button', { name: '取消', exact: true }).click()
+      } else {
+        await expect(content().getByRole('button', { name: '确认保存', exact: true })).toHaveCount(0)
+        await expect(content()).not.toContainText('操作结果未知')
+      }
+    }
     await expect.poll(async () => (await history()).resume?.note).toBe('从零点继续')
     const newQuestion = content().getByRole('button', { name: '试一道新题', exact: true })
     await newQuestion.click()
@@ -250,7 +269,7 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     expect(await send({ type: 'host.learning.continuity', task_id: task, action: 'review.open', plan_id: prior.id, revision: 1, mode: 'direct' })).toMatchObject({ ok: false, error: { code: 'LEARNING_REVIEW_CHANGED' } })
     await call({ type: 'host.learning.continuity', task_id: task, action: 'review.cancel', plan_id: prior.id, revision: 2, expected_epoch, operation_key: randomUUID() })
     expect((await history()).reviews).toMatchObject([{ revision: 3, status: 'cancelled', available: true }])
-    expect((await history()).facts.map(fact => fact.kind).sort()).toEqual(['formal', 'recall', 'transfer'])
+    expect((await history()).facts.map(fact => fact.kind).sort()).toEqual(['formal', 'recall', 'self-assessment', 'transfer'])
     await info.attach('form-and-continuity-submission', { contentType: 'application/json', body: JSON.stringify({
       abandoned_key: answers[0]!.request_key, accepted_key: request_key, intent_key: identity.intent_key,
       ui_submit_attempts: answers.length, explicit_late_probe: 1, feedback_inputs: feedbackInputs.length,

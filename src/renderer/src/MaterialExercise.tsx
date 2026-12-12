@@ -118,6 +118,7 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer, 
   const { state, failed, setState, reload } = current, [selected, setSelected] = useWindowDraft<number | undefined>(task, `choice:${questionKey(question)}`, undefined)
   const [busy, setBusy] = useState(false), [notice, setNotice] = useState('')
   const [review, setReview] = useState(false), [when, setWhen] = useState(''), [help, setHelp] = useState(false)
+  const reviewVersion = useRef(0)
   const [openedTransfer, setOpenedTransfer] = useState<MaterialQuestion>()
   const reviewCommand = useLearningCommand(task), submission = useSubmission(task, question, modelId, reload, 'exercise')
   if (!state) return <p role="status">{failed ? '这道题已不可用。' : '正在读取练习…'}</p>
@@ -133,10 +134,14 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer, 
     finally { setBusy(false) }
   }
   async function schedule() {
+    const sentVersion = reviewVersion.current
     setBusy(true)
     try {
       const { object_id } = await api<{ object_id: string }>(task, question, { action: 'review' })
-      if (await reviewCommand.run({ action: 'review.schedule', object_id, label: body.label, due_at: Date.parse(when) })) { setReview(false); setNotice('复习已安排。'); reload() }
+      await reviewCommand.run({ action: 'review.schedule', object_id, label: body.label, due_at: Date.parse(when) }, () => {
+        if (sentVersion === reviewVersion.current) setReview(false)
+        setNotice('复习已安排。'); reload()
+      })
     } catch { setNotice('无法安排这道题的复习。') }
     finally { setBusy(false) }
   }
@@ -177,10 +182,8 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer, 
       <button type="button" disabled={locked} onClick={() => setReview(value => !value)}>安排复习</button></div>
       {hint?.text && <div aria-label="题目提示">{markup(hint.text)}</div>}{solution?.text && <div aria-label="题目解法">{markup(solution.text)}</div>}
       {openedTransfer && <MaterialExerciseBlock key={questionKey(openedTransfer)} task={task} question={openedTransfer} modelId={modelId} active={active} onAnswer={onAnswer} locateRequest={locateRequest} onExportFeedback={onExportFeedback} />}
-      {review && <div className="inline-actions"><label>复习时间 <input type="datetime-local" value={when} onChange={e => setWhen(e.target.value)} /></label><button type="button" disabled={locked || reviewCommand.busy || !!reviewCommand.pending || !Number.isFinite(Date.parse(when))} onClick={() => void schedule()}>确认安排</button></div>}
-      {reviewCommand.pending && <button type="button" disabled={reviewCommand.busy} onClick={() => void reviewCommand.check().then(confirmed => {
-        if (confirmed) { setReview(false); reload() }
-      })}>核对复习安排</button>}
+      {review && <div className="inline-actions"><label>复习时间 <input type="datetime-local" value={when} onChange={event => { reviewVersion.current++; setWhen(event.target.value) }} /></label><button type="button" disabled={locked || reviewCommand.busy || !!reviewCommand.pending || !Number.isFinite(Date.parse(when))} onClick={() => void schedule()}>确认安排</button></div>}
+      {reviewCommand.pending && <button type="button" disabled={reviewCommand.busy} onClick={() => void reviewCommand.check()}>核对复习安排</button>}
     </details>
     {(failed || submission.notice || notice || reviewCommand.notice) && <p role="status">{failed ? '暂时无法重新读取原题。' : submission.notice || notice || reviewCommand.notice}</p>}
   </section>

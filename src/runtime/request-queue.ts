@@ -12,7 +12,7 @@ import type { BoundGuidance, Preparation } from './learning/guidance'
 import type { GuidanceSelection } from '../shared/learning-guidance'
 import { clarificationInputKind, clarificationReceipt, initializeClarificationReceipts, learningQuestion, learningQuestionAnswer, matchedReplyFrom, type ClarificationReceipt } from './learning/clarifications'
 import { captureHarnessConversation } from './runner/conversation-query'
-import { requestMaterialScope, selectedRequestMaterials, type RequestMaterialScope } from './learning/request-material-scope'
+import { effectiveRequestMaterials, requestMaterialScope, selectedRequestMaterials, type RequestMaterialScope } from './learning/request-material-scope'
 type Row=Record<string,any>
 type Ingress = { kernel: HarnessKernel; variant: VariantIdentity; turnProtocol?: Admission['turnProtocol']; preflight(): void; clarificationAvailable?(task: string, question: string): boolean; feedback?(model: string, task: string, feedback: LearningFeedback, text: string): { target: string }; guidance?(task: string, request: string, text: string, selection?: GuidanceSelection, independent?: boolean): BoundGuidance | undefined; start(run: HarnessRun, config: string, attachments: Row[]): string | Promise<string> }
 const pending="state IN ('queued','confirmation_required')"
@@ -202,7 +202,9 @@ export class RequestQueue {
       AND t.resource_id IN (SELECT value FROM json_each(?)) AND NOT ${workspaceResourceSql('t.task_id', 't.resource_id')}`)
       .get(r.task_id,JSON.stringify(resourceIds)))fail('REQUEST_MATERIAL_UNAVAILABLE')
     const count=this.db.prepare(`SELECT count(*) n FROM requests q WHERE task_id=? AND ${visible} AND ${pending}`).get(r.task_id) as Row;if(!event&&count.n>=defaults.queues.task_pending)fail('REQUEST_QUEUE_FULL')
-    const effective:RequestMaterialScope=resourceIds.length||importIds.length ? selectedRequestMaterials(resourceIds,importIds) : {mode:'task-library'}
+    const effective:RequestMaterialScope=question
+     ? effectiveRequestMaterials(this.db,r.task_id,ingress.kernel.run(r.task_id,question.run_id).requestId)
+     : resourceIds.length||importIds.length ? selectedRequestMaterials(resourceIds,importIds) : {mode:'task-library'}
     if(!hasGoal){
      const valid=effective.mode==='task-library' ? this.taskHasMaterials(r.task_id) : this.inspect({task_id:r.task_id,input_json:JSON.stringify({effective_materials:effective})}).items.some((item:Row)=>item.state==='success'||item.state==='waiting')
      if(!valid)fail('INVALID_INPUT')
@@ -337,6 +339,8 @@ export class RequestQueue {
  private cancel(row:Row,input:Row,code:string):void{this.db.transaction(()=>{
   this.update(row,'cancelled',{...input,code})
   this.ingress.kernel.cancelQueued(row.task_id,row.id,code)
+  const run=this.ingress.kernel.byRequest(row.task_id,row.id)
+  if(run?.state==='cancelled')this.reconcileClarifications({runId:run.id})
  }).immediate()}
  invalidateConfiguration():void{
   // The queue also contains work woken from a wait. Its execution configuration is already bound.

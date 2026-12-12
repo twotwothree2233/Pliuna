@@ -650,6 +650,7 @@ export class ContentService {
           const index = Array.isArray(edits) ? edits.findIndex(item => item?.type === 'insert' &&
             (!('positionRef' in item) || !item.positionRef || ['parentId', 'anchorId', 'position', 'boundaryId', 'blockId'].some(field => field in item))) : -1
           return index < 0 ? undefined : { path: `/arguments/edits/${index}/positionRef`,
+            expected: 'A positionRef issued by the current document query',
             fix: 'Use content_find with positions:true or content_read to get a positionRef at this version. For this insert supply only type, positionRef and body.' }
         } } : {}),
       contract: { version: 1, effect: 'content-write', ...(options?.delivery ? { delivery: { location: options.delivery.location, receiptOnly: true as const } } : {}), evidence: value => {

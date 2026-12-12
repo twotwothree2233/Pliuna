@@ -39,7 +39,7 @@ export type HarnessTool = Readonly<{
   /** New turns may offer a narrower schema than the registered replay contract. */
   offerParameters?: ToolDefinition['function']['parameters']
   enforceOfferParameters?: boolean
-  argumentHint?(input: ToolInput): { path: string; fix: string } | undefined
+  argumentHint?(input: ToolInput): Pick<InputIssue, 'path' | 'expected' | 'fix'> | undefined
   contract?: ToolContract
   leaseMs?: number
   interruptibleRead?: boolean
@@ -432,8 +432,8 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
         message = 'The tool was not run because its arguments did not match the declared parameters.'
         const hint = tool.argumentHint?.(input.value)
         if (hint && validate === tool.validateOffer) {
-          fields = [hint, ...fields.filter(field => field.path !== hint.path)].slice(0, 8)
-          diagnostic = inputDiagnostic(diagnosticContext(name, 'tool_arguments', 'resubmit_tool_call'), [issue(code, hint.path, 'A positionRef issued by the current document query', hint.fix)])
+          fields = [{ path: hint.path, fix: hint.fix }, ...fields.filter(field => field.path !== hint.path)].slice(0, 8)
+          diagnostic = inputDiagnostic(diagnosticContext(name, 'tool_arguments', 'resubmit_tool_call'), [issue(code, hint.path, hint.expected, hint.fix)])
         } else diagnostic = argumentSchemaDiagnostic(name, validate!, input.value)
       } else if (conflicting.has(ordinal)) {
         code = 'HARNESS_DELIVERY_AFTER_CONFLICT'

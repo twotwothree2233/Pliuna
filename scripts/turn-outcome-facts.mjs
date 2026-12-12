@@ -110,10 +110,8 @@ function durableFacts(item, row, review) {
           if (valid) contentReview.review = { verdict: review.verdict, excerpt: review.excerpt, reason: review.reason }
         }
       } else if (!replace) {
-        if (item.afterAnchor !== undefined || item.beforeAnchor !== undefined) {
-          const placement = scoreInsertion(item, row)
-          contentMatches = placement === 'unsettled' ? null : placement === 'correct'
-        } else contentMatches = matchesInsertion(item, revised)
+        const placement = scoreInsertion(item, row)
+        contentMatches = placement === 'unsettled' ? null : placement === 'correct'
       }
       break
     }

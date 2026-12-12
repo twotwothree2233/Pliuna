@@ -179,6 +179,20 @@ const oneToolSlot = (s: ReturnType<typeof setup>) => Object.assign(s.runtime().s
   capacity: { model: { total: 4, foregroundReserve: 0 }, tool: { total: 1, foregroundReserve: 0 } },
 } })
 
+it('passes the offered tool’s own expected argument to the model', async () => {
+  const session = setup(), run = vi.fn()
+  session.fixtureTools(fixtureTool('lookup_example', run, {
+    offerParameters: { type: 'object', required: ['topic'], properties: { topic: { type: 'string' } } }, enforceOfferParameters: true,
+    argumentHint: () => ({ path: '/arguments/topic', expected: 'A topic name', fix: 'Provide the topic.' }),
+  }))
+  session.complete.mockResolvedValueOnce(group(tool('lookup', '{}', 'lookup_example'))).mockResolvedValueOnce(text('Done.'))
+  const request = session.submit('Look up an example.')
+  await vi.waitFor(() => expect(session.status(request).run_state).toBe('completed'))
+  expect(result(session.complete.mock.calls.at(-1)![2], 'lookup')).toMatchObject({ status: 'invalid',
+    diagnostic: { issues: [{ path: '/arguments/topic', expected: 'A topic name', fix: 'Provide the topic.' }] } })
+  expect(run).not.toHaveBeenCalled()
+})
+
 it('renews active tools past 30 seconds and fences late results on cancel or lease loss', async () => {
   vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
   try {
@@ -2191,6 +2205,44 @@ it('recovers the matched reply receipt after admission loses its response at res
   expect(s.db().prepare("SELECT count(*) FROM harness_events WHERE run_id=? AND kind='wait.resolved'").pluck().get(origin.run_id)).toBe(1)
 })
 
+it('inherits the selected resources and import operations when continuing a completed clarification', async () => {
+  const session = setup(), chosen = session.material('Selected notes'), pending = session.beginMaterial('Selected import')
+  session.material('Outside this request')
+  session.complete.mockResolvedValueOnce(group(tool('ask', '{"delivery":"clarification","text":"Which step?","after":"finish"}', 'deliver_learning_reply')))
+  const origin = session.submit('Explain my notes', [chosen], [pending.operation_id])
+  await vi.waitFor(() => expect(session.status(origin).run_state).toBe('completed'))
+  const question = session.messages().find(item => item.delivery === 'learning-clarification')!.id
+  const imported = await pending.finish()
+  session.complete.mockResolvedValueOnce(group(tool('inventory', '{}'))).mockResolvedValueOnce(text('Here is the selected step.'))
+  const answer = session.host('request.submit', { request_key: randomUUID(), text: 'Step two', model_config_id: config.id,
+    resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material', clarification_id: question } }) as Status
+  await vi.waitFor(() => expect(session.status(answer).run_state).toBe('completed'))
+  expect(session.status(answer)).toMatchObject({ materials: [{ id: chosen }, { id: imported, operation_id: pending.operation_id }] })
+  expect(result(session.complete.mock.calls.at(-1)![2], 'inventory').data.items.map((item: { id: string }) => item.id).sort()).toEqual([chosen, imported].sort())
+})
+
+it('settles the linked answer immediately when its queued continuation is cancelled', async () => {
+  const session = setup()
+  session.complete.mockResolvedValueOnce(group(tool('ask', '{"delivery":"clarification","text":"Which step?","after":"finish"}', 'deliver_learning_reply')))
+  const origin = session.submit('Explain this exercise')
+  await vi.waitFor(() => expect(session.status(origin).run_state).toBe('completed'))
+  const question = session.messages().find(item => item.delivery === 'learning-clarification')!.id
+  const queue = (roots.at(-1)!.store as unknown as { requests: { tickTask(task: string): void } }).requests
+  vi.spyOn(queue, 'tickTask').mockImplementationOnce(() => {})
+  const input = { request_key: randomUUID(), text: 'Step one', model_config_id: config.id,
+    resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material', clarification_id: question } }
+  const answer = session.host('request.submit', input) as Status
+  expect(answer).toMatchObject({ state: 'queued', matched_reply: { state: 'linked' } })
+  const cancelled = { request_id: answer.request_id, run_state: 'cancelled', matched_reply: { state: 'unavailable' } }
+  expect(session.host('request.cancel', { request_id: answer.request_id })).toMatchObject(cancelled)
+  expect(session.flow(answer.request_id, 'request').matched_reply?.state).toBe('unavailable')
+  expect(session.host('request.submit', input)).toMatchObject(cancelled)
+  expect(session.complete).toHaveBeenCalledOnce()
+  const restored = session.reopen()
+  expect(session.status(answer)).toMatchObject(cancelled)
+  expect(restored).not.toHaveBeenCalled()
+})
+
 it.each(['read', 'transfer', 'reopen', 'terminal-restart', 'uncertain', 'cancel', 'revoke'] as const)('settles a formal answer submitted during an unparked model turn: %s', async mode => {
   const s = setup(), source = s.material('An authorized explanation.')
   let release!: (completion: Completion) => void
@@ -2246,6 +2298,7 @@ it.each(['read', 'transfer', 'reopen', 'terminal-restart', 'uncertain', 'cancel'
     }
     if (mode !== 'uncertain') {
       await vi.waitFor(() => expect(s.status(answer).run_state).toBe('completed'))
+      expect(s.status(answer)).toMatchObject({ materials: [{ id: source }] })
       expect(s.flow(answer.request_id, 'request')).toMatchObject({ request: { request_id: answer.request_id }, matched_reply: { question_id: question, state: 'processed' } })
     }
   } else if (mode === 'reopen') {
@@ -3022,7 +3075,8 @@ it('leaves edit recovery and target choice with the workspace Agent', async () =
   const { document_id, version } = material, base = { documentId: document_id, version }
   const manifest = () => s.host('host.learning.fragment', { material_id: document_id }) as LearningFragment
   const invalid = (id: string, placement: object) => step(id, 'content_submit', { ...base, edits: [{ type: 'insert', ...placement, body: 'Extra context.' }] })
-  const feedback = { status: 'invalid', code: 'HARNESS_TOOL_ARGUMENTS', fields: expect.arrayContaining([expect.objectContaining({ path: '/arguments/edits/0/positionRef', fix: expect.stringContaining('content_find') })]) }
+  const feedback = { status: 'invalid', code: 'HARNESS_TOOL_ARGUMENTS', diagnostic: { issues: [{ expected: expect.stringContaining('positionRef') }] },
+    fields: expect.arrayContaining([expect.objectContaining({ path: '/arguments/edits/0/positionRef', fix: expect.stringContaining('content_find') })]) }
   const sameFocus = { document_id, version, block_id: 'block-1' }, samePrompt = 'Help me with this part.'
   for (const delivery of ['sidebar', 'clarification']) {
     s.complete.mockResolvedValueOnce(step(`choose-${delivery}`, 'deliver_learning_reply', { delivery, text: `Chosen ${delivery}`, after: 'finish' }))

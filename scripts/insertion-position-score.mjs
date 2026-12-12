@@ -2,16 +2,48 @@
 export function scoreInsertion(test, row) {
   if (!row || ['program', 'provider', 'observation', 'collection', 'gateway_empty'].includes(row.result) ||
       !['completed', 'failed', 'partial', 'blocked'].includes(row.request?.run_state)) return 'unsettled'
-  const original = row.before?.[0]
+  const original = test.targetText ? row.before?.find(doc => doc.blocks.some(block => block.fallback.includes(test.targetText))) : row.before?.[0]
   if (!original || !Array.isArray(row.after)) return 'unsettled'
   const revised = row.after.find(doc => doc.document_id === original.document_id)
   const insertions = row.edits?.filter(({ input, outcome }) => input.documentId === original.document_id && outcome.state === 'committed')
-    .flatMap(({ input }) => input.edits.filter(edit => edit.type === 'insert'))
+    .flatMap(({ input, outcome }) => input.edits.flatMap((edit, ordinal) => edit.type === 'insert'
+      ? [{ document: outcome.document, landings: outcome.landings?.filter(landing => landing.edit === ordinal) }] : []))
   if (!revised || revised.version === original.version || !insertions?.length) return 'not-inserted'
-  const blocks = row.fullMaterials?.[0]?.blocks
-  if (!blocks || row.fullContentIssue) return 'unsettled'
-  const text = blocks.map(block => block.text ?? block.question ?? block.fallback ?? '').join('\n\n')
-  return insertionMatches(test, text) ? 'correct' : 'wrong'
+  if (row.fullContentIssue || !revised.blocks?.every(block => block.id && typeof block.fallback === 'string')) return 'unsettled'
+  const blocks = new Map()
+  let text = ''
+  for (const block of revised.blocks) {
+    if (blocks.size) text += '\n\n'
+    blocks.set(block.id, { offset: text.length, text: block.fallback })
+    text += block.fallback
+  }
+  const gap = insertionGap(test, text)
+  if (!gap) return 'wrong'
+  let incomplete = false
+  for (const { document, landings } of insertions) {
+    if (document?.documentId !== original.document_id || !document.version || !landings?.length) { incomplete = true; continue }
+    const earlier = document.version !== revised.version
+    const snapshot = earlier && row.placementEvidence?.versions?.find(item => item.documentId === document.documentId && item.version === document.version)
+    const parts = []
+    for (const { blockId, range } of landings) {
+      const block = blocks.get(blockId)
+      if (!block) break
+      if (earlier) {
+        const prior = snapshot?.blocks?.find(item => item.id === blockId)
+        const current = revised.blocks.find(item => item.id === blockId)
+        if (!Number.isSafeInteger(prior?.revision) || prior.revision !== current.revision) { incomplete = true; break }
+      }
+      if (!range && original.blocks?.some(item => item.id === blockId)) { incomplete = true; break }
+      const { start, end, unit } = range ?? { start: 0, end: block.text.length, unit: 'utf16' }
+      if (unit !== 'utf16' || !Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || start >= end || end > block.text.length) {
+        incomplete = true; break
+      }
+      if (block.offset + start < gap.start || block.offset + end > gap.end) break
+      parts.push(block.text.slice(start, end))
+    }
+    if (parts.length === landings.length && matchesTerms(test, parts.join('\n'))) return 'correct'
+  }
+  return incomplete ? 'unsettled' : 'wrong'
 }
 
 const orderedLines = text => text.split(/\r?\n/u).map(line => line.trim()).filter(Boolean)
@@ -20,8 +52,9 @@ const normalize = text => text.replace(/(?<=\d)(?:\\[,;:! ]|\\(?:thinspace|enspa
   .normalize('NFKC').toLowerCase().replace(/(?<=\d),(?=\d{3}\b)/gu, '')
 
 /** The original stays in order, and the required content comes from new lines in the requested gap. */
-export function insertionMatches(test, text) {
-  const lines = orderedLines(text), original = (test.blocks ?? []).flatMap(orderedLines)
+function insertionGap(test, text) {
+  const matches = Array.from(text.matchAll(/[^\r\n]+/gu)).filter(match => match[0].trim())
+  const lines = matches.map(match => match[0].trim()), original = (test.blocks ?? []).flatMap(orderedLines)
   const headings = test.afterHeading !== undefined || test.beforeHeading !== undefined
   const after = headings ? test.afterHeading : test.afterAnchor, before = headings ? test.beforeHeading : test.beforeAnchor
   const invalid = () => { throw Error(`Invalid fixture anchors: ${test.id}`) }
@@ -48,11 +81,23 @@ export function insertionMatches(test, text) {
   const positions = []
   for (const line of original) {
     const index = lines.indexOf(line, (positions.at(-1) ?? -1) + 1)
-    if (index < 0) return false
+    if (index < 0) return
     positions.push(index)
   }
-  const start = gap === 0 ? 0 : positions[gap - 1] + 1, end = gap === original.length ? lines.length : positions[gap]
-  const added = lines.slice(start, end)
-  const normalized = normalize(added.join('\n'))
-  return added.length > 0 && (test.terms ?? []).every(term => normalized.includes(normalize(term)))
+  const previous = matches[positions[gap - 1]], following = matches[positions[gap]]
+  return { start: previous ? previous.index + previous[0].length : 0, end: following?.index ?? text.length }
+}
+
+function matchesTerms(test, text) {
+  const normalized = normalize(text).replaceAll('−', '-')
+  const numbers = new Set(normalized.match(/[+-]?(?:\d+\.\d+|\.\d+|\d+)/gu))
+  return !!normalized.trim() && (test.terms ?? []).every(term => {
+    const value = normalize(term).replaceAll('−', '-')
+    return /^[+-]?(?:\d*\.)?\d+$/u.test(value) ? numbers.has(value) : normalized.includes(value)
+  })
+}
+
+export function insertionMatches(test, text) {
+  const gap = insertionGap(test, text)
+  return !!gap && matchesTerms(test, text.slice(gap.start, gap.end))
 }
