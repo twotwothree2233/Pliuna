@@ -2729,6 +2729,7 @@ it('discovers new content and imports in the same work and keeps older query sna
     const earlier = input()
     await vi.waitFor(() => expect(s.status(earlier).run_state).toBe('completed'))
   }
+  s.complete.mockClear()
   s.complete.mockResolvedValueOnce(group(step('empty', 'content_list'), step('before', 'list_request_materials'), step('history', 'recall_learning_history')))
     .mockImplementationOnce(async (_c, _k, messages) => {
       expect(result(messages, 'empty').data.items).toEqual([])
@@ -2763,11 +2764,15 @@ it('discovers new content and imports in the same work and keeps older query sna
       return text('')
     })
   const request = input()
-  await vi.waitFor(async () => {
-    const rejected = (await Promise.allSettled(s.complete.mock.results.map(item => item.value))).find(item => item.status === 'rejected')
-    if (rejected?.status === 'rejected') throw rejected.reason
-    expect(s.status(request).run_state).toBe('completed')
-  })
+  // Seven model turns and 15 persisted tool calls can outlast Vitest's 1 s default.
+  // Only retry active states; surface any failed model assertions without polling them.
+  const outcome = await vi.waitUntil(() => {
+    const status = s.status(request)
+    return status.run_state === 'queued' || status.run_state === 'running' ? undefined : status
+  }, { timeout: 5_000 })
+  await Promise.all(s.complete.mock.results.map(item => item.value))
+  expect(outcome).toMatchObject({ run_state: 'completed' })
+  expect(s.complete).toHaveBeenCalledTimes(7)
 })
 
 it('rechecks the original read after its reply is lost and the material is withdrawn', async () => {
