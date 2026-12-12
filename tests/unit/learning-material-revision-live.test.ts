@@ -219,7 +219,7 @@ it.skipIf(!live)('records tool choices and actual document outcomes on the froze
         const operations = db.prepare(`SELECT o.input,o.outcome FROM harness_content_operations o WHERE o.task_id=? AND (
           o.principal IN (?,?) OR o.principal IN (SELECT id FROM harness_work WHERE run_id IN (?,?))) ORDER BY o.rowid`).all(task_id, ...runIds, ...runIds) as { input: string; outcome: string }[]
         const edits = operations.map(row => ({ input: JSON.parse(row.input), outcome: JSON.parse(row.outcome) }))
-        const placementEvidence = insertionAcceptance || scenario.action === 'insert' ? {
+        const placementEvidence = insertionAcceptance || scenario.action === 'insert' || edits.some(edit => edit.outcome.state === 'committed') ? {
           fragmentChanges: db.prepare('SELECT document_id,block_id,revision,start,old_end,new_end FROM learning_material_fragment_changes WHERE task_id=?').all(task_id),
           positions: db.prepare('SELECT id,version,placement FROM harness_content_positions WHERE task_id=?').all(task_id),
           toolResults: (db.prepare(`SELECT o.tool, s.result_json FROM harness_operation_state s JOIN harness_operations o USING(work_id,operation_key)

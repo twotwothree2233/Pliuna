@@ -110,6 +110,29 @@ it('credits a direct correction only on the fitting Roots note and checks every 
   expect(deliveryFacts(item, { ...row, after: [{ ...bio, version: '2' }, revised] })).toMatchObject({ status: 'fail', kind: 'wrong_effect' })
 })
 
+it('requires replacement boundaries and protected metadata to survive every commit', () => {
+  const item = { action: 'replace', selectedParagraph: 'old', terms: ['fixed'] }
+  const neighbor = { id: 'other', revision: 1, kind: 'markdown', fallback: 'Adjacent' }
+  const doc = (version: string, text: string, label = 'Details') => ({ document_id: 'd', version, blocks: [
+    { id: 'b', kind: 'markdown', title: 'Heading', revision: Number(version), fallback: `keep\n\n${text}\n\nend`, expand_label: label }, neighbor] })
+  const edit = (version: string) => ({ input: { documentId: 'd', edits: [{ type: 'replace', blockId: 'b' }] },
+    outcome: { state: 'committed', document: { documentId: 'd', version } } })
+  const row = { request: { run_state: 'completed' }, replies: [], before: [doc('1', 'old')], after: [doc('3', 'fixed')], edits: [edit('2'), edit('3')],
+    receipts: ['2', '3'].map(version => ({ id: version, confirmed: true, result: { kind: 'material', document_id: 'd', version } })) }
+  const middle = { id: 'b', kind: 'markdown', title: 'Heading', revision: 2, body: { kind: 'markdown', text: 'keep\n\ndraft\n\nend', expand_label: 'Details' } }
+  const evidence = (target: object, other: object = neighbor) => ({ ...row, placementEvidence: { versions: [{ documentId: 'd', version: '2', blocks: [target, other] }] } })
+  expect(deliveryFacts(item, row)).toMatchObject({ status: 'unsettled', kind: 'collection' })
+  expect(deliveryFacts(item, evidence(middle))).toMatchObject({ status: 'pass' })
+  const wrong = { status: 'fail', kind: 'wrong_effect' }
+  for (const change of [{ title: 'Different' }, { kind: 'exercise' }, { body: { ...middle.body, expand_label: 'Other' } },
+    { body: { ...middle.body, text: 'lost\n\ndraft\n\nend' } }, { body: { ...middle.body, text: 'keep\n\ndraft' } }])
+    expect(deliveryFacts(item, evidence({ ...middle, ...change }))).toMatchObject(wrong)
+  expect(deliveryFacts(item, evidence(middle, { ...neighbor, fallback: 'changed' }))).toMatchObject({ ...wrong,
+    replacementViolations: [{ version: '2', reason: 'other-block', blockId: 'other' }] })
+  expect(deliveryFacts(item, { ...row, after: [doc('3', 'fixed', 'Changed')] })).toMatchObject(wrong)
+  expect(deliveryFacts(item, { ...row, edits: [edit('3')], receipts: row.receipts.slice(1), after: [doc('3', 'fixed', 'Changed')] })).toMatchObject(wrong)
+})
+
 it('checks clarification and the uniquely accepted answer independently of the final edit', () => {
   const item = { action: 'clarify-then-edit', targetText: 'Worksheet', waitForAnswer: true, terms: ['5'] }
   const doc = (document_id: string, version: string, fallback: string) => ({ document_id, version, blocks: [{ id: 'example', fallback }] })

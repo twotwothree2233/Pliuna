@@ -92,7 +92,7 @@ function revisedAddition(part, landing, changes, current) {
   }
 }
 
-function protectedFields(block) {
+export function protectedFields(block) {
   return { kind: block.kind ?? block.body?.kind ?? 'markdown', title: block.title,
     expand_label: block.expand_label ?? block.body?.expand_label }
 }

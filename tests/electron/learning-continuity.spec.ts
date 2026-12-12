@@ -179,11 +179,26 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     expect(discardedAttempt.result?.ok).toBe(true)
     await expect.poll(async () => (await history()).facts[0]).toMatchObject({ kind: 'transfer', response: attempt, help: [], feedback_id: expect.any(String), result: 'correct' })
 
-    const lostPlan = await dropAfterCommit(input => input.type === 'host.learning.continuity' && input.action === 'review.schedule',
-      { code: 'WEB_REQUEST_FAILED', requestDispatch: 'unknown', message: 'Query the original request.' })
     await content().getByRole('button', { name: '安排复习' }).click()
     await content().getByLabel('复习主题').fill('复习零点')
     await content().getByLabel('复习时间').fill('2024-01-01T09:00')
+    let delayedSchedule: HostRequest | undefined
+    await page.route('**/_pliuna/request', async route => {
+      const input = route.request().postDataJSON()
+      if (delayedSchedule || input.type !== 'host.learning.continuity' || input.action !== 'review.schedule') return route.fallback()
+      delayedSchedule = input
+      await route.abort('connectionreset')
+    })
+    await content().getByRole('button', { name: '确认保存', exact: true }).click()
+    await content().getByRole('button', { name: '核对原操作' }).click()
+    await expect(content()).toContainText('暂未查到回执')
+    await expect(content().getByRole('button', { name: '确认保存', exact: true })).toBeDisabled()
+    await content().getByRole('button', { name: '放弃原操作' }).click()
+    await expect(content().getByRole('button', { name: '确认保存', exact: true })).toBeEnabled()
+    expect(await send(delayedSchedule!)).toMatchObject({ ok: false, error: { code: 'LEARNING_OPERATION_CONFLICT' } })
+    expect((await history()).reviews).toEqual([])
+    const lostPlan = await dropAfterCommit(input => input.type === 'host.learning.continuity' && input.action === 'review.schedule',
+      { code: 'WEB_REQUEST_FAILED', requestDispatch: 'unknown', message: 'Query the original request.' })
     await content().getByRole('button', { name: '确认保存', exact: true }).click()
     await expect.poll(() => lostPlan.result?.ok).toBe(true)
     await expect(content().getByRole('button', { name: '确认保存', exact: true })).toBeDisabled()
@@ -371,11 +386,19 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     const reviewed = await call<{ object_id: string }>({ ...practice, ...variant, action: 'review' })
     const command = { type: 'host.learning.continuity' as const, task_id: task, expected_epoch, object_id: reviewed.object_id }
     await call({ ...command, action: 'review.schedule', label: '变式复习', due_at: 0, operation_key: randomUUID() })
+    const future = Date.now() + 86400000
+    for (let i = 1; i <= 40; i++) await call({ ...command, action: 'review.schedule', label: `后续计划 ${i}`, due_at: future + i, operation_key: randomUUID() })
     await call({ ...command, action: 'resume.save', note: '回到变式', operation_key: randomUUID() })
     await app!.close(); await start()
     await page.getByRole('button', { name: /接续与回执验收/ }).first().click()
     await openPanel()
     const plan = panel().getByRole('listitem').filter({ hasText: '变式复习' })
+    await expect(plan).toContainText('待复习')
+    await panel().getByRole('button', { name: '加载更多复习安排' }).click()
+    const last = panel().getByRole('listitem').filter({ hasText: '后续计划 40' })
+    await last.getByRole('button', { name: '取消复习' }).click()
+    await last.getByRole('button', { name: '移除记录' }).click()
+    await expect(last).toHaveCount(0)
     await plan.getByRole('button', { name: '直接查看' }).click()
     await plan.getByRole('button', { name: '定位原题' }).click()
     const exercise = page.locator('#learning-panel').getByRole('region', { name: '变式练习' })

@@ -7,7 +7,8 @@ export type LearningFact = { id: string; object_id: string; kind: LearningAttemp
   material_question?: MaterialQuestion; response?: string; method?: string; answer_id?: string; request_id?: string; feedback_id?: string; result?: 'correct' | 'partial' | 'incorrect' | 'unassessed' }
 export type LearningResume = { object_id: string; note: string; available: boolean; origin_request_id?: string; origin_message_id?: string; selection?: GuidanceSelection; material_question?: MaterialQuestion; transfer_question?: MaterialQuestion }
 export type LearningReview = { id: string; object_id: string; revision: number; due_at: number; status: 'scheduled' | 'due' | 'completed' | 'skipped' | 'cancelled'; label: string; available: boolean }
-export type LearningContinuityView = { resume: LearningResume | null; preference: HelpMode | null; reviews: LearningReview[]; facts: LearningFact[] }
+export const reviewPageSize = 40
+export type LearningContinuityView = { resume: LearningResume | null; preference: HelpMode | null; reviews: LearningReview[]; more_reviews: boolean; facts: LearningFact[] }
 export type LearningContinuityCommand =
   | { action: 'resume.save'; object_id: string; note: string }
   | { action: 'resume.remove' }
@@ -19,7 +20,8 @@ export type LearningContinuityCommand =
   | { action: 'review.recall'; plan_id: string; revision: number; response: string }
   | { action: 'self-assess'; object_id: string; response: string }
 export type LearningContinuityRequest = { type: 'host.learning.continuity'; task_id: string } & (
-  | { action: 'view' }
+  | { action: 'view'; review_limit?: number }
+  | { action: 'abandon'; operation_key: string; expected_epoch: string }
   | { action: 'status'; operation_key: string; expected_epoch: string }
   | { action: 'attempt-status'; request_key: string }
   | { action: 'resume.source'; object_id: string }
@@ -27,4 +29,4 @@ export type LearningContinuityRequest = { type: 'host.learning.continuity'; task
   | { action: 'review.open'; plan_id: string; revision: number; mode: 'direct' | 'recall' }
   | (LearningContinuityCommand & { operation_key: string; expected_epoch: string })
 )
-export type LearningContinuityReceipt = { operation_key: string; state: 'confirmed'; plan?: { id: string; revision: number }; fact_id?: string; resume_object_id?: string }
+export type LearningContinuityReceipt = { operation_key: string; state: 'confirmed' | 'abandoned'; plan?: { id: string; revision: number }; fact_id?: string; resume_object_id?: string }

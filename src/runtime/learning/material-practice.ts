@@ -29,7 +29,7 @@ const question = object({ document_id: ident, block_id: ident, question_revision
 const response = { oneOf: [object({ choice: integer(0) }), object({ text: { type: 'string', maxLength: 20_000 } })] }
 const command = (action: string, fields: Record<string, unknown> = {}, optional?: string[]) => object({ type: { const: 'host.learning.practice' }, action: { const: action }, task_id: ident, question, ...fields }, optional)
 export const validPractice = new Ajv().compile<LearningPracticeRequest>({ oneOf: [
-  ...['view', 'stop', 'review'].map(action => command(action)), command('transfer.open', { candidate_id: ident }), command('draft', { response, expected_revision: integer(0) }),
+  command('view', { before: key }, ['before']), ...['stop', 'review'].map(action => command(action)), command('transfer.open', { candidate_id: ident }), command('draft', { response, expected_revision: integer(0) }),
   command('submit', { request_key: key, intent_key: key, expected_epoch: ident, response }), command('receipt', { intent_key: key, expected_epoch: ident }),
   command('help', { purpose: { enum: ['hint', 'solution', 'transfer'] }, model_config_id: ident, prepare: { const: true }, candidate_id: ident, operation_key: key }, ['prepare', 'candidate_id', 'operation_key']),
 ] })
@@ -207,7 +207,7 @@ export class MaterialPractice {
 
   handle(raw: Exclude<LearningPracticeRequest, { action: 'submit' | 'receipt' }>, assertWrite: () => void): unknown {
     const task = raw.task_id, q = raw.question, target = this.read(task, q)
-    if (raw.action === 'view') return this.state(task, q, target)
+    if (raw.action === 'view') return this.state(task, q, target, undefined, raw.before)
     assertWrite()
     return this.db.transaction(() => {
       if (this.db.prepare('SELECT state FROM tasks WHERE id=?').pluck().get(task) !== 'active') return denied()
@@ -247,13 +247,15 @@ export class MaterialPractice {
     return draft ? { revision: draft.revision, response: JSON.parse(draft.body) } : null
   }
 
-  private state(task: string, q: MaterialQuestion, target: QuestionSnapshot, selection?: { purpose: 'hint' | 'solution' | 'transfer'; id: string }): PracticeState {
+  private state(task: string, q: MaterialQuestion, target: QuestionSnapshot, selection?: { purpose: 'hint' | 'solution' | 'transfer'; id: string }, before?: string): PracticeState {
     const object = this.object(task, q, target, false), help = object ? this.guidance.view(task, object, true, selection) : null
-    const rows = this.db.prepare(`SELECT a.* FROM learning_material_attempts a
-      WHERE a.task_id=? AND a.document_id=? AND a.block_id=? AND a.question_revision=? AND a.body IS NOT NULL ORDER BY a.rowid DESC LIMIT 8`)
-      .all(...identity(task, q)) as Attempt[]
+    const pageSize = 8
+    const rows = this.db.prepare(`SELECT * FROM learning_material_attempts WHERE ${where} AND body IS NOT NULL
+      ${before ? `AND rowid < (SELECT rowid FROM learning_material_attempts WHERE ${where} AND intent_key=?)` : ''}
+      ORDER BY rowid DESC LIMIT ?`).all(...identity(task, q), ...(before ? [...identity(task, q), before] : []), pageSize + 1) as Attempt[]
     return { question: publicExercise(target.body), current: target.current, history: this.versions(task, q), help,
-      ...(object ? { review_object: object } : {}), draft: this.draft(task, q), attempts: rows.map(row => {
+      has_formal: this.hasFormal(task, q), ...(rows.length > pageSize ? { next_before: rows[pageSize - 1]!.intent_key } : {}),
+      ...(object ? { review_object: object } : {}), draft: this.draft(task, q), attempts: rows.slice(0, pageSize).map(row => {
         const confirmed = this.feedback(task, row.intent_key)
         const latest_request = row.request_id ? feedbackProgress(this.db, task, { question: q, intentKey: row.intent_key }) : null
         return { kind: row.kind, intent_key: row.intent_key, response: JSON.parse(row.body!), state: latest_request?.state ?? 'submitted', latest_request,

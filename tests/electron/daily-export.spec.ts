@@ -32,6 +32,7 @@ test('daily learning keeps the lesson, local edit and exact practice receipt aft
       { kind: 'markdown', text: '## Read the ratios\n\nStart with two fractions.' },
       { kind: 'markdown', text: '## Compare the ratios\n\nCompare their values.' },
       { kind: 'exercise', label: 'Daily check', question: 'Which is larger, 1/2 or 1/3?', choices: ['1/2', '1/3'] },
+      { kind: 'exercise', label: 'Explain your comparison', question: 'Why?', reveal: 'after_submit', solution: 'Three sixths exceed two sixths.' },
     ] }, '', 'daily-material')
     textStream(response, '')
   })
@@ -81,8 +82,25 @@ test('daily learning keeps the lesson, local edit and exact practice receipt aft
     const receipt = () => call<PracticeReceipt>({ type: 'host.learning.practice', task_id, question, action: 'receipt', intent_key: attempt!.intent_key })
     const saved = await receipt()
     expect(saved).toMatchObject({ answer_id: attempt!.answer_id, question, response: { choice: 0 } })
+    const free = { ...question, block_id: first.blocks[3]!.id, question_revision: first.blocks[3]!.revision }
+    const freeRegion = () => page.getByRole('region', { name: 'Explain your comparison' })
+    await freeRegion().getByText('题目帮助').click()
+    await expect(freeRegion().getByRole('button', { name: /看解法/ })).toBeDisabled()
+    for (let index = 0; index <= 8; index++) {
+      const run = await call<{ request_id: string }>({ type: 'request.submit', task_id, model_config_id: 'daily', resource_ids: [], import_ids: [],
+        text: `Compare step ${index}`, learning_feedback: { material_question: free, intent_key: randomUUID(),
+          ...(index ? { formative: true as const } : { response: { text: 'I used sixths.' } }) } })
+      await expect.poll(async () => (await call<{ run_state: string }>({ type: 'request.status', task_id, request_id: run.request_id })).run_state).toBe('completed')
+    }
+    await expect(freeRegion().getByRole('button', { name: '看解法', exact: true })).toBeEnabled()
     await app.close(); app = await launch(); page = await app.firstWindow(); await open()
     await expect(page.getByText('Use a common denominator.')).toBeVisible()
+    await expect(freeRegion().getByText('I used sixths.')).toHaveCount(0)
+    await freeRegion().getByRole('button', { name: '查看更早作答' }).click()
+    await expect(freeRegion().getByText('I used sixths.')).toBeVisible()
+    await expect(freeRegion().getByLabel('作答反馈', { exact: true })).toContainText('You compared equal sized parts.')
+    await freeRegion().getByRole('button', { name: '查看较新作答' }).click()
+    await expect(freeRegion().getByText('Compare step 8')).toBeVisible()
     expect((await directory()).materials).toEqual([after])
     await chapter().click()
     await expect(chapter()).toHaveAttribute('aria-current', 'location')

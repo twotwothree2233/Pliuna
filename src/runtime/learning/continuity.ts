@@ -8,6 +8,9 @@ import type { LearningAttemptKind, LearningContinuityCommand, LearningContinuity
 import type { LearningGuidance, BoundGuidance } from './guidance'
 import type { AnswerIdentity } from './answer-intents'
 import { confirmedHarnessAnswerSql } from '../runner/conversation'
+import { acceptedLearningRequestSql } from '../request-queue'
+import { currentLearningRunSql } from './harness-identity'
+import { reviewPageSize } from '../../shared/learning-continuity'
 
 type PlanRow = Omit<LearningReview, 'available' | 'status'> & { state: Exclude<LearningReview['status'], 'due'> | 'removed' }
 const fail = (code: string, message: string): never => { throw new ContractError(code, message) }
@@ -23,7 +26,8 @@ const command = (action: LearningContinuityRequest['action'], properties: Record
   return { type: 'object', additionalProperties: false, properties: fields, required: Object.keys(fields) }
 }
 const validRequest = new Ajv().compile<LearningContinuityRequest>({ oneOf: [
-  command('view', {}, false), command('status', {}, false), command('attempt-status', { request_key: ident }, false), command('review.open', { ...plan, mode: { enum: ['direct', 'recall'] } }, false),
+  command('view', {}, false), command('view', { review_limit: { ...revision, maximum: Number.MAX_SAFE_INTEGER - 1 } }, false),
+  command('status', {}, false), command('abandon'), command('attempt-status', { request_key: ident }, false), command('review.open', { ...plan, mode: { enum: ['direct', 'recall'] } }, false),
   command('resume.source', { object_id: ident }, false), command('review.source', { ...plan, object_id: ident }, false),
   command('resume.save', { object_id: ident, note }), command('resume.remove'), command('resume.open', { object_id: ident }), command('preference.save', { mode: { enum: [...helpModes, null] } }),
   command('review.schedule', { object_id: ident, label: note, due_at: due }), command('review.reschedule', { ...plan, due_at: due }),
@@ -71,9 +75,11 @@ export class LearningContinuity {
     if ('expected_epoch' in raw) assertEpoch(raw.expected_epoch)
     const { type: _type, task_id: task, action } = raw
     if (action === 'status') return JSON.parse(this.status(task, raw.operation_key)?.receipt ?? 'null') as LearningContinuityReceipt | null
-    if (action === 'attempt-status') return this.db.prepare(`SELECT id AS run_id,request_id,state FROM harness_runs
-      WHERE task_id=? AND request_key=? AND EXISTS(SELECT 1 FROM learning_facts WHERE task_id=? AND id='attempt:'||harness_runs.request_id)`)
-      .get(task, raw.request_key, task) ?? null
+    if (action === 'attempt-status') return this.db.prepare(`SELECT run.id AS run_id,run.request_id,run.state FROM harness_runs run
+      JOIN requests q ON q.task_id=run.task_id AND q.id=run.request_id
+      JOIN learning_facts f ON f.task_id=q.task_id AND f.id='attempt:'||q.id
+      WHERE run.task_id=? AND run.request_key=? AND ${currentLearningRunSql('run')} AND ${acceptedLearningRequestSql('q')}`)
+      .get(task, raw.request_key) ?? null
     if (action === 'resume.source') {
       if (!this.db.prepare('SELECT 1 FROM learning_resume WHERE task_id=? AND object_id=?').get(task, raw.object_id)) return unavailable()
       return this.guidance.resumeSource(task, raw.object_id)
@@ -82,7 +88,7 @@ export class LearningContinuity {
       let writable = true
       try { assertWrite() } catch { writable = false }
       if (writable) this.pollDue(task)
-      return this.view(task)
+      return this.view(task, raw.review_limit)
     }
     if (action === 'review.open' || action === 'review.source') {
       const row = this.get(task, raw.plan_id)
@@ -108,11 +114,13 @@ export class LearningContinuity {
     return this.db.transaction(() => {
       const prior = this.status(task, operation_key)
       if (prior) {
-        if (prior.input !== body) return fail('LEARNING_OPERATION_CONFLICT', 'The previous operation key belongs to a different action.')
+        if (action !== 'abandon' && prior.input !== body) return fail('LEARNING_OPERATION_CONFLICT', 'The previous operation key belongs to a different action.')
         return JSON.parse(prior.receipt) as LearningContinuityReceipt
       }
       if (this.db.prepare('SELECT state FROM tasks WHERE id=?').pluck().get(task) !== 'active') return unavailable()
-      const result: LearningContinuityReceipt = { operation_key, state: 'confirmed', ...this.apply(task, raw) }
+      // The first writer wins: a delayed operation cannot execute after its key is retired.
+      const result: LearningContinuityReceipt = raw.action === 'abandon' ? { operation_key, state: 'abandoned' }
+        : { operation_key, state: 'confirmed', ...this.apply(task, raw) }
       this.db.prepare('INSERT INTO learning_continuity_receipts VALUES (?,?,?,?)').run(task, operation_key, body, JSON.stringify(result))
       return result
     }).immediate()
@@ -172,17 +180,21 @@ export class LearningContinuity {
       .run({ task, id, revision, at: this.clock() }).changes === 1
   }
 
-  view(task: string): LearningContinuityView {
+  view(task: string, limit = reviewPageSize): LearningContinuityView {
     const saved = this.db.prepare('SELECT object_id,note FROM learning_resume WHERE task_id=?').get(task) as { object_id: string; note: string } | undefined
-    const reviews = (this.db.prepare(`SELECT id,object_id,revision,due_at,state,label FROM learning_review_plans WHERE task_id=? AND state!='removed' ORDER BY due_at DESC LIMIT 40`).all(task) as PlanRow[]).map(({ state, ...row }) => ({
-      ...row, status: state === 'removed' ? 'cancelled' as const : state === 'scheduled' && row.due_at <= this.clock() ? 'due' as const : state,
-      available: this.guidance.resumePoint(task, row.object_id).available,
-    }))
+    const now = this.clock(), availability = new Map<string, boolean>()
+    const plans = this.db.prepare(`SELECT id,object_id,revision,due_at,state,label FROM learning_review_plans WHERE task_id=? AND state!='removed'
+      ORDER BY state='scheduled' DESC,due_at ASC,id ASC LIMIT ?`).all(task, limit + 1) as PlanRow[]
+    const reviews = plans.slice(0, limit).map(({ state, ...row }) => {
+      const available = availability.get(row.object_id) ?? this.guidance.resumePoint(task, row.object_id).available
+      availability.set(row.object_id, available)
+      return { ...row, available, status: state === 'removed' ? 'cancelled' as const : state === 'scheduled' && row.due_at <= now ? 'due' as const : state }
+    })
     const facts = this.db.prepare('SELECT body FROM learning_facts WHERE task_id=? ORDER BY rowid DESC LIMIT 25').pluck().all(task).map(body => {
       const fact = JSON.parse(body as string) as LearningFact
       return { ...fact, ...(fact.response ? { response: fact.response.slice(0, 1500) } : {}), help: fact.help.slice(0, 20) }
     }).filter(fact => !fact.material_question || this.guidance.resumePoint(task, fact.object_id).available)
-    return { resume: saved ? { ...saved, ...this.guidance.resumePoint(task, saved.object_id) } : null, preference: this.preference(task) ?? null, reviews, facts }
+    return { resume: saved ? { ...saved, ...this.guidance.resumePoint(task, saved.object_id) } : null, preference: this.preference(task) ?? null, reviews, more_reviews: plans.length > limit, facts }
   }
 
   pollDue(task: string) {
@@ -200,32 +212,39 @@ export class LearningContinuity {
     return raw ? JSON.parse(raw) as LearningFact : undefined
   }
 
-  private helpFor(object: string, at: number, transfer = false): LearningHelpUse[] {
-    if (!object || transfer) return [] // A previous question's worked solution is not a hint on an unseen transfer question.
-    const viewed = this.db.prepare(`SELECT purpose,provided_at AS at FROM learning_help WHERE object_id=? AND provided_at IS NOT NULL AND provided_at<=? AND purpose!='transfer' ORDER BY provided_at`).all(object, at) as Omit<LearningHelpUse, 'object_id'>[]
-    const delivered = this.db.prepare(`SELECT r.created_at AS date FROM learning_objects o JOIN records r ON r.task_id=o.task_id
+  private helpFor(task: string, objects: string[], at: number): LearningHelpUse[] {
+    if (!objects.length) return []
+    const ids = JSON.stringify(objects)
+    const viewed = this.db.prepare(`SELECT object_id,purpose,provided_at AS at FROM learning_help
+      WHERE object_id IN (SELECT value FROM json_each(?)) AND provided_at<=? AND purpose!='transfer'`).all(ids, at) as LearningHelpUse[]
+    const delivered = this.db.prepare(`SELECT json_extract(q.input_json,'$.learning_guidance.object_id') AS object_id,r.created_at AS date FROM records r
       JOIN requests q ON q.task_id=r.task_id AND q.id=json_extract(r.payload_json,'$.request_id')
-      WHERE o.id=? AND ${confirmedHarnessAnswerSql('r')} AND json_extract(r.payload_json,'$.delivery') IN ('learning-text','learning-sidebar') AND json_extract(q.input_json,'$.learning_guidance.object_id')=o.id`).all(object) as { date: string }[]
-    return [...viewed, ...delivered.map(item => Date.parse(item.date)).filter(value => value <= at).map(at => ({ purpose: 'reply' as const, at }))].map(item => ({ object_id: object, ...item }))
+      WHERE r.task_id=? AND ${confirmedHarnessAnswerSql('r')} AND json_extract(r.payload_json,'$.delivery') IN ('learning-text','learning-sidebar')
+        AND json_extract(q.input_json,'$.learning_guidance.object_id') IN (SELECT value FROM json_each(?))`).all(task, ids) as { object_id: string; date: string }[]
+    for (const { object_id, date } of delivered) {
+      const time = Date.parse(date)
+      if (time <= at) viewed.push({ object_id, purpose: 'reply', at: time })
+    }
+    return viewed.sort((a, b) => a.at - b.at)
   }
 
   attempt(task: string, request: string, binding: BoundGuidance, response: string, method?: string) {
     const kind: LearningAttemptKind = binding.attempt === 'transfer' ? 'transfer' : 'chat', at = this.clock()
     this.writeFact(task, { id: `attempt:${request}`, object_id: binding.object_id, kind, at, request_id: request, response, ...(method ? { method } : {}),
-      help: this.helpFor(binding.object_id, at, kind === 'transfer'), result: 'unassessed' })
+      help: kind === 'transfer' ? [] : this.helpFor(task, [binding.object_id], at), result: 'unassessed' })
   }
 
   formal(selection: AnswerIdentity, answer: string) {
-    const at = this.clock(), object = this.db.prepare(`SELECT id FROM learning_objects WHERE task_id=? AND json_extract(question,'$.view_id')=?
-      AND json_extract(question,'$.revision')=? AND json_extract(question,'$.form_id')=? ORDER BY generation DESC LIMIT 1`)
-      .pluck().get(selection.task_id, selection.view_id, selection.view_revision, selection.form_id) as string | undefined
-    this.writeFact(selection.task_id, { id: `formal:${answer}`, object_id: object ?? '', kind: 'formal', at, answer_id: answer, help: this.helpFor(object ?? '', at), result: 'unassessed' })
+    const at = this.clock(), objects = this.db.prepare(`SELECT id FROM learning_objects WHERE task_id=? AND json_extract(question,'$.view_id')=?
+      AND json_extract(question,'$.revision')=? AND json_extract(question,'$.form_id')=? ORDER BY generation DESC`)
+      .pluck().all(selection.task_id, selection.view_id, selection.view_revision, selection.form_id) as string[]
+    this.writeFact(selection.task_id, { id: `formal:${answer}`, object_id: objects[0] ?? '', kind: 'formal', at, answer_id: answer, help: this.helpFor(selection.task_id, objects, at), result: 'unassessed' })
   }
 
   materialAttempt(task: string, question: MaterialQuestion, object: string, id: string, formal: boolean) {
     const at = this.clock()
     this.writeFact(task, { id: `${formal ? 'formal' : 'attempt'}:${id}`, object_id: object, material_question: question, kind: formal ? 'formal' : 'chat', at,
-      ...(formal ? { answer_id: id } : { request_id: id }), help: this.helpFor(object, at), result: 'unassessed' })
+      ...(formal ? { answer_id: id } : { request_id: id }), help: this.helpFor(task, [object], at), result: 'unassessed' })
   }
 
   attemptByRequest(task: string, request: string) { return this.fact(task, `attempt:${request}`) }

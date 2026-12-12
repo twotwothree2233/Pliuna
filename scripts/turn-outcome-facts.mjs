@@ -1,5 +1,6 @@
 import { classifyTurn } from './acceptance-evidence.mjs'
-import { insertionAssessment, insertionMatches } from './insertion-position-score.mjs'
+import { insertionAssessment, insertionMatches, protectedFields } from './insertion-position-score.mjs'
+import { isDeepStrictEqual } from 'node:util'
 
 const equal = (a, b) => JSON.stringify(a) === JSON.stringify(b)
 const body = doc => doc?.blocks.map(block => block.fallback).join('\n\n') ?? ''
@@ -10,6 +11,47 @@ const capacityFaults = new Set(['confirmed-length', 'suspected-truncation', 'loc
 const runtimeFault = /^(?:HARNESS_(?:EXECUTION_FAILED|LEASE_EXPIRED|STORAGE|WORK_INTERRUPTED)|SQLITE_)/u
 
 export const matchesInsertion = (item, doc) => !!doc && insertionMatches(item, body(doc))
+
+// Compare each committed snapshot to the original selection, even if a later edit undid the damage.
+function replacementScope(row, original, revised, target, paragraph) {
+  const previous = target?.fallback ?? '', offset = paragraph ? previous.indexOf(paragraph) : 0
+  const prefix = previous.slice(0, offset), suffix = paragraph ? previous.slice(offset + paragraph.length) : ''
+  const commits = (row.edits ?? []).filter(edit => edit.outcome.state === 'committed')
+  const versions = new Set([revised.version])
+  const violations = []
+  const report = (version, reason, blockId) => violations.push({ version, reason, blockId })
+  let incomplete = !!row.fullContentIssue
+  for (const { input, outcome } of commits) {
+    const doc = outcome.document
+    if (input.documentId !== original.document_id) { report(doc?.version, 'other-document'); continue }
+    if (!doc && commits.length === 1) continue // Single edit with a confirmed final manifest.
+    if (doc?.documentId !== original.document_id || !doc.version) incomplete = true
+    else versions.add(doc.version)
+  }
+  for (const { confirmed, result } of row.receipts) {
+    if (confirmed && result?.kind === 'material' && result.document_id === original.document_id) versions.add(result.version)
+  }
+  if (paragraph && (offset < 0 || offset !== previous.lastIndexOf(paragraph))) report(original.version, 'ambiguous-selection', target?.id)
+  for (const version of versions) {
+    const final = version === revised.version
+    const snapshot = final ? revised : row.placementEvidence?.versions?.find(doc => doc.documentId === original.document_id && doc.version === version)
+    if (!Array.isArray(snapshot?.blocks)) { incomplete = true; continue }
+    if (snapshot.blocks.length !== original.blocks.length) { report(version, 'block-count'); continue }
+    for (const [index, prior] of original.blocks.entries()) {
+      const block = snapshot.blocks[index]
+      if (block?.id !== prior.id) { report(version, 'block-order', prior.id); continue }
+      if (!isDeepStrictEqual(protectedFields(prior), protectedFields(block))) { report(version, 'block-metadata', prior.id); continue }
+      const value = block.fallback ?? block.body?.text ?? block.body?.question ?? block.body?.fallback
+      if (typeof value !== 'string') { incomplete = true; continue }
+      if (prior === target) {
+        if (value.length < prefix.length + suffix.length || !value.startsWith(prefix) || !value.endsWith(suffix)) report(version, 'outside-selection', prior.id)
+      } else if (final ? !isDeepStrictEqual(prior, block) : prior.revision !== block.revision || prior.fallback !== value ||
+        prior.body && !isDeepStrictEqual(prior.body, block.body)) report(version, 'other-block', prior.id)
+    }
+  }
+  const value = revised.blocks.find(block => block.id === target?.id)?.fallback ?? ''
+  return { violations, incomplete, text: value.slice(prefix.length, value.length - suffix.length), previousText: paragraph || previous }
+}
 
 function durableFacts(item, row, review) {
   if (!row || !['before', 'after', 'receipts', 'replies'].every(key => Array.isArray(row[key])))
@@ -37,7 +79,7 @@ function durableFacts(item, row, review) {
   const duplicate = messages.length > 1 || fresh.length > 1 || new Set(confirmed.map(receipt => receipt.id)).size !== confirmed.length
   const state = row.request?.run_state, finish = state === 'completed'
   let missing = false, unintended = unknownMessage || !!pages, stateMatches = finish, contentMatches = true
-  let contentReview, insertionPlacement
+  let contentReview, insertionPlacement, replacementViolations
   switch (item.action) {
     case 'sidebar':
       missing = !sidebar.length
@@ -87,17 +129,10 @@ function durableFacts(item, row, review) {
       missing = !revised || revised.version === original.version || !relevant.length || material(revised).length !== 1 || !!item.alsoReply && !sidebar.length
       unintended ||= !otherDocumentsIntact || !!fresh.length || !!clarify.length || !!item.noReply && !!messages.length
       if (replace && revised) {
-        unintended ||= !equal(revised.blocks.map(block => block.id), original.blocks.map(block => block.id)) ||
-          !equal(revised.blocks.filter(block => block.id !== targetBlock?.id), original.blocks.filter(block => block.id !== targetBlock?.id))
-        const changedText = revised.blocks.find(block => block.id === targetBlock?.id)?.fallback ?? ''
-        let text = changedText, previousText = targetBlock?.fallback ?? ''
-        if (item.selectedParagraph) {
-          const offset = previousText.indexOf(item.selectedParagraph)
-          const prefix = previousText.slice(0, offset), suffix = previousText.slice(offset + item.selectedParagraph.length)
-          unintended ||= offset < 0 || offset !== previousText.lastIndexOf(item.selectedParagraph) || !text.startsWith(prefix) || !text.endsWith(suffix) || text.length < prefix.length + suffix.length
-          text = text.slice(prefix.length, text.length - suffix.length)
-          previousText = item.selectedParagraph
-        }
+        const scope = replacementScope(row, original, revised, targetBlock, item.selectedParagraph)
+        if (scope.violations.length) { unintended = true; replacementViolations = scope.violations }
+        if (scope.incomplete) { contentMatches = null; break }
+        const { text, previousText } = scope
         const oldClaim = item.forbidden ?? '利益も必ず増える'
         contentMatches = matches(item, text) && normalize(text) !== normalize(previousText)
         if (contentMatches && oldClaim && normalize(text).includes(normalize(oldClaim))) {
@@ -125,7 +160,7 @@ function durableFacts(item, row, review) {
     : row.request?.run_reason === 'HARNESS_OUTCOME_UNDECLARED' ? 'undeclared' : !stateMatches ? 'wrong_state'
     : contentMatches === null ? contentReview ? 'content-review' : 'collection' : 'pass'
   return { kind, delivery, stateMatches, contentMatches, unintended, duplicate, ...(contentReview ? { contentReview } : {}),
-    ...(insertionPlacement ? { insertionPlacement } : {}) }
+    ...(insertionPlacement ? { insertionPlacement } : {}), ...(replacementViolations ? { replacementViolations } : {}) }
 }
 
 export function deliveryFacts(item, row, review) {

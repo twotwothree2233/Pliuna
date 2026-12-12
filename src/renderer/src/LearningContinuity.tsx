@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { LearningContinuityCommand, LearningContinuityReceipt, LearningContinuityView, LearningResume, LearningReview } from '../../shared/learning-continuity'
+import { reviewPageSize } from '../../shared/learning-continuity'
 import { renderContentMarkup } from '../../shared/formatted-content'
 import { hostRequest } from './ModelSettings'
 import { useSubmissionWorkspace } from './submission-workspace'
@@ -11,7 +12,7 @@ const message = (error: unknown) => (error as { code?: string })?.code === 'LEAR
 const commandKey = (generation: string, task: string) => `pliuna.learning.operation.v2:${JSON.stringify([generation, task])}`
 const savedKey = (key: string) => { try { return localStorage.getItem(key) } catch { return null } }
 const saveKey = (key: string, value: string | null) => { try { if (value) localStorage.setItem(key, value); else localStorage.removeItem(key) } catch { /* Keep the in-window identity. */ } }
-type CommandState = { pending: string | null; busy: boolean }
+type CommandState = { pending: string | null; busy: boolean; unconfirmed?: boolean }
 const idle: CommandState = { pending: null, busy: false }
 const commands = new Map<string, { state: CommandState; listeners: Set<() => void>; confirmed?: () => void }>()
 function commandState(slot: string) {
@@ -37,6 +38,7 @@ export function useLearningCommand(task: string) {
     const previous = entry.state.pending
     entry.state = { ...entry.state, ...next }
     if (next.pending !== undefined) {
+      entry.state.unconfirmed = false
       if (next.pending || savedKey(slot) === previous) saveKey(slot, next.pending)
       if (!next.pending) entry.confirmed = undefined
     }
@@ -73,18 +75,25 @@ export function useLearningCommand(task: string) {
       return false
     } finally { update({ busy: false }) }
   }
-  async function check(onLocated?: () => void) {
+  async function check(onLocated?: () => void, abandon = false) {
     if (!entry || entry.state.busy) return false
     const operation_key = entry.state.pending ?? savedKey(slot)
     if (!operation_key) return false
     const locate = beginLocate?.(() => mounted.current && entry === current.current.entry && expected_epoch === current.current.expected_epoch && entry.state.pending === operation_key)
-    update({ busy: true })
+    update({ busy: true, ...(entry.state.pending ? {} : { pending: operation_key }) })
     try {
-      const original = await hostRequest<LearningContinuityReceipt | null>({ ...identity, operation_key, action: 'status' })
-      if (original !== null && (original.operation_key !== operation_key || original.state !== 'confirmed')) {
+      const original = await hostRequest<LearningContinuityReceipt | null>({ ...identity, operation_key, action: abandon ? 'abandon' : 'status' })
+      if (original === null) {
+        update({ unconfirmed: true })
+        notice('暂未查到回执。可继续核对，或放弃尚未生效的操作。'); return false
+      }
+      if (original.operation_key !== operation_key || !['confirmed', 'abandoned'].includes(original.state)) {
         notice('回执无法关联，请继续核对。'); return false
       }
-      if (original?.resume_object_id) {
+      if (original.state === 'abandoned') {
+        settle(operation_key, false); notice('原操作已放弃，可以重新提交。'); return false
+      }
+      if (original.resume_object_id) {
         const { resume } = await hostRequest<LearningContinuityView>({ type: identity.type, task_id: task, action: 'view' })
         if (!mounted.current || entry !== current.current.entry || expected_epoch !== current.current.expected_epoch || entry.state.pending !== operation_key) return false
         if (!resume?.available || resume.object_id !== original.resume_object_id) {
@@ -97,13 +106,24 @@ export function useLearningCommand(task: string) {
         }
         onLocated?.()
       }
-      const confirmed = settle(operation_key, !!original)
-      notice(original ? '原操作已确认。' : '宿主未收到原操作，可以重新选择。')
+      const confirmed = settle(operation_key, true)
+      notice('原操作已确认。')
       return confirmed
     } catch { notice('仍无法查询原操作。'); return false }
     finally { update({ busy: false }) }
   }
   return { run, check, ...state, notice: feedback?.slot === slot ? feedback.text : '' }
+}
+
+export function CommandRecovery({ command, onLocated, reload, label = '核对原操作' }: {
+  command: ReturnType<typeof useLearningCommand>; onLocated?(): void; reload?(): void; label?: string
+}) {
+  if (!command.pending) return null
+  const check = (abandon: boolean) => void command.check(onLocated, abandon).then(reload)
+  return <div className="inline-actions">
+    <button type="button" disabled={command.busy} onClick={() => check(false)}>{label}</button>
+    {command.unconfirmed && <button type="button" disabled={command.busy} onClick={() => check(true)}>放弃原操作</button>}
+  </div>
 }
 
 const reviewLabels = { scheduled: '已安排', due: '待复习', completed: '已完成', skipped: '已跳过', cancelled: '已取消' }
@@ -121,19 +141,20 @@ export function LearningContinuityPanel({ taskId, enabled, onLocated, revision }
   const [editNote, setEditNote] = useState<{ id: string; note: string }>(), [editing, setEditing] = useState<{ id: string; revision: number; date: string }>()
   const [review, setReview] = useState<{ plan: LearningReview; mode: 'recall' | 'direct'; data: OpenReview }>(), [attempt, setAttempt] = useState('')
   const command = useLearningCommand(taskId), currentReview = useRef(0), navigation = useRef(0)
-  const reload = () => hostRequest<LearningContinuityView>({ type: 'host.learning.continuity', task_id: taskId, action: 'view' }).then(value => { setValue(value); setError('') }, () => setError('暂时无法读取学习记录。'))
+  const [reviewLimit, setReviewLimit] = useState(reviewPageSize), [refresh, setRefresh] = useState(0)
+  const reload = () => setRefresh(n => n + 1)
   useEffect(() => {
     let current = true, timer: ReturnType<typeof setTimeout>
     async function read() {
       try {
-        const view = await hostRequest<LearningContinuityView>({ type: 'host.learning.continuity', task_id: taskId, action: 'view' })
+        const view = await hostRequest<LearningContinuityView>({ type: 'host.learning.continuity', task_id: taskId, action: 'view', review_limit: reviewLimit })
         if (current) { setValue(view); setError('') }
       } catch { if (current) setError('暂时无法读取学习记录。') }
       if (current) timer = setTimeout(read, 3500)
     }
     void read()
     return () => { current = false; clearTimeout(timer) }
-  }, [taskId, revision])
+  }, [taskId, revision, reviewLimit, refresh])
   useEffect(() => {
     if (review && value && !value.reviews.some(item => item.id === review.plan.id && item.revision === review.plan.revision && item.available)) {
       currentReview.current++; setReview(undefined)
@@ -143,7 +164,7 @@ export function LearningContinuityPanel({ taskId, enabled, onLocated, revision }
   useEffect(() => () => { navigation.current++ }, [taskId, value?.resume?.object_id, value?.resume?.available])
   async function act(action: LearningContinuityCommand, onConfirmed?: () => void) {
     const ok = await command.run(action, onConfirmed)
-    await reload()
+    reload()
     return ok
   }
   const noteDraft = editNote?.id === value?.resume?.object_id ? editNote : undefined
@@ -171,7 +192,7 @@ export function LearningContinuityPanel({ taskId, enabled, onLocated, revision }
         if (review?.plan.id !== plan.id) setAttempt('')
         setError('')
       }
-    } catch (reason) { if (version === currentReview.current) setError(message(reason)); await reload() }
+    } catch (reason) { if (version === currentReview.current) setError(message(reason)); reload() }
   }
   const [locating, setLocating] = useState(false), [navigationError, setNavigationError] = useState(false)
   async function go(point: LearningResume, plan?: LearningReview) {
@@ -193,7 +214,7 @@ export function LearningContinuityPanel({ taskId, enabled, onLocated, revision }
   return <div className="learning-continuity-body">
       {(error || command.notice) && <p role="status">{error || command.notice}</p>}
       {navigationError && <p role="status">暂时无法定位原学习内容。</p>}
-      {command.pending && <button disabled={command.busy} onClick={() => void command.check(onLocated).then(reload)}>核对原操作</button>}
+      <CommandRecovery command={command} onLocated={onLocated} reload={reload} />
       {value && <>
         <label>本任务的辅导偏好 <select value={value.preference ?? ''} disabled={!enabled || command.busy} onChange={event => void act({ action: 'preference.save', mode: (event.target.value || null) as typeof value.preference })}>
           <option value="">无已保存偏好</option>{Object.entries(modeLabels).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
@@ -237,7 +258,7 @@ export function LearningContinuityPanel({ taskId, enabled, onLocated, revision }
               </div>}
             </li>
           })}
-        </ul></section>}
+        </ul>{value.more_reviews && <button type="button" onClick={() => setReviewLimit(n => n + reviewPageSize)}>加载更多复习安排</button>}</section>}
         {value.facts.length > 0 && <section aria-label="学习事实"><h4>学习事实</h4><ul className="learning-review-list">{value.facts.map(fact => <li key={fact.id}>
           <p><strong>{factLabels[fact.kind]}</strong> · {new Date(fact.at).toLocaleString()}{fact.kind !== 'self-assessment' && ` · ${fact.help.length ? '用过帮助' : '无已记录帮助'}`}</p>
           {fact.response && <p className="task-reply-text">{fact.response}</p>}{fact.method && <p>使用方法：{fact.method}</p>}
@@ -298,7 +319,7 @@ export function LearningPracticeActions({ taskId, objectId, modelId, transfer, r
         <button type="button" onClick={() => choose(undefined)}>取消</button></div>
     </div>}
     <SubmissionRecovery submission={submission} label="核对原尝试" />
-    {command.pending && <button type="button" disabled={command.busy} onClick={() => void command.check()}>核对原操作</button>}
+    <CommandRecovery command={command} />
     {(submission.notice || notice || command.notice) && <p role="status">{submission.notice || notice || command.notice}</p>}
   </div>
 }

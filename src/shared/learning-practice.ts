@@ -11,12 +11,14 @@ export type LearningFeedbackProgress = {
   reason: string | null
 }
 export type PracticeState = {
+  has_formal: boolean; next_before?: string
   question: PublicExercise; current: boolean; history: number[]; help: GuidanceState | null; review_object?: string
   draft: { revision: number; response: PracticeResponse } | null
   attempts: { intent_key: string; kind: 'formal' | 'formative'; response: PracticeResponse; state: string; in_progress: boolean; request_id?: string; latest_request: LearningFeedbackProgress | null; feedback?: string; feedback_id?: string; feedback_request_id?: string; answer_id?: string }[]
 }
 export type LearningPracticeRequest = { type: 'host.learning.practice'; task_id: string; question: MaterialQuestion } & (
-  | { action: 'view' | 'stop' | 'review' }
+  | { action: 'view'; before?: string }
+  | { action: 'stop' | 'review' }
   | { action: 'transfer.open'; candidate_id: string }
   | { action: 'draft'; response: PracticeResponse; expected_revision: number }
   | { action: 'submit'; request_key: string; intent_key: string; expected_epoch: string; response: PracticeResponse }

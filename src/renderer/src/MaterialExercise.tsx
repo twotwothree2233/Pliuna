@@ -3,7 +3,7 @@ import type { MaterialQuestion } from '../../shared/learning-presentation'
 import type { LearningPracticeRequest, PracticeResponse, PracticeState } from '../../shared/learning-practice'
 import { renderContentMarkup } from '../../shared/formatted-content'
 import { hostRequest } from './ModelSettings'
-import { useLearningCommand } from './LearningContinuity'
+import { CommandRecovery, useLearningCommand } from './LearningContinuity'
 import { useSubmissionWorkspace } from './submission-workspace'
 import { useLearningSubmission } from './use-learning-submission'
 import { SubmissionRecovery } from './SubmissionRecovery'
@@ -18,18 +18,22 @@ const draftChanged = (e: unknown) => (e as { code?: string })?.code === 'LEARNIN
 const markup = (text: string) => <div className="formatted-content" dangerouslySetInnerHTML={{ __html: renderContentMarkup(text) }} />
 
 function usePracticeState(task: string, question: MaterialQuestion, cursor?: number) {
+  const [pages, setPages] = useState<string[]>([]), before = pages.at(-1)
+  useEffect(() => { setPages([]); setState(undefined) }, [task, question.document_id, question.block_id, question.question_revision])
   const [state, setState] = useState<PracticeState>(), [failed, setFailed] = useState(false), [tick, setTick] = useState(0)
   useEffect(() => {
     let live = true, timer: ReturnType<typeof setTimeout>
     const read = async () => {
-      try { const value = await api<PracticeState>(task, question, { action: 'view' }); if (live) { setState(value); setFailed(false) } }
+      try { const value = await api<PracticeState>(task, question, { action: 'view', ...(before ? { before } : {}) }); if (live) { setState(value); setFailed(false) } }
       catch { if (live) { setState(undefined); setFailed(true) } }
       if (live) timer = setTimeout(read, 2750)
     }
     void read()
     return () => { live = false; clearTimeout(timer) }
-  }, [task, question.document_id, question.block_id, question.question_revision, cursor, tick])
-  return { state, failed, setState, reload: () => setTick(n => n + 1) }
+  }, [task, question.document_id, question.block_id, question.question_revision, cursor, tick, before])
+  return { state, failed, reload: () => setTick(n => n + 1),
+    older: state?.next_before ? () => setPages([...pages, state.next_before!]) : undefined,
+    newer: before ? () => setPages(pages.slice(0, -1)) : undefined }
 }
 
 function useSubmission(task_id: string, question: MaterialQuestion, model_config_id: string, reload: () => void, scope: string) {
@@ -115,7 +119,7 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer, 
   locateRequest(requestId: string): void
   onExportFeedback?: ExportFeedback
 }) {
-  const { state, failed, setState, reload } = current, [selected, setSelected] = useWindowDraft<number | undefined>(task, `choice:${questionKey(question)}`, undefined)
+  const { state, failed, reload } = current, [selected, setSelected] = useWindowDraft<number | undefined>(task, `choice:${questionKey(question)}`, undefined)
   const [busy, setBusy] = useState(false), [notice, setNotice] = useState('')
   const [review, setReview] = useState(false), [when, setWhen] = useState(''), [help, setHelp] = useState(false)
   const reviewVersion = useRef(0)
@@ -126,8 +130,7 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer, 
   async function act(action: PracticeAction) {
     setBusy(true); setNotice('')
     try {
-      if (action.action === 'help') setState(await api<PracticeState>(task, question, action))
-      else if (action.action === 'transfer.open') setOpenedTransfer((await api<{ question: MaterialQuestion }>(task, question, action)).question)
+      if (action.action === 'transfer.open') setOpenedTransfer((await api<{ question: MaterialQuestion }>(task, question, action)).question)
       else { await api(task, question, action); if (action.action === 'stop') { setHelp(false); setReview(false) } }
       reload()
     } catch (e) { setNotice(draftChanged(e) ? '草稿已在另一窗口修改。请重新选择。' : '这项操作暂不可用。'); reload() }
@@ -168,10 +171,14 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer, 
       {attempt.answer_id && !attempt.in_progress &&
         <button type="button" disabled={locked || !modelId} onClick={() => void submission.submitPractice('previous', undefined, attempt)}>请求原作答反馈</button>}
     </div>)}
+    {(current.older || current.newer) && <div className="inline-actions">
+      {current.newer && <button type="button" onClick={current.newer}>查看较新作答</button>}
+      {current.older && <button type="button" onClick={current.older}>查看更早作答</button>}
+    </div>}
     <details open={help || undefined} onToggle={event => setHelp(event.currentTarget.open)}><summary>题目帮助</summary>
       <div className="inline-actions">{Object.entries({ hint, solution, transfer }).map(([name, value]) => {
         const purpose = name as keyof typeof helpLabels
-        const requiresAnswer = purpose === 'solution' && body.reveal === 'after_submit' && !state.attempts.some(attempt => attempt.kind === 'formal')
+        const requiresAnswer = purpose === 'solution' && body.reveal === 'after_submit' && !state.has_formal
         const candidate = value?.candidate_id
         return <button key={name} type="button" disabled={locked || !modelId || requiresAnswer || ['locked', 'preparing'].includes(value?.state ?? '') || purpose !== 'transfer' && value?.state === 'opened'}
           onClick={() => void act(purpose === 'transfer' && value?.state === 'opened' && candidate ? { action: 'transfer.open', candidate_id: candidate }
@@ -183,7 +190,7 @@ function ExerciseRevision({ task, question, modelId, active, current, onAnswer, 
       {hint?.text && <div aria-label="题目提示">{markup(hint.text)}</div>}{solution?.text && <div aria-label="题目解法">{markup(solution.text)}</div>}
       {openedTransfer && <MaterialExerciseBlock key={questionKey(openedTransfer)} task={task} question={openedTransfer} modelId={modelId} active={active} onAnswer={onAnswer} locateRequest={locateRequest} onExportFeedback={onExportFeedback} />}
       {review && <div className="inline-actions"><label>复习时间 <input type="datetime-local" value={when} onChange={event => { reviewVersion.current++; setWhen(event.target.value) }} /></label><button type="button" disabled={locked || reviewCommand.busy || !!reviewCommand.pending || !Number.isFinite(Date.parse(when))} onClick={() => void schedule()}>确认安排</button></div>}
-      {reviewCommand.pending && <button type="button" disabled={reviewCommand.busy} onClick={() => void reviewCommand.check()}>核对复习安排</button>}
+      <CommandRecovery command={reviewCommand} label="核对复习安排" />
     </details>
     {(failed || submission.notice || notice || reviewCommand.notice) && <p role="status">{failed ? '暂时无法重新读取原题。' : submission.notice || notice || reviewCommand.notice}</p>}
   </section>

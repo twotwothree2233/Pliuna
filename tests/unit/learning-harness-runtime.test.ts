@@ -4569,6 +4569,70 @@ it('records actual help and transferred attempts separately from drafts, prior a
   expect(s.host('request.submit', input)).toMatchObject({ request_id: answer.request_id })
   expect(s.host('host.learning.continuity', { action: 'attempt-status', request_key })).toMatchObject({ request_id: answer.request_id })
   expect(history().facts.filter(item => item.kind === 'transfer')).toEqual([transferFact])
+  const lookup = () => s.host('host.learning.continuity', { action: 'attempt-status', request_key })
+  s.db().prepare('UPDATE harness_runs SET variant_version=1 WHERE request_id=?').run(answer.request_id)
+  expect(lookup()).toBeNull()
+  s.db().prepare('UPDATE harness_runs SET variant_version=2 WHERE request_id=?').run(answer.request_id)
+  s.db().prepare("UPDATE requests SET input_json=json_remove(input_json,'$.binding_version') WHERE id=?").run(answer.request_id)
+  expect(lookup()).toBeNull()
+})
+
+it('counts help across new guidance sessions for the same submitted form, excluding unopened and late replies', async () => {
+  const s = setup(), { view, selection, draft } = await practiceForm(s)
+  const question = { view_id: view.id, revision: view.revision, form_id: selection.form_id }
+  const ask = () => guided(s, 'Explain the first step.', { kind: 'new', mode: 'hint', question })
+  s.complete.mockResolvedValueOnce(guidedReply('first-help', 'Try comparing the terms.', ['hint', 'solution']))
+    .mockImplementation(async () => helpReply('Optional help'))
+  const first = ask()
+  await vi.waitFor(() => expect(s.status(first).run_state).toBe('completed'))
+  await vi.waitFor(() => expect(learningView(s)?.help.hint?.state).toBe('ready'))
+  expect(learningView(s)?.help.solution?.state).toBe('locked')
+  const object_id = learningView(s)!.id
+  s.host('host.learning.help', { object_id, purpose: 'hint', model_config_id: config.id })
+  await vi.waitFor(() => expect(learningView(s)?.help.hint?.state).toBe('opened'))
+  let release!: (reply: Completion) => void
+  s.complete.mockImplementationOnce(() => new Promise(resolve => { release = resolve }))
+  const second = ask()
+  await vi.waitFor(() => expect(release).toBeDefined())
+  const current = learningView(s)!.id
+  expect(current).not.toBe(object_id)
+  const saved = draft('My answer', view.state_revision)
+  const { answer_id } = s.host('answer.submit', { ...selection, expected_state_revision: saved.state_revision, request_key: randomUUID() }) as { answer_id: string }
+  release(guidedReply('second-help', 'A later explanation.'))
+  await vi.waitFor(() => expect(s.status(second).run_state).toBe('completed'))
+  s.reopen(true)
+  const fact = s.continuity().formalById(s.task, answer_id)!
+  expect(fact.object_id).toBe(current)
+  expect(fact.help.map(use => [use.object_id, use.purpose])).toEqual([[object_id, 'reply'], [object_id, 'hint']])
+})
+
+it('keeps due reviews first and fences delayed schedules across cancellation, confirmation and restart', async () => {
+  const s = setup(), invoke = (action: string, fields = {}) => s.host('host.learning.continuity', { action, ...fields })
+  s.complete.mockResolvedValueOnce(guidedReply('topic', 'Explanation.'))
+  const request = guided(s, 'Explain.', { kind: 'new', mode: 'explain' })
+  await vi.waitFor(() => expect(s.status(request).run_state).toBe('completed'))
+  const object_id = learningView(s)!.id
+  const schedule = (operation_key: string, due_at = 0) => invoke('review.schedule', { operation_key, label: operation_key, object_id, due_at })
+  const lost = { operation_key: 'lost' }
+  expect(invoke('status', lost)).toBeNull()
+  expect(invoke('abandon', lost)).toEqual({ ...lost, state: 'abandoned' })
+  const confirmed = schedule('due')
+  expect(invoke('abandon', { operation_key: 'due' })).toEqual(confirmed)
+  for (let i = 0; i < 40; i++) schedule(`later-${i}`, Date.now() + 86400000)
+  s.reopen(true)
+  expect(invoke('status', lost)).toEqual(invoke('abandon', lost))
+  expect(() => schedule('lost')).toThrow(expect.objectContaining({ code: 'LEARNING_OPERATION_CONFLICT' }))
+  const read = (fields = {}) => invoke('view', fields) as import('../../src/shared/learning-continuity').LearningContinuityView
+  const page = read(), all = read({ review_limit: 80 })
+  expect(page.reviews[0]).toMatchObject({ status: 'due', label: 'due' })
+  expect(page.more_reviews).toBe(true)
+  expect(all.reviews.slice(0, 40)).toEqual(page.reviews)
+  expect(all.more_reviews).toBe(false)
+  expect(new Set(all.reviews.map(plan => plan.id)).size).toBe(41)
+  const plan_id = all.reviews[40]!.id
+  invoke('review.cancel', { plan_id, revision: 1, operation_key: 'cancel' })
+  invoke('review.remove', { plan_id, revision: 2, operation_key: 'remove' })
+  expect(read().more_reviews).toBe(false)
 })
 
 it('keeps late chat feedback on its attempt after a topic change and gives explicit help priority', async () => {
@@ -5177,6 +5241,24 @@ async function practiceReplyFixture(options: Partial<RuntimeFeatures> = {}) {
 }
 
 const askForDetail = () => practiceReplyStep('detail', 'deliver_learning_reply', { delivery: 'clarification', text: 'Which step?', after: 'finish' })
+it('retains solution eligibility and pages back to confirmed formal feedback after eight newer formative attempts', async () => {
+  const s = await practiceReplyFixture(), intent_key = randomUUID()
+  s.practice(s.question, { action: 'submit', intent_key, response: { text: 'Count gaps.' } })
+  const send = async (formative: boolean) => {
+    s.complete.mockResolvedValueOnce(practiceReplyStep('feedback', 'deliver_learning_reply', { delivery: 'practice_feedback', text: formative ? 'Try again.' : 'Correct.' })).mockResolvedValueOnce(text(''))
+    await s.ended(s.feedback(s.question, 'Count gaps.', formative, formative ? randomUUID() : intent_key))
+  }
+  await send(false)
+  for (let i = 0; i < 8; i++) await send(true)
+  s.reopen(true)
+  const page = s.practice(s.question) as import('../../src/shared/learning-practice').PracticeState
+  expect(page.has_formal).toBe(true)
+  expect(page.attempts.every(a => a.kind === 'formative')).toBe(true)
+  expect(page.next_before).toBeTruthy()
+  expect(s.practice(s.other, { before: page.next_before })).toMatchObject({ has_formal: false, attempts: [] })
+  s.practice(s.question, { action: 'submit', intent_key: randomUUID(), response: { text: 'A newer answer.' } })
+  expect(s.practice(s.question, { before: page.next_before })).toMatchObject({ attempts: [{ intent_key, kind: 'formal', feedback: 'Correct.' }] })
+})
 function answerDetail(session: Pick<ReturnType<typeof setup>, 'host' | 'messages'>, origin: Status, value: string) {
   const clarification_id = session.messages().find(message => message.request_id === origin.request_id && message.delivery === 'learning-clarification')!.id
   const input = { request_key: randomUUID(), model_config_id: config.id, resource_ids: [], import_ids: [], text: value,
