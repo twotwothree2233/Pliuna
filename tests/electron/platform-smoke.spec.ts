@@ -48,7 +48,11 @@ test('starts without calculation, creates a task and restores it on the native d
     expect(maintenance).toMatchObject(healthyMaintenance)
     await expect(page.getByTitle(/^新建任务（/)).toBeEnabled()
     await page.keyboard.press('ControlOrMeta+n')
-    await expect(page.getByLabel('任务名称')).toBeVisible()
+    const title = page.getByLabel('任务名称')
+    await expect(title).toBeVisible()
+    // A pending post-create focus request must not steal Escape from the modal.
+    await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => resolve())))
+    await expect(title).toBeFocused()
     await page.keyboard.press('Escape')
     await expect(page.getByRole('dialog', { name: '新建任务', exact: true })).toBeHidden()
     await page.keyboard.press('ControlOrMeta+,')

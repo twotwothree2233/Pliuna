@@ -440,7 +440,9 @@ function App() {
   useLayoutEffect(() => {
     if (!composerFocus || busy || !snapshot) return
     const frame = requestAnimationFrame(() => {
-      composer.current?.focus({ preventScroll: true }); setComposerFocus(false)
+      // A shortcut can open a modal between requesting focus and this frame.
+      if (!document.querySelector('[role="dialog"][aria-modal="true"]')) composer.current?.focus({ preventScroll: true })
+      setComposerFocus(false)
     })
     return () => cancelAnimationFrame(frame)
   }, [composerFocus, busy, snapshot])
