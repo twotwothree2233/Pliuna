@@ -98,16 +98,16 @@ export class LearningGuidance {
 
   private valid(task: string, row: ObjectRow, active: boolean) {
     if (!this.db.prepare("SELECT 1 FROM tasks WHERE id=? AND state='active'").get(task) || active && !['active', 'previous', 'material'].includes(row.state)) unavailable()
-    if (row.state === 'material' && !this.materialTarget(row)) unavailable()
+    const material = row.state === 'material' ? this.materialTarget(row) ?? unavailable() : undefined
     const source = row.source ? JSON.parse(row.source) as SourceRef : undefined
     if (source) this.materials.source(task, source, false)
-    if (row.question) this.question(task, JSON.parse(row.question))
-    return source
+    const question = row.question ? this.question(task, JSON.parse(row.question)) : undefined
+    return { source, material, question }
   }
 
-  private permitted(row: ObjectRow, purpose: CandidatePurpose) {
+  private permitted(row: ObjectRow, purpose: CandidatePurpose, material: MaterialTarget | undefined) {
     if (row.state === 'material') {
-      const exercise = this.materialTarget(row)?.exercise
+      const exercise = material?.exercise
       return exercise ? purpose === 'hint' || purpose === 'transfer' || purpose === 'solution' && exercise.canReveal : materialHelpPurposes.some(item => item === purpose)
     }
     if (purpose === 'source' || purpose === 'explanation') return false
@@ -152,11 +152,11 @@ export class LearningGuidance {
     const row = this.object(task, object)
     if (!row) return { object_id: object, available: false }
     try {
-      const source = this.valid(task, row, false)
+      const { source, material } = this.valid(task, row, false)
       const selection: GuidanceSelection = { kind: 'new', mode: row.mode, ...(source ? { source: { resource_id: source.resource_id, version: source.version,
         start: source.start_offset, end: source.end_offset, ...(source.pdf ? { pdf: source.pdf } : {}) } } : {}), ...(row.question ? { question: JSON.parse(row.question) as Question } : {}) }
       const origin = this.db.prepare("SELECT json_extract(input_json,'$.user_record_id') FROM requests WHERE task_id=? AND id=?").pluck().get(task, row.origin_request_id) as string | undefined
-      const exercise = row.state === 'material' ? this.materialTarget(row)?.exercise : undefined
+      const exercise = material?.exercise
       const question = exercise
         ? this.db.prepare('SELECT document_id,block_id,block_revision AS question_revision FROM learning_material_help_targets WHERE object_id=?').get(object) as MaterialQuestion | undefined : undefined
       const target = !question ? {} : exercise?.transfer ? { transfer_question: question } : { material_question: question }
@@ -175,21 +175,20 @@ export class LearningGuidance {
 
   resumeSource(task: string, object: string) {
     const row = this.object(task, object) ?? unavailable()
-    const source = this.valid(task, row, false) ?? unavailable()
+    const source = this.valid(task, row, false).source ?? unavailable()
     return this.openPosition(task, source)
   }
 
   reviewQuestion(task: string, object: string): string | undefined {
     const row = this.object(task, object) ?? unavailable()
-    this.valid(task, row, false)
-    const target = row.state === 'material' ? this.materialTarget(row) : undefined
-    return target?.exercise ? target.text : undefined
+    const { material } = this.valid(task, row, false)
+    return material?.exercise ? material.text : undefined
   }
 
   reviewExplanation(task: string, object: string): string | undefined {
     const row = this.object(task, object) ?? unavailable()
-    this.valid(task, row, false)
-    if (!this.permitted(row, 'solution')) return undefined
+    const { material } = this.valid(task, row, false)
+    if (!this.permitted(row, 'solution', material)) return undefined
     if (row.state === 'material') return this.view(task, object)?.help.solution?.text
     // Do not turn a prepared answer into a visible review answer. Only confirmed text is eligible.
     return this.db.prepare(`SELECT json_extract(r.payload_json,'$.text') FROM records r WHERE r.task_id=? AND ${confirmedHarnessAnswerSql('r')} AND
@@ -199,9 +198,9 @@ export class LearningGuidance {
 
   transferQuestion(task: string, object: string, candidateId?: string) {
     const row = this.object(task, object) ?? unavailable(), candidate = this.candidate(object, 'transfer', candidateId) ?? unavailable()
-    this.authority(row, candidate).valid()
-    if (candidate.ready_at === null) return unavailable()
-    const result = this.content.read(this.authority(row, candidate), { documentId: candidate.id, version, blockId: body, bytes: 160_000 }, `${candidate.id}:open`)
+    const authority = this.authority(row, candidate)
+    if (candidate.ready_at === null) { authority.valid(); return unavailable() }
+    const result = this.content.read(authority, { documentId: candidate.id, version, blockId: body, bytes: 160_000 }, `${candidate.id}:open`)
     if (!result.complete) return unavailable()
     const data = JSON.parse(result.body) as { text: string; evidence?: SourceRef[] }
     for (const ref of data.evidence ?? []) this.materials.source(task, ref, false)
@@ -263,9 +262,9 @@ export class LearningGuidance {
     selection?: { candidateId?: string; operationKey?: string }) {
     return this.db.transaction(() => {
       const row = this.object(task, object) ?? unavailable()
-      this.valid(task, row, true)
-      if ((open || row.state === 'material') && !this.permitted(row, purpose)) return { state: 'locked' as const }
-      const authored = purpose === 'solution' && row.state === 'material' ? this.materialTarget(row)?.exercise?.solution : undefined
+      const { material } = this.valid(task, row, true)
+      if ((open || row.state === 'material') && !this.permitted(row, purpose, material)) return { state: 'locked' as const }
+      const authored = purpose === 'solution' ? material?.exercise?.solution : undefined
       const selected = selection?.candidateId ?? selection?.operationKey
       let saved = selection ? selected ? this.candidate(object, purpose, selected) : undefined : this.candidate(object, purpose)
       if (selection?.candidateId && !saved) return { state: 'missing' as const }
@@ -283,12 +282,12 @@ export class LearningGuidance {
         this.db.prepare('UPDATE learning_help SET opened=1,opened_at=? WHERE id=?').run(at, saved.id)
         saved = this.candidate(object, purpose, saved.id)!
       }
-      return { state: this.state(saved, row, purpose), request_id: saved.request_id, candidate_id: saved.id }
+      return { state: this.state(saved, row, purpose, material), request_id: saved.request_id, candidate_id: saved.id }
     }).immediate()
   }
 
-  private state(saved: Candidate | undefined, row: ObjectRow, purpose: CandidatePurpose): HelpStatus {
-    if (!this.permitted(row, purpose)) return 'locked'
+  private state(saved: Candidate | undefined, row: ObjectRow, purpose: CandidatePurpose, material: MaterialTarget | undefined): HelpStatus {
+    if (!this.permitted(row, purpose, material)) return 'locked'
     if (!saved) return 'missing'
     if (saved.ready_at !== null) return saved.opened ? 'opened' : 'ready'
     if (saved.run_state === 'cancelled') return 'unavailable'
@@ -299,8 +298,9 @@ export class LearningGuidance {
 
   private authority(row: ObjectRow, candidate: Candidate): ContentAuthority {
     return { taskId: row.task_id, principal: `learning-help:${row.id}`, valid: () => {
-      this.valid(row.task_id, this.object(row.task_id, row.id) ?? unavailable(), true)
-      if (!candidate.opened || !this.permitted(row, candidate.purpose)) unavailable('LEARNING_HELP_LOCKED')
+      const current = this.object(row.task_id, row.id) ?? unavailable()
+      const { material } = this.valid(row.task_id, current, true)
+      if (!candidate.opened || !this.permitted(current, candidate.purpose, material)) unavailable('LEARNING_HELP_LOCKED')
     }, allows: (operation, address) => operation !== 'write' && address.documentId === candidate.id }
   }
 
@@ -321,13 +321,13 @@ export class LearningGuidance {
   view(task: string, id?: string, showCandidateIds = false, selection?: { purpose: CandidatePurpose; id: string }): GuidanceState | null {
     const row = this.object(task, id)
     if (!row) return null
-    let valid = true
-    try { this.valid(task, row, true) } catch { valid = false; if (row.state === 'active') this.stop(task, row.id) }
+    let validated
+    try { validated = this.valid(task, row, true) } catch { if (row.state === 'active') this.stop(task, row.id) }
     const help: GuidanceState['help'] = {}
-    const exercise = valid && row.state === 'material' && !!this.materialTarget(row)?.exercise
+    const exercise = validated?.material?.exercise
     for (const purpose of row.state === 'material' ? exercise ? (['hint', 'solution', 'transfer'] as const) : materialHelpPurposes : helpPurposes) {
-      const saved = valid ? this.candidate(row.id, purpose, selection?.purpose === purpose ? selection.id : undefined) : undefined
-      const state = valid ? this.state(saved, row, purpose) : 'unavailable'
+      const saved = validated ? this.candidate(row.id, purpose, selection?.purpose === purpose ? selection.id : undefined) : undefined
+      const state = validated ? this.state(saved, row, purpose, validated.material) : 'unavailable'
       if (state === 'opened' && saved) {
         const read = this.content.read(this.authority(row, saved), { documentId: saved.id, version, blockId: body, bytes: 160_000 }, `${saved.id}:open`)
         if (!read.complete) unavailable('LEARNING_HELP_TOO_LARGE')
@@ -338,7 +338,7 @@ export class LearningGuidance {
         help[purpose] = { state, text: data.text, ...(showCandidateIds ? { candidate_id: saved.id } : {}) }
       } else help[purpose] = { state, ...(showCandidateIds && saved ? { candidate_id: saved.id } : {}) }
     }
-    const source = valid && row.source ? JSON.parse(row.source) as SourceRef : undefined
+    const source = validated?.source
     const reply = source && this.db.prepare(`SELECT r.id,r.payload_json FROM records r WHERE r.task_id=? AND ${confirmedHarnessAnswerSql('r')}
       AND json_extract(r.payload_json,'$.request_id')=? AND json_extract(r.payload_json,'$.delivery') IN ('learning-text','learning-sidebar') ORDER BY r.sequence DESC LIMIT 1`)
       .get(task, row.origin_request_id) as { id: string; payload_json: string } | undefined
@@ -353,21 +353,19 @@ export class LearningGuidance {
   target(task: string, binding: BoundGuidance | Preparation) {
     const row = this.object(task, binding.object_id) ?? unavailable()
     const preparing = 'purpose' in binding
-    const source = this.valid(task, row, preparing)
-    const question = row.question ? this.question(task, JSON.parse(row.question)) : undefined
-    const material = row.state === 'material' ? this.materialTarget(row) : undefined
-    return { row, source, question, material, restricted: (!!question || !!material?.exercise) && !this.permitted(row, 'solution'), target: preparing ? binding.purpose : binding.mode }
+    const { source, question, material } = this.valid(task, row, preparing)
+    return { row, source, question, material, restricted: (!!question || !!material?.exercise) && !this.permitted(row, 'solution', material), target: preparing ? binding.purpose : binding.mode }
   }
 
   openPosition(task: string, ref: SourceRef) { return this.materials.open(task, ref, false) }
 
   complete(task: string, request: string, prep: Preparation, text: string, evidence: readonly SourceRef[] = []) {
-    const { row } = this.target(task, prep)
+    const { row, material } = this.target(task, prep)
     for (const ref of evidence) this.materials.source(task, ref, false)
     const candidate = this.candidate(row.id, prep.purpose, prep.candidate_id)
     // An unopened candidate may be prepared in private before a formal answer.
     // Public reads still check the answer for this exact question.
-    if (!candidate || candidate.request_id !== request || candidate.opened && !this.permitted(row, prep.purpose)) return unavailable()
+    if (!candidate || candidate.request_id !== request || candidate.opened && !this.permitted(row, prep.purpose, material)) return unavailable()
     if (candidate.ready_at !== null) return candidate.id
     const address = { taskId: task, documentId: candidate.id }
     this.content.index.install({ ...address, adapter, version, rootId: root, title: '', operations: [], blocks: [

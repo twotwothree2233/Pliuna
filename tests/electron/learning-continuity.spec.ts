@@ -1,6 +1,6 @@
 import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -402,6 +402,64 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     await panel().getByRole('button', { name: '核对原操作' }).click()
     await expect(panel()).toBeHidden()
     await expect(exercise).toBeVisible()
+    const restoredEpoch = (await call<Snapshot>({ type: 'task.snapshot', task_id: task })).runtime_epoch
+    const continuity = { type: 'host.learning.continuity' as const, task_id: task, expected_epoch: restoredEpoch }
+    await call({ ...continuity, action: 'resume.save', object_id, note: '旧对话', operation_key: randomUUID() })
+    await openPanel()
+    const delayed = await dropAfterCommit(input => input.type === 'host.learning.continuity' && input.action === 'resume.open')
+    await panel().getByRole('button', { name: '回到续学点' }).click()
+    await expect.poll(() => delayed.result?.ok).toBe(true)
+    let releaseLookup!: () => void, lookingUp = false
+    const delayedLookup = new Promise<void>(resolve => { releaseLookup = resolve })
+    await page.route('**/_pliuna/request', async route => {
+      const input = route.request().postDataJSON()
+      if (input.type !== 'host.learning.materials' || !input.request_id || lookingUp) return route.fallback()
+      lookingUp = true
+      await delayedLookup
+      await route.fulfill({ response: await route.fetch() })
+    })
+    try {
+      await panel().getByRole('button', { name: '核对原操作' }).click()
+      await expect.poll(() => lookingUp).toBe(true)
+      await panel().getByRole('button', { name: '关闭弹窗' }).click()
+      await page.locator(`[data-material-entry="${material.document_id}"]`).click()
+    } finally { releaseLookup() }
+    await openPanel()
+    await expect(panel().getByRole('button', { name: '核对原操作' })).toBeEnabled()
+    await expect(page.locator(`[data-material-entry="${material.document_id}"]`)).toHaveAttribute('aria-current', 'page')
+    await panel().getByRole('button', { name: '核对原操作' }).click()
+    await expect(panel()).toBeHidden()
+
+    const formRequest = await submit(added, { learning_guidance: { kind: 'new', mode: 'hint', question: {
+      view_id: identity.view_id, revision: identity.view_revision, form_id: identity.form_id,
+    } } })
+    await expect.poll(async () => (await state(formRequest.request_id)).run_state).toBe('completed')
+    const formObject = (await dueNow()).id
+    await call({ ...continuity, action: 'review.schedule', object_id: formObject, label: '复习原表单', due_at: 0, operation_key: randomUUID() })
+    const excerpt = '只恢复选中的刻度说明。', prefix = '无关前文。', body = `${prefix}${excerpt}无关后文。`
+    await call({ type: 'material.text', task_id: task, display_name: '刻度说明.txt', text: body })
+    const imported = async () => (await call<{ items: { display_name: string; resource?: { id: string } }[] }>({ type: 'material.list', task_id: task }))
+      .items.find(item => item.display_name === '刻度说明.txt')?.resource?.id
+    await expect.poll(imported).toBeTruthy()
+    const source = { resource_id: (await imported())!, version: createHash('sha256').update(body).digest('hex'), start: Buffer.byteLength(prefix), end: Buffer.byteLength(prefix + excerpt) }
+    const sourceRequest = await submit(added, { learning_guidance: { kind: 'new', mode: 'explain', source } })
+    await expect.poll(async () => (await state(sourceRequest.request_id)).run_state).toBe('completed')
+    await call({ ...continuity, action: 'resume.save', object_id: (await dueNow()).id, note: '选段', operation_key: randomUUID() })
+    await app!.close(); await start()
+    if (!(await content().isVisible())) await page.getByRole('button', { name: /接续与回执验收/ }).click()
+    await openPanel()
+    await panel().getByRole('button', { name: '回到续学点' }).click()
+    const sourcePanel = page.getByRole('region', { name: '续学原文' })
+    await expect(sourcePanel).toContainText('刻度说明.txt')
+    await expect(sourcePanel).toContainText(excerpt)
+    await expect(sourcePanel).not.toContainText('无关')
+    await openPanel()
+    const originalForm = panel().getByRole('listitem').filter({ hasText: '复习原表单' })
+    await originalForm.getByRole('button', { name: '直接查看' }).click()
+    await originalForm.getByRole('button', { name: '定位原题' }).click()
+    await expect(page.getByRole('button', { name: '提交答案', exact: true })).toBeFocused()
+    await expect(page.getByRole('region', { name: '精确练习' })).toHaveCount(0)
+    expect((await call<Snapshot>({ type: 'task.snapshot', task_id: task })).answer_total).toBe(1)
     await info.attach('form-and-continuity-submission', { contentType: 'application/json', body: JSON.stringify({
       abandoned_key: answers[0]!.request_key, accepted_key: request_key, intent_key: identity.intent_key,
       ui_submit_attempts: answers.length, explicit_late_probe: 1, feedback_inputs: feedbackInputs.length,

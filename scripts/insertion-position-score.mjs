@@ -92,8 +92,12 @@ function revisedAddition(part, landing, changes, current) {
   }
 }
 
-function preservesOriginal(test, original, final, misplaced) {
-  const before = indexVersion(test, original)
+function protectedFields(block) {
+  return { kind: block.kind ?? block.body?.kind ?? 'markdown', title: block.title,
+    expand_label: block.expand_label ?? block.body?.expand_label }
+}
+
+function preservesOriginal(before, final, misplaced, intermediate = false) {
   if (!before?.gap || !final.gap) return false
   const originalIds = [...before.blocks.keys()]
   if (!isDeepStrictEqual(originalIds, [...final.blocks.keys()].filter(id => before.blocks.has(id)))) return false
@@ -103,10 +107,13 @@ function preservesOriginal(test, original, final, misplaced) {
       if (!misplaced.has(id) && !inside(final.gap, block, 0, block.text.length)) return false
       continue
     }
+    const fields = protectedFields(prior.raw)
+    if (!isDeepStrictEqual(fields, protectedFields(block.raw))) return false
     if (isDeepStrictEqual(prior.raw, block.raw)) continue
-    if ((prior.raw.kind ?? prior.raw.body?.kind ?? 'markdown') !== 'markdown' ||
-        (block.raw.kind ?? block.raw.body?.kind ?? 'markdown') !== 'markdown' || prior.raw.title !== block.raw.title) return false
-    if (misplaced.has(id) && insertionOffsets(prior.text, block.text)) continue
+    if (intermediate && prior.revision === block.revision && prior.text === block.text &&
+        (!prior.raw.body || isDeepStrictEqual(prior.raw.body, block.raw.body))) continue
+    if (fields.kind !== 'markdown') return false
+    if (misplaced.get(id) === block.text && insertionOffsets(prior.text, block.text)) continue
     const start = before.gap.start - prior.offset, end = before.gap.end - prior.offset
     if (start > prior.text.length || end < 0 || block.text.length <= prior.text.length) return false
     if (prior.text.slice(0, Math.max(0, start)) !== block.text.slice(0, Math.max(0, final.gap.start - block.offset)) ||
@@ -150,7 +157,22 @@ export function insertionAssessment(test, row) {
       changes.get(blockId).push({ block, fragment, range: inline?.range })
     }
   }
-  const placed = [], delivered = [], misplaced = new Set()
+  const placed = [], delivered = [], misplaced = new Map(), before = indexVersion(test, original)
+  const insertedBlocks = new Map()
+  let protectedChange = false, missingVersion = false
+  for (const { input, outcome } of commits) {
+    const document = outcome.document
+    if (document?.documentId !== original.document_id || document.version === revised.version) continue
+    const snapshot = versionOf(document.version)
+    if (!snapshot) { missingVersion = true; continue }
+    for (const landing of outcome.landings ?? []) {
+      if (input.edits[landing.edit]?.type !== 'insert') continue
+      const part = readLanding(original, snapshot, landing)
+      if (part && (!landing.range || !inside(snapshot.gap, part.block, part.start, part.text.length)))
+        insertedBlocks.set(landing.blockId, part.block.text)
+    }
+    if (!preservesOriginal(before, snapshot, insertedBlocks, true)) protectedChange = true
+  }
   let incomplete = false, ambiguous = false
   for (const { document, landings } of insertions) {
     if (document?.documentId !== original.document_id || !document.version || !landings?.length) { incomplete = true; continue }
@@ -167,13 +189,14 @@ export function insertionAssessment(test, row) {
       if (!addition) continue
       const { start, text } = addition
       if (inside(final.gap, current, start, text.length)) delivered.push({ offset: current.offset + start, text })
-      else misplaced.add(landing.blockId)
+      else misplaced.set(landing.blockId, part.block.text)
     }
   }
   const verdict = (parts, unknown) => matchesTerms(test, parts.join('\n')) ? 'correct' : unknown ? 'unsettled' : 'wrong'
   delivered.sort((left, right) => left.offset - right.offset)
   const placement = verdict(placed, incomplete), delivery = verdict(delivered.map(part => part.text), incomplete || ambiguous)
-  if (!preservesOriginal(test, original, final, delivered.length ? new Set() : misplaced)) return { placement, delivery: 'wrong', unintended: true }
+  if (protectedChange || !preservesOriginal(before, final, delivered.length ? new Map() : misplaced)) return { placement, delivery: 'wrong', unintended: true }
+  if (missingVersion) return { placement, delivery: 'unsettled' }
   return { placement, delivery }
 }
 

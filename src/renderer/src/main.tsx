@@ -7,7 +7,7 @@ import { applicationPreference } from '../../shared/branding'
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import { flushSync } from 'react-dom'
-import type { HostRequest, ManagedAnswerRetry, Snapshot, Task, TaskListItem, TaskMessage, View } from '../../shared/types'
+import type { HostRequest, LearningSource, ManagedAnswerRetry, Snapshot, Task, TaskListItem, TaskMessage, View } from '../../shared/types'
 import { availableModels, hostRequest, type ModelState } from './ModelSettings'
 import { applySync } from './sync'
 import type { SyncCursor, SyncReply } from '../../runtime/sync'
@@ -21,6 +21,7 @@ import { taskStatus, type RequestQueueState } from './task-status'
 import { TaskData, ExecutionHistory, AnswerHistory, RecordBrowser, viewTitle } from './TaskInspector'
 import { AgentDialog, DialogFocus } from './Dialog'
 import { Materials } from './Materials'
+import { MaterialBinaryPreview } from './MaterialBinaryPreview'
 import { StorageStatus, type ReplicaRetirementStatus } from './StorageStatus'
 import { PluginSettings } from './PluginSettings'
 import { bindManagedBehaviors } from './managed-behaviors'
@@ -45,6 +46,7 @@ import './style.css'
 
 const request = hostRequest
 type FlowPractice = Extract<FlowTodo, { kind: 'practice' }>
+type FormLocation = { key: string; target: FlowPractice | Pick<FlowPractice, 'view_id' | 'revision' | 'form_id'> }
 type AnswerSubmission = Extract<HostRequest, { type: 'answer.submit' }>
 type WorkspaceTab = 'learning' | 'surface' | 'data' | 'answers' | 'execution' | 'resources' | 'flow' | 'flow-content'
 type ComposerLinks = { guidance?: GuidanceSelection; material?: { focus: LearningMaterialFocus; label: string }; clarification?: string }
@@ -414,7 +416,8 @@ function App() {
   const [queueTarget, setQueueTarget] = useState<{ key: string; id: string } | null>(null)
   const [queueKey, setQueueKey] = useState<string | null>(null)
   const [flowContent, setFlowContent] = useState<PublishedFlowContent | null>(null)
-  const [flowPractice, setFlowPractice] = useState<{ key: string; target: FlowPractice } | null>(null)
+  const [flowPractice, setFlowPractice] = useState<FormLocation | null>(null)
+  const [sourceTarget, setSourceTarget] = useState<{ key: string; value: LearningSource }>()
   const [flowAnswer, setFlowAnswer] = useState<{ key: string; answerId: string; feedbackId: string } | null>(null)
   const [flowRecord, setFlowRecord] = useState<{ key: string; action: FlowNavigation; source: FlowSummary; approval?: FlowApprovalSummary; operation?: FlowContentOperation } | null>(null)
   const [flowRecordPending, setFlowRecordPending] = useState(false)
@@ -729,7 +732,7 @@ function App() {
       if (previous.views.some(view => { const other = next.views.find(v => v.id === view.id); return other && (view.revision > other.revision || view.state_revision > other.state_revision) })) return
     }
     if (previous && (!next || previous.task.id !== next.task.id || previous.runtime_epoch !== next.runtime_epoch
-      || previous.workspace_generation !== next.workspace_generation)) setMaterialTarget(undefined)
+      || previous.workspace_generation !== next.workspace_generation)) { setMaterialTarget(undefined); setSourceTarget(undefined) }
     const offset = next?.view_page?.offset ?? 0
     if (viewOffset.current !== offset) resetViewPage(offset)
     if (next && (!previous || draftKey(previous) !== draftKey(next))) {
@@ -883,8 +886,10 @@ function App() {
   function rememberFlow(target: FlowTarget | null) {
     if (selected.current) setFlowFocus(target ? { task: selected.current, target } : null)
   }
-  function navigateTab(tab: WorkspaceTab, practice?: { key: string; target: FlowPractice }, showContent = true) {
-    navigation.current++
+  function invalidateNavigation() { navigation.current++ }
+  function navigateTab(tab: WorkspaceTab, practice?: FormLocation, showContent = true) {
+    invalidateNavigation()
+    setSourceTarget(undefined)
     setFlowPractice(practice ?? null)
     setTab(tab)
     if (showContent) workspace.current?.showContent()
@@ -911,10 +916,8 @@ function App() {
   async function openFlowTarget(action: FlowNavigation, source: FlowSummary) {
     if (!snapshot || !canLeave()) throw Error('Workspace busy')
     const task_id = snapshot.task.id, epoch = snapshot.runtime_epoch, key = flowKey
-    const navigationGeneration = generation.current
-    const turn = ++navigation.current, workspaceGeneration = snapshot.workspace_generation
-    const active = () => navigation.current === turn && generation.current === navigationGeneration && selected.current === task_id
-      && installedSnapshot.current?.runtime_epoch === epoch && installedSnapshot.current.workspace_generation === workspaceGeneration && navigator.onLine && !document.hidden
+    const isCurrent = beginLearningNavigation(), workspaceGeneration = snapshot.workspace_generation
+    const active = () => isCurrent() && navigator.onLine && !document.hidden
     const assertActive = () => { if (!active()) throw Error('Workspace changed') }
     assertActive()
     const locator: FlowTarget = action.kind === 'approval' ? { kind: 'approval', id: action.id }
@@ -996,15 +999,20 @@ function App() {
       } else setFlowRecordStatus('暂时无法读取原记录。')
     } finally { setFlowRecordPending(false) }
   }
-  useLayoutEffect(() => {
+  useEffect(() => {
     const practice = flowPractice?.key === flowKey ? flowPractice.target : null
     if (tab !== 'surface' || !practice) return
     const wrapper = document.getElementById(`content-${practice.view_id}`), shadow = wrapper?.querySelector('[data-managed-root]')?.shadowRoot
-    const view = snapshot?.views.find(view => view.id === practice.view_id), link = view?.bundle.behaviors.find(behavior => behavior.type === 'submit' && behavior.form_id === practice.form_id)
+    const view = snapshot?.views.find(view => view.id === practice.view_id && view.revision === practice.revision), link = view?.bundle.behaviors.find(behavior => behavior.type === 'submit' && behavior.form_id === practice.form_id)
+    if (!view) return
     const button = link ? shadow?.getElementById(`v-${practice.view_id}-${link.element_id}`) : null
     ;(button ?? wrapper)?.scrollIntoView({ block: 'nearest' }); button?.focus({ preventScroll: true })
   }, [tab, flowPractice, flowKey])
-  const activeFlowPractice = flowPractice?.key === flowKey ? flowPractice.target : undefined
+  const activeFlowPractice = flowPractice?.key === flowKey && 'intent_key' in flowPractice.target ? flowPractice.target : undefined
+  const resumedSource = sourceTarget?.key === flowKey ? sourceTarget.value : undefined
+  useEffect(() => {
+    if (resumedSource && tab === 'resources') document.getElementById('resumed-source')?.focus()
+  }, [resumedSource, tab])
   const materialRevision = snapshot?.records.filter(record => record.kind === 'material.imported' || record.kind === 'material.removed').at(-1)?.id
   const draftLinks = snapshot && composerLinks.get(draftKey(snapshot))
   const selectedForTask = selectedExercise?.task === snapshot?.task.id ? selectedExercise?.item : undefined
@@ -1021,16 +1029,37 @@ function App() {
     if (!snapshot || !canLeave()) return
     setMaterialTarget({ task: snapshot.task.id, location }); navigateTab('learning')
   }
-  function beginLearningNavigation() {
+  function beginLearningNavigation(current?: () => boolean) {
     const turn = ++navigation.current, selection = generation.current
     return () => !!snapshot && turn === navigation.current && selection === generation.current &&
-      snapshot.task.id === selected.current && snapshot.runtime_epoch === installedSnapshot.current?.runtime_epoch
+      snapshot.task.id === selected.current && snapshot.runtime_epoch === installedSnapshot.current?.runtime_epoch &&
+      snapshot.workspace_generation === installedSnapshot.current?.workspace_generation && (!current || current())
   }
-  function beginLocate() {
-    const active = beginLearningNavigation()
-    return async (point: LearningResume) => {
+  function beginLocate(current: () => boolean) {
+    const active = beginLearningNavigation(current)
+    return async (point: LearningResume, review?: { plan_id: string; revision: number }) => {
       if (!snapshot || !active()) return false
       const task_id = snapshot.task.id, question = point.material_question, transfer = point.transfer_question
+      const selection = point.selection?.kind === 'new' ? point.selection : undefined
+      if (selection?.question) {
+        const target = selection.question
+        const next = await request<Snapshot>({ type: 'host.views.locate', task_id, view_id: target.view_id, revision: target.revision })
+        if (!active() || !canLeave() || next.task.id !== task_id || next.runtime_epoch !== snapshot.runtime_epoch ||
+          next.workspace_generation !== snapshot.workspace_generation || !next.views.some(view => view.id === target.view_id &&
+            view.revision === target.revision && !view.presentation.error && view.bundle.forms.some(form => form.id === target.form_id))) return false
+        installSnapshot(next)
+        if (installedSnapshot.current !== next) return false
+        navigateTab('surface', { key: flowKey, target })
+        return true
+      }
+      if (selection?.source) {
+        const value = await request<LearningSource>({ type: 'host.learning.continuity', task_id, object_id: point.object_id,
+          ...(review ? { action: 'review.source', ...review } : { action: 'resume.source' }) })
+        if (!active() || !canLeave()) return false
+        navigateTab('resources')
+        setSourceTarget({ key: flowKey, value })
+        return true
+      }
       const page = !question && !transfer && point.origin_request_id ? await request<LearningMaterialPage>({ type: 'host.learning.materials', task_id, request_id: point.origin_request_id }) : undefined
       if (!active()) return false
       const material = page?.materials[0]
@@ -1085,7 +1114,7 @@ function App() {
     {snapshot ? <><div className="workspace-tabs" role="tablist" aria-label="任务工作区">{([
       ['learning', '学习', 'chat'], ['surface', '内容', 'doc'], ['resources', '材料', 'folder'], ['execution', '记录', 'clock'], ['flow', '执行流程', 'flow']
     ] as const).map(([id, label, glyph]) => <button key={id} role="tab" id={`tab-${id}`} aria-selected={id === 'execution' ? ['execution', 'data', 'answers'].includes(tab) : id === 'surface' ? ['surface','flow-content'].includes(tab) : tab === id} aria-controls={id === 'learning' ? 'learning-panel' : 'workspace-panel'} onClick={() => { if (id === 'surface') openPublished(); else if (canLeave()) { setError(''); setFlowContent(null); navigateTab(id) } }}><WorkspaceIcon name={glyph} />{label}</button>)}</div>
-    <LearningMaterialWorkspace key={flowKey} onMaterial={onReadingMaterial} taskId={snapshot.task.id} cursor={snapshot.harness?.cursor} active={tab === 'learning'} writable={snapshot.task.state === 'active'} modelId={modelId} onAnswer={item => { selectExercise({ task: snapshot.task.id, item }); workspace.current?.showAgent() }} onAsk={(focus, label) => { selectExercise(undefined); editComposerLinks(snapshot.task.id, { clarification: undefined, material: { focus, label } }); focusComposer() }} target={materialTarget?.task === snapshot.task.id ? materialTarget.location : undefined} locateRequest={locateFeedbackRequest} onExportFeedback={openFeedbackExport} />
+    <LearningMaterialWorkspace key={flowKey} onNavigate={invalidateNavigation} onMaterial={onReadingMaterial} taskId={snapshot.task.id} cursor={snapshot.harness?.cursor} active={tab === 'learning'} writable={snapshot.task.state === 'active'} modelId={modelId} onAnswer={item => { selectExercise({ task: snapshot.task.id, item }); workspace.current?.showAgent() }} onAsk={(focus, label) => { selectExercise(undefined); editComposerLinks(snapshot.task.id, { clarification: undefined, material: { focus, label } }); focusComposer() }} target={materialTarget?.task === snapshot.task.id ? materialTarget.location : undefined} locateRequest={locateFeedbackRequest} onExportFeedback={openFeedbackExport} />
     <div className="workspace-scroll" role="tabpanel" id="workspace-panel" hidden={tab === 'learning'} aria-labelledby={`tab-${tab === 'answers' || tab === 'data' ? 'execution' : tab === 'flow-content' ? 'surface' : tab}`}>
       {['execution', 'data', 'answers'].includes(tab) && <nav className="workspace-record-nav" aria-label="记录分类">{([
         ['execution', '执行记录'], ['data', '任务数据'], ['answers', '作答记录']
@@ -1110,19 +1139,25 @@ function App() {
             const view = snapshot.views.find(item => item.id === viewId)
             if (!view) return null
             return <ManagedView key={`${flowKey}:${view.id}`} practice={activeFlowPractice?.view_id === view.id ? activeFlowPractice : undefined} onPracticeAccepted={intent => {
-              setFlowPractice(old => old?.key === flowKey && old.target.intent_key === intent ? null : old)
+              setFlowPractice(old => old?.key === flowKey && 'intent_key' in old.target && old.target.intent_key === intent ? null : old)
             }} view={view} taskId={snapshot.task.id} onGuide={models.features?.learning_harness ? form_id => selectGuidance(snapshot.task.id, {kind:'new',mode:'hint',question:{view_id:view.id,revision:view.revision,form_id}}) : undefined} viewOffset={snapshot.view_page?.offset ?? 0} enabled={!busy && snapshot.task.state === 'active'} refresh={refresh} onDirty={onDirty} onSubmission={onSubmission} register={registerEditor} />
           })}
         </div>)}
         {!snapshot.views.length && <section className="empty-state"><h2>尚无已发布内容</h2><p>讲义和正式练习发布后会显示在这里。</p><button type="button" onClick={() => openLearning()}>返回学习</button></section>}
       </div>}
-      {tab === 'resources' && <Materials key={flowKey} taskId={snapshot.task.id} active={snapshot.task.state==='active'} onDirty={onDirty} materialWrites={materialWrites} onGuide={models.features?.learning_harness ? source => selectGuidance(snapshot.task.id, {kind:'new',mode:'explain',source}) : undefined} />}
+      {tab === 'resources' && (resumedSource ? <section className="inspector task-reading materials-page" id="resumed-source" tabIndex={-1} aria-label="续学原文">
+        <header className="task-page-heading"><h2>{resumedSource.label}</h2><button onClick={() => navigateTab('resources')}>返回材料列表</button></header>
+        <div className="record-value-text">{resumedSource.text}</div>
+        {resumedSource.original_pdf && <MaterialBinaryPreview key={`${resumedSource.original_pdf.resource_id}:${resumedSource.original_pdf.page}`} taskId={snapshot.task.id}
+          resourceId={resumedSource.original_pdf.resource_id} expectedVersion={resumedSource.original_pdf.version} name={resumedSource.label} mime="application/pdf"
+          byteLength={resumedSource.original_pdf.byte_length} initialPage={resumedSource.original_pdf.page} />}
+      </section> : <Materials key={flowKey} taskId={snapshot.task.id} active={snapshot.task.state==='active'} onDirty={onDirty} materialWrites={materialWrites} onGuide={models.features?.learning_harness ? source => selectGuidance(snapshot.task.id, {kind:'new',mode:'explain',source}) : undefined} />)}
       {tab === 'data' && <TaskData key={snapshot.task.id} snapshot={snapshot} />}
       {tab === 'answers' && <AnswerHistory key={flowKey} snapshot={snapshot} modelId={modelId} initialId={flowAnswer?.key === flowKey ? flowAnswer.answerId : undefined} feedbackId={flowAnswer?.key === flowKey ? flowAnswer.feedbackId : undefined} locateRequest={locateFeedbackRequest} onExportFeedback={openFeedbackExport}
         onCloseTarget={() => setFlowAnswer(null)} continueDisabled={busy || !modelId || snapshot.task.state !== 'active'}
         onReturnToContent={openPublished} onAccepted={() => { void refresh().catch(() => {}) }} />}
       {tab === 'flow' && <ExecutionFlow key={flowKey} taskId={snapshot.task.id} epoch={snapshot.runtime_epoch} focus={flowFocus?.task === snapshot.task.id ? flowFocus.target : undefined} paused={settingsOpen || exportOpen || creating || flowRecord?.key === flowKey} onRemember={rememberFlow} onNavigate={openFlowTarget} />}
-      {tab === 'flow-content' && (flowContent?.task_id === snapshot.task.id && flowContent.runtime_epoch === snapshot.runtime_epoch ? <PublishedFlowVersion value={flowContent} onClose={() => { setFlowContent(null); setTab('flow') }} /> : <div className="execution-flow-history"><p role="status">该版本在当前工作区不可用。</p><button type="button" onClick={() => setTab('flow')}>返回执行流程</button></div>)}
+      {tab === 'flow-content' && (flowContent?.task_id === snapshot.task.id && flowContent.runtime_epoch === snapshot.runtime_epoch ? <PublishedFlowVersion value={flowContent} onClose={() => { setFlowContent(null); navigateTab('flow') }} /> : <div className="execution-flow-history"><p role="status">该版本在当前工作区不可用。</p><button type="button" onClick={() => navigateTab('flow')}>返回执行流程</button></div>)}
       {flowRecord?.key === flowKey && <AgentDialog title={flowRecord.action.kind === 'record' ? '原执行记录' : flowRecord.action.kind === 'approval' ? '待审批操作' : '原操作结果'} close={() => { if (!flowRecordPending) setFlowRecord(null) }}>
         {flowRecord.action.kind === 'record' ? <RunOutcome taskId={snapshot.task.id} run={{ id: flowRecord.source.run_id, state: flowRecord.source.state, primary_reason: flowRecord.source.reason ?? null }} />
           : flowRecord.action.kind === 'action' || flowRecord.action.kind === 'call' ? <RecordBrowser taskId={snapshot.task.id} kind={flowRecord.action.kind} label="原操作" initialId={flowRecord.action.id} followReferences={false} />

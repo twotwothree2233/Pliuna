@@ -3995,6 +3995,13 @@ it('reads the original PDF page through the existing enabled PDF plugin and orig
   await vi.waitFor(() => expect(s.status(selected).run_state).toBe('completed'))
   const selectedReply = s.messages().find(message => message.role === 'assistant' && message.request_id === selected.request_id)!
   expect(await s.host('host.learning.source', { message_id: selectedReply.id, source_key: 'S0.1' })).toMatchObject({ original_pdf: { page: 2, resource_id: pdf } })
+  const object_id = learningView(s)!.id
+  s.host('host.learning.continuity', { action: 'resume.save', object_id, operation_key: randomUUID(), note: '' })
+  s.reopen(true)
+  expect(s.host('host.learning.continuity', { action: 'view' })).toMatchObject({ resume: { object_id, available: true, selection: { source } } })
+  expect(await s.host('host.learning.continuity', { action: 'resume.source', object_id })).toMatchObject({
+    original_pdf: { page: 2, resource_id: pdf, version: source.version }, text: expect.stringContaining('Pliuna PDF text two'),
+  })
 }, 15000)
 
 it('ignores a newer retired PDF index and keeps the original and valid independent derivation readable after restart', async () => {
@@ -4632,6 +4639,9 @@ it('resumes by original identity and fences stale review due events, reads, reca
   invoke('resume.open', { object_id, operation_key: 'return' })
   expect(learningView(s)?.id).toBe(object_id)
   await expect(invoke('resume.source', { object_id })).resolves.toMatchObject({ label: 'selection.txt', text: excerpt })
+  await expect(invoke('review.source', { plan_id, revision: 2, object_id })).resolves.toMatchObject({ label: 'selection.txt', text: excerpt })
+  expect(() => invoke('review.source', { plan_id, revision: 1, object_id })).toThrow(expect.objectContaining({ code: 'LEARNING_REVIEW_CHANGED' }))
+  expect(() => invoke('review.source', { plan_id, revision: 2, object_id: randomUUID() })).toThrow(expect.objectContaining({ code: 'LEARNING_REVIEW_CHANGED' }))
   expect(invoke('review.open', { plan_id, revision: 2, mode: 'recall' })).not.toHaveProperty('explanation')
   const recall = invoke('review.recall', { plan_id, revision: 2, response: 'At zero', operation_key: 'recall-a' })
   expect(invoke('status', { operation_key: 'recall-a' })).toEqual(recall)
@@ -5426,6 +5436,35 @@ it('delivers independent practice replies while only the exact concurrent answer
   expect(JSON.stringify(s.practice(s.question))).not.toContain(appendix)
   expect(s.db().prepare(`SELECT count(*) FROM harness_waits x JOIN harness_work w ON w.id=x.work_id
     WHERE w.run_id=? AND x.kind='harness.input' AND x.state='resolved'`).pluck().get(first.run_id)).toBe(1)
+})
+
+it('resolves each parent once when reopening a nested transfer, and rechecks access on the next read', async () => {
+  const session = setup(candidateFeatures)
+  const answer = (id: string, name: string, args: object) => group(tool(id, JSON.stringify(args), name))
+  session.complete.mockResolvedValueOnce(answer('publish', 'publish_learning_material', {
+    title: 'Distances', blocks: [{ kind: 'exercise', label: 'Distance', question: 'How far?' }],
+  })).mockResolvedValueOnce(text(''))
+  const request = session.host('request.submit', { request_key: randomUUID(), model_config_id: config.id, text: 'Study distances',
+    resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material' } }) as Status
+  await vi.waitFor(() => expect(session.status(request).run_state).toBe('completed'))
+  const material = (session.host('host.learning.materials', {}) as LearningMaterialPage).materials[0]!
+  let question = { document_id: material.document_id, block_id: 'block-1', question_revision: 1 }
+  const practice = (action: string, fields = {}) => session.host('host.learning.practice', { question, action, ...fields })
+  const candidates = Array.from({ length: 5 }, () => randomUUID())
+  for (const candidate of candidates) {
+    session.complete.mockResolvedValueOnce(answer(candidate, 'deliver_learning_reply', { delivery: 'candidate', text: `Distance problem ${candidate}` })).mockResolvedValueOnce(text(''))
+    practice('help', { purpose: 'transfer', operation_key: candidate, model_config_id: config.id })
+    await vi.waitFor(() => expect(practice('view')).toMatchObject({ help: { help: { transfer: { state: 'opened' } } } }))
+    question = (practice('transfer.open', { candidate_id: candidate }) as { question: typeof question }).question
+  }
+  const { object_id } = practice('review') as { object_id: string }
+  session.host('host.learning.continuity', { action: 'resume.save', operation_key: randomUUID(), object_id, note: '' })
+  session.reopen(true)
+  const read = vi.spyOn(session.runtime().guidance, 'transferSnapshot')
+  expect(session.host('host.learning.continuity', { action: 'view' })).toMatchObject({ resume: { available: true, transfer_question: question } })
+  expect(read).toHaveBeenCalledTimes(candidates.length)
+  session.db().prepare('UPDATE learning_help SET opened=0 WHERE id=?').run(candidates[0])
+  expect(session.host('host.learning.continuity', { action: 'view' })).toMatchObject({ resume: { available: false } })
 })
 
 it('preserves drafts and exactly one original-question answer and feedback across a parked run, a revision and host restart', async () => {

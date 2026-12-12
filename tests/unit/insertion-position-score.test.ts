@@ -188,6 +188,31 @@ it('maps an inline insertion through another insertion before the confirmed frag
   expect(insertionAssessment(fixture, { ...row, edits: [row.edits[0], row.edits[2]] }).delivery).not.toBe('correct')
 })
 
+it('audits protected content at every confirmed version, including collapsed Markdown and incomplete history', () => {
+  const fixture = { id: 'protected-history', action: 'insert', blocks: ['## First\nKeep\n## Next'], afterHeading: '## First', beforeHeading: '## Next', terms: ['Example'] }
+  const original = fixture.blocks[0]!, inserted = original.replace('## Next', 'Example\n## Next')
+  const version = (revision: number, fallback: string, expand_label: string | null = 'Derivation') => ({
+    document_id: 'doc', documentId: 'doc', version: String(revision), blocks: [{ id: 'body', kind: 'markdown', revision, fallback, ...(expand_label && { expand_label }) }],
+  })
+  const commit = (revision: number, type: string) => ({ input: { documentId: 'doc', edits: [{ type, blockId: 'body' }] },
+    outcome: { state: 'committed', document: { documentId: 'doc', version: String(revision) }, landings: type === 'insert' ? [{ edit: 0, blockId: 'body',
+      range: { start: inserted.indexOf('Example'), end: inserted.indexOf('Example') + 7, unit: 'utf16' } }] : [] } })
+  const assess = (versions: object[], edits: object[], after = version(4, inserted)) => deliveryFacts(fixture, {
+    request: { run_state: 'completed' }, replies: [], before: [version(1, original)], after: [after], edits, placementEvidence: { versions },
+    receipts: [{ id: 'final', confirmed: true, result: { kind: 'material', document_id: 'doc', version: after.version } }],
+  })
+  const commits = [commit(2, 'replace_fragment'), commit(3, 'replace_fragment'), commit(4, 'insert')]
+  const reverted = version(3, original)
+  expect(assess([version(2, original.replace('Keep', 'Changed')), reverted], commits)).toMatchObject({ kind: 'wrong_effect', insertionPlacement: 'correct', unintended: true })
+  const first = version(2, inserted)
+  const evidence = { ...first, blocks: [{ id: 'body', revision: 2, parentId: 'fragment', body: { kind: 'markdown', text: inserted, expand_label: 'Derivation' } }] }
+  const edits = [commit(2, 'insert'), commit(3, 'replace')]
+  expect(assess([evidence], edits, version(3, inserted))).toMatchObject({ status: 'pass' })
+  expect(assess([], edits, version(3, inserted))).toMatchObject({ status: 'unsettled' })
+  expect(assess([evidence], edits, version(3, inserted, null))).toMatchObject({ kind: 'wrong_effect', unintended: true })
+  expect(assess([version(2, inserted, 'Other label')], edits, version(3, inserted))).toMatchObject({ kind: 'wrong_effect', unintended: true })
+})
+
 it('does not attribute a peer’s identical wording at another position to the original insertion', () => {
   const fixture = { id: 'peer', action: 'insert', blocks: ['First', 'Second', 'Keep'], afterAnchor: 'First', beforeAnchor: 'Second', terms: ['Example'] }
   const doc = (revision: number, fallback: string) => ({ document_id: 'doc', documentId: 'doc', version: String(revision), blocks: [{ id: 'body', revision, fallback }] })

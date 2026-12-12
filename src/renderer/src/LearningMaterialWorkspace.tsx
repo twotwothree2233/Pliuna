@@ -16,11 +16,12 @@ export type MaterialLocation = { requestId?: string; documentId?: string; versio
 type OutlineHeading = { id: string; blockId: string; key: string; title: string; depth: number }
 type OutlineNode = OutlineHeading & { children: OutlineNode[] }
 
-export function LearningMaterialWorkspace({ taskId, cursor, active, writable, modelId, target, onAsk, onAnswer, onMaterial, locateRequest, onExportFeedback }: {
+export function LearningMaterialWorkspace({ taskId, cursor, active, writable, modelId, target, onAsk, onAnswer, onMaterial, onNavigate, locateRequest, onExportFeedback }: {
   taskId: string; cursor?: number; active: boolean; writable: boolean; modelId: string; target?: MaterialLocation
   onAsk?(focus: LearningMaterialFocus, label: string): void
   onAnswer?(selected: SelectedExercise): void
   onMaterial?(material?: LearningFragmentRef): void
+  onNavigate(): void
   locateRequest(requestId: string): void
   onExportFeedback(answerId: string, feedbackId: string): void
 }) {
@@ -136,6 +137,7 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, writable, mo
     }, 450)
   }
   const choose = (next: MaterialLocation) => {
+    onNavigate()
     clearTimeout(positionTimer.current)
     setLocation({ ...next, passive: false })
     setDirectoryOpen(false)

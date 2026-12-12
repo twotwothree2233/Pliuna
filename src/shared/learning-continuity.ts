@@ -23,6 +23,7 @@ export type LearningContinuityRequest = { type: 'host.learning.continuity'; task
   | { action: 'status'; operation_key: string; expected_epoch: string }
   | { action: 'attempt-status'; request_key: string }
   | { action: 'resume.source'; object_id: string }
+  | { action: 'review.source'; plan_id: string; revision: number; object_id: string }
   | { action: 'review.open'; plan_id: string; revision: number; mode: 'direct' | 'recall' }
   | (LearningContinuityCommand & { operation_key: string; expected_epoch: string })
 )

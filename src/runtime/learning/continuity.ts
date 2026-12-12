@@ -24,7 +24,7 @@ const command = (action: LearningContinuityRequest['action'], properties: Record
 }
 const validRequest = new Ajv().compile<LearningContinuityRequest>({ oneOf: [
   command('view', {}, false), command('status', {}, false), command('attempt-status', { request_key: ident }, false), command('review.open', { ...plan, mode: { enum: ['direct', 'recall'] } }, false),
-  command('resume.source', { object_id: ident }, false),
+  command('resume.source', { object_id: ident }, false), command('review.source', { ...plan, object_id: ident }, false),
   command('resume.save', { object_id: ident, note }), command('resume.remove'), command('resume.open', { object_id: ident }), command('preference.save', { mode: { enum: [...helpModes, null] } }),
   command('review.schedule', { object_id: ident, label: note, due_at: due }), command('review.reschedule', { ...plan, due_at: due }),
   ...(['review.cancel', 'review.skip', 'review.remove', 'review.complete'] as const).map(action => command(action, plan)),
@@ -84,9 +84,13 @@ export class LearningContinuity {
       if (writable) this.pollDue(task)
       return this.view(task)
     }
-    if (action === 'review.open') {
+    if (action === 'review.open' || action === 'review.source') {
       const row = this.get(task, raw.plan_id)
       if (row.revision !== raw.revision || ['cancelled', 'removed', 'skipped'].includes(row.state)) return conflict()
+      if (action === 'review.source') {
+        if (raw.object_id !== row.object_id) return conflict()
+        return this.guidance.resumeSource(task, row.object_id)
+      }
       const point = this.guidance.resumePoint(task, row.object_id)
       if (!point.available) return { available: false }
       const attempted = this.fact(task, `review:${row.id}:${row.revision}`)

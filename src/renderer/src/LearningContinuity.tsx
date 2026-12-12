@@ -77,7 +77,7 @@ export function useLearningCommand(task: string) {
     if (!entry || entry.state.busy) return false
     const operation_key = entry.state.pending ?? savedKey(slot)
     if (!operation_key) return false
-    const locate = beginLocate?.()
+    const locate = beginLocate?.(() => mounted.current && entry === current.current.entry && expected_epoch === current.current.expected_epoch && entry.state.pending === operation_key)
     update({ busy: true })
     try {
       const original = await hostRequest<LearningContinuityReceipt | null>({ ...identity, operation_key, action: 'status' })
@@ -174,19 +174,21 @@ export function LearningContinuityPanel({ taskId, enabled, onLocated, revision }
     } catch (reason) { if (version === currentReview.current) setError(message(reason)); await reload() }
   }
   const [locating, setLocating] = useState(false), [navigationError, setNavigationError] = useState(false)
-  async function go(point: LearningResume, resume = false) {
-    const version = ++navigation.current, locate = beginLocate?.()
+  async function go(point: LearningResume, plan?: LearningReview) {
+    const version = ++navigation.current, reviewVersion = currentReview.current
+    const current = () => version === navigation.current && (!plan || reviewVersion === currentReview.current)
+    const locate = beginLocate?.(current)
     const jump = async () => {
-      if (version !== navigation.current) return
+      if (!current()) return
       setLocating(true); setNavigationError(false)
       try {
-        if (await locate?.(point)) onLocated()
-        else if (version === navigation.current) setNavigationError(true)
+        if (await locate?.(point, plan && { plan_id: plan.id, revision: plan.revision })) onLocated()
+        else if (current()) setNavigationError(true)
       }
-      catch { if (version === navigation.current) setNavigationError(true) }
+      catch { if (current()) setNavigationError(true) }
       finally { setLocating(false) }
     }
-    if (!resume || await command.run({ action: 'resume.open', object_id: point.object_id })) await jump()
+    if (plan || await command.run({ action: 'resume.open', object_id: point.object_id })) await jump()
   }
   return <div className="learning-continuity-body">
       {(error || command.notice) && <p role="status">{error || command.notice}</p>}
@@ -199,7 +201,7 @@ export function LearningContinuityPanel({ taskId, enabled, onLocated, revision }
         {value.resume && <section aria-label="续学点"><h4>续学点</h4>{!noteDraft ? <p>{value.resume.note || '已保存学习位置'}</p>
           : <label>续学备注 <input maxLength={240} value={noteDraft.note} onChange={event => setEditNote({ ...noteDraft, note: event.target.value })} /></label>}
           {!value.resume.available && <p>材料权限或版本已变化。原对话仍可查看。</p>}
-          <div className="inline-actions"><button disabled={!enabled || !value.resume.available || command.busy || !!command.pending || locating} onClick={() => void go(value.resume!, true)}>回到续学点</button>
+          <div className="inline-actions"><button disabled={!enabled || !value.resume.available || command.busy || !!command.pending || locating} onClick={() => void go(value.resume!)}>回到续学点</button>
             <button disabled={!enabled || !value.resume.available || command.busy || !!command.pending} onClick={() => saveNote(value.resume!)}>{noteDraft ? '保存备注' : '编辑备注'}</button>
             <button disabled={!enabled || command.busy} onClick={() => void act({ action: 'resume.remove' })}>移除续学点</button></div>
         </section>}
@@ -230,7 +232,7 @@ export function LearningContinuityPanel({ taskId, enabled, onLocated, revision }
                     : <><label>先回忆，再对照<textarea rows={3} value={attempt} onChange={event => setAttempt(event.target.value)} /></label>
                       <button disabled={!enabled || !attempt.trim() || command.busy || !!command.pending} onClick={() => recordRecall(plan)}>记录回忆并对照</button></>}
                 {review.data.attempted && attempt && <label>未提交的补充<textarea rows={3} readOnly value={attempt} /></label>}
-                <div className="inline-actions">{review.data.available && (review.data.point?.material_question || review.data.point?.transfer_question || review.data.point?.origin_message_id) && <button disabled={locating} onClick={() => void go(review.data.point!)}>定位原题</button>}<button onClick={() => { currentReview.current++; setReview(undefined) }}>关闭复习</button>
+                <div className="inline-actions">{review.data.available && review.data.point?.available && <button disabled={locating} onClick={() => void go(review.data.point!, plan)}>定位原题</button>}<button onClick={() => { currentReview.current++; setReview(undefined) }}>关闭复习</button>
                   {active && <button disabled={!enabled || command.busy || !review.data.available || review.mode === 'recall' && !review.data.attempted} onClick={() => void act({ action: 'review.complete', ...ref })}>结束本次复习</button>}</div>
               </div>}
             </li>
