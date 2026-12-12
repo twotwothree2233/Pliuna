@@ -181,13 +181,17 @@ it('coalesces synchronous RPC-close reentry into one tree termination request', 
 function childInstance(): { process: ChildProcess; tree: ManagedProcessTree; exited: Promise<void> } {
   return [...(processes as any).children][0]
 }
+async function waitForActiveCall(call_id: string): Promise<void> {
+  // The real child can spend up to 10 s in initialize before it accepts a call.
+  await expect.poll(() => processes!.status(task, copy.digest), { timeout: 10_000 }).toMatchObject([{ call_id }])
+}
 it('records every call sharing an interrupted resource key and keeps independent keys running', async () => {
   const events: PluginInstanceEvent[] = []
   await setup({ onInstanceEvent: event => { events.push(event) } })
   const controller = new AbortController(), firstRequest = request({ value: 'first', delay: 5000 }, { signal: controller.signal })
   const first = processes!.execute(copy, task, firstRequest)
   const firstOutcome = Promise.allSettled([first])
-  await expect.poll(() => processes!.status(task, copy.digest)).toMatchObject([{ call_id: firstRequest.call_id }])
+  await waitForActiveCall(firstRequest.call_id)
   const instanceId = (processes!.status(task, copy.digest)[0] as { instance_id: string }).instance_id
   const instance = childInstance(), terminate = instance.tree.terminate.bind(instance.tree)
   const termination = vi.spyOn(instance.tree, 'terminate').mockReturnValue(false)
@@ -226,7 +230,7 @@ it('keeps global interruption metadata accurate across tasks and never replays q
   const firstRequest = request({ value: 'first', delay: 5000 }, { dispatch: firstDispatch })
   const first = processes!.execute(copy, task, firstRequest)
   const firstOutcome = Promise.allSettled([first])
-  await expect.poll(() => processes!.status(task, copy.digest)).toMatchObject([{ call_id: firstRequest.call_id }])
+  await waitForActiveCall(firstRequest.call_id)
   const secondRequest = request({ value: 'queued' }, { dispatch: secondDispatch })
   const second = processes!.execute(copy, '00000000-0000-4000-8000-000000000002', secondRequest)
   const secondOutcome = Promise.allSettled([second])

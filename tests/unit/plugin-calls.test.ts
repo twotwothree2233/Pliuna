@@ -156,6 +156,8 @@ function harnessModel() {
   context_tokens: 16000, max_output_tokens: 512, compatibility_profile: 'chat-max-tokens' }, api_key: 'fixture', confirm_memory_only: true })
  return vi.spyOn(adapter, 'complete')
 }
+// Harness requests can cold-start a real plugin with a 10 s initialize handshake.
+const pluginWait = { timeout: 10_000 }
 function harnessRequest(text: string, resources: string[] = []) {
  const run = call('request.submit', { task_id: task, request_key: crypto.randomUUID(), text, model_config_id: 'learning-model', resource_ids: resources, import_ids: [], learning_workspace: { delivery: 'material' } })
  return { id: run.run_id as string, status: () => call('request.status', { task_id: task, request_id: run.request_id }).run_state }
@@ -185,7 +187,7 @@ it('confines a real harness plugin to its declared materials and task', async ()
  for (const [i, [value, references, expected]] of scenarios.entries()) {
   model.mockResolvedValueOnce(harnessInvoke(`read-${i}`, p.capability, value, [...references])).mockResolvedValueOnce(harnessText('Inspected'))
   const request = harnessRequest(`Inspect ${i}`, [ownMaterial])
-  await vi.waitFor(() => expect(request.status()).toBe('completed'))
+  await vi.waitFor(() => expect(request.status()).toBe('completed'), pluginWait)
   const output = model.mock.calls.at(-1)![2].find(message => message.role === 'tool')!
   expect(JSON.parse(output.content!)).toMatchObject(expected)
  }
@@ -215,7 +217,7 @@ it('gives the model the declared plugin failure and the original operation to in
  await vi.waitFor(async () => {
   for (const { value } of model.mock.results) await value
   expect(request.status()).toBe('completed')
- })
+ }, pluginWait)
  expect(db.prepare('SELECT id FROM calls').pluck().all()).toEqual([operation_id!])
 })
 
@@ -253,10 +255,10 @@ it.each(['approve', 'expire', 'revoke', 'disable', 'cancel'] as const)('holds pl
   expect(() => call('approval.decide', { task_id: task, approval_id: a.id, decision: 'approve' })).toThrow()
  } else call('approval.decide', { task_id: task, approval_id: a.id, decision: 'approve' })
  await vi.waitFor(() => expect(db.prepare('SELECT state,dispatch,execution FROM calls').get()).toEqual(decision === 'approve' ?
-  { state: 'ended', dispatch: 'sent', execution: 'success' } : { state: 'ended', dispatch: 'not_sent', execution: 'not_executed' }))
+  { state: 'ended', dispatch: 'sent', execution: 'success' } : { state: 'ended', dispatch: 'not_sent', execution: 'not_executed' }), pluginWait)
  if (decision === 'cancel') expect(request.status()).toBe('cancelled')
  else {
-  await vi.waitFor(() => expect(request.status()).toBe('completed'))
+  await vi.waitFor(() => expect(request.status()).toBe('completed'), pluginWait)
   const output = model.mock.calls.at(-1)![2].find(message => message.tool_call_id === 'execute-plugin')!
   expect(JSON.parse(output.content!)).toMatchObject(decision === 'approve' ? { status: 'ok' }
    : { status: 'ok', data: { state: 'not_executed' } })
@@ -283,7 +285,7 @@ it('uses assisted approval on its original action and counts its input and outpu
   return last?.role === 'tool' ? harnessText('') : harnessInvoke('assisted-write', p.capability, 'lesson note')
  })
  const request = harnessRequest('Save a lesson note')
- await vi.waitFor(() => expect(request.status()).toBe('completed'))
+ await vi.waitFor(() => expect(request.status()).toBe('completed'), pluginWait)
  expect(model).toHaveBeenCalledTimes(5)
  expect(model.mock.calls.filter(args => args[3] === undefined)).toHaveLength(1)
  expect(store.snapshot(task).approvals[0]).toMatchObject({ mode: 'assisted', decision: 'approve', evaluation: { decided_by: 'model' } })
