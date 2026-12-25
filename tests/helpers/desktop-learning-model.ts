@@ -3,11 +3,12 @@ import type { Bundle } from '../../src/shared/contracts.generated'
 import type { HarnessRunProjection } from '../../src/shared/types'
 import { modelServer, synthetic, textStream, toolStream } from './model-server'
 import { chooseModel, configureModel } from './settings-ui'
+import { openWorkspaceTab } from './workspace-ui'
 
 export const reflectionModelId = 'desktop-test-model'
 export async function openPublishedContent(page: Page) {
   await expect(page.getByLabel('想从哪里开始？')).toHaveValue('')
-  await page.getByRole('tab', { name: '内容', exact: true }).click()
+  await openWorkspaceTab(page, '内容')
 }
 
 export async function expectLatestLearningRun(page: Page, state: HarnessRunProjection['state']) {

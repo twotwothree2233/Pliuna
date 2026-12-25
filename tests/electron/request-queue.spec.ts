@@ -10,7 +10,9 @@ import type { ExportFeedbackPage, HostResponse, MaterialActivity, MaterialRegist
 import type { PracticeState } from '../../src/shared/learning-practice'
 import type { LearningMaterialPage, MaterialQuestion } from '../../src/shared/learning-presentation'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
-import { openRequestQueue } from '../helpers/agent-ui'
+
+import { inspectRequest, openAttachments } from '../helpers/agent-ui'
+import { openWorkspaceTab, showTaskTools } from '../helpers/workspace-ui'
 import { reflectionBundle, reflectionModelId, test } from '../helpers/desktop-learning-model'
 import { closeSettings, openSettings } from '../helpers/settings-ui'
 
@@ -47,15 +49,13 @@ for (const scenario of ['bound', 'partial', 'retry', 'parallel', 'cancel', 'conf
       await page.getByRole('button', { name: '创建任务', exact: true }).click()
       const task_id = (await call<{ id: string }[]>({ type: 'host.tasks' }))[0]!.id
       await reflectionModel(page, 'reply')
-      const requests = page.getByRole('region', { name: '请求队列' }), input = page.getByLabel('想从哪里开始？')
+      const input = page.getByLabel('想从哪里开始？')
       const sendButton = (target = page) => target.getByRole('button', { name: '发送消息', exact: true })
       const list = async () => (await call<{ items: RequestRow[] }>({ type: 'request.list', task_id })).items
       const find = async (text: string) => (await list()).find(row => row.text === text)
       const status = (request_id: string) => call<RequestRow>({ type: 'request.status', task_id, request_id })
-      const queueRow = (text: string) => requests.locator('article').filter({ has: page.getByText(text, { exact: true }) })
-      const closeQueue = () => page.getByRole('dialog', { name: '请求队列' }).getByRole('button', { name: '关闭弹窗' }).click()
       const bind = async (paths: string[]) => {
-        await page.getByRole('button', { name: /^(导入或选择学习资料|本次请求材料)/ }).click()
+        await openAttachments(page)
         await choose(paths)
         const attachment = page.getByRole('dialog', { name: '本次请求材料' })
         await attachment.getByRole('button', { name: '选择新文件并绑定请求' }).click()
@@ -79,16 +79,25 @@ for (const scenario of ['bound', 'partial', 'retry', 'parallel', 'cancel', 'conf
         const file = join(root, 'bound.txt')
         await writeFile(file, 'BOUND_READY'); await bind([file]); await send('use bound material')
         const run = await wait('use bound material', 'completed')
-        await openRequestQueue(page)
-        await expect(queueRow(run.text)).toContainText('bound.txt · success')
-        await expect(queueRow(run.text)).toContainText(`原请求 ${run.request_id}`)
-        await closeQueue()
+        await expect(page.locator('.agent-message .passage-chip')).toHaveText('bound.txt')
+        expect((await status(run.request_id)).materials).toContainEqual(expect.objectContaining({ display_name: 'bound.txt', state: 'success' }))
+        await openAttachments(page)
+        const picker = page.getByRole('dialog', { name: '本次请求材料' })
+        await picker.getByRole('searchbox').fill('bound.txt')
+        await picker.getByRole('checkbox', { name: /bound.txt/ }).check()
+        await picker.getByRole('button', { name: '完成选择' }).click()
+        await send('explicit reference')
+        const explicit = await wait('explicit reference', 'completed')
+        expect((await status(explicit.request_id)).materials).toEqual([expect.objectContaining({ display_name: 'bound.txt' })])
+        await page.reload()
+        await page.locator('.task-row').filter({ hasText: '请求验收' }).click()
+        await expect(page.locator('.agent-message .passage-chip')).toHaveText(['bound.txt','bound.txt'])
         await input.fill('layout check only')
         await sendButton().click({ trial: true })
         await page.screenshot({ path: testInfo.outputPath('request-desktop.png') })
         await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setSize(390, 600))
         await expect(page.locator('#pane-right')).toBeHidden()
-        await page.getByRole('navigation', { name: '工作区视图' }).getByRole('button', { name: 'Agent', exact: true }).click()
+        await page.getByRole('button', { name: '学习 Agent', exact: true }).click()
         await expect(input).toHaveValue('layout check only')
         await page.locator('#pane-right').getByRole('button', { name: '发送消息', exact: true }).click({ trial: true })
         await page.screenshot({ path: testInfo.outputPath('request-narrow.png') })
@@ -100,14 +109,8 @@ for (const scenario of ['bound', 'partial', 'retry', 'parallel', 'cancel', 'conf
           expect.objectContaining({ display_name: 'good.txt', state: 'success' }),
           expect.objectContaining({ display_name: 'missing.txt', state: 'failed' }),
         ]))
-        await openRequestQueue(page)
-        const originalRow = queueRow(original.text)
-        await originalRow.getByRole('button', { name: '查询此原请求' }).click()
-        await expect(originalRow).toContainText('missing.txt · failed')
-        await expect(originalRow).toContainText('good.txt · success')
-        await expect(originalRow).not.toContainText('需要本人确认')
+        expect((await status(original.request_id)).state).toBe('started')
         if (scenario === 'retry') {
-          await closeQueue()
           await writeFile(failed, 'RETRY'); await bind([failed]); await send('使用重新导入的资料')
           const retried = await wait('使用重新导入的资料', 'completed')
           expect(retried.request_id).not.toBe(original.request_id)
@@ -131,7 +134,8 @@ for (const scenario of ['bound', 'partial', 'retry', 'parallel', 'cancel', 'conf
         await writeFile(source, 'WAIT'); await bind([source]); await send('等待所选材料')
         const pending = await wait('等待所选材料', 'waiting')
         expect(pending.materials).toEqual([expect.objectContaining({ display_name: 'pending.txt', state: 'waiting' })])
-        await send('独立请求')
+        await input.fill('独立请求')
+        await input.press('Enter')
         const separate = await wait('独立请求', 'completed')
         expect(separate.run_id).not.toBe(pending.run_id)
         expect(separate.materials).toEqual([])
@@ -142,7 +146,7 @@ for (const scenario of ['bound', 'partial', 'retry', 'parallel', 'cancel', 'conf
           await expect.poll(() => status(pending.request_id)).toMatchObject({ run_state: 'cancelled' })
         } else if (scenario === 'restart') {
           await app.close(); app = await launch(); page = await app.firstWindow()
-          await page.getByRole('button', { name: /请求验收/ }).click()
+          await page.locator('.task-row').filter({ hasText: '请求验收' }).click()
           await expect.poll(() => status(pending.request_id)).toMatchObject({ run_id: pending.run_id, run_state: 'completed', materials: [expect.objectContaining({ state: 'failed' })] })
           expect((await status(separate.request_id)).run_state).toBe('completed')
           expect(await list()).toHaveLength(2)
@@ -160,21 +164,17 @@ for (const scenario of ['bound', 'partial', 'retry', 'parallel', 'cancel', 'conf
         await call({ type: 'approval.configure', mode: 'manual', model_id: '', confirm_external_processing: false })
         await expect.poll(() => status(queued.request_id)).toMatchObject({ state: 'confirmation_required', code: 'REQUEST_CONFIGURATION_CHANGED' })
         for (const row of held) await call({ type: 'run.cancel', task_id, run_id: row.run_id })
-        await openRequestQueue(page)
-        const originalRow = queueRow(queued.text)
+        await page.getByRole('button', { name: /请求需要确认.*配置变化时的原请求/ }).click()
+        const originalRow = page.getByRole('dialog', { name: '请求需要确认' })
         await expect(originalRow).toContainText('需要本人确认')
-        const confirm = page.getByRole('dialog', { name: '确认请求材料范围' })
-        await originalRow.getByRole('button', { name: '仅用成功材料继续' }).click()
-        await confirm.getByRole('button', { name: '取消', exact: true }).click()
         expect((await status(queued.request_id)).state).toBe('confirmation_required')
-        await originalRow.getByRole('button', { name: '仅用成功材料继续' }).click()
         if (scenario === 'resolve-unknown') await loseResponse('request.resolve')
-        await confirm.getByRole('button', { name: '确认继续此请求' }).click()
+        await originalRow.getByRole('button', { name: '仅用成功材料继续' }).click()
+        await expect(page.getByRole('dialog', { name: '确认请求材料范围' })).toHaveCount(0)
         await expect.poll(() => status(queued.request_id)).toMatchObject({ run_id: queued.run_id, run_state: 'completed' })
         if (scenario === 'resolve-unknown') {
-          await originalRow.getByRole('button', { name: '查询此原请求' }).click()
           await expect(originalRow).toContainText('已启动')
-          await closeQueue()
+          await originalRow.getByRole('button', { name: '关闭弹窗' }).click()
           await expect(page.getByText('提交结果待核对。输入和材料已保留。', { exact: false })).toBeVisible()
         }
         expect((await list()).filter(row => row.text === queued.text)).toHaveLength(1)
@@ -182,28 +182,26 @@ for (const scenario of ['bound', 'partial', 'retry', 'parallel', 'cancel', 'conf
         await loseResponse('request.submit'); await send('UNKNOWN_KEEP')
         await expect(input).toHaveValue('UNKNOWN_KEEP')
         await expect(sendButton()).toBeDisabled()
-        await openRequestQueue(page)
-        const original = queueRow('UNKNOWN_KEEP')
-        await original.getByRole('button', { name: '查询此原请求' }).click()
-        await expect(original).toContainText('已启动')
+        await expect.poll(async () => (await list())[0]?.state).toBe('started')
         expect(await list()).toHaveLength(1)
       } else {
         const file = join(root, 'selection.txt')
         await writeFile(file, 'SELECTION'); await bind([file])
         await input.fill('带材料的未发送草稿')
-        await page.getByRole('button', { name: '＋ 新建任务', exact: true }).click()
+        await page.getByRole('button', { name: '新建学习任务', exact: true }).click()
         const creation = page.getByRole('dialog', { name: '新建任务' })
         await creation.getByLabel('任务名称').fill('材料草稿之外的任务')
         await creation.getByRole('button', { name: '创建任务', exact: true }).click()
         await expect(page.locator('.task-heading h1')).toHaveText('材料草稿之外的任务')
         await expect(input).toHaveValue('')
-        await expect(page.getByRole('button', { name: '本次请求材料（1/50）', exact: true })).toHaveCount(0)
+        const binding = page.getByRole('button', { name: '取消绑定 selection.txt', exact: true })
+        await expect(binding).toHaveCount(0)
         await page.locator('.task-row').filter({ hasText: '请求验收' }).click()
         await openSettings(page, '存储与恢复'); await closeSettings(page)
         await expect(input).toHaveValue('带材料的未发送草稿')
-        await expect(page.getByRole('button', { name: '本次请求材料（1/50）', exact: true })).toBeVisible()
-        await page.getByRole('button', { name: '取消绑定 selection.txt', exact: true }).click()
-        await expect(page.getByRole('button', { name: '本次请求材料（1/50）', exact: true })).toHaveCount(0)
+        await expect(binding).toBeVisible()
+        await binding.click()
+        await expect(binding).toHaveCount(0)
         expect(await list()).toEqual([])
       }
       expect(errors).toEqual([])
@@ -226,7 +224,7 @@ for (const mode of ['submit', 'lookup', 'switch', 'reload'] as const) {
       const task_id = (await call<{ task: { id: string } }>({ type: 'task.create', title: 'Original workspace' })).task.id
       const other = (await call<{ task: { id: string } }>({ type: 'task.create', title: 'Other workspace' })).task.id
       await page.reload()
-      const open = (title: string) => page.getByRole('button', { name: new RegExp(title) }).click()
+      const open = (title: string) => page.locator('.task-row').filter({ hasText: title }).click()
       await open('Original workspace'); await reflectionModel(page, 'reply')
       const submit = async (text: string) => { await input.fill(text); await send.click() }
       const lookup = page.getByRole('button', { name: '核对原请求', exact: true })
@@ -261,8 +259,7 @@ for (const mode of ['submit', 'lookup', 'switch', 'reload'] as const) {
         await submit('Original input')
         await expect.poll(async () => (await state()).held).toBe(true)
         await input.fill('Next input')
-        await page.getByRole('button', { name: '开始辅导', exact: true }).click()
-        await page.getByRole('button', { name: '导入或选择学习资料', exact: true }).click()
+        await openAttachments(page)
         const materials = page.getByRole('dialog', { name: '本次请求材料' })
         await materials.getByRole('checkbox', { name: /New binding notes.*字节/ }).check()
         await materials.getByRole('button', { name: '完成选择', exact: true }).click()
@@ -270,7 +267,7 @@ for (const mode of ['submit', 'lookup', 'switch', 'reload'] as const) {
         await expect(send).toBeEnabled()
         await expect(input).toHaveValue('Next input')
         await expect(page.getByRole('button', { name: '取消绑定 New binding notes', exact: true })).toBeVisible()
-        await expect(page.getByRole('combobox', { name: '新学习问题' })).toBeVisible()
+        await expect(page.locator('.composer-materials.passage-reference')).toHaveCount(1)
       } else {
         await submit('Original input'); await expect(lookup).toBeEnabled()
         const key = await pending(); expect(key).toBeTruthy()
@@ -314,7 +311,7 @@ for (const mode of ['not-forwarded', 'retry-original', 'accepted-restart', 'aban
     const launch = () => electron.launch({ executablePath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root } })
     let app = await launch(), page = await app.firstWindow()
     const call = <T,>(request: HostRequest) => invoke<T>(page, request)
-    const open = (title: string) => page.getByRole('button', { name: new RegExp(title) }).click()
+    const open = (title: string) => page.locator('.task-row').filter({ hasText: title }).click()
     const restart = async () => { await app.close(); app = await launch(); page = await app.firstWindow(); await open('Recoverable composer') }
     try {
       const task_id = (await call<{ task: { id: string } }>({ type: 'task.create', title: 'Recoverable composer' })).task.id
@@ -328,7 +325,7 @@ for (const mode of ['not-forwarded', 'retry-original', 'accepted-restart', 'aban
       const list = async () => (await call<{ items: RequestRow[] }>({ type: 'request.list', task_id })).items
       const materials = page.getByRole('dialog', { name: '本次请求材料' })
       const chooseAttachment = async (name: string) => {
-        await page.getByRole('button', { name: /导入或选择学习资料|本次请求材料（/ }).click()
+        await openAttachments(page)
         await materials.getByRole('checkbox', { name: new RegExp(`${name}.*字节`) }).check()
         await materials.getByRole('button', { name: '完成选择' }).click()
       }
@@ -338,8 +335,7 @@ for (const mode of ['not-forwarded', 'retry-original', 'accepted-restart', 'aban
           await expect.poll(async () => (await call<{ items: { operation_id: string; state: string }[] }>({ type: 'material.list', task_id })).items.find(item => item.operation_id === created!.operation_id)?.state).toBe('success')
         }
         await chooseAttachment('Original attachment')
-        await page.getByRole('button', { name: '开始辅导', exact: true }).click()
-        await page.getByRole('combobox', { name: '新学习问题' }).selectOption('hint')
+        await expect(page.locator('.composer-materials.passage-reference')).toHaveText(['Original attachment×'])
       }
       await app.evaluate(({ ipcMain }, mode) => {
         const host = ipcMain as any, handlers = host._invokeHandlers, original = handlers.get('pliuna:request')
@@ -378,21 +374,21 @@ for (const mode of ['not-forwarded', 'retry-original', 'accepted-restart', 'aban
       const { attempts: [original] } = await state()
       const request_key = original.request_key
       if (mode === 'retry-original') {
-        expect(original).toMatchObject({ model_config_id: reflectionModelId, learning_guidance: { kind: 'new', mode: 'hint' } })
+        expect(original).toMatchObject({ model_config_id: reflectionModelId, text: 'original payload' })
+        expect(original.learning_guidance).toBeUndefined()
         expect(original.resource_ids).toHaveLength(1)
         await open('Independent composer'); await expect(lookup()).toBeHidden()
         await input().fill('other task draft')
         await open('Recoverable composer'); await expect(retry()).toBeEnabled()
         await expect(input()).toHaveValue('original payload')
         await expect(page.getByRole('button', { name: '取消绑定 Original attachment', exact: true })).toBeVisible()
-        await expect(page.getByRole('combobox', { name: '新学习问题' })).toHaveValue('hint')
         await lookup().click(); await expect(page.getByText(/暂未查到原请求/)).toBeVisible()
         expect((await state()).attempts).toHaveLength(1)
-        await input().fill('next draft'); await page.getByRole('combobox', { name: '新学习问题' }).selectOption('example')
+        await input().fill('next draft')
         await page.getByRole('button', { name: '取消绑定 Original attachment', exact: true }).click()
         await chooseAttachment('Next attachment')
         await retry().click(); await expect(lookup()).toBeHidden(); await expect(input()).toHaveValue('next draft')
-        await expect(page.getByRole('combobox', { name: '新学习问题' })).toHaveValue('example')
+        await expect(page.getByRole('button', { name: '取消绑定 Original attachment', exact: true })).toHaveCount(0)
         await expect(page.getByRole('button', { name: '取消绑定 Next attachment', exact: true })).toBeVisible()
         const { attempts } = await state(), saved = await list()
         expect(attempts).toEqual([original, original]); expect(saved).toEqual([expect.objectContaining({ text: 'original payload' })])
@@ -484,7 +480,8 @@ test('orders same-key admission and maintenance across desktop and two Web clien
   })
   const client = async () => {
     const opened = app.waitForEvent('window')
-    await app.evaluate(({ BrowserWindow }, url) => { const window = new BrowserWindow({ show: false, width: 1440, height: 960 }); void window.loadURL(url) }, `http://127.0.0.1:${port}`)
+    const url = `http://127.0.0.1:${port}/`
+    await app.evaluate(({ BrowserWindow }, url) => { const window = new BrowserWindow({ show: false, width: 1440, height: 960 }); void window.loadURL(url) }, url)
     const page = await opened
     await page.waitForFunction(() => !!window.pliuna)
     await page.setViewportSize({ width: 1440, height: 960 })
@@ -595,7 +592,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     const peerForm = await invoke<RequestRow>(desktop, send(peer, 'Publish the managed matrix question.'))
     await expect.poll(() => runState(peer, peerForm.request_id)).toMatchObject({ run_state: 'completed' })
     const peerSnapshot = () => invoke<Snapshot>(webB, { type: 'task.snapshot', task_id: peer })
-    await webB.getByRole('tab', { name: '内容', exact: true }).click()
+    await openWorkspaceTab(webB, '内容')
     await webB.getByLabel('你的想法').fill('Independent answer in the same three-client race.')
     await expect(webB.locator('.managed').getByRole('status')).toHaveText('已保存')
     const [desktopAnswer, webAnswer] = await Promise.all([
@@ -605,7 +602,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     const submitted = [desktopAnswer, webAnswer]
     expect(submitted[0]).toEqual(submitted[1])
     await expect.poll(async () => (await peerSnapshot()).answer_total).toBe(1)
-    await expect(webB.getByRole('tab', { name: '内容', exact: true })).toHaveAttribute('aria-selected', 'true')
+    await expect(webB.locator('#tab-surface')).toHaveAttribute('aria-selected', 'true')
     await expect.poll(() => runState(exactTask, winner.data.request_id)).toMatchObject({ run_state: 'completed' })
     for (const [task, id] of [[dualTask, feedbackA.request_id], [dualTask, feedbackB.request_id], [peer, independent.request_id]] as const) {
       await expect.poll(() => runState(task, id)).toMatchObject({ run_state: 'completed' })
@@ -670,7 +667,10 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     const answer_id = submitted[0]!.answer_id
     const firstFeedback = (await invoke<ExportFeedbackPage>(desktop, { type: 'export.feedback', task_id: exactTask, answer_id })).items[0]!
     const panel = () => desktop.getByRole('dialog', { name: '导出离线材料' })
-    const openExport = () => desktop.getByRole('button', { name: '导出内容', exact: true }).click()
+    const openExport = async () => {
+      await showTaskTools(desktop)
+      await desktop.getByRole('button', { name: '导出内容', exact: true }).click()
+    }
     const firstRadio = () => panel().getByRole('radio', { name: /Feedback for the one exact answer/ })
     await openExport()
     const exportAnswer = panel().getByRole('checkbox', { name: new RegExp(answer_id.slice(0, 8)) })
@@ -785,7 +785,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
         return original(event, input)
       })
     })
-    await desktop.getByRole('tab', { name: '材料', exact: true }).click()
+    await openWorkspaceTab(desktop, '材料')
     await desktop.getByRole('button', { name: '粘贴文本', exact: true }).click()
     await desktop.getByLabel('添加为材料的文本').fill('This draft conflicts only in the desktop window.')
     await openSettings(desktop, '存储与恢复')
@@ -804,7 +804,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     await desktop.getByRole('button', { name: '确认丢弃' }).click()
     const removedTitle = 'Delete the active material task', removedTask = await createTask(removedTitle)
     await openTask(desktop, removedTitle)
-    await desktop.getByRole('tab', { name: '材料', exact: true }).click()
+    await openWorkspaceTab(desktop, '材料')
     const heldSource = join(root, 'held-import.txt')
     await writeFile(heldSource, 'Keep the external source when the task is deleted.')
     const peerScope = await invoke<Snapshot>(webA, { type: 'task.snapshot', task_id: dualTask })
@@ -826,7 +826,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
         return post.call(this, input, ...rest)
       }
       handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
-        if (input.type === 'material.pick') { state.registration = input.registration; state.sends++ }
+        if ((input.type === 'material.pick' || input.type === 'host.library.import' && input.action === 'pick')) { state.registration = input.registration; state.sends++ }
         const result = await original(event, input)
         if (input.type === 'material.activity' && result.ok && input.registration.batch_id === state.registration?.batch_id) state.activity.push(result.data.state)
         return result
@@ -844,7 +844,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     const parallelOperation = (await parallelActivity()).items[0]!.operation_id
     const materialTracking = () => desktop.evaluate(generation => (JSON.parse(localStorage.getItem(`pliuna.material-registration.v2:${generation}`) ?? '[]') as { task: string }[]).map(item => item.task).sort(), parallelRegistration.workspace_generation)
     await openTask(desktop, 'Admission matrix submit')
-    await desktop.getByRole('tab', { name: '材料', exact: true }).click()
+    await openWorkspaceTab(desktop, '材料')
     await expect.poll(materialTracking).toEqual([removedTask, dualTask].sort())
     await openTask(desktop, exactTitle)
     await invoke(webB, { type: 'task.delete', task_id: removedTask })
@@ -872,9 +872,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     expect(await request(webA, point)).toMatchObject({ ok: false, error: { code: 'MAINTENANCE_EXPIRED' } })
     await app.close(); app = await launch(); desktop = await app.firstWindow()
     await openTask(desktop, exactTitle)
-    await desktop.getByRole('tab', { name: '执行流程', exact: true }).click()
-    const originalRun = desktop.locator(`[data-flow-request="${winner.data.request_id}"]`)
-    await originalRun.locator('[data-flow-control="expand"]').click()
+    const originalRun = await inspectRequest(desktop, winner.data.request_id)
     await originalRun.getByRole('button', { name: '查看作答反馈' }).click()
     await desktop.getByRole('button', { name: '导出这份反馈' }).click()
     await expect(firstRadio()).toBeChecked()
@@ -921,7 +919,7 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     const staleWeb = await client(), { task_id, question } = retained
     const old = await invoke<{ runtime_epoch: string; workspace_generation: string }>(staleWeb, { type: 'task.snapshot', task_id })
     await openTask(staleWeb, exactTitle)
-    await staleWeb.getByRole('tab', { name: '内容', exact: true }).click()
+    await openWorkspaceTab(staleWeb, '内容')
     const afterPointSends: Extract<HostRequest, { type: 'answer.submit' }>[] = []
     let oldRetryRead = false, releaseRetryRead!: () => void
     const holdRetryRead = new Promise<void>(resolve => { releaseRetryRead = resolve })

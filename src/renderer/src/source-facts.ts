@@ -1,3 +1,4 @@
+import { translate } from './i18n'
 export interface Provenance {
   input: { id: string; sha256: string; byte_length: number }
   output: { id: string; sha256: string; byte_length: number }
@@ -13,16 +14,16 @@ export interface Provenance {
 
 export function sourceFacts(value: Provenance): { label: string; value: string }[] {
   return [
-    { label: '原件资源 ID', value: value.input.id },
-    { label: '原件 SHA256', value: value.input.sha256 },
-    { label: '原件字节数', value: String(value.input.byte_length) },
-    { label: '结果资源 ID', value: value.output.id },
-    { label: '结果 SHA256', value: value.output.sha256 },
-    { label: '结果字节数', value: String(value.output.byte_length) },
-    { label: '原 Call ID', value: value.call_id },
-    { label: '能力 ID', value: value.capability_id },
-    { label: '固定包摘要', value: value.package_digest },
-    { label: '插件版本', value: value.plugin_version }
+    { label: translate("原件资源 ID"), value: value.input.id },
+    { label: translate("原件 SHA256"), value: value.input.sha256 },
+    { label: translate("原件字节数"), value: String(value.input.byte_length) },
+    { label: translate("结果资源 ID"), value: value.output.id },
+    { label: translate("结果 SHA256"), value: value.output.sha256 },
+    { label: translate("结果字节数"), value: String(value.output.byte_length) },
+    { label: translate("原 Call ID"), value: value.call_id },
+    { label: translate("能力 ID"), value: value.capability_id },
+    { label: translate("固定包摘要"), value: value.package_digest },
+    { label: translate("插件版本"), value: value.plugin_version }
   ]
 }
 
@@ -35,5 +36,5 @@ export const sourceFieldLocations = [
 ] as const
 
 export function extractionCoverage(partial: boolean): string {
-  return partial ? '部分结果，不能当作完整材料' : '工具未标记部分结果，不代表语义完整或没有遗漏'
+  return partial ? translate("部分结果，不能当作完整材料") : translate("工具未标记部分结果，不代表语义完整或没有遗漏")
 }

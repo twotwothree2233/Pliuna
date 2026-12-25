@@ -107,6 +107,32 @@ export async function inspectStorage(root: string, request: InspectionRequest, p
             const counts: Row = {}; for (const table of ['tasks', 'resources', 'records', 'view_history', 'staging']) counts[table] = (db.prepare(`SELECT count(*) n FROM ${table}`).get() as Row).n
             return { counts, resource_declared_bytes: (db.prepare('SELECT coalesce(sum(byte_length),0) n FROM resources').get() as Row).n, database_file_bytes: bytes(root, journal.selected), wal_bytes: fs.existsSync(join(root, journal.selected + '-wal')) ? bytes(root, journal.selected + '-wal') : 0 }
           })()
+          let measured = 0, missing = 0
+          for (const {storage_key} of db.prepare('SELECT DISTINCT storage_key FROM resources').iterate() as Iterable<{storage_key:string}>) {
+            check()
+            try { measured += regular(managedFile(root,'resources',storage_key)).size } catch { missing++ }
+          }
+          const business = result.business.database_file_bytes+result.business.wal_bytes
+          let indexes=0,conversation=0,classified=false
+          try {
+            const pages=db.prepare(`SELECT name,pgsize FROM dbstat WHERE aggregate=TRUE AND (name GLOB 'library_fts*' OR name='library_segments' OR name='records')`).all() as {name:string;pgsize:number}[]
+            for (const page of pages) {
+              if (page.name==='records') conversation=page.pgsize
+              else indexes+=page.pgsize
+            }
+            classified=conversation>0 && conversation+indexes<=business
+          } catch {}
+          result.categories = [
+            {label:'资料',bytes:measured,coverage:missing?'partial':'measured'},
+            ...(classified ? [{label:'索引与分段',bytes:indexes,coverage:'estimated'},{label:'对话与事件',bytes:conversation,coverage:'estimated'}] : []),
+            {label:classified?'其他业务与维护':'业务与维护（含索引和对话）',bytes:business-(classified?indexes+conversation:0)+result.controls.restore_bytes+result.controls.recovery_bytes+result.controls.gc_bytes+result.controls.plugins.bytes+result.controls.exports.bytes,coverage:classified?'estimated':'measured'}
+          ]
+          result.coverage = { missing_resources:missing, scope:'registered_files_only' }
+          result.measured_at = new Date().toISOString()
+          try {
+            const disk = fs.statfsSync(root), free = disk.bavail * disk.bsize
+            if (Number.isSafeInteger(free) && free >= 0) result.free_bytes = free
+          } catch {}
           result.protection = { retained_generation_entries: new Set([initialDatabaseFile(journal), journal.selected, ...journal.operations.flatMap((op: Row) => [op.previous, op.target.file, op.rollback.file])]).size, unreleased_replica_records: journal.retirements.filter((r: Row) => r.phase !== 'preview' && r.phase !== 'released').length, files_not_scanned: true, bytes_are_not_free_space: true }
         } finally { recovery.close(); gc?.close() }
       } else {

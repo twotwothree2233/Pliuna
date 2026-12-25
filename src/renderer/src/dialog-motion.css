@@ -1,0 +1,38 @@
+@media (prefers-reduced-motion:no-preference) {
+  .next-shell:not(.calm) :is(.overlay,.note-lightbox[open]),
+  .next-shell:not(.calm) .note-lightbox[open]::backdrop {
+    transition:opacity .2s ease;
+    @starting-style { opacity:0 }
+  }
+
+  .next-shell:not(.calm) .overlay {
+    --dialog-offset:0px;
+    --dialog-duration:.28s;
+    --dialog-start-opacity:1;
+    &:has(.command-input) { --dialog-offset:-8px }
+    &.settings-scrim {
+      --dialog-offset:14px;
+      --dialog-duration:.4s;
+      --dialog-start-opacity:.6;
+    }
+  }
+
+  .next-shell:not(.calm) :is(.overlay,.note-lightbox[open]) > :first-child {
+    transition:transform var(--dialog-duration,.28s) cubic-bezier(.34,1.4,.5,1), opacity .25s;
+    @starting-style {
+      transform:translateY(var(--dialog-offset,0px)) scale(.97);
+      opacity:var(--dialog-start-opacity,1);
+    }
+  }
+
+  .next-shell:not(.calm) :is(.overlay,.note-lightbox[open]).dialog-exiting,
+  .next-shell:not(.calm) .note-lightbox[open].dialog-exiting::backdrop {
+    opacity:0;
+    pointer-events:none;
+    transition-duration:.16s;
+  }
+  .next-shell:not(.calm) .dialog-exiting > :first-child {
+    transform:translateY(var(--dialog-offset,0px)) scale(.97);
+    transition:transform .16s cubic-bezier(.2,.8,.2,1);
+  }
+}

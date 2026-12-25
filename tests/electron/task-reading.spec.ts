@@ -1,6 +1,7 @@
+import { inspectRequest } from '../helpers/agent-ui'
 import { sendTestRequest, type TestHostRequest } from '../helpers/submission-wire'
 import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
-import { openTaskRecords } from '../helpers/workspace-ui'
+import { showTaskTools, openWorkspaceTab, openTaskRecords } from '../helpers/workspace-ui'
 import { _electron as electron, expect } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -42,11 +43,7 @@ test('continuous task reading: inline records, saved drafts, history and safe re
     expect(await answers.locator('.record-rows > .record-detail').evaluate(el => el.previousElementSibling?.getAttribute('aria-expanded'))).toBe('true')
     await answers.getByText('与上一次作答对照', { exact: true }).click()
     await expect(answers.locator('details[open] .record-values')).toContainText('第一份中文作答')
-    let continuation = ''
-    page.once('dialog', async dialog => { continuation = dialog.message(); await dialog.dismiss() })
-    await answers.getByRole('button', { name: '基于已保存作答继续', exact: true }).click()
-    const selectedAnswer = await answers.locator('.record-rows > .record-detail > header > .mono').textContent()
-    expect(continuation).toContain(selectedAnswer!)
+    await expect(answers.getByRole('button', { name: '基于已保存作答继续', exact: true })).toBeEnabled()
     expect(await page.evaluate(async () => { const tasks = await window.pliuna.request({ type: 'host.tasks' }); if (!tasks.ok) throw Error(tasks.error.code); const taskId = (tasks.data as { id: string }[])[0]!.id; const result = await window.pliuna.request({ type: 'task.snapshot', task_id: taskId }); if (!result.ok) throw Error(result.error.code); return (result.data as { runs: unknown[] }).runs.length })).toBe(1)
     await answers.getByRole('button', { name: '回到当前内容', exact: true }).click()
     await expect(page.getByLabel('你的想法')).toHaveValue('第二份中文作答')
@@ -74,35 +71,36 @@ test('continuous task reading: inline records, saved drafts, history and safe re
     await expect(data.locator('pre')).toContainText('properties')
     await data.getByRole('button', { name: '收起详情', exact: true }).click()
     await expect(data.locator('.record-detail')).toHaveCount(0)
-    await page.getByRole('tab', { name: '材料', exact: true }).click()
+    await openWorkspaceTab(page, '材料')
     await page.getByRole('button', { name: '粘贴文本', exact: true }).click()
     await page.getByLabel('材料名称').fill('中文材料')
     const activeText = '<script>window.RECORD_EXECUTED=true</script> 安全原文'
     await page.getByLabel('添加为材料的文本').fill(activeText)
-    await page.getByRole('tab', { name: /内容/ }).click()
+    await showTaskTools(page)
+    await page.getByRole('tab', { name: '内容', exact: true }).click()
     await expect(page.getByLabel('添加为材料的文本')).toHaveValue(activeText)
     await page.getByRole('button', { name: '将文本保存为材料', exact: true }).click()
     await expect(page.getByLabel('添加为材料的文本')).toHaveValue('')
-    const resources = page.getByRole('region', { name: '全部资源分页浏览', exact: true })
+    const resources = page.getByRole('region', { name: '全局资料库', exact: true })
+    await resources.getByRole('button', { name: '当前任务', exact: true }).click()
     await resources.getByRole('button', { name: /中文材料/ }).click()
-    await expect(resources.locator('.record-value-text')).toContainText(activeText)
+    const detail = page.getByRole('dialog', { name: '资料详情' })
+    await expect(detail).toContainText(activeText)
     expect(await page.evaluate(() => (window as any).RECORD_EXECUTED)).toBeUndefined()
-    await resources.getByRole('button', { name: '来源与记录', exact: true }).click()
-    await expect(resources.locator('.record-values')).toContainText('text/plain')
-    await resources.getByLabel('搜索全部资源已加载记录').fill('没有的资源')
-    await expect(resources.getByRole('status').filter({ hasText: '没有匹配项' })).toBeVisible()
-    await resources.getByLabel('搜索全部资源已加载记录').fill('')
+    await detail.getByRole('button', { name: '来源与记录', exact: true }).click()
+    await expect(detail.locator('.record-values')).toContainText('text/plain')
+    await page.keyboard.press('Escape')
+    await resources.getByLabel('搜索资料', { exact: true }).fill('没有的资源')
+    await expect(resources.getByText('没有匹配的资料')).toBeVisible()
+    await resources.getByLabel('搜索资料', { exact: true }).fill('')
     await openTaskRecords(page, '执行记录')
     await expect(page.locator('.execution-category[open]')).toHaveCount(0)
     await page.locator('.execution-category > summary').filter({ hasText: /^全部消息$/ }).click()
     await expect(page.getByRole('region', { name: '全部消息分页浏览', exact: true }).locator('.record-row')).not.toHaveCount(0)
     const openPublicationResult = async () => {
-      await page.getByRole('tab', { name: '执行流程', exact: true }).click()
-      const entry = page.getByRole('region', { name: '执行流程', exact: true }).locator('[data-flow-request]').filter({ hasText: '继续理解一致性' })
-      await expect(entry).toContainText('已交付 1 项')
-      const button = entry.locator('[data-flow-control="expand"]')
-      if (await button.getAttribute('aria-expanded') !== 'true') await button.click()
+      const entry = await inspectRequest(page, '继续理解一致性')
       await expect(entry.getByRole('button', { name: '打开版本 1' })).toBeVisible()
+      await page.keyboard.press('Escape')
     }
     for (const theme of ['graphite', 'paper', 'midnight', 'dusk', 'moss', 'blueprint']) {
       await chooseTheme(page, theme)
@@ -114,13 +112,15 @@ test('continuous task reading: inline records, saved drafts, history and safe re
     await page.setViewportSize({ width: 1440, height: 960 })
     await chooseTheme(page, 'graphite')
     for (const [id, name] of [['surface', '内容'], ['data', '任务数据'], ['resources', '材料'], ['answers', '作答记录'], ['execution', '执行记录']] as const) {
-      if (name === '内容' || name === '材料') await page.getByRole('tab', { name: new RegExp('^' + name) }).click()
+      if (name === '内容' || name === '材料') await openWorkspaceTab(page, name)
       else await openTaskRecords(page, name)
       if (id === 'data') await page.getByRole('region', { name: '全部任务数据分页浏览', exact: true }).locator('.record-row').first().click()
       if (id === 'answers') await page.getByRole('region', { name: '全部作答分页浏览', exact: true }).locator('.record-row').last().click()
-      if (id === 'resources') await page.getByRole('region', { name: '全部资源分页浏览', exact: true }).getByRole('button', { name: /中文材料/ }).click()
+      if (id === 'resources') await resources.getByRole('button', { name: '当前任务', exact: true }).click()
+      if (id === 'resources') await resources.getByRole('button', { name: /中文材料/ }).click()
       if (id === 'execution') await openPublicationResult()
       await page.screenshot({ path: join(tmpdir(), `pliuna-task-A-${id}.png`) })
+      if (id === 'resources') await page.keyboard.press('Escape')
     }
     expect(errors).toEqual([])
   } finally { await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows().forEach(window => window.destroy())).catch(() => {}); await app.close(); await rm(directory, { recursive: true, force: true }) }
@@ -196,13 +196,6 @@ test('windowed answer actions use the selected answer independently of segmented
     const continueAnswer = detail.getByRole('button', { name: '基于已保存作答继续', exact: true }), returnToContent = detail.getByRole('button', { name: '回到当前内容', exact: true })
     await expect(continueAnswer).toBeEnabled()
     await expect(returnToContent).toBeVisible()
-    let confirmation = ''
-    const beforeCancel = requests.length
-    page.once('dialog', async dialog => { confirmation = dialog.message(); await dialog.dismiss() })
-    await continueAnswer.click()
-    expect(confirmation).toContain(selectedId)
-    expect(confirmation).not.toContain(latestId)
-    expect(requests).toHaveLength(beforeCancel)
     expect((await call({ type: 'task.snapshot', task_id: taskId })).runs).toHaveLength(1)
     await continueAnswer.scrollIntoViewIfNeeded()
     await page.screenshot({ path: test.info().outputPath('pliuna-windowed-answer-actions.png') })
@@ -217,9 +210,9 @@ test('windowed answer actions use the selected answer independently of segmented
     await expect.poll(() => Boolean(pending.response)).toBe(true)
     await expect(continueAnswer).toBeEnabled()
     await expect(returnToContent).toBeEnabled()
-    page.once('dialog', dialog => dialog.accept())
     await continueAnswer.click()
     await expect.poll(() => requests.at(-1)).toContain(selectedId)
+    expect(requests.at(-1)).not.toContain(latestId)
     await expectLatestLearningRun(page, 'completed')
     const feedback = detail.getByRole('region', { name: '作答反馈' })
     await expect(feedback).toContainText('Long feedback start.')
@@ -231,9 +224,7 @@ test('windowed answer actions use the selected answer independently of segmented
     await expect(feedback).toContainText('独立确认的新反馈。')
     await expect(feedback).not.toContainText('Long feedback start.')
     await expect(feedback.getByRole('button', { name: '继续读取反馈' })).toHaveCount(0)
-    await page.getByRole('tab', { name: '执行流程' }).click()
-    const earlier = page.locator('[data-flow-request]').filter({ hasText: '请根据原题和正式作答提供反馈' })
-    await earlier.locator('[data-flow-control="expand"]').click()
+    const earlier = await inspectRequest(page, '请根据原题和正式作答提供反馈')
     await earlier.getByRole('button', { name: '查看作答反馈' }).click()
     const historical = page.getByRole('region', { name: '作答反馈' })
     await historical.getByRole('button', { name: '继续读取反馈' }).click()

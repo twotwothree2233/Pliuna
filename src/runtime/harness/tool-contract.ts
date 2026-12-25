@@ -9,8 +9,8 @@ export type EffectState = 'none' | 'pending' | 'not_applied' | 'confirmed' | 'un
 export type ToolResultRef = Readonly<{ kind: string; id: string; version?: string | number; locator?: string; anchor?: string }>
 export type ToolEvidence = Readonly<{ state: EffectState; operationId?: string; results?: readonly ToolResultRef[] }>
 export type ToolCheck = 'invoke' | 'commit' | 'replay'
-export type DeliveryAfter = 'continue' | 'finish' | 'wait_for_answer'
-export type DeliveryFollowup = { kind: 'finish'; ordinal: number; internalResult?: string } | { kind: 'wait'; ordinal: number; target: WaitKey }
+export type DeliveryAfter = 'continue' | 'respond' | 'finish' | 'wait_for_answer'
+export type DeliveryFollowup = { kind: 'finish'; ordinal: number; internalResult?: string } | { kind: 'wait'; ordinal: number; target: WaitKey } | { kind: 'respond'; ordinal: number }
 
 export type ToolContract = Readonly<{
   version: number
@@ -30,6 +30,8 @@ export type ToolContract = Readonly<{
     location: string
     /** An artifact receipt confirms the effect; it cannot end the work. */
     receiptOnly?: true
+    allowResponse?: true
+    finishOnlyAlone?: true
     allows?(after: DeliveryAfter, input: ToolInput): boolean
     answerEvent?(result: ToolEvidence): WaitKey | undefined
   }>
@@ -55,7 +57,7 @@ export function delegatedTool<T extends { definition: ToolDefinition; contract?:
 export function deliveryAfter(contract: ToolContract, input: ToolInput): DeliveryAfter | undefined {
   if (!contract.delivery) return
   const after = input.after
-  if (after === 'continue' || after === 'finish' || after === 'wait_for_answer') return after
+  if (after === 'continue' || after === 'respond' || after === 'finish' || after === 'wait_for_answer') return after
 }
 
 export function deliveryControlError(name: string, code: string, message: string): ContractError {
@@ -68,15 +70,15 @@ export function authorizeDelivery(name: string, contract: ToolContract, input: T
   if (!after) return
   if (contract.delivery?.receiptOnly && after === 'finish')
     throw deliveryControlError(name, 'HARNESS_DELIVERY_AFTER_INVALID', 'Submit the artifact without a finish action. Review its receipt, then use finish_work if no work remains.')
-  if (contract.controlsWork?.(input) || after === 'wait_for_answer' && (!canWait || !contract.delivery?.answerEvent) || contract.delivery?.allows?.(after, input) === false)
+  if (contract.controlsWork?.(input) || after === 'respond' && !contract.delivery?.allowResponse || after === 'wait_for_answer' && (!canWait || !contract.delivery?.answerEvent) || contract.delivery?.allows?.(after, input) === false)
     throw deliveryControlError(name, 'HARNESS_DELIVERY_AFTER_INVALID', 'Use a supported after action for this destination and omit any other finish or wait argument.')
 }
 
 export function deliverySchema(parameters: unknown, contract: ToolContract): object {
   const schema = parameters as { properties?: Record<string, object> }
   if (!contract.delivery) return schema
-  return { ...schema, properties: { ...schema.properties, after: { enum: ['continue', ...(contract.delivery.receiptOnly ? [] : ['finish']), ...(contract.delivery.answerEvent ? ['wait_for_answer'] : [])],
-    description: (contract.delivery.receiptOnly ? 'Omit to receive the result and continue.' : 'Omit to continue. finish ends this work only after this delivery is confirmed.') +
+  return { ...schema, properties: { ...schema.properties, after: { enum: ['continue', ...(contract.delivery.allowResponse ? ['respond'] : []), ...(contract.delivery.receiptOnly ? [] : ['finish']), ...(contract.delivery.answerEvent ? ['wait_for_answer'] : [])],
+    description: (contract.delivery.allowResponse ? 'Omit or continue for more work. respond to explain the result. finish only for a single confirmed call completing the entire request.' : contract.delivery.receiptOnly ? 'Omit to receive the result and continue.' : 'Omit to continue. finish ends this work only after this delivery is confirmed.') +
       (contract.delivery.answerEvent ? ' For a clarification, wait_for_answer waits for that exact question when confirmed.' : '') } } }
 }
 

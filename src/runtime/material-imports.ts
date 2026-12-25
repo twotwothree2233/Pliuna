@@ -1,4 +1,4 @@
-import { fileHandleStat, fileLstat, fileLstatSync, fileFstatSync, flushDirectorySync, managedFile, openExclusiveFileSync, openRegularFileSync, publishManagedFileSync } from '../platform/files'
+import { fileHandleStat, fileLstat, fileLstatSync, fileFstatSync, flushDirectorySync, managedFile, openExclusiveFileSync, openRegularFileSync, publishManagedFileSync, removeOwnedFileSync } from '../platform/files'
 import type Database from 'better-sqlite3'
 import { createHash,randomUUID } from 'node:crypto'
 import fs from 'node:fs'
@@ -6,12 +6,13 @@ import { join } from 'node:path'
 import { TextDecoder } from 'node:util'
 import defaults from '../shared/contracts/development-defaults.json'
 import { ContractError } from '../shared/validation'
-import { pluginFileIdentity, readPluginResource, verifiedResource, type Resource } from './plugins/resource-reader'
-import { binaryPreviewChunk, binaryPreviewLimit, binaryPreviewType } from '../shared/material-formats'
+import { pluginFileIdentity, readPluginResource, readResourceContent, verifiedResource, type Resource } from './plugins/resource-reader'
+import { binaryPreviewChunk, binaryPreviewLimit, binaryPreviewType, libraryPreviewLimit, libraryPreviewType } from '../shared/material-formats'
 import type { RestoreJournal } from './restore-journal'
 import type { StorageLifecycle } from './storage-lifecycle'
 import type { MaterialActivity, MaterialImportFact, MaterialRegistration } from '../shared/types'
 import { isMaterialRemoved } from './material-removals'
+import { catalogue } from './library'
 import { workspaceResourceRowSql } from './learning/harness-identity'
 
 type Row = Record<string, any>
@@ -75,10 +76,27 @@ export class MaterialImports {
     const request=JSON.parse(row.request_json),result=row.result_json?JSON.parse(row.result_json):null
     const stage=this.db.prepare("SELECT received_bytes,expected_bytes FROM staging WHERE owner_id=? AND owner_kind='action'").get(row.id) as Row|undefined
     const resource = result?.resource ?? null
-    const removed = resource !== null && isMaterialRemoved(this.db, row.task_id, resource.id)
+    const removed = resource !== null && (isMaterialRemoved(this.db, row.task_id, resource.id) ||
+      this.db.prepare('SELECT removed FROM library_items WHERE resource_id=?').pluck().get(resource.id) === 1)
+    const unbound = resource && !removed && this.db.prepare('SELECT 1 FROM library_bindings WHERE task_id=? AND resource_id=? AND active=0').get(row.task_id, resource.id)
     const registration = this.registration(row)
     const state: MaterialImportFact['state'] = row.state==='ended'?(row.result==='success'?'success':row.result==='cancelled'?'cancelled':'failed'):row.state==='registered'?'waiting':'importing'
-    return {operation_id:row.id,batch_id:request.batch_id,...(registration ? { registration } : {}),display_name:request.display_name,source:request.source,retry_of:request.retry_of??null,state,code:result?.code??(row.state==='ended'&&row.result!=='success'?'IMPORT_INTERRUPTED':null),resource,removed,received_bytes:stage?.received_bytes??0,expected_bytes:stage?.expected_bytes??null,created_at:row.created_at,ended_at:row.ended_at}
+    return {operation_id:row.id,batch_id:request.batch_id,...(registration ? { registration } : {}),display_name:request.display_name,source:request.source,retry_of:request.retry_of??null,state,code:result?.code??(row.state==='ended'&&row.result!=='success'?'IMPORT_INTERRUPTED':null),resource,removed,...(unbound ? { unbound: true } : {}),...(result?.reused ? { reused: true } : {}),received_bytes:stage?.received_bytes??resource?.byte_length??0,expected_bytes:stage?.expected_bytes??resource?.byte_length??null,created_at:row.created_at,ended_at:row.ended_at}
+  }
+  existingMaterial(hash: string, size: number, task: string | null) {
+    const matches = this.db.prepare(`SELECT id,storage_key,sha256,size AS byte_length,media_type,title AS display_name,bound
+      FROM (${catalogue}) WHERE removed=0 AND sha256=@hash AND size=@size ORDER BY bound DESC,created_at,id`)
+      .all({ task, hash, size }) as (Resource & { display_name: string; media_type: string; bound: number })[]
+    for (const match of matches) {
+      if (task && isMaterialRemoved(this.db, task, match.id)) continue
+      try { this.readText(match, 0) }
+      catch (error) {
+        if (error instanceof ContractError || (error as NodeJS.ErrnoException).code === 'ENOENT') continue
+        throw error
+      }
+      const { id, sha256, byte_length, media_type, display_name } = match
+      return { resource: { id, sha256, byte_length, media_type, display_name }, bound: !!match.bound }
+    }
   }
   private remove(task: string, resource: string) {
     return this.db.transaction(() => {
@@ -104,7 +122,7 @@ export class MaterialImports {
       if (this.fencedBatches.has(this.batchKey(r.task_id, registration))) fail('IMPORT_BATCH_CLOSED')
       return this.db.transaction(() => {
       if (this.batch(r.task_id, batch).length) fail('IMPORT_BATCH_CONFLICT')
-      const task=this.db.prepare('SELECT state FROM tasks WHERE id=?').get(r.task_id) as Row|undefined
+      const task=this.db.prepare('SELECT state FROM tasks WHERE id=? AND NOT EXISTS (SELECT 1 FROM task_organization WHERE task_id=tasks.id AND archived=1)').get(r.task_id) as Row|undefined
       if(task?.state!=='active')fail('IMPORT_TASK_INACTIVE')
       const live=(this.db.prepare("SELECT count(*) n FROM actions WHERE state!='ended' AND json_extract(request_json,'$.type')='material.import'").get() as Row).n
       if(live+r.items.length>50)fail('IMPORT_QUEUE_FULL')
@@ -119,7 +137,7 @@ export class MaterialImports {
     try {
       if(r.type==='material.internal.begin'){
         if(row.state!=='registered'||this.transfers.has(row.id))fail('IMPORT_SEQUENCE_INVALID')
-        const key=randomUUID(),stage=randomUUID()
+        const key=row.id,stage=randomUUID()
         this.journal.assertResource({id:key,storage_key:key})
         this.db.transaction(()=>{
           this.db.prepare("INSERT INTO staging (id,task_id,owner_kind,owner_id,runtime_epoch,state,storage_key,expected_bytes,sha256,created_at) VALUES (?,?,'action',?,?,'receiving',?,?,NULL,?)").run(stage,r.task_id,row.id,this.epoch,key,r.byte_length,now())
@@ -139,6 +157,7 @@ export class MaterialImports {
         }else if(r.type==='material.internal.finish'){
           if(t!.received!==t!.expected)fail('IMPORT_LENGTH_MISMATCH')
           if(t!.text){try{t!.text.decode()}catch{t!.media='application/octet-stream'}}
+          const owned = fileFstatSync(t!.fd)
           fs.fsyncSync(t!.fd);fs.closeSync(t!.fd);t!.fd=-1
           const hash=t!.hash.digest('hex'),temporary=join(this.root,'resources',t!.key+'.tmp'),stat=fileLstatSync(temporary)
           if(!stat.isFile()||stat.nlink!==1||stat.size!==t!.expected)fail('IMPORT_FILE_CHANGED')
@@ -146,12 +165,27 @@ export class MaterialImports {
           this.db.prepare("UPDATE staging SET state='prepared',sha256=? WHERE id=?").run(hash,t!.stage)
           const commit = () => { if (this.closed) fail('IMPORT_SOURCE_INVALID'); this.db.transaction(()=>{
             this.qualify(r.task_id,row.id);this.journal.assertResource({id:t!.key,storage_key:t!.key})
-            const resource={id:t!.key,sha256:hash,byte_length:t!.expected,media_type:t!.media,display_name:JSON.parse(row.request_json).display_name}
-            this.db.prepare('INSERT INTO resources VALUES (?,?,?,?,?,?,?)').run(t!.key,t!.key,hash,t!.expected,t!.media,resource.display_name,now())
-            this.db.prepare('INSERT INTO task_resources VALUES (?,?)').run(r.task_id,t!.key)
-            this.storage.commit(t!.stage,t!.key)
-            this.record(r.task_id,'material.imported',{action_id:row.id,resource_id:t!.key})
-            this.db.prepare("UPDATE actions SET state='ended',result='success',commit_valid=0,authorization_json=?,result_json=?,ended_at=? WHERE id=?").run('{"basis":"explicit_host_import"}',JSON.stringify({resource}),now(),row.id)
+            const existing = this.existingMaterial(hash, t!.expected, r.task_id)
+            const resource = existing?.resource ?? { id: t!.key, sha256: hash, byte_length: t!.expected, media_type: t!.media, display_name: JSON.parse(row.request_json).display_name }
+            if (existing) {
+              if (!existing.bound) {
+                this.db.prepare('INSERT OR IGNORE INTO task_resources VALUES (?,?)').run(r.task_id, resource.id)
+                this.db.prepare('INSERT INTO library_bindings VALUES (?,?,1) ON CONFLICT(task_id,resource_id) DO UPDATE SET active=1').run(r.task_id, resource.id)
+                this.db.prepare('UPDATE library_items SET revision=revision+1 WHERE resource_id=?').run(resource.id)
+                this.record(r.task_id, 'library.bound', { resource_id: resource.id })
+              }
+              removeOwnedFileSync(managedFile(this.root, 'resources', t!.key), owned)
+              this.sync()
+              this.db.prepare("DELETE FROM staging WHERE id=? AND owner_id=? AND state='prepared'").run(t!.stage, row.id)
+            } else {
+              this.db.prepare('INSERT INTO resources VALUES (?,?,?,?,?,?,?)').run(t!.key,t!.key,hash,t!.expected,t!.media,resource.display_name,now())
+              this.db.prepare('INSERT INTO task_resources VALUES (?,?)').run(r.task_id,t!.key)
+              this.storage.commit(t!.stage,t!.key)
+              this.record(r.task_id,'material.imported',{action_id:row.id,resource_id:t!.key})
+              this.db.prepare('UPDATE library_jobs SET job_id=? WHERE resource_id=?').run(row.id,t!.key)
+            }
+            const result = existing ? { resource, reused: true } : { resource }
+            this.db.prepare("UPDATE actions SET state='ended',result='success',commit_valid=0,authorization_json=?,result_json=?,ended_at=? WHERE id=?").run('{"basis":"explicit_host_import"}',JSON.stringify(result),now(),row.id)
           })(); this.transfers.delete(row.id); return this.public(this.row(r.task_id,row.id)) }
           const resource = { id: t!.key, storage_key: t!.key, sha256: hash, byte_length: t!.expected }
           if (t!.expected > 262144) return verifiedResource(this.root, resource, async () => {}, undefined, t!.media.startsWith('text/')).then(commit).catch(error => { if (!this.closed) this.end(r.task_id,row.id,'failure',error instanceof ContractError ? error.code : 'IMPORT_SAVE_FAILED'); throw new ContractError('IMPORT_SAVE_FAILED','Material final verification failed; query the original operation') })
@@ -170,20 +204,29 @@ export class MaterialImports {
   }
   cancelTask(task:string):void {for(const r of this.db.prepare("SELECT id FROM actions WHERE task_id=? AND state!='ended' AND json_extract(request_json,'$.type')='material.import'").all(task) as Row[])this.end(task,r.id,'cancelled','IMPORT_TASK_STOPPED')}
   close():void {this.closed=true;for(const t of this.transfers.values())if(t.fd>=0)fs.closeSync(t.fd);this.transfers.clear();this.previews.clear()}
-  private async preview(task: string, id: string, offset: number) {
-    const resource = () => this.db.prepare(workspaceResourceRowSql).get(task, id) as (Resource & { display_name: string; media_type: string }) | undefined
+  libraryPreview(id: string, version: string, offset: number) {
+    return this.preview(null, id, offset, version)
+  }
+  private async preview(task: string | null, id: string, offset: number, version?: string) {
+    const resource = () => (task === null
+      ? this.db.prepare(`SELECT id,storage_key,sha256,size AS byte_length,title AS display_name,media_type FROM (${catalogue}) WHERE id=@id AND removed=0 AND sha256=@version`).get({ task, id, version })
+      : this.db.prepare(workspaceResourceRowSql).get(task, id)) as (Resource & { display_name: string; media_type: string }) | undefined
     const r = resource()
     if (!r) throw new ContractError('IMPORT_NOT_FOUND', 'Material is not available in this task')
-    const mime = binaryPreviewType(r.display_name, r.media_type)
+    const mime = (task === null ? libraryPreviewType : binaryPreviewType)(r.display_name, r.media_type)
     if (!mime) throw new ContractError('UNSUPPORTED_REPRESENTATION', 'Material does not support binary preview')
-    if (r.byte_length > binaryPreviewLimit) throw new ContractError('PREVIEW_TOO_LARGE', 'Preview is limited to 8 MiB')
-    if (!Number.isSafeInteger(offset) || offset < 0 || offset % binaryPreviewChunk !== 0 || offset >= r.byte_length) throw new ContractError('RESOURCE_RANGE_INVALID', 'Preview requires a bounded chunk offset')
     const original = JSON.stringify(r), key = JSON.stringify([task, id])
     const valid = () => {
       if (this.closed || !this.db.open || JSON.stringify(resource()) !== original) throw new ContractError('RESOURCE_CORRUPT', 'Material changed during preview')
       this.journal.assertResource(r)
     }
     valid()
+    if (mime === 'text/plain') {
+      const part = await readResourceContent(this.root, r, offset, r.byte_length, 32000, valid)
+      return { data: { text: part.text }, next_cursor: part.end < r.byte_length ? String(part.end) : null, content_version: r.sha256 }
+    }
+    if (r.byte_length > (task === null ? libraryPreviewLimit : binaryPreviewLimit)) throw new ContractError('PREVIEW_TOO_LARGE', 'Preview size limit exceeded')
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset % binaryPreviewChunk !== 0 || offset >= r.byte_length) throw new ContractError('RESOURCE_RANGE_INVALID', 'Preview requires a bounded chunk offset')
     let preview = this.previews.get(key)
     if (preview) {
       const current = await fileLstat(managedFile(this.root, 'resources', r.storage_key)).catch(() => null)
@@ -257,6 +300,14 @@ function hasPreviewSignature(mime: string, bytes: Buffer): boolean {
     case 'image/jpeg': return bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255
     case 'image/gif': return ['GIF87a', 'GIF89a'].includes(ascii(0, 6))
     case 'image/webp': return ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WEBP'
+    case 'image/bmp': return ascii(0, 2) === 'BM'
+    case 'image/avif': return ['ftypavif', 'ftypavis'].includes(ascii(4, 12))
+    case 'audio/mpeg': return ascii(0, 3) === 'ID3' || (bytes[0] === 255 && (bytes[1]! & 224) === 224)
+    case 'audio/wav': return ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WAVE'
+    case 'audio/ogg': return ascii(0, 4) === 'OggS'
+    case 'audio/flac': return ascii(0, 4) === 'fLaC'
+    case 'audio/mp4': case 'video/mp4': return ascii(4, 8) === 'ftyp'
+    case 'video/webm': return bytes.subarray(0, 4).equals(Buffer.from([26, 69, 223, 163]))
     default: return false
   }
 }

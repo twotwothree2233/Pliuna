@@ -13,11 +13,8 @@ export async function enableDesktopDemoPlugin(app: ElectronApplication, page: Pa
     dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [fixture] })
   }, resolve('tests/fixtures/plugin-demo'))
   await settings.getByRole('button', { name: '从文件夹导入固定包' }).click()
-  await settings.getByRole('button', { name: '核对代码信任' }).click()
-  await settings.getByRole('checkbox', { name: /我已核对固定包代码/ }).check()
-  await settings.getByRole('button', { name: '确认代码信任', exact: true }).click()
-  await settings.getByRole('button', { name: '核对启用依赖' }).click()
-  await settings.getByRole('button', { name: '确认共同启用' }).click()
+  await settings.getByRole('button', { name: '信任本地代码' }).click()
+  await settings.getByRole('button', { name: '启用插件' }).click()
   await expect(settings).toContainText('当前可用')
   await closeSettings(page)
 }

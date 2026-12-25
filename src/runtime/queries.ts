@@ -65,10 +65,12 @@ const directories: Record<string, { from: string; scope: string; time?: string; 
   call: { from: 'calls o', scope: `o.task_id=? AND ${workspaceCallSql('o')}`, time: 'o.created_at', status: 'o.state' }
 }
 
+const taskDirectory = 'tasks t LEFT JOIN task_organization o ON o.task_id=t.id LEFT JOIN task_positions pos ON pos.task_id=t.id'
+const taskSort = 'COALESCE(pos.position,o.pin_order,-9007199254740991)'
+
 export class ObjectQueries {
   private secret = randomBytes(32)
   private pager = new RepresentationPager()
-  private organizationVersion = 0
   private usage = new Map<string, TaskUsageSummary>()
   constructor(private db: Database.Database, private readView: (row: Row) => Row, private definition: (id: string) => Row | undefined, private readResource: (row: Row) => Row, private readHistory: (row: Row) => Row, private readText?: (row: Row, offset: number) => Row, private pluginRoot?: string, private checkPluginResource?: (row: Row) => void, private provenance?: (task: string, resource: string) => Row | null, private derivedResults?: (task: string, resource: string) => Row, private exportCheck?: (task: string, row: Row) => Row) {}
   rebind(db: Database.Database): void { this.db = db; this.secret = randomBytes(32); this.pager.reset(); this.usage.clear() }
@@ -89,6 +91,12 @@ export class ObjectQueries {
     } catch { return fail('INVALID_CURSOR', 'Cursor expired or belongs to another source, task, query or representation; restart this query') }
   }
 
+  libraryPage(scope: object, total: number, limit: number, cursor?: string) {
+    const binding = hash(['library', scope, total, limit])
+    const offset: number = cursor ? this.position(cursor, binding) : 0
+    return { offset, total, next_cursor: offset + limit < total ? this.token(binding, offset + limit) : null,
+      previous_cursor: offset > limit ? this.token(binding, offset - limit) : null }
+  }
   exportAnswers(task: string, cursor?: string) {
     const binding = hash(['export-answers', task]), previous = cursor ? this.position(cursor, binding) : null
     const rows = this.db.prepare(`WITH submitted AS (
@@ -134,9 +142,27 @@ export class ObjectQueries {
     this.usage.set(key, next)
     return next
   }
-  taskOrganizationChanged(): void { this.organizationVersion++ }
-  messages(task: string, before?: string, after?: string) {
-    return conversationPage(this.db, task, { read: (binding, value) => this.position(value, binding), write: (binding, value) => this.token(binding, value) }, before, after)
+  private orderRevision() { return this.db.prepare('SELECT revision FROM task_order_state WHERE id=1').pluck().get() as number }
+  moveTask(task: string, before: string | null, revision: number) {
+    if (revision !== this.orderRevision()) fail('REVISION_CONFLICT', '任务顺序已更新，请重新拖动')
+    const pinned = Number(!!this.db.prepare('SELECT 1 FROM task_organization WHERE task_id=? AND pin_order IS NOT NULL').get(task))
+    const group = this.db.prepare(`SELECT t.id FROM ${taskDirectory} WHERE t.state!='deleting' AND COALESCE(o.archived,0)=0
+      AND (o.pin_order IS NOT NULL)=? ORDER BY ${taskSort} DESC,t.rowid`).pluck().all(pinned) as string[]
+    const from = group.indexOf(task)
+    if (from < 0 || before === task) fail('INVALID_REQUEST', '请选择有效的任务位置')
+    group.splice(from, 1)
+    const to = before === null ? group.length : group.indexOf(before)
+    if (to < 0) fail('INVALID_REQUEST', '只能在同一置顶组内移动')
+    if (to === from) return revision
+    group.splice(to, 0, task)
+    const update = this.db.prepare(`INSERT INTO task_positions(task_id,position) VALUES (?,?)
+      ON CONFLICT(task_id) DO UPDATE SET position=excluded.position WHERE position<>excluded.position`)
+    group.forEach((id, index) => update.run(id, pinned ? group.length - index : -index - 1))
+    this.db.prepare('UPDATE task_order_state SET revision=revision+1 WHERE id=1').run()
+    return this.orderRevision()
+  }
+  messages(task: string, before?: string, after?: string, exact?: string) {
+    return conversationPage(this.db, task, { read: (binding, value) => this.position(value, binding), write: (binding, value) => this.token(binding, value) }, before, after, undefined, undefined, exact)
   }
   messageText(task: string, id: string, cursor?: string) {
     return conversationText(this.db, task, id, { read: (binding, value) => this.position(value, binding), write: (binding, value) => this.token(binding, value) }, cursor)
@@ -144,14 +170,15 @@ export class ObjectQueries {
   formFeedbackText(task: string, answer: string, id?: string, cursor?: string) {
     return formFeedbackText(this.db, task, answer, { read: (binding, value) => this.position(value, binding), write: (binding, value) => this.token(binding, value) }, id, cursor)
   }
-  taskPage(input: Extract<Query, { type: 'list' }>['input'], archived: boolean, discardActions: readonly string[]): unknown {
+  taskPage(input: Extract<Query, { type: 'list' }>['input'], archived: boolean, discardActions: readonly string[], summary: (task: string) => Pick<TaskListItem, 'progress' | 'last_read_at'>): unknown {
     const { status, name_query } = input.filters ?? {}
     if (Object.keys(input.filters ?? {}).some(key => !['status', 'name_query'].includes(key))) fail('UNSUPPORTED_FILTER', 'Filter is not defined for the task directory')
     const limit = input.limit ?? defaults.list.default_items
-    const binding = hash(['host-task-page', archived, name_query, status, limit, this.organizationVersion]).slice(0, 22)
-    const from = 'tasks t LEFT JOIN task_organization o ON o.task_id=t.id'
+    const order_revision = this.orderRevision()
+    const binding = hash(['host-task-page', archived, name_query, status, limit, order_revision]).slice(0, 22)
+    const from = taskDirectory
     const withDiscardActions = 'WITH discard_actions AS (SELECT value AS id FROM json_each(?))'
-    const sortKey = archived ? 'COALESCE(o.archived_at,0)' : 'COALESCE(o.pin_order,0)'
+    const sortKey = archived ? 'COALESCE(o.archived_at,0)' : taskSort
     let where = "t.state!='deleting' AND COALESCE(o.archived,0)=?"
     const args: unknown[] = [JSON.stringify(discardActions), Number(archived)]
     if (name_query !== undefined) { where += ' AND instr(lower(t.title),lower(?))>0'; args.push(name_query) }
@@ -180,12 +207,14 @@ export class ObjectQueries {
     const items: TaskListItem[] = []
     let bytes = 0
     for (const { rowid: _rowid, sort_key: _sortKey, pinned, ...row } of rows.slice(0, limit)) {
-      const item = { ...row, pinned: pinned === 1, archived }, size = Buffer.byteLength(JSON.stringify(item))
+      const item = { ...row, pinned: pinned === 1, archived, ...summary(row.id) }, size = Buffer.byteLength(JSON.stringify(item))
       if (items.length && bytes + size > defaults.read.text_bytes / 2) break
       bytes += size; items.push(item)
     }
     const last = rows[items.length - 1]
-    return { items, next_cursor: last && rows.length > items.length ? this.token(binding, [last.rowid, last.id, last.sort_key]) : null, consistency: 'live' }
+    const next = rows[items.length]
+    return { items, order_revision, next_in_group: next && next.pinned === last?.pinned ? next.id : null,
+      next_cursor: last && next ? this.token(binding, [last.rowid, last.id, last.sort_key]) : null, consistency: 'live' }
   }
   query(taskId: string, source: string, request: Query, signal?: AbortSignal): unknown {
     if (signal?.aborted) fail('MODEL_CANCELLED', 'Read cancelled; no write was performed')
@@ -370,6 +399,11 @@ export class ObjectQueries {
     const result = { metadata: this.metadata('resource', row), representation: 'text/plain; charset=utf-8', content_version: version, content_selection: true, data: { text: part.text }, actual_range: { start_bytes: offset, end_bytes: part.end, chars: part.chars }, selected_range: { start_bytes: start, end_bytes: end }, partial: provenance?.partial ?? null, location_verification: provenance?.location_verification ?? null, truncated: part.end < end, next_cursor: part.end < end ? 'c.' + this.token(binding, [version, part.end, start, end, maxChars]) : null }
     if (Buffer.byteLength(JSON.stringify(result)) > defaults.read.content_response_bytes) fail('TOOL_RESULT_LIMIT', 'Selected content response exceeds 256KiB; request fewer characters')
     return result
+  }
+  resourceSource(task: string, id: string) {
+    const visible = this.db.prepare(`SELECT 1 FROM ${resourceDirectory.from} WHERE ${resourceDirectory.scope} AND o.id=? AND NOT ${materialRemoved('t.task_id', 'o.id')}`).get(task, id)
+    if (!visible) return fail('NOT_FOUND', 'Resource unavailable within current task')
+    return { provenance: this.provenance?.(task, id) ?? null, derived_results: this.derivedResults?.(task, id) }
   }
   private metadata(kind: string, row: Row, task?: string): Row {
     const result: Row = { id: row.id }

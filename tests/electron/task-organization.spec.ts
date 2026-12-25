@@ -1,4 +1,4 @@
-import { _electron as electron, expect, test } from '@playwright/test'
+import { _electron as electron, expect, test, type Page } from '@playwright/test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,6 +6,16 @@ import { createRequire } from 'node:module'
 import type { HostRequest } from '../../src/shared/types'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
+
+async function taskAction(page: Page, title: string, name: string) {
+  const trigger = page.getByRole('group', { name: `任务操作：${title}`, exact: true }).getByRole('button', { name: '更多任务操作' })
+  await expect(trigger).toBeEnabled()
+  await trigger.press('Enter')
+  const action = page.getByRole('menuitem', { name, exact: true })
+  await expect(action).toBeEnabled()
+  await action.press('Enter')
+  await expect(action).toHaveCount(0)
+}
 
 test('archiving the open task closes its workspace and preserves its draft and pin order', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-task-organization-'))
@@ -21,46 +31,54 @@ test('archiving the open task closes its workspace and preserves its draft and p
     await call({ type: 'task.create', title: '原始任务' })
     await call({ type: 'task.create', title: '随后任务' })
     await page.reload()
-    const group = () => page.getByRole('button', { name: '已归档', exact: true })
+    await expect(page.locator('#pane-left').getByRole('button', { name: /^(全部|待确认|执行中|已归档)$/ })).toHaveCount(0)
+    await expect(page.locator('#pane-left .sidebar-all')).toBeVisible()
     const titles = () => page.locator('.task-list .task-name')
-    const actions = (name: string) => page.getByRole('group', { name: `任务操作：${name}`, exact: true })
     const original = () => page.locator('.task-row').filter({ hasText: '原始任务' })
     await original().click()
-    await actions('原始任务').getByRole('button', { name: '置顶', exact: true }).press('Enter')
-    await expect(actions('原始任务').getByRole('button', { name: '取消置顶', exact: true })).toBeFocused()
-    await actions('随后任务').getByRole('button', { name: '置顶', exact: true }).press('Enter')
+    await expect(original()).toHaveAttribute('aria-current', 'page')
+    await taskAction(page, '原始任务', '置顶')
+    await expect(page.locator('.sidebar-group').filter({ hasText: '已置顶' })).toContainText('原始任务')
+    await taskAction(page, '随后任务', '置顶')
     await expect(titles()).toHaveText(['随后任务', '原始任务'])
 
     const draft = page.getByLabel('想从哪里开始？')
     await draft.fill('未发送的草稿')
     const token = (await call({ type: 'maintenance.begin' }) as { reservation: { token: string } }).reservation.token
-    const archive = actions('原始任务').getByRole('button', { name: '归档', exact: true })
-    await archive.press('Enter')
+    await taskAction(page, '原始任务', '归档')
     await expect(page.getByRole('alert')).toContainText('任务整理状态未能更新')
     await expect(original()).toBeVisible()
     await expect(draft).toHaveValue('未发送的草稿')
     await call({ type: 'maintenance.cancel', token })
     await page.getByRole('button', { name: '重新查询任务' }).click()
-    await archive.press('Enter')
+    await expect(page.getByRole('button', { name: '重新查询任务' })).toHaveCount(0)
+    await taskAction(page, '原始任务', '归档')
     await expect(original()).toHaveCount(0)
-    await expect(page.getByRole('button', { name: '全部', exact: true })).toBeFocused()
-    await expect(page.getByRole('heading', { name: '选择任务', exact: true })).toBeVisible()
+    await expect(page.locator('.sidebar-all')).toBeFocused()
+    await expect(page.locator('.task-row[aria-current=page]')).toHaveCount(0)
     await expect(draft).toHaveCount(0)
 
-    await group().press('Enter')
+    const restore = async () => {
+      await page.keyboard.press('ControlOrMeta+,')
+      const settings = page.getByRole('dialog', { name: '应用设置' })
+      await settings.getByRole('button', { name: '数据与隐私', exact: true }).click()
+      await settings.getByRole('button', { name: '归档', exact: true }).click()
+      await settings.getByRole('button', { name: '恢复任务：原始任务' }).click()
+      await expect(settings.getByRole('status')).toHaveText('已恢复「原始任务」。')
+      await page.keyboard.press('Escape')
+      await expect(settings).toHaveCount(0)
+    }
+    await restore()
     await original().click()
     await expect(draft).toHaveValue('未发送的草稿')
+    await taskAction(page, '原始任务', '归档')
+    await expect(original()).toHaveCount(0)
 
     await app.close(); app = await launch(); page = await app.firstWindow()
     await expect(titles()).toHaveText(['随后任务'])
-    await group().press('Enter')
-    await expect(titles()).toHaveText(['原始任务'])
-    await actions('原始任务').getByRole('button', { name: '从归档恢复', exact: true }).press('Enter')
-    await expect(titles()).toHaveCount(0)
-    await expect(group()).toBeFocused()
-    await page.getByRole('button', { name: '全部', exact: true }).press('Enter')
+    await restore()
     await expect(titles()).toHaveText(['随后任务', '原始任务'])
-    await expect(actions('原始任务').getByRole('button', { name: '取消置顶', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await expect(page.locator('.sidebar-group').filter({ hasText: '已置顶' })).toContainText('原始任务')
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
@@ -79,12 +97,11 @@ test('archive settings searches and restores saved tasks without changing the wo
     await call({ type: 'task.create', title: '当前任务' })
     await call({ type: 'task.create', title: '另一项归档任务' })
     await page.reload()
-    const actions = (title: string) => page.getByRole('group', { name: `任务操作：${title}`, exact: true })
     const titles = () => page.locator('.task-list .task-name')
-    await actions('当前任务').getByRole('button', { name: '置顶', exact: true }).click()
-    await actions('要归档的任务').getByRole('button', { name: '置顶', exact: true }).click()
-    await actions('另一项归档任务').getByRole('button', { name: '归档', exact: true }).click()
-    await actions('要归档的任务').getByRole('button', { name: '归档', exact: true }).click()
+    await taskAction(page, '当前任务', '置顶')
+    await taskAction(page, '要归档的任务', '置顶')
+    await taskAction(page, '另一项归档任务', '归档')
+    await taskAction(page, '要归档的任务', '归档')
     await expect(titles()).toHaveText(['当前任务'])
 
     await app.close(); app = await launch(); page = await app.firstWindow()
@@ -92,9 +109,13 @@ test('archive settings searches and restores saved tasks without changing the wo
     const draft = page.getByLabel('想从哪里开始？')
     await draft.fill('未发送的草稿')
     const taskSearch = page.getByRole('searchbox', { name: '筛选任务' })
+    await page.locator('.sidebar-all').click()
     await taskSearch.fill('当前')
+    await page.keyboard.press('Escape')
+    await expect(taskSearch).toHaveCount(0)
     await page.keyboard.press('ControlOrMeta+,')
     const settings = page.getByRole('dialog', { name: '应用设置' })
+    await settings.getByRole('button', { name: '数据与隐私', exact: true }).click()
     await settings.getByRole('button', { name: '归档', exact: true }).click()
     const rows = settings.getByRole('list', { name: '归档任务' }).getByRole('listitem')
     await expect(rows.locator('strong')).toHaveText(['要归档的任务', '另一项归档任务'])
@@ -125,9 +146,10 @@ test('archive settings searches and restores saved tasks without changing the wo
     await page.keyboard.press('Escape')
     await expect(settings).toHaveCount(0)
     await expect(draft).toHaveValue('未发送的草稿')
-    await expect(taskSearch).toHaveValue('当前')
-    await taskSearch.fill('')
+    await page.locator('.sidebar-all').click()
+    await expect(taskSearch).toHaveValue('')
+    await page.keyboard.press('Escape')
     await expect(titles()).toHaveText(['要归档的任务', '当前任务', '另一项归档任务'])
-    await expect(actions('要归档的任务').getByRole('button', { name: '取消置顶', exact: true })).toBeVisible()
+    await expect(page.locator('.sidebar-group').filter({ hasText: '已置顶' })).toContainText('要归档的任务')
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
 })

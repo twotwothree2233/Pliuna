@@ -7,6 +7,16 @@ import coreSql from '../shared/contracts/001-core.sql?raw'
 import runnerSql from '../shared/contracts/002-runner.sql?raw'
 import organizationSql from '../shared/contracts/006-task-organization.sql?raw'
 import workspaceQuerySql from '../shared/contracts/007-workspace-query-indexes.sql?raw'
+import receiptSql from '../shared/contracts/008-operation-receipts.sql?raw'
+import studySql from '../shared/contracts/009-study-progress.sql?raw'
+import homeSql from '../shared/contracts/010-study-home.sql?raw'
+import annotationSql from '../shared/contracts/011-annotations.sql?raw'
+import notesSql from '../shared/contracts/016-notes.sql?raw'
+import cardFlowSql from '../shared/contracts/017-card-flow.sql?raw'
+import cardSql from '../shared/contracts/012-cards.sql?raw'
+import reviewSql from '../shared/contracts/013-learning-review.sql?raw'
+import librarySql from '../shared/contracts/014-library.sql?raw'
+import processingSql from '../shared/contracts/015-library-processing.sql?raw'
 import type { PluginCopy } from './plugins/package'
 import type { RestoreJournal } from './restore-journal'
 import { installChapterSchema } from './runner/chapter-state'
@@ -49,9 +59,31 @@ function installWriteEvidence(db: Database.Database, previous: BusinessSchema | 
   }
 }
 
-function installTaskOrganization(db: Database.Database): void {
+function installTaskOrganization(db: Database.Database, fresh = false): void {
   db.transaction(() => {
     db.exec(organizationSql)
+    db.exec(receiptSql)
+    db.exec(studySql)
+    db.exec(homeSql)
+    db.exec(annotationSql)
+    db.exec(notesSql)
+    db.exec(cardSql)
+    db.exec(reviewSql)
+    db.exec(cardFlowSql)
+    db.prepare('INSERT OR IGNORE INTO study_card_flow(id,default_policy) VALUES(1,?)').run(fresh ? 'unlimited' : 'limit')
+    db.exec(librarySql)
+    db.exec(processingSql)
+    for (const table of ['skill_files', 'skill_catalog', 'skill_revisions', 'skill_operations', 'study_card_flow', 'study_card_flow_events', 'study_card_reinforcement', 'study_card_flow_undo', 'study_card_extra_seen']) for (const event of ['INSERT', 'UPDATE', 'DELETE']) {
+      db.exec(`CREATE TRIGGER IF NOT EXISTS business_v2_${table}_${event.toLowerCase()} AFTER ${event} ON ${table} BEGIN UPDATE business_upgrade_state SET v2_writes=1 WHERE id=1 AND v2_writes=0; END`)
+    }
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('library_jobs') WHERE name='summary_model'").get()) {
+      db.exec(`ALTER TABLE library_jobs ADD COLUMN summary_model TEXT;
+        ALTER TABLE library_jobs ADD COLUMN summary_revision INTEGER;
+        UPDATE library_jobs SET summary=NULL,completed=min(completed,4) WHERE summary IS NOT NULL OR completed=5`)
+    }
+    for (const table of ['library_items', 'library_bindings', 'library_roots', 'library_jobs', 'library_segments', 'task_positions', 'study_documents', 'study_section_events', 'study_settings', 'study_plans', 'study_sessions', 'study_intervals', 'study_annotations', 'study_notes', 'study_note_images', 'study_cards', 'study_rounds', 'study_ratings', 'study_card_mistakes', 'study_mistakes', 'study_mistake_events', 'study_mistake_cards', 'study_card_drafts', 'study_card_origins']) for (const event of ['INSERT', 'UPDATE', 'DELETE']) {
+      db.exec(`CREATE TRIGGER IF NOT EXISTS business_v2_${table}_${event.toLowerCase()} AFTER ${event} ON ${table} BEGIN UPDATE business_upgrade_state SET v2_writes=1 WHERE id=1 AND v2_writes=0; END`)
+    }
     if (!db.prepare("SELECT 1 FROM pragma_table_info('task_organization') WHERE name='archived_at'").get()) {
       db.exec('ALTER TABLE task_organization ADD COLUMN archived_at INTEGER CHECK(archived_at IS NULL OR archived_at > 0)')
     }
@@ -129,7 +161,7 @@ export function upgradeCandidate(db: Database.Database, previous: BusinessSchema
     installAnswerIntents(db)
     db.prepare('UPDATE schema_version SET version=2,applied_at=? WHERE version=1').run(new Date().toISOString())
     installWriteEvidence(db, previous)
-    installTaskOrganization(db)
+    installTaskOrganization(db, previous === null)
     installWorkspaceQueries(db)
   })()
   if (readBusinessSchema(db) !== 2 || (db.pragma('foreign_key_check') as unknown[]).length) fail('SCHEMA_UPGRADE_INVALID', 'Upgraded business database is inconsistent')

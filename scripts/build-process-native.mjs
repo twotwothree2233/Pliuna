@@ -7,6 +7,9 @@ import { execFileSync } from 'node:child_process'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 mkdirSync(join(root, 'out/main'), { recursive: true })
+if (process.platform === 'darwin') {
+  execFileSync('/usr/bin/swiftc', [join(root, 'native/library-extract.swift'), '-o', join(root, 'out/main/library-extract')], { stdio: 'inherit' })
+}
 copyFileSync(join(root, 'src/platform/process-supervisor.mjs'), join(root, 'out/main/process-supervisor.mjs'))
 if (process.platform === 'win32') {
   const require = createRequire(import.meta.url)

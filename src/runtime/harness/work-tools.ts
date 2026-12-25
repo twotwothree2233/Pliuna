@@ -1,4 +1,3 @@
-import { isDeepStrictEqual } from 'node:util'
 import defaults from '../../shared/contracts/development-defaults.json'
 import { ContractError } from '../../shared/validation'
 import { parentQuestionWait } from './kernel'
@@ -7,7 +6,7 @@ import type { HarnessTool } from './model-turn'
 
 const activeWork = ({ state }: HarnessWork) => ['ready', 'running', 'waiting'].includes(state)
 
-function readChildWork(kernel: HarnessKernel, run: HarnessRun, parent: HarnessWork, key: string, live: ReadonlySet<string>, direct: boolean) {
+function childAccess(kernel: HarnessKernel, run: HarnessRun, parent: HarnessWork, key: string, live: ReadonlySet<string>) {
   kernel.guard(run, parent)
   kernel.assertParentWork(run, parent)
   const works = kernel.work(run.taskId, run.id), selected = works.find(item => item.key === key)
@@ -15,6 +14,11 @@ function readChildWork(kernel: HarnessKernel, run: HarnessRun, parent: HarnessWo
   if (!selected || registration?.parentId !== parent.id)
     throw new ContractError('HARNESS_WORK_UNAVAILABLE', 'Use an available work key from this request.')
   const authorized = registration.grants.every(grant => live.has(grant))
+  return { works, selected, registration, authorized }
+}
+
+function readChildWork(kernel: HarnessKernel, run: HarnessRun, parent: HarnessWork, key: string, live: ReadonlySet<string>, direct: boolean) {
+  const { works, selected, registration, authorized } = childAccess(kernel,run,parent,key,live)
   const result = kernel.binding<{ text: string; grants: string[] }>(run, `work-result:${selected.id}`)
   const text = result?.grants.every(grant => live.has(grant) && registration.grants.includes(grant)) ? result.text : undefined
   const error = ['failed', 'blocked'].includes(selected.state) ? authorized
@@ -63,13 +67,21 @@ export function workTools(kernel: HarnessKernel, run: HarnessRun, work: HarnessW
   const direct = kernel.delegationProtocol(run) === 'direct'
   const status = (input: Readonly<Record<string, unknown>>) => readChildWork(kernel, run, work, String(input.key), liveGrants(), direct)
   const validateStatusReplay = (input: Readonly<Record<string, unknown>>, previous: unknown) => {
-    const current = status(input), saved = previous as Partial<typeof current> | undefined
-    if (saved?.text !== undefined && saved.text !== current.text) throw new ContractError('HARNESS_WORK_UNAVAILABLE', 'The previous work result is no longer authorized.')
-    if (saved?.candidate_ids?.some(candidate => !current.candidate_ids?.includes(candidate))) throw new ContractError('HARNESS_WORK_UNAVAILABLE', 'A previous candidate is no longer authorized.')
+    const live = liveGrants(), saved = previous as Partial<ReturnType<typeof status>> | undefined
+    const { selected, registration, authorized } = childAccess(kernel,run,work,String(input.key),live)
+    if (saved?.text !== undefined) {
+      const result = kernel.binding<{ grants:string[] }>(run,`work-result:${selected.id}`)
+      if (!result?.grants.every(grant => live.has(grant) && registration.grants.includes(grant)))
+        throw new ContractError('HARNESS_WORK_UNAVAILABLE', 'The previous work result is no longer authorized.')
+    }
+    if (saved?.candidate_ids?.length) {
+      const allowed = kernel.childWorkCandidates(run,work,selected,live)
+      if (saved.candidate_ids.some(candidate => !allowed.includes(candidate))) throw new ContractError('HARNESS_WORK_UNAVAILABLE', 'A previous candidate is no longer authorized.')
+    }
     if (saved?.questions?.some(item => item.reason !== 'HARNESS_WORK_ACCESS_REVOKED' &&
       kernel.parentQuestionContext(run, work, [item.question_id], liveGrants())[0]?.reason === 'HARNESS_WORK_ACCESS_REVOKED'))
       throw new ContractError('HARNESS_WORK_ACCESS_REVOKED', 'The previous question is no longer authorized.')
-    if (saved?.error && !isDeepStrictEqual(saved.error, current.error)) throw new ContractError('HARNESS_WORK_UNAVAILABLE', 'The previous work diagnostic is no longer authorized.')
+    if (saved?.error && !authorized && saved.error.code !== 'HARNESS_WORK_ACCESS_REVOKED') throw new ContractError('HARNESS_WORK_UNAVAILABLE', 'The previous work diagnostic is no longer authorized.')
   }
   const waiting = (selected: HarnessWork, current: ReturnType<typeof status>, operation: string) => {
     if (direct) {

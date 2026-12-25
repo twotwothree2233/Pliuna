@@ -14,8 +14,8 @@ import { captureExecutionScope } from '../model/request-evidence'
 
 type Row = Record<string, any>
 const now = () => new Date().toISOString()
-export type MontyCallSource = { owner?: ExecutionScope; valid(): void; authorize?(request: ModelRequest): void }
-type Active = { task: string; run: string; owner?: ExecutionScope; controller: AbortController; execution?: MontyExecution; done: Promise<void>; cleanupUnknown: boolean }
+export type MontyCallSource = { owner?: ExecutionScope; harness?: Readonly<{ run_id: string; request_id: string; operation_key: string; work_id?: string }>; valid(): void; authorize?(request: ModelRequest): void }
+type Active = { task: string; run: string; owner?: ExecutionScope; controller: AbortController; execution?: MontyExecution; done: Promise<void>; cleanupUnknown: boolean; output?: { action: string; valid(): void } }
 export class MontyCalls {
   private active = new Map<string, Active>()
   private closed = false
@@ -28,6 +28,14 @@ export class MontyCalls {
   get available(): boolean { return !!this.assets && !this.closed }
   busy(task?: string): boolean { return [...this.active.values()].some(entry => !task || entry.task === task) }
   busyRun(run: string): boolean { return [...this.active.values()].some(entry => entry.run === run) }
+  owns(action: string, task: string): boolean {
+    for (const [call, entry] of this.active) {
+      if (entry.task !== task || entry.output?.action !== action) continue
+      try { entry.output.valid() } catch { return false }
+      return !!this.db.prepare("SELECT 1 FROM actions WHERE id=? AND task_id=? AND call_id=? AND commit_valid=1 AND state='registered'").get(action, task, call)
+    }
+    return false
+  }
   cancelRun(run: string): void { for (const [id, entry] of this.active) if (entry.run === run) { this.db.prepare('UPDATE calls SET commit_valid=0 WHERE id=?').run(id); entry.controller.abort() } }
   cancelAttempt(attempt: string): void { for (const [id, entry] of this.active) if (entry.owner?.attempt_id === attempt) { this.db.prepare('UPDATE calls SET commit_valid=0 WHERE id=?').run(id); entry.controller.abort() } }
   async shutdown(): Promise<void> {
@@ -47,7 +55,17 @@ export class MontyCalls {
     source = source ? { ...source, ...(owner ? { owner } : {}) } : undefined
     const request = source?.authorize ? structuredClone(validateModel({ type: 'call', input: { capability: MONTY_ID, arguments: raw, references } })) : undefined
     if (request?.type === 'call') { raw = request.input.arguments; references = request.input.references }
-    const checkSource = () => { source?.valid(); if (request) source?.authorize?.(request); this.validSource(task, run) }
+    const harness = source?.harness && { ...source.harness }
+    if (harness && (owner || !request || harness.run_id !== run || !harness.work_id || !harness.operation_key || !harness.request_id))
+      throw new ContractError('RUNNER_OWNERSHIP_INVALID', 'Calculation requires a single authorized work identity')
+    const checkSource = () => {
+      source?.valid()
+      if (request) source?.authorize?.(request)
+      if (!harness) return this.validSource(task, run)
+      if (!this.db.prepare(`SELECT 1 FROM harness_runs owner JOIN harness_work work ON work.run_id=owner.id
+        WHERE owner.task_id=? AND owner.id=? AND owner.request_id=? AND work.id=? AND owner.state='running' AND work.state='running'`)
+        .get(task, run, harness.request_id, harness.work_id)) throw new ContractError('MONTY_SOURCE_INVALID', 'Calculation no longer belongs to active work')
+    }
     checkSource()
     const input = validateMontyInput(raw)
     this.references(task, references)
@@ -65,8 +83,10 @@ export class MontyCalls {
       if (!row?.commit_valid || row.state === 'ended') throw new ContractError('MONTY_SOURCE_INVALID', 'Calculation source ended; late result rejected')
     }
     this.db.transaction(() => {
-      this.db.prepare("INSERT INTO calls (id,task_id,run_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES (?,?,?,?,'registered','not_sent','pending',?,?,1,?)").run(call, task, run, MONTY_ID, JSON.stringify({arguments:input,references}), JSON.stringify({version:1,...montyLimits,binary_sha256:this.assets!.binary_sha256,...(owner ? {owner} : {})}), now())
-      this.db.prepare("INSERT INTO actions (id,task_id,run_id,call_id,kind,state,source_json,request_json,commit_valid,created_at) VALUES (?,?,?,?,'mutation','registered',?,?,1,?)").run(action, task, run, call, JSON.stringify({type:'run',id:run,...(owner ? {owner} : {})}), JSON.stringify({type:'monty.output',call_id:call}), now())
+      const legacyRun = harness ? null : run
+      const identity = harness ? { harness } : owner ? { owner } : {}
+      this.db.prepare("INSERT INTO calls (id,task_id,run_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES (?,?,?,?,'registered','not_sent','pending',?,?,1,?)").run(call, task, legacyRun, MONTY_ID, JSON.stringify({arguments:input,references}), JSON.stringify({version:1,...montyLimits,binary_sha256:this.assets!.binary_sha256,...identity}), now())
+      this.db.prepare("INSERT INTO actions (id,task_id,run_id,call_id,kind,state,source_json,request_json,commit_valid,created_at) VALUES (?,?,?,?,'mutation','registered',?,?,1,?)").run(action, task, legacyRun, call, JSON.stringify({type:'run',id:run,...identity}), JSON.stringify({type:'monty.output',call_id:call}), now())
       this.record(task, 'monty.call.registered', {call_id:call,action_id:action,contract_version:1,...(owner ? {owner:{...owner}} : {})})
     })()
     this.active.set(call, entry); signal.addEventListener('abort', invalidate, {once:true}); if(signal.aborted)invalidate()
@@ -93,6 +113,7 @@ export class MontyCalls {
         result = {...result,data:{version:1,result_resource:{kind:'resource',id:resource},notice:'Complete typed result saved; read the immutable JSON resource. No calculation replay.'}}
       }
       this.db.prepare("UPDATE calls SET state='finalizing',wait_reason='result_storage' WHERE id=?").run(call)
+      if (harness) entry.output = { action, valid }
       const stages = resources.map(resource => ({resource,stage:randomUUID(),sha256:digest(resource.body)}))
       for (const stage of stages) { valid(); this.storage.publish({id:stage.stage,taskId:task,actionId:action,key:stage.resource.id,bytes:stage.resource.body.length,sha256:stage.sha256},stage.resource.body) }
       this.db.transaction(() => {

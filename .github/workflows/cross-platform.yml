@@ -92,6 +92,8 @@ jobs:
         run: >-
           pnpm exec vitest run --maxWorkers=1 --testTimeout=30000
           tests/unit/harness-kernel.test.ts tests/unit/learning-harness-runtime.test.ts
+          tests/unit/skill-loading.test.ts tests/unit/agent-skills.test.ts
+          tests/unit/skill-release.test.ts tests/unit/accounting-runtime.test.ts
           tests/unit/request-queue-admission.test.ts tests/unit/harness-agent-delivery.test.ts
       # Independent checks keep running after a filesystem failure. No failure
       # is ignored: any unsuccessful step still fails the matrix job.
@@ -130,25 +132,54 @@ jobs:
       - name: Desktop startup and restart (macOS / Windows)
         if: "!cancelled() && runner.os != 'Linux' && steps.electron_native.outcome == 'success'"
         run: pnpm exec playwright test platform-smoke.spec.ts
-      - name: Build local directory package
+      - name: Build directory or manual release candidate
         id: directory_package
         if: "!cancelled() && steps.build.outcome == 'success' && steps.electron_native.outcome == 'success' && steps.packaging_checks.outcome == 'success' && (runner.os != 'macOS' || steps.electron_distribution.outcome == 'success')"
         shell: bash
-        run: node scripts/package-desktop.mjs --output "$RUNNER_TEMP/pliuna-package" --format dir
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            node scripts/package-desktop.mjs --output "$RUNNER_TEMP/pliuna-package"
+          else
+            node scripts/package-desktop.mjs --output "$RUNNER_TEMP/pliuna-package" --format dir
+          fi
       - name: Probe packaged native modules, process trees and offline PDF
         if: "!cancelled() && steps.directory_package.outcome == 'success'"
         shell: bash
         run: node scripts/check-desktop-runtime.mjs "$RUNNER_TEMP/pliuna-package"
-      - name: Packaged desktop startup and restart (Linux)
+      - name: Packaged startup, language and accessibility (Linux)
         if: "!cancelled() && runner.os == 'Linux' && steps.directory_package.outcome == 'success' && steps.linux_desktop.outcome == 'success'"
         env:
           PLIUNA_PACKAGED_OUTPUT: ${{ runner.temp }}/pliuna-package
-        run: xvfb-run -a pnpm exec playwright test platform-smoke.spec.ts
-      - name: Packaged desktop startup and restart (macOS / Windows)
+        run: xvfb-run -a -s "-screen 0 1600x1000x24" node scripts/test-packaged-desktop.mjs "$PLIUNA_PACKAGED_OUTPUT"
+      - name: Packaged startup, language and accessibility (macOS / Windows)
         if: "!cancelled() && runner.os != 'Linux' && steps.directory_package.outcome == 'success' && steps.electron_native.outcome == 'success'"
-        env:
-          PLIUNA_PACKAGED_OUTPUT: ${{ runner.temp }}/pliuna-package
-        run: pnpm exec playwright test platform-smoke.spec.ts
+        run: node scripts/test-packaged-desktop.mjs "${{ runner.temp }}/pliuna-package"
+      - name: Checksum manual candidate
+        if: success() && github.event_name == 'workflow_dispatch'
+        shell: python
+        run: |
+          import hashlib, os
+          from pathlib import Path
+          output = Path(os.environ['RUNNER_TEMP']) / 'pliuna-package'
+          suffix = {'Windows': '.exe', 'macOS': '.zip', 'Linux': '.AppImage'}[os.environ['RUNNER_OS']]
+          candidate, = output.glob('Pliuna-*' + suffix)
+          if not candidate.is_file() or not candidate.stat().st_size:
+              raise SystemExit('Empty or missing candidate')
+          with candidate.open('rb') as stream:
+              digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+          (output / 'SHA256SUMS').write_text(f'{digest}  {candidate.name}\n', encoding='utf-8', newline='\n')
+      - name: Keep tested manual candidate without publishing
+        if: success() && github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ matrix.os }}-${{ matrix.arch }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            ${{ runner.temp }}/pliuna-package/Pliuna-*.zip
+            ${{ runner.temp }}/pliuna-package/Pliuna-*.exe
+            ${{ runner.temp }}/pliuna-package/Pliuna-*.AppImage
+            ${{ runner.temp }}/pliuna-package/SHA256SUMS
       - name: Keep desktop failure evidence
         if: failure()
         uses: actions/upload-artifact@v4

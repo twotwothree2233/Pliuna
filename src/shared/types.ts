@@ -12,37 +12,55 @@ export type MaterialActivity = { task_id: string; registration: MaterialRegistra
   state: 'active' | 'settled' | 'missing' | 'task_gone' | 'unknown'; items: MaterialImportFact[] }
 export interface Task { id: string; title: string; state: 'active' | 'stopping' | 'stopped' | 'deleting'; revision: number }
 export type TaskDirectoryPhase = 'ready' | 'review' | 'running'
-export interface TaskListItem extends Task { archived: boolean; pinned: boolean; archived_at: number | null; phase: TaskDirectoryPhase; last_activity_at: string | null }
+export interface TaskListItem extends Task { archived: boolean; pinned: boolean; archived_at: number | null; phase: TaskDirectoryPhase; last_activity_at: string | null; progress?: { completed: number; total: number }; last_read_at?: number }
 export interface View { id: string; revision: number; state_revision: number; draft: Record<string, unknown>; bundle: Bundle; presentation: { html: string; css: string; error?: { code: string; message: string } }; chapter_manifest?: import('./contracts.generated').ChapterManifest }
 export interface Run { id: string; state: string; primary_reason: string | null; wait_reason?: string | null; budget_json?: string; source?: RunnerRun; message_id?: string | null; created_at?: string }
 export interface HarnessRunProjection extends Run {
   engine: 'harness'; request_id: string; message_id: string; missing_requirement_ids: string[]; preview?: { text: string }
+  activity?: { thinking: boolean; tools: { id: number; name: string; state: 'running' | 'done' | 'failed' }[] }
 }
-export interface HarnessTaskProjection { cursor: number; runs: HarnessRunProjection[] }
+export interface HarnessTaskProjection { cursor: number; runs: HarnessRunProjection[]; review_revision?: number; plan_revision?: number }
 export interface RecordEntry { id: string; kind: string; payload: Record<string, unknown>; created_at: string; owner?: ExecutionScope; delivery?: DeliveryRecord }
 export interface LatestMessages { request: Pick<RecordEntry, 'id' | 'kind' | 'created_at'> | null; reply: Pick<RecordEntry, 'id' | 'kind' | 'created_at'> | null }
-export type SourceRef = { key: string; task_id: string; resource_id: string; version: string; start_offset: number; end_offset: number; pdf?: { page: number; derived_resource_id: string; derived_version: string } }
-export type LearningSource = { label: string; text: string; original_pdf?: { resource_id: string; version: string; byte_length: number; page: number } }
-export interface TaskMessage {
+export type SourceLines = { line?: number; end_line?: number }
+export type SourceRef = SourceLines & { key: string; task_id: string; resource_id: string; version: string; start_offset: number; end_offset: number; pdf?: { page: number; derived_resource_id: string; derived_version: string } }
+export type LearningSource = SourceLines & { label: string; text: string; display_markup?: string; original_text?: Pick<SourceRef, 'resource_id' | 'version' | 'start_offset' | 'end_offset'>; original_pdf?: { resource_id: string; version: string; byte_length: number; page: number } }
+export interface ReplyVersion {
+  group_id: string; version_id: string; selected_version_id: string; ordinal: number; version_count: number
+  parent_version_id?: string; previous_version_id?: string; next_version_id?: string; question_id: string; group_sequence: number
+}
+export type VersionSelection = import('./study-home').StudyWrite & { type: 'host.messages.versions'; action: 'select'; task_id: string; group_id: string; version_id: string; expected_selection: string }
+export interface TaskMessage extends Partial<ReplyVersion> {
+  note_previews?: string[]
+  practice_previews?: string[]
+  skill_name?: string
+  retry_of?: string
   id: string; sequence: number; created_at: string; role: 'user' | 'assistant'; kind: string
   text: string; truncated: boolean; request_id: string | null; run_id: string | null; reply_to: string | null; reference_message_id: string | null
   execution?: Run
+  edit_parent_id?: string
   request_state?: MessageRequestState
   sources?: { key: string; label: string; page?: number }[]
+  source_keys?:string[]; citation_spans?:import('./learning-presentation').CitationSpan[]
   learning_object_id?: string
   learning_guidance_origin?: true
   delivery?: LearningDeliveryKind
   learning_fragment?: true
   learning_document_id?: string
+  quiz_only?: boolean
   learning_document_title?: string
   learning_document_block_id?: string
+  learning_selection?: LearningMaterialFocus
+  learning_selection_previews?: (string | null)[]
+  material_reference_names?: string[]
   learning_page?: { history_id: string; revision: number }
 }
 export interface MessageRequestState { id: string; state: string; code: string | null; format_blocked?: boolean; missing_requirement_ids?: string[] }
 export interface TaskMessagePage {
+  selected_groups?: string[]
   items: TaskMessage[]; older_cursor: string | null; update_cursor: string; more_updates: boolean
 }
-export interface TaskMessageText { text: string; next_cursor: string | null }
+export interface TaskMessageText extends Partial<ReplyVersion> { text: string; next_cursor: string | null }
 export type LearningFormFeedbackPage = TaskMessageText & { message_id: string }
 export type LearningFormFeedbackStatus = { answer_id: string; feedback: { message_id: string; request_id: string } | null; latest_request: LearningFeedbackProgress | null }
 export type ManagedAnswerSubmission = Extract<IpcRequest, { type: 'answer.submit' }>
@@ -50,13 +68,57 @@ export type ManagedAnswerReceipt = { answer_id: string; event_id: string; intent
 export type ManagedAnswerRetry = { state: 'retryable' }
   | { state: 'answer_accepted'; task_id: string; request_key: string; answer: ManagedAnswerReceipt }
   | { state: 'unavailable'; code: string; message: string }
+export interface HostCapabilities {
+  app_version: string
+  contract_version: 1
+  workspace_generation: string
+  runtime_epoch: string
+  features: { id: string; available: boolean; reason?: string }[]
+}
+export interface TaskContextUsage { tokens: number; estimated: boolean }
+export interface ThreadContextView {
+  task_id:string; thread_id:string; model_id:string; workspace_generation:string; revision:number; model_revision:number
+  phase:'empty'|'ready'|'running'|'compacting'|'degraded'|'unavailable'
+  capacity_tokens:number|null
+  projected:{ input_tokens:number|null; measurement:'tokenizer'|'estimate'|'reported'|'unknown'; remaining_input_tokens:number|null; includes_draft:false }
+  last_main:{ input_tokens:number|null; measurement:'reported'|'estimate'|'unknown'; cached_tokens:number|null; completed_at:number }|null
+  history:{ included_turns:number; summarized_turns:number; omitted_turns:number }
+  change_reason?:'append'|'reclaim'|'compaction'|'model'|'branch'|'permissions'|'reset'
+}
 export type HostMessageRequest =
+  | { type:'host.thread.context'; task_id:string; thread_id:string; model_id:string; expected_epoch:string; workspace_generation:string; model_revision?:number }
+  | { type: 'host.task.context'; task_id: string; model_id: string }
+  | import('./skill-package').SkillTransfer
+  | import('./skill-package').SkillRequest
+  | { type:'host.application'; action:'reveal_data'|'check_update' }
+  | { type:'host.messages.clear'; action:'preview'; scope:'workspace' }
+  | (import('./study-home').StudyWrite & { type:'host.messages.clear'; action:'confirm'; preview_id:string; confirm:true })
+  | { type:'host.workspace.archive'; action:'inspect' }
+  | { type:'host.workspace.archive'; action:'export'; token:string }
+  | { type:'host.workspace.archive'; action:'restore'; token:string; preview_id:string; confirm_replace:true }
+  | import('./study-home').StudyRequest
+  | import('./annotations').AnnotationRequest
+  | import('./annotations').NoteRequest
+  | import('./annotations').NoteAssistRequest
+  | import('./cards').CardRequest
+  | import('./card-flow').CardFlowRequest
+  | import('./library').LibraryRequest
+  | import('./library').ProcessRequest
+  | import('./library').JobRequest
+  | import('./learning-presentation').LearningLinksRequest
+  | import('./library').LibraryImport
+  | import('./mistakes').MistakeRequest
+  | import('./mistakes').MistakeAssistRequest
+  | import('./card-drafts').CardDraftRequest
+  | { type: 'host.capabilities' }
   | LearningHelpRequest
   | LearningPresentationRequest
   | LearningPracticeRequest
   | LearningReadingRequest
   | LearningContinuityRequest
+  | import('./learning-practice').BankRequest
   | { type: 'host.learning.materials'; task_id: string; before?: number; request_id?: string; material_id?: string }
+  | (import('./study-home').StudyWrite & { type: 'host.learning.material.delete'; task_id: string; document_id: string; version: string; confirm: true })
   | { type: 'host.learning.material.source'; task_id: string; material_id: string; source_key: string }
   | { type: 'host.learning.material.help'; task_id: string; focus: LearningMaterialFocus; purpose?: MaterialHelpPurpose; model_config_id?: string; candidate_id?: string; operation_key?: string }
   | { type: 'host.learning.request' | 'host.learning.request.abandon'; task_id: string; request_key: string; expected_epoch: string }
@@ -64,6 +126,10 @@ export type HostMessageRequest =
   | { type: 'host.learning.form-feedback'; task_id: string; answer_id: string; message_id?: string; cursor?: string }
   | { type: 'host.learning.form-feedback.status'; task_id: string; answer_id: string }
   | { type: 'host.messages.page'; task_id: string; before?: string; after?: string }
+  | VersionSelection
+  | { type: 'host.messages.versions'; action: 'list'; task_id: string; group_id: string; version_id?: string }
+  | (import('./study-home').StudyWrite & { type: 'host.messages.thread'; task_id: string; expected_thread: string } & (
+      { action?: undefined; target?: string } | { action: 'rename'; target: string; title: string } | { action: 'delete'; target: string; confirm: true }))
   | { type: 'host.messages.read'; task_id: string; message_id: string; cursor?: string }
   | { type: 'host.learning.source'; task_id: string; message_id: string; source_key: string }
 export interface RunnerFinalAnswer {
@@ -116,6 +182,9 @@ export interface Snapshot {
   harness?: HarnessTaskProjection
   task_archived?: boolean
   message_requests?: MessageRequestState[]
+  history_reset?:string
+  agent_thread?: string
+  agent_threads?: { id: string; title: string | null; ordinal: number; updated: string }[]
   runtime_epoch: string; workspace_generation?: string; task: Task; surface: { id: string; revision: number; layout?: { slots: { id: string; groups: { id: string; type: string; views: string[]; gap?: string; align?: string; column_weights?: number[] }[] }[] } }; views: View[];
   view_page?: { offset: number; limit: number; total: number };
   task_data: { items: { id: string; revision: number }[]; total: number };
@@ -148,9 +217,16 @@ export type ExportRequest = { type: 'export.answers'; task_id: string; cursor?: 
   | { type: 'export.save'; task_id: string; operation_id: string; partial: boolean }
   | { type: 'export.resolve'; task_id: string; operation_id: string; acknowledge: boolean }
 export type HostRequest = ExecutionFlowQuery | { type: 'host.views.locate'; task_id: string; view_id: string; revision: number } | { type: 'host.learning.view'; task_id: string; history_id: string; revision: number } | IpcRequest | HostModelRequest | HostPluginRequest | ExportRequest | HostMessageRequest | { type: 'host.harness.events'; task_id: string; after?: { runtime_epoch: string; cursor: number } } | { type: 'host.messages.latest' | 'host.task.usage'; task_id: string } | { type: 'host.run.activity' | 'host.run.usage'; task_id: string; run_id: string } | { type: 'host.run.accounting'; task_id: string; run_id: string; cursor?: string } | { type: 'host.run.results'; task_id: string; run_id: string; offset: number } | { type: 'host.views.page'; task_id: string; offset: number; expected_revision: number } | { type: 'host.tasks' } | { type: 'host.cache.clear' } | { type: 'host.directory.clear' } | { type: 'host.directory.lookup'; base_url: string; provider_id: string; wire_model_id: string; refresh: boolean }
+  | { type: 'host.run.timeline'; task_id: string; run_id: string; after: number }
+export interface RunTimeline {
+  items: { cursor: number; kind: string; created_at: number; tool: string | null; status: string | null }[]
+  next: number | null
+}
 export type HostResponse = { ok: true; data: unknown } | { ok: false; error: { code: string; message: string; requestDispatch?: 'not_dispatched' | 'unknown'; diagnostic?: import('./input-diagnostic').InputDiagnostic } }
 export interface Bridge {
+  setLanguage?(language: 'en' | 'zh-CN'): void
   readonly platform: string; readonly transport?: 'desktop' | 'web'
+  dropHandles?(files: File[]): Promise<string[]>
   request(request: HostRequest, receiptCaller?: string): Promise<HostResponse>
   cancelReceipt(caller: string): void
 }

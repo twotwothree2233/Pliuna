@@ -110,6 +110,7 @@ function contentBundle({ title, body_markdown, paragraphs = [], question }: Lear
 
 /** Shares the managed view commit path without planning or binding source quotas. */
 export function workspacePageTools(args: {
+  allowFinalPage?: boolean
   db: Database.Database; kernel: HarnessKernel; run: HarnessRun; work: HarnessWork; host: LearningPublicationHost;
   sourceRefs(): ReadonlyMap<string, SourceRef>; checkSources(sources: SourceRef[]): void;
   availableResource(id: string): boolean;
@@ -162,7 +163,9 @@ export function workspacePageTools(args: {
     }),
   }
   return [commitTool, {
-    definition: tool(publishTool, 'Publish independent managed pages in one transaction. Choose stable page keys.', {
+    definition: tool(publishTool, args.allowFinalPage
+      ? 'Publish independent pages atomically. For static pages use slot, title and body_markdown. When publication completes the request, call alone with after=finish. Otherwise continue.'
+      : 'Publish independent managed pages in one transaction. Choose stable page keys.', {
       expected_surface_revision: { type: 'integer', minimum: 0 }, pages: { type: 'array', minItems: 1, items: { oneOf: [
         { type: 'object', additionalProperties: false, required: ['slot', 'bundle'], properties: { slot: deliveryKey, bundle: managedPageInput, source_keys } },
         { type: 'object', additionalProperties: false, required: ['slot', 'title'], anyOf: [{ required: ['body_markdown'] }, { required: ['question'] }],
@@ -170,7 +173,8 @@ export function workspacePageTools(args: {
       ] } },
     }, ['pages']),
     refreshResult: true,
-    contract: { version: 1, effect: 'content-write', delivery: { location: 'Each independent page opens from its own page entry, outside the learning material directory.', receiptOnly: true },
+    contract: { version: args.allowFinalPage ? 2 : 1, effect: 'content-write', delivery: { location: 'Each independent page opens from its own page entry, outside the learning material directory.',
+      ...(args.allowFinalPage ? { finishOnlyAlone: true as const } : { receiptOnly: true as const }) },
       evidence: value => ({ state: 'confirmed', results: (value as PublishedLearningPages).pages.map(page => ({
       kind: 'content-page', id: page.history_id, version: page.view_revision, locator: page.view_id,
     })) }) },

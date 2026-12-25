@@ -10,17 +10,36 @@ export class MaterialSources {
   private active=false
   private admitting?: { task: string; registration: MaterialRegistration }
   constructor(private call:(r:Row)=>Promise<any>,private choose:()=>Promise<string[]>){}
+  async standalone(paths?: string[]) {
+    const files = paths ?? await this.choose()
+    if (files.length > 50) throw Error('IMPORT_BATCH_LIMIT')
+    let remaining = 16 * 1024 * 1024
+    return files.map(path => {
+      const fd = openRegularFileSync(path)
+      try {
+        const before = regularFile(fileFstatSync(fd))
+        if (before.size > remaining) throw Error('IMPORT_TOO_LARGE')
+        const body = Buffer.alloc(before.size)
+        const received = fs.readSync(fd, body, 0, body.length, 0)
+        const after = fileFstatSync(fd)
+        if (received !== before.size || before.ctimeMs !== after.ctimeMs || before.size !== after.size) throw Error('IMPORT_SOURCE_CHANGED')
+        remaining -= received
+        const display_name = basename(path).slice(0,200)
+        return { display_name, body: body.toString('base64'), textual: isTextMaterialName(display_name) }
+      } finally { fs.closeSync(fd) }
+    })
+  }
   isAdmitting(task: string, registration: MaterialRegistration): boolean {
     const admission = this.admitting, pending = admission?.registration
     return admission?.task === task && pending?.batch_id === registration.batch_id &&
       pending.expected_epoch === registration.expected_epoch && pending.workspace_generation === registration.workspace_generation
   }
-  async start(r:Row):Promise<any>{
+  async start(r:Row, dropped?: string[]):Promise<any>{
     if(this.active)throw Error('IMPORT_BUSY')
     this.active=true
     this.admitting = { task: r.task_id, registration: r.registration }
     try{
-      const files=r.type==='material.pick'?await this.choose():[]
+      const files=r.type==='material.pick'?dropped ?? await this.choose():[]
       if(r.type==='material.pick'&&!files.length){this.active=false;return {cancelled:true,items:[]}}
       if(files.length>50)throw Error('IMPORT_BATCH_LIMIT')
       const sources=r.type==='material.text'?[{name:r.display_name,text:r.text,path:null}]:files.map(path=>({name:basename(path).slice(0,200),path,text:null}))

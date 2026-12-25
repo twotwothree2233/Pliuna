@@ -3,7 +3,6 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-// @ts-expect-error Standalone package structure verifier.
 import { verifyDesktop } from '../../scripts/verify-desktop.mjs'
 
 const packaged = process.env.PLIUNA_PACKAGED_OUTPUT ? verifyDesktop(process.env.PLIUNA_PACKAGED_OUTPUT) : undefined
@@ -31,22 +30,24 @@ test('starts without calculation, creates a task and restores it on the native d
   try {
     page = await app.firstWindow()
     expect(page.url()).toMatch(/^file:/)
+    expect(new URL(page.url()).searchParams.has('shell')).toBe(false)
+    await expect(page.locator('.app.shell')).toHaveCount(1)
     await expect(page).toHaveTitle('Pliuna')
     expect(await app.evaluate(({ app }) => app.getName())).toBe('Pliuna')
     expect(await page.evaluate(() => window.pliuna.platform)).toBe(process.platform)
-    expect(await page.locator('.app').evaluate(element => element.classList.contains('native-mac'))).toBe(process.platform === 'darwin')
+    await expect(page.locator('.native-mac, .titlebar')).toHaveCount(0)
     await runtimeReady(page)
     await page.getByRole('button', { name: '创建第一个任务', exact: true }).click()
     await page.getByLabel('任务名称').fill('跨平台启动测试')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
-    await expect(page.getByRole('button', { name: /跨平台启动测试/ })).toBeVisible()
+    await expect(page.locator('.task-row', { hasText: '跨平台启动测试' })).toBeVisible()
     await expect(page.getByRole('dialog', { name: '新建任务', exact: true })).toBeHidden()
     expect(await readFile(join(root, 'user data', 'restore-established'), 'utf8')).toBe(process.platform === 'win32' ? 'restore-v6\n' : 'restore-v5\n')
     expect(await readFile(join(root, 'user data', 'gc-established'), 'utf8')).toBe(process.platform === 'win32' ? 'gc-v2\n' : 'gc-v1\n')
     const maintenance = await page.evaluate(() => window.pliuna.request({ type: 'maintenance.status' }))
     await writeFile(test.info().outputPath('desktop-status.json'), JSON.stringify(maintenance, null, 2) + '\n')
     expect(maintenance).toMatchObject(healthyMaintenance)
-    await expect(page.getByTitle(/^新建任务（/)).toBeEnabled()
+    await expect(page.getByRole('button', { name: '新建学习任务' })).toBeEnabled()
     await page.keyboard.press('ControlOrMeta+n')
     const title = page.getByLabel('任务名称')
     await expect(title).toBeVisible()
@@ -57,7 +58,7 @@ test('starts without calculation, creates a task and restores it on the native d
     await expect(page.getByRole('dialog', { name: '新建任务', exact: true })).toBeHidden()
     await page.keyboard.press('ControlOrMeta+,')
     await expect(page.getByRole('dialog', { name: '应用设置', exact: true })).toBeVisible()
-    await page.getByRole('button', { name: '外观', exact: true }).click()
+    await page.getByRole('dialog', { name: '应用设置' }).getByRole('button', { name: '外观', exact: true }).click()
     await expect(page.getByRole('heading', { name: '外观', exact: true })).toBeVisible()
     await page.screenshot({ path: test.info().outputPath('pliuna-settings-appearance.png') })
     await page.getByRole('radio', { name: '110%', exact: true }).check()
@@ -65,10 +66,11 @@ test('starts without calculation, creates a task and restores it on the native d
     await app.close()
     app = await launch(); page = await app.firstWindow()
     await runtimeReady(page)
-    await expect(page.getByRole('button', { name: /跨平台启动测试/ })).toBeVisible()
+    await expect(page.locator('.task-row', { hasText: '跨平台启动测试' })).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.style.getPropertyValue('--text-scale'))).toBe('1.1')
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setSize(390, 650))
-    await expect(page.getByRole('button', { name: '设置', exact: true })).toBeVisible()
+    await page.getByLabel('任务工具').click()
+    await expect(page.getByRole('button', { name: '应用设置', exact: true })).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
     await page.keyboard.press('ControlOrMeta+,')
     await expect(page.getByRole('dialog', { name: '应用设置', exact: true })).toBeVisible()

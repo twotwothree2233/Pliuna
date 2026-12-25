@@ -1,3 +1,5 @@
+import { inspectRequest } from '../helpers/agent-ui'
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test, type ElectronApplication } from '@playwright/test'
 import { createRequire } from 'node:module'
@@ -10,6 +12,8 @@ import type { HostResponse, Snapshot } from '../../src/shared/types'
 import type { PracticeReceipt, PracticeState } from '../../src/shared/learning-practice'
 import type { LearningFragment, LearningMaterialPage, MaterialQuestion } from '../../src/shared/learning-presentation'
 import type { FlowDetail } from '../../src/shared/execution-flow'
+import { annotationProjection } from '../../src/runtime/learning/annotation-projection'
+import { anchorFor, type Annotation, type Resolution } from '../../src/shared/annotations'
 import { frame, modelServer, toolStream, textStream } from '../helpers/model-server'
 
 test('keeps published learning material in the center across desktop and two Web clients', async ({}, info) => {
@@ -84,7 +88,7 @@ test('keeps published learning material in the center across desktop and two Web
         return textStream(response, sidebarPracticeReply)
       }
       if (submitted === failedPracticeAnswer) { practiceCalls.failed++; response.writeHead(401).end(); return }
-      return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: answer.original_question.question.startsWith('Which') ? 'Feedback stays with the original scale.' : 'Your interpretation uses the right comparison.' }, '', 'practice-feedback')
+      return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', ...(answer.submission === 'submitted' && !answer.original_question.choices ? { attempt_result: 'partial' } : {}), text: answer.original_question.question.startsWith('Which') ? 'Feedback stays with the original scale.' : 'Your interpretation uses the right comparison.' }, '', 'practice-feedback')
     }
     const prep = body.messages.find((item: { content?: string }) => item.content?.startsWith('{"learning_target"'))?.content
     if (prep && JSON.parse(prep).learning_target === 'hint') return lastTurnMessage?.tool_call_id === 'help-candidate' ? textStream(response, '')
@@ -99,7 +103,7 @@ test('keeps published learning material in the center across desktop and two Web
       }, '', 'rewrite-matrix-question')
       return toolStream(response, 'content_read', revisedExercise, '', 'read-matrix-question')
     }
-    if (['First', 'Selected source', '{"learning_goal":null}'].includes(goal) && (lastTurnMessage?.role === 'user' ||
+    if (['First', 'Selected source', '{"action":"continue_task"}'].includes(goal) && (lastTurnMessage?.role === 'user' ||
       ['list-learning-library', 'read-learning-library'].includes(lastTurnMessage?.tool_call_id))) {
       const last = lastTurnMessage
       if (last.role === 'user') return toolStream(response, 'list_request_materials', {}, '', 'list-learning-library')
@@ -112,7 +116,7 @@ test('keeps published learning material in the center across desktop and two Web
         return toolStream(response, 'read_request_material', { material_key: chosen.material_key }, '', 'read-learning-library')
       }
       materialReads.push(receipt.data.text)
-      input = goal === '{"learning_goal":null}' ? 'From sources' : goal
+      input = goal === '{"action":"continue_task"}' ? 'Next step' : goal
     }
     if (input === 'Which example did you mean?') return toolStream(response, 'deliver_learning_reply', { delivery: 'clarification', text: `## Which example?\n\nDo you mean the first or the second example? ${'I can revise either example and preserve the other. '.repeat(5)}The originals are still available.` })
     if (input === 'Wait for a section choice across restart') return toolStream(response, 'deliver_learning_reply', {
@@ -132,7 +136,8 @@ test('keeps published learning material in the center across desktop and two Web
     }
     if (input === 'I do not understand this' && revision) {
       submittedMaterial = JSON.parse(body.messages.find((message: { content?: string }) => message.content?.startsWith('{"delivery_context"'))?.content ?? '{}').delivery_context?.current_material?.document_id
-      expect(body.messages.some((message: { content?: string }) => message.content?.includes(JSON.stringify(revision)))).toBe(true)
+      const context = body.messages.find((message: { content?: string }) => message.content?.startsWith('{"delivery_context"'))
+      expect(JSON.parse(context.content).delivery_context.selected_paragraph).toMatchObject(revision)
       return toolStream(response, 'deliver_learning_reply', { delivery: 'clarification', text: 'Should I explain here or replace the selected paragraph?', after: 'wait_for_answer' }, '', 'clarification')
     }
     if (revision && lastTurnMessage?.tool_call_id === 'clarification') {
@@ -236,30 +241,6 @@ test('keeps published learning material in the center across desktop and two Web
   const unpack = <T>(response: HostResponse) => { if (!response.ok) throw Error(response.error.code); return response.data as T }
   const callWeb = async <T,>(input: HostRequest) => unpack<T>(await web(input))
   const web = (input: HostRequest) => fetch(`${origin}/_pliuna/request`, { method: 'POST', headers: { Origin: origin, 'Content-Type': 'application/json' }, body: JSON.stringify(input) }).then(response => response.json() as Promise<HostResponse>)
-  const flowRow = async (page: Awaited<ReturnType<ElectronApplication['firstWindow']>>, requestId: string, recent = false) => {
-    await page.getByRole('tab', { name: '执行流程', exact: true }).click()
-    const row = page.locator(`[data-flow-request="${requestId}"]`)
-    const expand = row.locator('[data-flow-control="expand"]')
-    const board = page.getByRole('region', { name: '执行流程', exact: true })
-    await expect(board.getByRole('heading', { name: /最近结束/ })).toBeVisible()
-    const back = board.getByRole('button', { name: '返回最近结束首页', exact: true })
-    if ((recent || !(await expand.isVisible())) && await back.isVisible()) {
-      await back.click()
-      await expect(back).toHaveCount(0)
-    }
-    const next = board.getByRole('button', { name: '下一页最近结束请求', exact: true })
-    for (let pageCount = 0; !recent && pageCount < 4 && !(await expand.isVisible()) && await next.isVisible(); pageCount++) {
-      const ended = board.getByRole('region', { name: /最近结束/ }).locator('[data-flow-request]')
-      const keys = () => ended.evaluateAll(rows => rows.map(element => element.getAttribute('data-flow-request')).join(','))
-      const previous = await keys()
-      await next.click()
-      await expect.poll(keys).not.toBe(previous)
-    }
-    await expect(expand).toBeVisible()
-    if (await expand.getAttribute('aria-expanded') !== 'true') await expand.click()
-    await expect(row.getByRole('button', { name: '执行记录', exact: true })).toBeVisible()
-    return row
-  }
   try {
     app = await launch()
     const desktop = await app.firstWindow()
@@ -284,7 +265,7 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(field).toBeFocused()
     await expect(main.locator('textarea')).toHaveCount(0)
     await expect(main.locator('[data-material-id]')).toHaveCount(0)
-    await desktop.getByRole('tab', { name: '材料', exact: true }).click()
+    await openWorkspaceTab(desktop, '材料')
     await main.getByRole('button', {name: '粘贴文本'}).click()
     await main.getByLabel('材料名称').fill('Scale notes')
     await main.getByLabel('添加为材料的文本').fill('A reference interval contains eight divisions.')
@@ -295,7 +276,7 @@ test('keeps published learning material in the center across desktop and two Web
     await expect.poll(async () => (await library()).items.filter(item => item.state === 'success').map(item => item.display_name).sort()).toEqual(['Scale notes','Second source'])
     const other = await transport<{ task: { id: string } }>({ type: 'task.create', title: 'Other material library' }, webB)
     await transport({ type: 'material.text', task_id: other.task.id, display_name: 'Other task material', text: 'This material is out of scope.' }, webB)
-    await expect(right.getByRole('button', { name: '从资料开始' })).toBeEnabled()
+    await expect(right.getByRole('button', { name: '启动 Agent' })).toBeEnabled()
     await field.fill('First'); await right.getByRole('button', { name: '发送消息' }).click()
     const materialQuery = { type: 'host.learning.materials', task_id } as const
     await expect.poll(async () => (await transport<LearningMaterialPage>(materialQuery)).materials.length).toBe(0)
@@ -369,12 +350,10 @@ test('keeps published learning material in the center across desktop and two Web
     expect(materialReads).toEqual(['A reference interval contains eight divisions.'])
     await expect(desktop.getByText('DRAFT_NEVER_VISIBLE')).toHaveCount(0)
     await expect(right.locator('.agent-activity-strip, .agent-state-footer, .agent-tabs')).toHaveCount(0)
-    const startGuidance = right.getByRole('button', { name: '开始辅导', exact: true })
+    await expect(right.getByRole('button', { name: '开始辅导', exact: true })).toHaveCount(0)
     await expect(right.getByRole('button', { name: '回复选项' })).toHaveCount(0)
-    await startGuidance.press('Enter')
-    await expect(right.getByRole('combobox', { name: '新学习问题' })).toBeVisible()
+    await field.focus()
     await expect(field).toBeFocused()
-    await right.getByRole('button', { name: '取消绑定', exact: true }).click()
     const materialsBeforeReply = await transport<LearningMaterialPage>(materialQuery)
     await field.fill(sidebarInput); await right.getByRole('button', { name: '发送消息' }).click()
     const request = right.getByRole('article', { name: '学习请求' }).filter({ hasText: 'End of my request.' })
@@ -392,6 +371,53 @@ test('keeps published learning material in the center across desktop and two Web
     revision = { document_id: firstDocument.document_id, version: firstDocument.version, block_id: 'block-1' }
     const article = main.locator(`[data-material-id="${revision.document_id}"]`), block = article.locator('[data-learning-block="block-1"]')
     await expect(article.getByRole('heading', { name: 'Continue reading' })).toBeVisible()
+    const progressHost = await transport<{ workspace_generation: string; runtime_epoch: string }>({ type: 'host.capabilities' }, webA)
+    const originalLesson = await transport<LearningFragment>({ type: 'host.learning.fragment', task_id, material_id: firstDocument.document_id }, webA)
+    const projection = annotationProjection(originalLesson)
+    const anchor = anchorFor(projection, { block_id: 'block-1', offset: projection.text.indexOf('This neighboring') }, { block_id: 'block-2', offset: 16 })!
+    expect(anchor.quote).toContain('Continue reading')
+    const annotationBase = { type: 'host.learning.annotation', task_id } as const
+    const annotationKey = () => ({ ...annotationBase, operation_key: randomUUID(), expected_epoch: progressHost.runtime_epoch, workspace_generation: progressHost.workspace_generation })
+    const mark = { ...annotationKey(), action: 'create', anchor, color: 'g', note: 'first' } as const
+    await expect(transport({ ...mark, anchor: { ...anchor, quote: 'forged' } }, webA)).rejects.toThrow('SOURCE_STALE')
+    const createdMark = await transport<{ annotation: Annotation }>(mark, webA)
+    expect(await transport(mark, webB)).toEqual(createdMark)
+    const markId = createdMark.annotation.id
+    const changeMark = { ...annotationKey(), action: 'update', id: markId, expected_revision: 1, patch: { note: 'another window' } } as const
+    expect(await transport(changeMark, webB)).toMatchObject({ revision: 2 })
+    await expect(transport({ ...changeMark, ...annotationKey(), patch: { note: 'stale' } }, webA)).rejects.toThrow('REVISION_CONFLICT')
+    expect(await transport({ ...annotationBase, action: 'list', color: 'g', has_note: true }, webA)).toMatchObject({ items: [{ id: markId, note: 'another window' }] })
+    const cardKey = () => ({ operation_key: randomUUID(), expected_epoch: progressHost.runtime_epoch, workspace_generation: progressHost.workspace_generation })
+    const draftCard = { annotation_id: markId, revision: 2, front: 'What is the reference?', back: anchor.quote }
+    const commitCard = { type: 'host.learning.card', task_id, action: 'commit', items: [draftCard], ...cardKey() } as const
+    await expect(transport({ ...commitCard, items: [draftCard, { ...draftCard, revision: 1 }] }, webA)).rejects.toThrow('REVISION_CONFLICT')
+    expect(await transport({ ...annotationBase, action: 'list', has_card: true }, webB)).toMatchObject({ items: [] })
+    const createdCards = await transport<{ card_ids: string[] }>({ ...commitCard, items: [draftCard] }, webA)
+    expect(await transport({ ...commitCard, items: [draftCard] }, webB)).toEqual(createdCards)
+    expect(await transport({ ...annotationBase, action: 'list', has_card: true }, webB)).toMatchObject({ items: [{ id: markId, card_ids: createdCards.card_ids }] })
+    const flow = 'host.learning.card_flow'
+    const ticket = await transport<import('../../src/shared/card-flow').FlowSnapshot>({ type: flow, action: 'open', ...cardKey() }, webA)
+    expect(await transport({ type: flow, action: 'get' }, webB)).toMatchObject({ current: { item_id: ticket.current!.item_id } })
+    const score = { type: flow, action: 'rate', task_id, expected_flow_revision: ticket.flow_revision, item_id: ticket.current!.item_id,
+      card_id: ticket.current!.card_id, expected_revision: 1, rating: 1, elapsed_ms: 0, active_ranges: [], ...cardKey() } satisfies HostRequest
+    const outcomes = await Promise.allSettled([transport(score, webA), transport({ ...score, ...cardKey() }, webB)])
+    expect(outcomes.filter(outcome => outcome.status === 'fulfilled')).toHaveLength(1)
+    expect(String(outcomes.find(outcome => outcome.status === 'rejected')?.reason)).toContain('REVISION_CONFLICT')
+    expect(await transport({ type: 'host.learning.review', action: 'history', task_id, card_id: score.card_id }, webB)).toMatchObject({ items: [{ item_id: score.item_id, rating: 1 }] })
+    const progressQuery = { type: 'host.learning.reading', action: 'progress', task_id, document_id: firstDocument.document_id, version: firstDocument.version } as const
+    const sectionKey = (name: string) => article.getByRole('heading', { name, exact: true }).evaluate(node =>
+      JSON.stringify([node.closest<HTMLElement>('[data-learning-block]')!.dataset.learningBlock, node.getAttribute('data-learning-section')]))
+    const changedKey = await sectionKey('Published First'), unchangedKey = await sectionKey('Continue reading')
+    const complete = { ...progressQuery, action: 'complete', section_key: changedKey, expected_revision: 0, operation_key: randomUUID(),
+      expected_epoch: progressHost.runtime_epoch, workspace_generation: progressHost.workspace_generation } as const
+    expect(await transport(progressQuery, webB)).toMatchObject({ total: 5, revision: 0, completed_keys: [] })
+    const completionReceipt = await transport(complete, webA)
+    expect(completionReceipt).toMatchObject({ revision: 1, completed_keys: [changedKey] })
+    expect(await transport(complete, webB)).toEqual(completionReceipt)
+    const concurrent = { ...complete, section_key: unchangedKey, operation_key: randomUUID() }
+    await expect(transport(concurrent, webB)).rejects.toThrow('REVISION_CONFLICT')
+    expect(await transport({ ...concurrent, expected_revision: 1 }, webB)).toMatchObject({ revision: 2, completed_keys: [changedKey, unchangedKey] })
+    expect(await transport({ ...complete, operation_key: randomUUID(), expected_revision: 2 }, webA)).toMatchObject({ revision: 2 })
     const directory = main.getByRole('navigation', { name: '学习材料目录' })
     const currentFirst = directory.getByRole('button', { name: 'First', exact: true })
     await materialLink('First').click()
@@ -439,15 +465,11 @@ test('keeps published learning material in the center across desktop and two Web
     const selected = block.getByText('The word failed is part of this lesson.', { exact: true })
     revision!.fragment_id = await selected.getAttribute('data-learning-edit-fragment') ?? undefined
     expect(revision!.fragment_id).toBe('paragraph:3')
-    await selected.evaluate(node => {
-      const range = document.createRange(), selection = window.getSelection()!
-      range.selectNodeContents(node)
-      selection.removeAllRanges()
-      selection.addRange(range)
-    })
-    await block.getByRole('button', { name: '追问：Published First' }).click()
+    await expect(block.getByText(/^(追问这段|补充材料)$/)).toHaveCount(0)
+    await selected.click({ button: 'right' })
+    await desktop.getByRole('menuitem', { name: '引用', exact: true }).click()
     await expect(field).toBeFocused()
-    await expect(right.getByText('追问：Published First · 第 3 行', { exact: true })).toBeVisible()
+    await expect(right.locator('.passage-chip').getByText('Published First · 第 3 行', { exact: true })).toBeVisible()
     await field.fill('I do not understand this'); await right.getByRole('button', { name: '发送消息' }).click()
     const destinationQuestion = 'Should I explain here or replace the selected paragraph?'
     const destinationCard = right.getByRole('article', { name: 'Agent 需要确认' }).filter({ hasText: destinationQuestion })
@@ -464,6 +486,15 @@ test('keeps published learning material in the center across desktop and two Web
     const top = await unchanged.evaluate(node => node.getBoundingClientRect().top)
     applyRevision()
     await expect(block.getByText('The new explanation uses', { exact: false })).toBeVisible()
+    const revisedFirst = (await transport<LearningMaterialPage>(materialQuery)).materials.find(item => item.document_id === firstDocument.document_id)!
+    await expect(transport({ ...complete, operation_key: randomUUID(), expected_revision: 2 }, webB)).rejects.toThrow('SOURCE_STALE')
+    expect(await transport({ ...progressQuery, version: revisedFirst.version }, webA)).toMatchObject({ revision: 2, completed_keys: [unchangedKey] })
+    await expect(transport({ ...mark, ...annotationKey() }, webB)).rejects.toThrow('SOURCE_STALE')
+    const relocation = await transport<Resolution>({ ...annotationBase, action: 'resolve', id: markId, target_version: revisedFirst.version }, webB)
+    expect(relocation.state).toBe('exact')
+    expect(await transport({ ...annotationBase, action: 'get', id: markId }, webA)).toMatchObject({ revision: 2, anchor })
+    expect(await transport({ ...annotationKey(), action: 'reanchor', id: markId, expected_revision: 2, anchor: relocation.candidates[0]! }, webA))
+      .toMatchObject({ revision: 3, annotation: { note: 'another window', anchor: { version: revisedFirst.version, quote: anchor.quote } } })
     await expect(block.getByRole('heading', { name: 'Published First' })).toBeVisible()
     await expect(block.getByText('This neighboring paragraph stays exactly as written.', { exact: true })).toBeVisible()
     await expect(unchanged).toBeFocused()
@@ -473,10 +504,10 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(right.getByText('The new explanation uses', { exact: false })).toHaveCount(0)
     const tasksOpen = await desktop.locator('#toggle-left').getAttribute('aria-expanded')
     await desktop.setViewportSize({ width: 680, height: 760 })
-    await desktop.locator('.workspace-mobile-nav').getByRole('button', { name: /Agent/ }).click()
+    await desktop.locator('.shell-bottom').getByRole('button', { name: /Agent/ }).click()
     await expect(field).toBeVisible()
     expect(await right.locator('.agent-state-scroll[data-agent-view="chat"]').evaluate(thread => thread.scrollWidth <= thread.clientWidth)).toBe(true)
-    const send = right.getByRole('button', { name: '从资料开始' })
+    const send = right.getByRole('button', { name: '启动 Agent' })
     await expect(send).toBeInViewport({ ratio: 1 })
     expect(await send.evaluate(button => {
       const bounds = button.getBoundingClientRect(), composer = button.closest('form')!.getBoundingClientRect()
@@ -514,11 +545,11 @@ test('keeps published learning material in the center across desktop and two Web
     expect(materialReads.at(-1)).toBe('The second scale uses a different origin.')
     const removed = (await library()).items.find(item => item.display_name === 'Second source')!
     await transport({ type: 'material.delete', task_id, resource_id: removed.resource.id, confirm: true }, webB)
-    await right.getByRole('button', { name: '从资料开始' }).click()
-    await materialLink('From sources').click()
-    await expect(main.getByRole('heading', { name: 'Published From sources' })).toBeVisible()
+    await right.getByRole('button', { name: '启动 Agent' }).click()
+    await materialLink('Next step').click()
+    await expect(main.getByRole('heading', { name: 'Published Next step' })).toBeVisible()
     await currentFirst.click()
-    expect(observedScopes.get('{"learning_goal":null}')).toEqual(['Scale notes'])
+    expect(observedScopes.get('{"action":"continue_task"}')).toEqual(['Scale notes'])
     const choice: MaterialQuestion = { document_id: firstDocument.document_id, block_id: 'block-3', question_revision: 1 }
     const free = { ...choice, block_id: 'block-4' }
     const practice = (question: MaterialQuestion, page = desktop) => transport<PracticeState>({ type: 'host.learning.practice', task_id, question, action: 'view' }, page)
@@ -529,7 +560,7 @@ test('keeps published learning material in the center across desktop and two Web
     await expect.poll(async () => (await practice(choice, webA)).draft?.response).toEqual({ choice: 1 })
     expect((await practice(choice, webA)).attempts).toHaveLength(0)
     await choiceRegion.getByRole('radio', { name: 'The first' }).check()
-    await materialLink('From sources').click(); await currentFirst.click()
+    await materialLink('Next step').click(); await currentFirst.click()
     await expect(choiceRegion.getByRole('radio', { name: 'The first' })).toBeChecked()
     await choiceRegion.getByRole('radio', { name: 'The second' }).check()
     await choiceRegion.getByText('题目帮助').click()
@@ -577,7 +608,7 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(freeInput).toHaveValue(nextDraft)
     await expect(choiceRegion.getByRole('radio', { name: 'The first' })).toBeChecked()
     await expect.poll(async () => (await practice(free)).attempts.filter(item => item.kind === 'formal')).toEqual([
-      expect.objectContaining({ answer_id: expect.any(String), response: { text: freeAnswer }, feedback: 'Your interpretation uses the right comparison.' }),
+      expect.objectContaining({ answer_id: expect.any(String), response: { text: freeAnswer }, assessment: expect.objectContaining({ result: 'partial' }), feedback: 'Your interpretation uses the right comparison.' }),
     ])
     const [matrixAnswer] = (await practice(free)).attempts.filter(item => item.kind === 'formal')
     const matrixAttempt = async (client = desktop) => (await practice(free, client)).attempts.filter(item => item.answer_id === matrixAnswer!.answer_id)
@@ -596,6 +627,7 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(matrixCard).toContainText(matrixAnswer!.feedback!)
     newer.release(); await expect.poll(async () => (await status(newer.request_id)).run_state).toBe('completed')
     older.release(); await expect.poll(async () => (await status(older.request_id)).run_state).toBe('completed')
+    expect(await matrixAttempt()).toMatchObject([{ assessment: { result: 'partial', reason: 'Confirmed matrix feedback: newer.' } }])
     for (const mode of ['sidebar', 'quiet', 'cancel'] as const) {
       const next = await feedbackRequest(mode, webA)
       await expect.poll(() => matrixAttempt(webB)).toEqual([expect.objectContaining({ request_id: next.request_id, in_progress: true,
@@ -616,7 +648,7 @@ test('keeps published learning material in the center across desktop and two Web
       await expect(matrixCard).toContainText('反馈请求待本人确认')
       await expect(matrixCard).toContainText('Confirmed matrix feedback: newer.')
       await matrixCard.getByRole('button', { name: '查看待确认反馈请求' }).click()
-      const queue = desktop.getByRole('dialog', { name: '请求队列' })
+      const queue = desktop.getByRole('dialog', { name: '请求需要确认' })
       await expect(queue).toContainText(receipt.request_id)
       return { queue, receipt, input }
     }
@@ -627,7 +659,6 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(matrixCard).toContainText('反馈请求已取消')
     const confirmedRequest = await needsConfirmation('confirm after config')
     await confirmedRequest.queue.getByRole('button', { name: '仅用成功材料继续' }).click()
-    await desktop.getByRole('dialog', { name: '确认请求材料范围' }).getByRole('button', { name: '确认继续此请求' }).click()
     for (const row of held) await transport({ type: 'run.cancel', task_id, run_id: row.run_id })
     releaseAdmission()
     await expect.poll(async () => (await matrixAttempt())[0]?.latest_request).toMatchObject({ request_id: confirmedRequest.receipt.request_id, state: 'completed' })
@@ -707,7 +738,7 @@ test('keeps published learning material in the center across desktop and two Web
     const checkpointAnchor = { document_id: baseline.document_id, block_id: 'block-2',
       section_key: await article.getByRole('heading', { name: 'Inserted checkpoint' }).getAttribute('data-learning-section') }
     await expect.poll(reading).toMatchObject(checkpointAnchor)
-    const oldReceipt = await flowRow(desktop, firstDocument.request_id)
+    const oldReceipt = await inspectRequest(desktop, firstDocument.request_id)
     await oldReceipt.getByRole('button', { name: '查看材料版本' }).click()
     const receiptArticle = desktop.locator(`[data-material-id="${baseline.document_id}"]`)
     await expect(receiptArticle.getByRole('heading', { name: 'Published First' })).toBeVisible()
@@ -726,7 +757,7 @@ test('keeps published learning material in the center across desktop and two Web
     await materialLink('First').click()
     await expect(receiptArticle.locator('[data-learning-block="block-2"]')).toBeFocused()
     await expect(receiptArticle.getByText('Worked note:', { exact: false })).toBeVisible()
-    const revisedReceipt = await flowRow(desktop, inserted!.request_id)
+    const revisedReceipt = await inspectRequest(desktop, inserted!.request_id)
     await revisedReceipt.getByRole('button', { name: '查看材料版本' }).click()
     await expect(receiptArticle.getByText('Worked note:', { exact: false })).toBeVisible()
     await expect(desktop.locator(`[data-material-entry="${baseline.document_id}"]`)).toHaveCount(1)
@@ -770,7 +801,12 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(restoredRight.getByText('We can revisit the second section now.', { exact: true })).toHaveCount(1)
     await expect(restored.getByRole('main').getByText('We can revisit the second section now.', { exact: true })).toHaveCount(0)
     await expect.poll(async () => (await callWeb<{ run_state: string }>({ type: 'request.status', task_id, request_id: waitingClarification.request_id })).run_state).toBe('completed')
-    await expect.poll(async () => (await callWeb<{ run_state: string }>({ type: 'request.status', task_id, request_id: precommit.request_id })).run_state).toMatch(/^(completed|interrupted|cancelled|failed)$/)
+    const pendingEdit = await callWeb<{ state: string; run_state: string; code: string }>({ type: 'request.status', task_id, request_id: precommit.request_id })
+    if (pendingEdit.state === 'confirmation_required') {
+      expect(pendingEdit.run_state).toBe('queued')
+      await callWeb({ type: 'request.resolve', task_id, request_id: precommit.request_id, model_config_id: model, use_successful: false, replacements: [], confirm: true })
+    }
+    await expect.poll(() => callWeb<{ run_state: string }>({ type: 'request.status', task_id, request_id: precommit.request_id }).then(result => result.run_state), { message: JSON.stringify(pendingEdit) }).toMatch(/^(completed|interrupted|cancelled|failed)$/)
     const precommitFlow = await callWeb<FlowDetail>({ type: 'host.execution.flow', mode: 'locate', task_id, target: { kind: 'request', id: precommit.request_id } })
     expect(precommitFlow.delivery.items.filter(item => item.confirmed)).toHaveLength(0)
     // A background Web view can restore its reading anchor before it gets its full height.
@@ -780,13 +816,13 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(reopened).toBeAttached()
     await restored.setViewportSize({ width: 1360, height: 880 })
     await expect(reopened).toBeVisible()
-    await expect.poll(() => restored.locator('.workspace-body').evaluate(workspace => {
+    await expect.poll(() => restored.locator('.shell-grid').evaluate(workspace => {
       const frame = workspace.getBoundingClientRect()
       return ['#pane-left', 'main', '#pane-right'].map(selector => {
         const pane = workspace.querySelector(selector)!.getBoundingClientRect()
         return [Math.round(pane.top - frame.top), Math.round(frame.bottom - pane.bottom)]
       })
-    })).toEqual([[0, 0], [0, 0], [0, 0]])
+    })).toEqual([[-10, -10], [0, 0], [0, 0]])
     expect(unpack(await web({ type: 'host.learning.reading', task_id, action: 'view' }))).toMatchObject({ document_id: free.document_id, block_id: free.block_id })
     // Simulate loss of the reply by consuming no response for the original operation.
     const expected_epoch = (unpack<{ runtime_epoch: string }>(await web({ type: 'task.snapshot', task_id }))).runtime_epoch
@@ -884,12 +920,12 @@ test('keeps published learning material in the center across desktop and two Web
     await expect.poll(async () => callWeb({ type: 'host.learning.reading', task_id, action: 'view' })).toMatchObject({ block_id: 'block-1', section_key: expect.stringContaining('Restricted chapter') })
     await lastDesktop.reload(); await openTask(lastDesktop)
     await expect(lastMain.getByRole('heading', { name: 'Restricted chapter' })).toBeVisible()
-    const sourcedFlow = await flowRow(lastWeb, publishedForWithdrawal.request_id, true)
-    await expect(sourcedFlow.getByRole('button', { name: '查看材料版本' })).toHaveCount(1)
+    const deliveries = async (id: string) => (await callWeb<FlowDetail>({ type: 'host.execution.flow', task_id, mode: 'locate', target: { kind: 'request', id } })).delivery.items
+    const materials = async (id: string) => (await deliveries(id)).filter(item => item.result?.kind === 'material')
+    expect(await materials(publishedForWithdrawal.request_id)).toHaveLength(1)
     await callWeb({ type: 'material.delete', task_id, resource_id: (await withdrawalSource())!.resource.id, confirm: true })
-    await expect(sourcedFlow.getByRole('button', { name: '查看材料版本' })).toHaveCount(0)
-    await expect(sourcedFlow.getByText('已交付 · 暂不可读')).toBeVisible()
-    await expect(sourcedFlow.getByText('已结束 · 无正式交付')).toHaveCount(0)
+    expect(await materials(publishedForWithdrawal.request_id)).toHaveLength(0)
+    expect(await deliveries(publishedForWithdrawal.request_id)).toContainEqual(expect.objectContaining({ confirmed: true }))
     await expect(lastMain.getByRole('heading', { name: 'Restricted chapter' })).toHaveCount(0)
     await expect(lastDirectory.getByRole('button', { name: 'Withdrawable lesson', exact: true })).toHaveCount(0)
     await expect(lastMain.getByRole('status').filter({ hasText: '这份材料已不可用' })).toBeVisible()
@@ -900,17 +936,10 @@ test('keeps published learning material in the center across desktop and two Web
     expect(await callWeb<LearningFragment>(manifest)).toEqual(insertedFragment)
     const readOnly = await callWeb<{ request_id: string }>({ ...make('Only inspect the material list', 'sidebar'), expected_epoch: lastEpoch })
     await expect.poll(async () => (await callWeb<{ run_state: string }>({ type: 'request.status', task_id, request_id: readOnly.request_id })).run_state).toBe('completed')
-    const readOnlyFlow = await flowRow(lastWeb, readOnly.request_id, true)
-    await expect(readOnlyFlow).toContainText('已结束')
-    await expect(readOnlyFlow.getByText('已结束 · 无正式交付', { exact: true })).toBeVisible()
-    await expect(readOnlyFlow.getByRole('button', { name: /查看材料版本|查看正式回复/ })).toHaveCount(0)
-    await expect(lastMain.getByText('已结束 · 无正式交付', { exact: true })).toHaveCount(0)
+    expect(await deliveries(readOnly.request_id)).toHaveLength(0)
     const confirmedThenFailed = await callWeb<{ request_id: string }>({ ...make('Publish before the closing summary'), expected_epoch: lastEpoch })
     await expect.poll(async () => (await callWeb<{ run_state: string }>({ type: 'request.status', task_id, request_id: confirmedThenFailed.request_id })).run_state).toBe('failed')
-    const readable = await flowRow(lastWeb, confirmedThenFailed.request_id, true)
-    await expect(readable).toContainText('失败')
-    await expect(readable.getByRole('button', { name: '查看材料版本' })).toHaveCount(1)
-    await expect(readable.getByText('A confirmed body before the summary.')).toHaveCount(0)
+    expect(await materials(confirmedThenFailed.request_id)).toHaveLength(1)
     await info.attach('reconciled-answer', { contentType: 'application/json', body: JSON.stringify({ receipt, confirmedFeedback: replay.attempts.find(attempt => attempt.intent_key === waitingKey), feedbackCalls, elapsedMs: Math.round(performance.now() - started) }, null, 2) })
 
     const lastExercise = lastMain.getByRole('region', { name: 'Reasoning check' })

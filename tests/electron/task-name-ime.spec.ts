@@ -1,3 +1,4 @@
+import { showTaskTools } from '../helpers/workspace-ui'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { createRequire } from 'node:module'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -29,6 +30,7 @@ for (const key of ['Enter', 'Escape'] as const) test(`task name keeps Chinese co
     await expect(input).toBeFocused()
     await expect(input).toHaveValue('中文')
     // Commit a candidate through Chromium's IME input path, then explicitly create.
+    await input.selectText()
     await cdp.send('Input.insertText', { text: '中文任务' })
     await expect(input).toHaveValue('中文任务')
     // Some IMEs end composition before their confirming Enter, reporting only 229.
@@ -40,6 +42,7 @@ for (const key of ['Enter', 'Escape'] as const) test(`task name keeps Chinese co
     await expect(dialog).toBeVisible()
     await input.press('Enter')
     await expect(dialog).toHaveCount(0)
+    await showTaskTools(page)
     await expect(page.getByRole('heading', { name: '中文任务', exact: true })).toBeVisible()
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
 })

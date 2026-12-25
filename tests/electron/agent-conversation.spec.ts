@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
 import type { ServerResponse } from 'node:http'
+import { openAttachments } from '../helpers/agent-ui'
 import { configureModel, chooseModel } from '../helpers/settings-ui'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import type { RunActivity, Snapshot, TaskMessagePage } from '../../src/shared/types'
@@ -62,10 +63,14 @@ test('loading earlier messages and receiving a late reply preserve the reading p
     await older.click()
     await expect(firstRow).toHaveCount(1)
     await expect.poll(async () => Math.abs((await anchor.boundingBox())!.y - before)).toBeLessThan(2)
-    const position = await scroll.evaluate(element => element.scrollTop)
+    const position = (await anchor.boundingBox())!.y
+    const visibleMessage = chat.getByText('独立追问 2', { exact: true })
+    await expect(visibleMessage).toBeInViewport()
+    const readingPosition = (await visibleMessage.boundingBox())!.y
     textStream(pending!, late); pending = undefined
     await expect(chat).toContainText(late)
-    expect(Math.abs(await scroll.evaluate(element => element.scrollTop) - position)).toBeLessThan(2)
+    await expect.poll(async () => Math.abs((await visibleMessage.boundingBox())!.y - readingPosition)).toBeLessThan(2)
+    await expect.poll(async () => Math.abs((await anchor.boundingBox())!.y - position)).toBeLessThan(2)
     const pageData = await call<TaskMessagePage>({ type: 'host.messages.page', task_id: task })
     const run = (await status(original.request_id)).run_id
     expect(pageData.items.at(-1)).toMatchObject({ text: late, run_id: run })
@@ -104,7 +109,7 @@ test('the Agent pane owns plain replies and input across widths and keeps unsent
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
     const task = (await call({ type: 'host.tasks' }))[0].id
     const input = agent.getByLabel('想从哪里开始？'), send = agent.getByRole('button', { name: '发送消息', exact: true })
-    await expect(page.locator('.agent-ready')).toContainText('还没有学习请求。')
+    await expect(page.locator('.agent-ready')).toContainText('输入 / 可以调出命令。')
     await expect(page.locator('.agent-state-scroll .run-outcome')).toHaveCount(0)
     await expect(page.getByRole('region', { name: '请求队列', exact: true })).toHaveCount(0)
     await input.fill('中文组合输入')
@@ -127,17 +132,15 @@ test('the Agent pane owns plain replies and input across widths and keeps unsent
     await input.fill('打开工具后保留的中文草稿')
     const beforeTools = server.exchanges.length
     await agent.getByRole('button', { name: '更多 Agent 操作' }).click()
-    await agent.getByRole('menuitem', { name: '本次请求详情' }).click()
-    const details = page.getByRole('dialog', { name: '本次请求详情' })
-    await details.getByRole('button', { name: '用量', exact: true }).click()
-    await details.getByRole('button', { name: '查询单次请求用量' }).click()
-    await expect(details.getByRole('status')).toContainText('快照截至记录序号')
+    await page.getByRole('menuitem', { name: '任务模型用量' }).click()
+    const details = page.getByRole('dialog', { name: '任务模型用量' })
+    await expect(details.getByText('单次请求用量')).toHaveCount(0)
     await details.getByRole('button', { name: '关闭弹窗' }).click()
     expect(server.exchanges).toHaveLength(beforeTools)
     const material = join(directory, '中文材料.txt')
     await writeFile(material, '材料正文只在显式读取时使用')
     await app.evaluate(({ dialog }, path) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [path] }) }, material)
-    await agent.getByRole('button', { name: '导入或选择学习资料' }).click()
+    await openAttachments(page)
     await page.getByRole('button', { name: '选择新文件并绑定请求' }).click()
     await page.getByRole('button', { name: '完成选择' }).click()
     await expect(agent.locator('.composer-materials')).toContainText('中文材料.txt')
@@ -161,38 +164,40 @@ test('the Agent pane owns plain replies and input across widths and keeps unsent
     await expect(center).not.toContainText('长回复末尾')
     for (const width of [1440, 720, 390]) {
       await page.setViewportSize({ width, height: 850 })
-      const switchToAgent = page.getByRole('navigation', { name: '工作区视图' }).getByRole('button', { name: 'Agent', exact: true })
+      const switchToAgent = page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '学习 Agent', exact: true })
       // Narrow navigation is mounted after ResizeObserver reports the new size.
-      if (width !== 1440) await switchToAgent.click()
+      if (width !== 1440) {
+        await expect(page.locator('.shell-bottom')).toBeVisible()
+        if (!await agent.isVisible()) await switchToAgent.click()
+      }
       await expect(input).toBeVisible()
       await expect(longReply).toBeVisible()
       expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
       expect(await agent.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true)
     }
     await page.setViewportSize({ width: 1440, height: 960 })
-    await input.fill(prompts[2]!); await send.click()
+    await expect(page.locator('.shell-bottom')).toBeHidden()
+    await expect(agent).toBeVisible()
+    await input.fill(prompts[2]!)
+    await expect(input).toHaveValue(prompts[2]!)
+    await expect(send).toBeEnabled()
+    await send.click()
     await expect.poll(() => !!pendingResponse.current).toBe(true)
-    await input.fill(prompts[3]!); await send.click()
+    await input.fill(prompts[3]!); await input.press('Enter')
     await expect(reply).toContainText('独立请求已完成。')
-    await agent.getByRole('button', { name: '更多 Agent 操作' }).click()
-    await agent.getByRole('menuitem', { name: '请求队列' }).click()
-    const queue = page.getByRole('dialog', { name: '请求队列' })
-    await expect(queue).toContainText(prompts[2]!)
-    await expect(queue).toContainText(prompts[3]!)
-    await queue.getByRole('button', { name: '关闭弹窗' }).click()
+    await expect(reply).toContainText(prompts[2]!)
+    await expect(reply).toContainText(prompts[3]!)
     const held = reply.getByRole('article', { name: '学习请求' }).filter({ hasText: prompts[2]! })
-    await held.getByRole('button', { name: '停止本次执行' }).click()
-    const stop = page.getByRole('dialog', { name: '停止当前执行？' })
-    await stop.getByRole('button', { name: '继续执行' }).click()
+    await expect(reply.getByRole('button', { name: '停止本次执行' })).toHaveCount(1)
     await expect(held.getByRole('button', { name: '停止本次执行' })).toBeVisible()
-    await held.getByRole('button', { name: '停止本次执行' }).click()
-    await stop.getByRole('button', { name: '停止本次执行' }).click()
+    await agent.getByRole('button', { name: '停止 Agent' }).click()
+    await expect(page.getByRole('dialog', { name: '停止当前执行？' })).toHaveCount(0)
     await expect(held).toContainText('本次执行已停止')
     expect(errors).toEqual([])
   } finally { pendingResponse.current?.destroy(); await app.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
-test('execution flow and activity distinguish a successful tool, a rejected tool and a plain reply', async () => {
+test('Agent activity distinguishes a successful tool, a rejected tool and a plain reply', async () => {
   test.setTimeout(60000)
   const cases = [
     { text: '列出本次材料', tool: 'list_request_materials', input: {}, execution: 'success' },
@@ -245,14 +250,27 @@ test('execution flow and activity distinguish a successful tool, a rejected tool
     expect(receipts.get(cases[1]!.text)?.code).toEqual(expect.any(String))
     expect(receipts.has(cases[2]!.text)).toBe(false)
     await agent.getByRole('button', { name: '更多 Agent 操作' }).click()
-    await agent.getByRole('menuitem', { name: '执行流程' }).click()
-    const flow = page.getByRole('region', { name: '执行流程', exact: true })
-    for (const item of cases) await expect(flow.getByText(item.text, { exact: true })).toBeVisible()
-    const last = cases[2]!.text
-    const flowRequest = flow.locator('article[data-flow-request]').filter({ hasText: last })
-    await flowRequest.getByRole('button', { name: new RegExp(last) }).click()
-    await flowRequest.getByRole('button', { name: '原消息' }).click()
-    await expect(chat.getByRole('article', { name: '学习请求' }).filter({ hasText: last })).toBeFocused()
+    await expect(agent.getByRole('menuitem', { name: '执行流程' })).toHaveCount(0)
+    const menu = agent.getByRole('menu', { name: '更多 Agent 操作' })
+    await expect(menu.getByRole('menuitem', { name: /请求队列|本次请求详情/ })).toHaveCount(0)
+    await expect(menu.getByRole('menuitem', { name: '任务模型用量' })).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect(page.getByRole('dialog', { name: '任务模型用量' })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(agent.getByRole('button', { name: '更多 Agent 操作' })).toBeFocused()
+    await page.keyboard.press('Enter')
+    await page.keyboard.press('End')
+    await expect(menu.getByRole('menuitem', { name: '学习记录与复习' })).toBeFocused()
+    await page.keyboard.press('Enter')
+    const learning = page.getByRole('dialog', { name: '学习记录与复习' })
+    await learning.getByRole('button', { name: '提示', exact: true }).click()
+    await expect(learning.getByRole('button', { name: '提示', exact: true })).toHaveAttribute('aria-pressed', 'true')
+    await learning.screenshot({ path: test.info().outputPath('learning.png') })
+    await page.keyboard.press('Escape')
+    await expect(agent.getByRole('button', { name: '执行详情' })).toHaveCount(0)
+    const history = agent.locator('.agent-history').last()
+    await history.getByRole('button', { name: '工作过程' }).click()
+    await expect(history.getByRole('list', { name: '工作过程' })).toContainText('本次执行已完成')
   } finally { await app.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
@@ -298,11 +316,11 @@ test('a plugin approval stays on its originating message while another Run is st
     await expect(card.getByRole('button',{name:'批准',exact:true})).toBeVisible()
     await expect(card).not.toContainText('PRIVATE_ALPHA_DATA')
     const pending = (await snapshot()).approvals.find(p => p.decision === 'pending')!
-    await send(beta)
+    await page.locator('#message').fill(beta)
+    await page.locator('#message').press('Enter')
     await expect.poll(() => !!held).toBe(true)
     await expect(row(beta).locator('.approval-card')).toHaveCount(0)
-    await row(beta).getByRole('button', {name:'停止本次执行'}).click()
-    await page.getByRole('dialog',{name:'停止当前执行？'}).getByRole('button',{name:'停止本次执行',exact:true}).click()
+    await page.getByRole('button', { name: '停止 Agent', exact: true }).click()
     await expect(row(beta)).toContainText('本次执行已停止')
     await expect(card).toBeVisible()
     await card.getByRole('button',{name:'批准',exact:true}).click()

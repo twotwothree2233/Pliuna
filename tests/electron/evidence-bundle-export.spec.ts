@@ -1,3 +1,4 @@
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 import { expect, test } from '@playwright/test'
 import { desktopPagePublication, staticPageBundle } from '../helpers/desktop-page-publication'
 
@@ -19,7 +20,7 @@ test('returns exact export fragment errors and commits no sibling of an invalid 
     expect((await fixture.snapshot()).views).toHaveLength(1)
     const count = fixture.exchanges()
     await fixture.restart()
-    await fixture.page.getByRole('tab', { name: '内容', exact: true }).click()
+    await openWorkspaceTab(fixture.page, '内容')
     await expect(fixture.page.getByRole('heading', { name: 'Approved revision' })).toBeVisible()
     expect(fixture.exchanges()).toBe(count)
   } finally { await fixture.clean() }

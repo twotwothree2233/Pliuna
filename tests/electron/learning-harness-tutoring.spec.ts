@@ -143,9 +143,8 @@ test('Agent pane tutoring renders answers, recalls sources, and reveals optional
     expect((await messages()).items.some(item => item.request_id === cancelled.request_id && item.role === 'assistant')).toBe(false)
     const agent = page.locator('#pane-right'), main = page.locator('main')
     const composer = agent.getByLabel('想从哪里开始？'), sendMessage = agent.getByRole('button', { name: '发送消息' })
-    await agent.getByRole('button', { name: '开始辅导' }).click()
-    await agent.getByLabel('新学习问题').selectOption('hint')
-    await composer.fill(guidedPrompt); await sendMessage.click()
+    await call({ type: 'request.submit', task_id: task, text: guidedPrompt, request_key: randomUUID(), model_config_id: model,
+      resource_ids: [], import_ids: [], learning_guidance: { kind: 'new', mode: 'hint' } })
     const guided = panel.getByRole('article', { name: 'Agent 消息' }).filter({ hasText: guidedHint })
     const help = guided.getByRole('region', { name: '本题补充帮助' })
     const solution = help.getByRole('button', { name: '看解法 · 已备好' })
@@ -165,8 +164,9 @@ test('Agent pane tutoring renders answers, recalls sources, and reveals optional
     await expect(panel).not.toContainText(preparedSolution)
 
     await page.setViewportSize({ width: 390, height: 800 })
-    const switchToAgent = page.getByRole('navigation', { name: '工作区视图' }).getByRole('button', { name: 'Agent', exact: true })
-    if (await switchToAgent.isVisible()) await switchToAgent.click()
+    const switchToAgent = page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '学习 Agent', exact: true })
+    await expect(switchToAgent).toHaveAttribute('aria-expanded', 'false')
+    await switchToAgent.click()
     await solution.click()
     await expect(help.getByText(preparedSolution, { exact: true })).toBeVisible()
     await expect(main).not.toContainText(preparedSolution)

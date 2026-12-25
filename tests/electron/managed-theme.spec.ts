@@ -1,3 +1,4 @@
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 import { sendTestRequest, type TestHostRequest } from '../helpers/submission-wire'
 import { randomUUID } from 'node:crypto'
 import { _electron as electron, expect, test } from '@playwright/test'
@@ -40,7 +41,7 @@ test('managed presentation follows all themes without changing drafts or SVG ser
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
     const task = (await call({ type: 'host.tasks' }))[0]
     await call({ type: 'request.submit', task_id: task.id, request_key: randomUUID(), text: 'Publish a themed view', model_config_id: 'theme-test', resource_ids: [], import_ids: [] })
-    await page.getByRole('tab', { name: '内容', exact: true }).click()
+    await openWorkspaceTab(page, '内容')
     await expect(page.getByRole('heading', { name: 'Theme-aware content', exact: true })).toBeVisible()
     await expect.poll(() => completed).toBe(true)
     await page.getByLabel('Unsaved draft', { exact: true }).fill('retain this input')

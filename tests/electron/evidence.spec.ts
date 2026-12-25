@@ -1,4 +1,4 @@
-import { openTaskRecords } from '../helpers/workspace-ui'
+import { openWorkspaceTab, openTaskRecords } from '../helpers/workspace-ui'
 import { closeSettings, configureModel, openSettings, testRole } from '../helpers/settings-ui'
 import { _electron as electron, expect, test, type Page } from '@playwright/test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
@@ -59,7 +59,7 @@ test('immutable evidence: real desktop publication, answer, source removal, cont
     dataId = (await send('保存证据来源', { type: 'task_data.create', data: { schema, value: { text: original }, references: [{ name: '资料', target: { kind: 'resource', id: resourceId } }] } }))!.id!
     await send('发布冻结依据', { type: 'surface.update', surface_id: surfaceId, expected_revision: 1,
       snapshot_sources: [{ kind: 'task_data', id: dataId, expected_revision: 1 }], operations: [{ type: 'view.create', client_ref: 'evidence', slot_id: 'main', bundle: { type: 'inline', bundle } }] })
-    await page.getByRole('tab', { name: '内容', exact: true }).click()
+    await openWorkspaceTab(page, '内容')
     await page.getByLabel('证据作答').fill('原版作答'); await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
     await page.getByRole('button', { name: '提交依据答案', exact: true }).click(); await expect(page.locator('.managed').getByRole('status')).toContainText('提交成功')
     await send('更新源', { type: 'task_data.replace', id: dataId, expected_revision: 1, value: { text: '当前新版，不得替代旧依据' }, references: [] }, '批准')

@@ -58,6 +58,7 @@ export class ResourceCleanupManager {
     if (aliases.length) return 'SHARED_STORAGE_KEY'
     if (r.source_tasks.some(t => db.prepare('SELECT 1 FROM tasks WHERE id=?').get(t))) return 'TASK_DELETION_INCOMPLETE'
     if (db.prepare('SELECT 1 FROM task_resources WHERE resource_id=? LIMIT 1').get(material.id)) return 'TASK_ASSOCIATION'
+    if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='library_roots'").get() && db.prepare('SELECT 1 FROM library_roots WHERE resource_id=?').get(material.id)) return 'EXPLICIT_REFERENCE'
     if (db.prepare("SELECT 1 FROM object_references WHERE target_kind='resource' AND target_id IN (?,?) LIMIT 1").get(material.id, material.storage_key)) return 'EXPLICIT_REFERENCE'
     if (db.prepare('SELECT 1 FROM views WHERE bundle_resource_id=? UNION ALL SELECT 1 FROM view_history WHERE bundle_resource_id=? UNION ALL SELECT 1 FROM recovery_resources WHERE resource_id=? LIMIT 1').get(material.id, material.id, material.id)) return 'VIEW_HISTORY_OR_RECOVERY'
     try {

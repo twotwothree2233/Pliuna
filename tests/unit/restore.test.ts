@@ -34,6 +34,22 @@ it('restores only the selected effective point, retains newer files and persists
   expect(state().active.id).toBe(old.id); restart(); expect(store.tasks()).toHaveLength(1); expect(state().restore.last.phase).toBe('completed')
   expect(store.create('恢复后新建')).toBeTruthy()
 })
+it('M5 restores skill versions and package files together and rejects writes from the previous workspace', async () => {
+  const id = crypto.randomUUID(), transfer = { type: 'host.skill.package', id }
+  const files = ['SKILL.md', 'scripts/add.py'].map(path => ({ path, body: Buffer.from(path).toString('base64') }))
+  await store.handle({ ...transfer, action: 'chunk', index: 0, body: Buffer.from(JSON.stringify(files)).toString('base64') })
+  await store.handle({ ...transfer, action: 'preview', count: 1, format: 'folder' })
+  const save = { type: 'host.skills.save', name: 'addition', description: 'Demo', instructions: 'Add', package_id: id,
+    operation_id: crypto.randomUUID(), workspace_generation: task.workspace_generation }
+  const ref = store.handle(save) as { id: string; revision: number }
+  expect(store.handle(save)).toEqual(ref)
+  await point()
+  const edit = { ...save, id: ref.id, expected_revision: ref.revision, instructions: 'New', operation_id: crypto.randomUUID() }
+  store.handle(edit)
+  await restore(); restart()
+  expect(store.handle({ type: 'host.skills.get', id: ref.id })).toMatchObject({ ...ref, instructions: 'Add', package_id: id, files: ['SKILL.md', 'scripts/add.py'] })
+  expect(() => store.handle(edit)).toThrow(/workspace/)
+})
 it('switches only after candidate and rollback validation while denying every ordinary write', async () => {
   await point(); const original = Database.prototype.backup
   vi.spyOn(Database.prototype, 'backup').mockImplementation(function (this: Database.Database, ...args: Parameters<typeof original>) {

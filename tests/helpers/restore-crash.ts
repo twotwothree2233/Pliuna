@@ -25,14 +25,20 @@ Database.prototype.prepare = function (this: Database.Database, sql: string) {
     if (key === 'run') return (manifest: string) => {
       const result = target.run(manifest), value = JSON.parse(manifest), last = value.operations.at(-1)
       const matches = point === 'registered' ? last?.phase === 'preparing' && !last.target.sha256 : point === 'sealed' ? last?.phase === 'preparing' && last.target.sha256 : point === 'selected' || point === 'selected-corrupt' || point === 'selected-both-corrupt' ? last?.phase === 'switched' : point === 'completed' ? last?.phase === 'completed' : point === 'delete_intent' && value.deleted_tasks.includes(taskId)
-      if (matches) stopAfterCommit = true
+      if (matches || point==='archive-selected' && last?.phase==='switched' || point==='archive-sealed' && last?.phase==='preparing' && last.target.sha256) stopAfterCommit = true
       return result
     }
     const v = Reflect.get(target, key); return typeof v === 'function' ? v.bind(target) : v
   } })
   return statement
 } as typeof Database.prototype.prepare
-if (point === 'delete_intent') {
+if (point.startsWith('archive-')) {
+  const type='host.workspace.archive.internal'
+  void Promise.resolve(store.handle({type,action:'inspect',file:directory+'/sample.zip'})).then(result=>{
+    const state=store.handle({type:'maintenance.begin'}) as {reservation:{token:string}}
+    return store.handle({type,action:'restore',token:state.reservation.token,preview_id:(result as {preview_id:string}).preview_id})
+  })
+} else if (point === 'delete_intent') {
   const s = store.handle({ type: 'maintenance.status' }) as any
   store.handle({ type: 'task.delete', task_id: taskId, ...(s.active ? { invalidate_recovery_id: s.active.id } : {}) })
 } else {

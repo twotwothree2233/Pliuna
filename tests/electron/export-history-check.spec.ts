@@ -1,3 +1,4 @@
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 import { expect, test } from '@playwright/test'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import { desktopPagePublication } from '../helpers/desktop-page-publication'
@@ -9,7 +10,7 @@ test('checks the frozen original question even when a selected current page is c
   const { call, task_id } = fixture
   try {
     await fixture.submit('Original')
-    await fixture.page.getByRole('tab', { name: '内容', exact: true }).click()
+    await openWorkspaceTab(fixture.page, '内容')
     await fixture.page.getByRole('button', { name: 'Submit quantity', exact: true }).click()
     await expect.poll(async () => (await fixture.snapshot()).answer_total).toBe(1)
     const { views: [original], answers: [answer] } = await fixture.snapshot()

@@ -12,8 +12,13 @@ export function setDraftWorkspace(generation: string) {
   cells.clear()
 }
 
+export function clearThreadDraft(task:string, thread:string) {
+  cells.delete(JSON.stringify([workspace, task, 'composer-materials', thread]))
+}
+
 export function useWindowDraft<T>(task: string, scope: string, initial: T) {
-  const { generation } = useSubmissionWorkspace(), key = JSON.stringify([generation, task, scope])
+  const { generation, agentThread } = useSubmissionWorkspace()
+  const key = JSON.stringify([generation, task, scope, scope === 'composer-materials' ? agentThread : undefined])
   let cell = cells.get(key) as Cell<T> | undefined
   if (!cell) {
     cell = { draft: { value: initial, version: 0 }, listeners: new Set() }

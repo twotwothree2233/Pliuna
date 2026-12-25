@@ -48,6 +48,7 @@ function flush(root: string, name: string): void {
 
 // This authority lives outside the restorable business database. Callers hold the directory owner lock.
 export class PluginControl {
+  hasAuthority() { this.assertOpen(); return this.state.enabled.length>0 || this.state.trusts.some(item=>!item.revoked_at) }
   private db?: Database.Database
   private state: PluginControlState = { version: 1, packages: [], trusts: [], enabled: [], workflows: [] }
   private blocked = false

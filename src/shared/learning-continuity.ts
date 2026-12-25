@@ -4,7 +4,7 @@ import type { GuidanceSelection, HelpMode, HelpPurpose } from './learning-guidan
 export type LearningHelpUse = { object_id: string; purpose: HelpPurpose | 'reply'; at: number }
 export type LearningAttemptKind = 'chat' | 'transfer' | 'recall' | 'formal' | 'self-assessment'
 export type LearningFact = { id: string; object_id: string; kind: LearningAttemptKind; at: number; help: LearningHelpUse[];
-  material_question?: MaterialQuestion; response?: string; method?: string; answer_id?: string; request_id?: string; feedback_id?: string; result?: 'correct' | 'partial' | 'incorrect' | 'unassessed' }
+  material_question?: MaterialQuestion; response?: string; method?: string; answer_id?: string; request_id?: string; feedback_id?: string; result?: 'correct' | 'partial' | 'incorrect' | 'unassessed'; assessment?: import('./learning-practice').Assessment }
 export type LearningResume = { object_id: string; note: string; available: boolean; origin_request_id?: string; origin_message_id?: string; selection?: GuidanceSelection; material_question?: MaterialQuestion; transfer_question?: MaterialQuestion }
 export type LearningReview = { id: string; object_id: string; revision: number; due_at: number; status: 'scheduled' | 'due' | 'completed' | 'skipped' | 'cancelled'; label: string; available: boolean }
 export const reviewPageSize = 40

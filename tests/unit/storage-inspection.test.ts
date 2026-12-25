@@ -19,6 +19,45 @@ const inspect=(scope:'growth'|'resources'|'resource'='growth',extra={})=>inspect
 it('growth reports counts and sizes without hashing files or mutating logical facts',async()=>{
   resource();const before=logical();vi.spyOn(fs,'readSync').mockImplementation(()=>{throw Error('must not read resource bodies')})
   const r=await inspect();expect(r.complete).toBe(true);expect(r.controls).toMatchObject({format:process.platform==='win32'&&process.env.PLIUNA_TEST_FILE_IDENTITIES==='decimal-v2'?6:5,resource_records:0,records_pruned:0});expect(r.business.counts.resources).toBe(1);expect(r.protection.files_not_scanned).toBe(true);expect(logical()).toBe(before);expect(JSON.stringify(r)).not.toMatch(/private name|storage_key|\/Users\//)
+  expect(r.categories[0]).toMatchObject({bytes:8,coverage:'measured'})
+  expect(r.free_bytes).toBeGreaterThan(0)
+})
+it('checks portable backup before switching, imports resources and keeps an independent rollback point',async()=>{
+  const original=resource(), file=join(root,'snapshot.zip'), type='host.workspace.archive.internal'
+  const saved = store.handle({ type:'host.skills.save', workspace_generation:store.snapshot(task).workspace_generation,
+    operation_id:randomUUID(), name:'archived', description:'portable', instructions:'Original skill' }) as { id:string }
+  const begin=(runtime:RuntimeStore)=>(runtime.handle({type:'maintenance.begin'}) as {reservation:{token:string}}).reservation.token
+  fs.writeFileSync(join(root,'private.key'),'not-in-archive')
+  await store.handle({type,action:'export',token:begin(store),file})
+  const bytes=fs.readFileSync(file)
+  expect(bytes.toString('ascii',0,2)).toBe('PK')
+  expect(bytes.includes('not-in-archive')).toBe(false)
+  const other=fs.mkdtempSync(join(tmpdir(),'pliuna-other-')), target=new RuntimeStore(other)
+  try {
+    const before=target.create('Keep me').task.id
+    const preview=()=>target.handle({type,action:'inspect',file}) as Promise<{preview_id:string}>
+    const first=await preview()
+    const corrupted=Buffer.from(bytes); corrupted[100]=corrupted[100]!^1
+    fs.writeFileSync(file,corrupted)
+    await expect(preview()).rejects.toThrow()
+    const token=begin(target)
+    await expect(target.handle({type,action:'restore',preview_id:first.preview_id,token})).rejects.toMatchObject({code:'STALE_PREVIEW'})
+    target.handle({type:'maintenance.cancel',token})
+    fs.writeFileSync(file,bytes)
+    const disk=fs.statfsSync(root)
+    vi.spyOn(fs,'statfsSync').mockReturnValueOnce({...disk,bavail:0})
+    await expect(preview()).rejects.toMatchObject({code:'ARCHIVE_SPACE'})
+    expect(target.tasks()[0]!.id).toBe(before)
+    const {preview_id}=await preview()
+    await target.handle({type,action:'restore',preview_id,token:begin(target)})
+    expect(target.tasks().map(item=>item.id)).toEqual([task])
+    expect(target.handle({ type:'host.skills.get', id:saved.id })).toMatchObject({ instructions:'Original skill' })
+    expect(fs.readFileSync(join(other,'resources',original),'utf8')).toBe('original')
+    const {active}=target.handle({type:'maintenance.status'}) as {active:{id:string;database_sha256:string}}
+    await target.handle({type:'maintenance.restore',token:begin(target),point_id:active.id,database_sha256:active.database_sha256,inputs_saved:true,confirm_replace_newer_data:true})
+    expect(target.tasks().map(item=>item.id)).toEqual([before])
+    expect(() => target.handle({ type:'host.skills.get', id:saved.id })).toThrow()
+  } finally { target.close();fs.rmSync(other,{recursive:true,force:true}) }
 })
 it('resource diagnostics verify bytes without changing database/control/source files',async()=>{
   const id=resource(),before=logical(),body=fs.readFileSync(join(root,'resources',id));const r=await inspect('resource',{resource_id:id});expect(r).toMatchObject({complete:true,readonly:true,deletion_authority:false});expect(r.items[0]).toMatchObject({resource_id:id,state:'verified',bytes_read:8});expect(logical()).toBe(before);expect(fs.readFileSync(join(root,'resources',id))).toEqual(body)

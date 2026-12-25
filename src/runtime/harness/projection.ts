@@ -34,15 +34,39 @@ export function harnessCursor(db: Database.Database, task: string, variant?: Var
   return (db.prepare(`SELECT COALESCE(max(e.cursor),0) cursor FROM harness_runs h JOIN harness_events e ON e.run_id=h.id WHERE ${scope}`).get(bindings(task, variant)) as { cursor: number }).cursor
 }
 
+export function activeAttempts(db: Database.Database, task: string, variant?: VariantIdentity) {
+  return db.prepare(`SELECT a.id,a.run_id,a.resource,a.dispatched FROM harness_runs h JOIN harness_attempts a ON a.run_id=h.id
+    WHERE ${scope} AND h.state IN ('running','waiting') AND a.state='active' ORDER BY a.rowid`).all(bindings(task, variant)) as
+    { id: string; run_id: string; resource: string; dispatched: number }[]
+}
+
+function recentTools(db: Database.Database, run: string) {
+  return db.prepare(`SELECT * FROM (
+    SELECT c.rowid AS id, c.tool AS name, CASE WHEN c.status IN ('ok','reused') THEN 'done' ELSE 'failed' END AS state
+    FROM harness_work w JOIN harness_call_receipts c ON c.work_id=w.id WHERE w.run_id=?
+    UNION ALL
+    SELECT -o.rowid AS id, o.tool AS name, 'running' AS state FROM harness_work w JOIN harness_operations o ON o.work_id=w.id
+    JOIN harness_operation_state s USING(work_id,operation_key)
+    WHERE w.run_id=? AND w.state IN ('running','waiting') AND s.state IN ('prepared','dispatched')
+  ) ORDER BY id<0 DESC, abs(id) DESC LIMIT 6`).all(run, run).reverse() as NonNullable<HarnessRunProjection['activity']>['tools']
+}
+
 export function harnessTaskProjection(db: Database.Database, task: string, preview: (run: string) => string | undefined, variant?: VariantIdentity): HarnessTaskProjection | undefined {
   return db.transaction(() => {
     const cursor = harnessCursor(db, task, variant)
     if (!cursor) return undefined
+    const thinking = new Set(activeAttempts(db, task, variant).filter(attempt => attempt.resource === 'model' && attempt.dispatched).map(attempt => attempt.run_id))
     const rows = db.prepare(`SELECT ${runFields} FROM harness_runs h WHERE ${scope}
       ORDER BY state IN ('running','waiting') DESC,rowid DESC LIMIT 50`).all(bindings(task, variant)) as RunRow[]
-    return { cursor, runs: rows.map(row => {
+    const { review, plan } = db.prepare(`SELECT max(c.rowid) FILTER (WHERE c.tool IN ('change_mistake_state','create_flashcard','update_flashcard','create_note','update_note')) review,
+      max(c.rowid) FILTER (WHERE c.tool IN ('create_study_plan','update_study_plan','update_study_goal')) plan FROM harness_runs h JOIN harness_work w ON w.run_id=h.id
+      JOIN harness_call_receipts c ON c.work_id=w.id WHERE ${scope} AND c.status IN ('ok','reused')
+      `).get(bindings(task, variant)) as { review: number | null; plan: number | null }
+    return { cursor, ...(review ? { review_revision: review } : {}), ...(plan ? { plan_revision: plan } : {}), runs: rows.map(row => {
       const text = row.state === 'running' ? preview(row.id) : undefined
-      return { ...project(db, row), ...(text ? { preview: { text } } : {}) }
+      const activity = !text && (row.state === 'running' || row.state === 'waiting')
+        ? { thinking: thinking.has(row.id), tools: recentTools(db, row.id) } : undefined
+      return { ...project(db, row), ...(text ? { preview: { text } } : {}), ...(activity ? { activity } : {}) }
     }) }
   })()
 }

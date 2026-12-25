@@ -1,3 +1,4 @@
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 import { sendTestRequest } from '../helpers/submission-wire'
 import { pendingApprovals } from '../helpers/agent-ui'
 import { openSettings } from '../helpers/settings-ui'
@@ -40,12 +41,15 @@ for (const scenario of ['echo-restart', 'independent-data', 'surface-preserve-re
   await app.evaluate(({dialog},fixture)=>{(dialog as any).showOpenDialog=async()=>({canceled:false,filePaths:[fixture]})},fixture)
   await panel.getByRole('button',{name:'从文件夹导入固定包'}).click();await expect(panel).toContainText('pliuna.acceptance')
   const installed=(await call({type:'plugin.list',task_id:task})).items[0];expect(installed).toMatchObject({trusted:false,enabled:false,instances:[]})
-  await panel.getByRole('button',{name:'核对代码信任'}).click();await expect(panel.getByRole('button',{name:'确认代码信任',exact:true})).toBeDisabled()
-  await panel.getByRole('checkbox',{name:/我已核对固定包代码/}).check();await panel.getByRole('button',{name:'确认代码信任',exact:true}).click()
-  await panel.getByRole('button',{name:'核对启用依赖'}).click();await panel.getByRole('button',{name:'确认共同启用'}).click();await expect(panel).toContainText('当前可用')
+  await panel.getByRole('button',{name:'信任本地代码'}).click()
+  await panel.getByRole('button',{name:'启用插件'}).click();await expect(panel).toContainText('当前可用')
   await panel.getByRole('button',{name:'选择为唯一主流程'}).click();await expect(panel.getByRole('button',{name:'当前主流程'})).toBeDisabled()
   expect((await call({type:'plugin.list',task_id:task})).items[0].instances).toEqual([])
   if(scenario==='mobile'){
+   await panel.getByText('插件详情',{exact:true}).click()
+   await panel.getByRole('button',{name:'读取内容'}).click()
+   await expect(panel.locator('.plugin-preview pre')).toBeVisible()
+   await panel.getByRole('button',{name:'关闭内容'}).click()
    expect(await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1)).toBe(true)
    await panel.getByRole('button',{name:/^返回工作台/}).click();expect(errors).toEqual([]);return
   }
@@ -67,7 +71,7 @@ for (const scenario of ['echo-restart', 'independent-data', 'surface-preserve-re
    await expect.poll(async()=>(await call({type:'task.snapshot',task_id:task})).task_data.items[0].revision).toBe(2)
    const data=(await call({type:'task.snapshot',task_id:task})).task_data.items[0];expect((await call({type:'task.data.read',task_id:task,id:data.id,expected_revision:2})).value).toEqual({stage:'new fixture value'})
   }else if(scenario==='surface-preserve-reset'){
-   let run=await submit('propose:create_view');await approve('propose:create_view');await waitRun(run.request_id);await page.getByRole('tab',{name:'内容',exact:true}).click();await expect(page.getByLabel('Plugin answer',{exact:true})).toBeVisible()
+   let run=await submit('propose:create_view');await approve('propose:create_view');await waitRun(run.request_id);await openWorkspaceTab(page, '内容');await expect(page.getByLabel('Plugin answer',{exact:true})).toBeVisible()
    await page.getByLabel('Plugin answer',{exact:true}).fill('PRESERVED_INPUT');await expect(page.getByRole('status').filter({hasText:/^已保存$/})).toBeVisible()
    run=await submit('propose:preserve');await approve('propose:preserve');await waitRun(run.request_id);await (await pendingApprovals(page)).getByRole('button',{name:'批准',exact:true}).click()
    await expect.poll(async()=>(await call({type:'task.snapshot',task_id:task})).views[0].revision).toBe(2);await expect(page.getByLabel('Plugin answer',{exact:true})).toHaveValue('PRESERVED_INPUT')
@@ -78,14 +82,17 @@ for (const scenario of ['echo-restart', 'independent-data', 'surface-preserve-re
   }else if(scenario==='revoke-idle'){
    const run=await submit('echo');await waitRun(run.request_id)
    await openSettings(page, '插件与主流程');panel=page.getByRole('dialog',{name:'应用设置',exact:true})
-   await panel.getByRole('button',{name:'撤销代码信任',exact:true}).click();await panel.getByRole('button',{name:'确认撤销',exact:true}).click()
+   await panel.getByText('插件详情',{exact:true}).click()
+   await panel.getByRole('button',{name:'撤销代码信任',exact:true}).click();
    await expect(panel).toContainText('本地代码尚未信任')
    expect((await call({type:'plugin.list',task_id:task})).items[0]).toMatchObject({trusted:false,enabled:false,workflow:null,instances:[]})
    await app.close();app=await launch();page=await app.firstWindow()
    expect((await call({type:'plugin.list',task_id:task})).items[0]).toMatchObject({trusted:false,enabled:false,workflow:null,instances:[]})
   }else{
    const run=await submit('echo');await expect.poll(async()=>(await call({type:'plugin.list',task_id:task})).items[0].instances[0]?.state).toBe('executing_or_finalizing')
-   await openSettings(page, '插件与主流程');panel=page.getByRole('dialog',{name:'应用设置',exact:true});await panel.getByRole('button',{name:'撤销代码信任',exact:true}).click();await panel.getByRole('button',{name:'确认撤销',exact:true}).click()
+   await openSettings(page, '插件与主流程');panel=page.getByRole('dialog',{name:'应用设置',exact:true})
+   await panel.getByText('插件详情',{exact:true}).click()
+   await panel.getByRole('button',{name:'撤销代码信任',exact:true}).click();
    await expect(panel).toContainText('本地代码尚未信任');expect((await call({type:'plugin.list',task_id:task})).items[0]).toMatchObject({enabled:false,workflow:null,instances:[]})
    await expect.poll(async()=>(await call({type:'request.status',task_id:task,request_id:run.request_id})).run_state).toBe('completed')
    const calls=await call({type:'task.query',task_id:task,query:{type:'list',input:{kind:'call'}}});expect(calls.items).toHaveLength(1)

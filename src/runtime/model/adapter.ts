@@ -5,10 +5,23 @@ import { diagnosticContext, inputDiagnostic, issue, type InputDiagnostic, type I
 import { modelRequestDeadline } from './limits'
 import { normalizeToolInputJson, toolInputJsonDepth } from './json-normalization'
 import { constants as bufferConstants } from 'node:buffer'
+import { messagesBody, messagesStream } from './anthropic'
+import { PrefixDiagnostics } from './prefix-diagnostics'
+import { createHash } from 'node:crypto'
+
+type ServiceEndpoint = Pick<ModelConfiguration, 'base_url' | 'protocol'>
+function credentials(config: ServiceEndpoint, key: string): Record<string, string> {
+  if (config.protocol === 'anthropic') return { 'anthropic-version': '2023-06-01', 'x-api-key': key }
+  return key ? { Authorization: `Bearer ${key}` } : {}
+}
 
 const terminalUsageWaitMs = 250
 
 export interface ToolCall { id: string; type: 'function'; function: { name: string; arguments: string } }
+export interface StreamOptions {
+  prefixPartition?: string
+  onToolPreview?: (index: number, name: string, args: string) => void
+}
 export interface ChatMessage { role: 'system' | 'user' | 'assistant' | 'tool'; content: string | null; tool_calls?: ToolCall[]; tool_call_id?: string }
 export interface ToolDefinition { type: 'function'; function: { name: string; description: string; parameters: unknown } }
 export interface Completion { request_link?: import('./request-evidence').RequestLink; text: string; calls: ToolCall[]; callIssues?: Record<number, InputIssue>; finish: 'stop' | 'tool_calls'; usage?: ProviderTokenUsage }
@@ -64,22 +77,56 @@ export function endpoint(base: string, route: string): string {
   url.pathname = url.pathname.replace(/\/$/, '') + '/' + route
   return url.href
 }
-/** Results of the streamed transport probe, scoped to the tested gateway path. */
-export function supportsRequiredActions(config: Pick<ModelConfiguration, 'base_url' | 'wire_model_id' | 'compatibility_profile'>): boolean {
-  return /^http:\/\/127\.0\.0\.1:3425\/v1\/?$/u.test(config.base_url)
-    && config.compatibility_profile === 'chat-max-tokens'
-    && ['gettokens/glm5.3-flash', 'gettokens/deepseek-v4.1-flash'].includes(config.wire_model_id)
+function thinkingParameters(config: ModelConfiguration, schema?: object) {
+  const mode = config.thinking_mode
+  const effort = mode === 'disabled' || mode === 'enabled' ? undefined : mode
+  if (config.protocol === 'anthropic') {
+    const output = { ...(effort ? { effort } : {}), ...(schema ? { format: { type: 'json_schema', schema } } : {}) }
+    return {
+      ...(mode ? { thinking: { type: mode === 'disabled' ? 'disabled' : 'adaptive' } } : {}),
+      ...(schema || effort ? { output_config: output } : {}),
+    }
+  }
+  if (!mode) return {}
+  if (config.protocol === 'ollama' || config.thinking_parameter === 'reasoning_effort') {
+    return mode === 'enabled' ? {} : { reasoning_effort: mode === 'disabled' ? 'none' : mode }
+  }
+  return { thinking: { type: mode === 'disabled' ? 'disabled' : 'enabled' }, ...(effort ? { reasoning_effort: effort } : {}) }
+}
+function modelParameters(config: ModelConfiguration, schema?: object) {
+  if (config.protocol === 'anthropic' && config.max_output_tokens === undefined) throw new ModelError('MODEL_OUTPUT_LIMIT_REQUIRED')
+  const outputField = config.compatibility_profile === 'chat-max-tokens' ? 'max_tokens' : 'max_completion_tokens'
+  return {
+    model: config.wire_model_id,
+    ...(config.max_output_tokens === undefined ? {} : { [outputField]: config.max_output_tokens }),
+    ...thinkingParameters(config, schema),
+  }
+}
+export function requestBody(config: ModelConfiguration, messages: ChatMessage[], tools?: ToolDefinition[], toolChoice?: ModelToolChoice, schema?: object, partition?: string) {
+  const request = config.protocol === 'anthropic' ? messagesBody(messages, tools)
+    : { messages, stream_options: { include_usage: true },
+      ...(schema ? { response_format: { type: 'json_schema', json_schema: { name: 'pliuna_check', strict: true, schema } } } : {}),
+      ...(tools?.length ? { tools, ...(toolChoice ? { tool_choice: toolChoice } : {}) } : {}) }
+  const routing = partition && (config.protocol ?? 'openai') === 'openai' ? { prompt_cache_key:createHash('sha256').update(partition).digest('hex') } : {}
+  return JSON.stringify({ ...modelParameters(config, schema), stream: true, ...request, ...routing })
 }
 export class ChatAdapter {
+  private readonly unsupportedRoutes = new Set<string>()
+  private readonly prefixDiagnostics?: PrefixDiagnostics
+  private prefixSequence = 0
   // JSON and SQLite checkpoint serialization require representable strings. Bound
   // actual bytes of retained data; discarded frames don't consume this budget.
-  constructor(private readonly transport: typeof fetch = fetch, private readonly stringBytes = bufferConstants.MAX_STRING_LENGTH) {}
-  async discover(config: Pick<ModelConfiguration, 'base_url'>, key: string, signal: AbortSignal): Promise<string[]> {
+  constructor(private readonly transport: typeof fetch = fetch, private readonly stringBytes = bufferConstants.MAX_STRING_LENGTH,
+    diagnostics = process.env.PLIUNA_PREFIX_DIAGNOSTICS === '1',
+    private readonly report: (event: 'prefix.request' | 'prefix.usage', metrics: object) => void = console.info) {
+    if (diagnostics) this.prefixDiagnostics = new PrefixDiagnostics()
+  }
+  async discover(config: ServiceEndpoint, key: string, signal: AbortSignal): Promise<string[]> {
     return (await this.catalogue(config, key, signal)).models.map(model => model.id)
   }
-  async catalogue(config: Pick<ModelConfiguration, 'base_url'>, key: string, signal: AbortSignal): Promise<ModelCatalogue> {
+  async catalogue(config: ServiceEndpoint, key: string, signal: AbortSignal): Promise<ModelCatalogue> {
     try {
-      const response = await this.transport(endpoint(config.base_url, 'models'), { headers: key ? { Authorization: `Bearer ${key}` } : {}, redirect: 'error', signal })
+      const response = await this.transport(endpoint(config.base_url, 'models'), { headers: credentials(config, key), redirect: 'error', signal })
       if (!response.ok) { await response.body?.cancel(); throw this.httpError(response.status) }
       const text = await boundedText(response, signal)
       let data: unknown
@@ -114,14 +161,12 @@ export class ChatAdapter {
   }
   async testConnection(config: ModelConfiguration, key: string, signal: AbortSignal): Promise<void> {
     try {
-      const response = await this.transport(endpoint(config.base_url, 'chat/completions'), {
-        method: 'POST', headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) }, redirect: 'error', signal,
-        body: JSON.stringify({ model: config.wire_model_id, messages: [{ role: 'user', content: 'Hi' }], stream: false,
-          [config.compatibility_profile === 'chat-max-tokens' ? 'max_tokens' : 'max_completion_tokens']: Math.min(config.max_output_tokens ?? 16, 16) })
+      const response = await this.transport(endpoint(config.base_url, config.protocol === 'anthropic' ? 'messages' : 'chat/completions'), {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...credentials(config, key) }, redirect: 'error', signal,
+        body: JSON.stringify({ ...modelParameters(config), messages: [{ role: 'user', content: 'Hi' }], stream: false })
       })
       if (!response.ok) { await response.body?.cancel(); throw this.httpError(response.status) }
-      // Check that the service accepted the request, without grading the model's reply.
-      const text = await boundedText(response, signal)
+      const text = await boundedText(response, signal, config.limits?.response_bytes ?? this.stringBytes)
       let data: unknown
       try { data = JSON.parse(text) }
       catch { throw invalidHostResponse('model.connection', jsonIssue(text, '', 'A JSON connection response object')) }
@@ -132,8 +177,9 @@ export class ChatAdapter {
       throw new ModelError(signal.aborted ? 'MODEL_CANCELLED' : 'MODEL_NETWORK_ERROR')
     }
   }
-  async complete(config: ModelConfiguration, key: string, messages: ChatMessage[], tools: ToolDefinition[] | undefined, signal: AbortSignal, onText?: (text: string) => void, outputLimit = config.max_output_tokens, toolBatch: ToolBatchPolicy = 'legacy', toolChoice?: ModelToolChoice): Promise<Completion> {
-    if (toolChoice === 'required' && (!supportsRequiredActions(config) || !tools?.length)) throw new ModelError(outcomeUnsupported)
+  async complete(config: ModelConfiguration, key: string, messages: ChatMessage[], tools: ToolDefinition[] | undefined, signal: AbortSignal, onText?: (text: string) => void, toolBatch: ToolBatchPolicy = 'legacy', toolChoice?: ModelToolChoice, schema?: object, options?: StreamOptions): Promise<Completion> {
+    const outputLimit = config.max_output_tokens
+    if (toolChoice === 'required' && (config.protocol === 'anthropic' || !tools?.length)) throw new ModelError(outcomeUnsupported)
     let partial = false, usage: Completion['usage'], upstream: ModelError | undefined
     const terminalDrain = new AbortController()
     let terminalTimer: ReturnType<typeof setTimeout> | undefined
@@ -143,19 +189,33 @@ export class ChatAdapter {
       terminalTimer = setTimeout(() => terminalDrain.abort(), terminalUsageWaitMs)
     }
     try {
-      const response = await this.transport(endpoint(config.base_url, 'chat/completions'), {
-        method: 'POST', headers: { 'Content-Type': 'application/json', ...(key ? { Authorization: `Bearer ${key}` } : {}) }, redirect: 'error', signal,
-        body: JSON.stringify({ model: config.wire_model_id, messages, stream: true, stream_options: { include_usage: true },
-          ...(outputLimit === undefined ? {} : { [config.compatibility_profile === 'chat-max-tokens' ? 'max_tokens' : 'max_completion_tokens']: outputLimit }),
-          ...(tools ? { tools, tool_choice: toolChoice ?? 'auto' } : {}) })
+      const native = config.protocol === 'anthropic'
+      const translate = native ? messagesStream(() => { throw new ModelError('INCOMPATIBLE_STREAM', partial) }) : undefined
+      const route = JSON.stringify([config.base_url, config.wire_model_id])
+      const partition = options?.prefixPartition
+      const routed = partition && (config.protocol ?? 'openai') === 'openai' && !this.unsupportedRoutes.has(route)
+      const body = requestBody(config,messages,tools,toolChoice,schema,routed ? partition : undefined)
+      const sequence = this.prefixDiagnostics && ++this.prefixSequence
+      if (this.prefixDiagnostics) this.report('prefix.request', { sequence, ...(partition ? { routed:!!routed } : {}), ...this.prefixDiagnostics.compare(body,partition) })
+      const response = await this.transport(endpoint(config.base_url, native ? 'messages' : 'chat/completions'), {
+        method: 'POST', headers: { 'Content-Type': 'application/json', ...credentials(config, key) }, redirect: 'error', signal,
+        body
       })
       if (!response.ok) {
         if ([400, 413, 422].includes(response.status)) {
-          let body: unknown
-          try { body = JSON.parse(await boundedText(response, signal)) } catch { /* Never expose provider error bodies. */ }
-          const error = object(body) ? body.error : undefined
+          let detail = ''
+          let parsed: unknown
+          try {
+            detail = await boundedText(response, signal)
+            parsed = JSON.parse(detail)
+          } catch { /* Never expose provider error bodies. */ }
+          const error = object(parsed) ? parsed.error : undefined
           const capacity = providerCapacityError(error, outputLimit)
           if (capacity) throw new ModelError(capacity)
+          if (routed && response.status !== 413 && /\bprompt_cache_key\b/i.test(detail)) {
+            this.unsupportedRoutes.add(route)
+            return this.complete(config,key,messages,tools,signal,onText,toolBatch,toolChoice,schema,options)
+          }
           if (toolChoice === 'required' && object(error) && error.param === 'tool_choice')
             throw new ModelError('MODEL_ACTION_CONSTRAINT_REJECTED')
         } else await response.body?.cancel()
@@ -173,15 +233,20 @@ export class ChatAdapter {
       }
       for await (const frame of sse(response, AbortSignal.any([signal, terminalDrain.signal]), this.stringBytes, config.limits?.response_bytes)) {
         if (done) throw new ModelError('TRAILING_STREAM_DATA', partial)
-        if (frame === '[DONE]') { done = true; break }
+        if (!native && frame === '[DONE]') { done = true; break }
         let chunk: unknown
         try { chunk = JSON.parse(frame) } catch { throw new ModelError('INVALID_STREAM_JSON', partial) }
         partial = true
+        if (translate && object(chunk)) {
+          chunk = translate(chunk)
+          if (chunk === 'done') { done = true; break }
+          if (chunk === null) continue
+        }
         if (!object(chunk)) throw new ModelError('INCOMPATIBLE_STREAM', partial)
         if (chunk.usage != null) {
           const u = chunk.usage
           if (!object(u) || ![u.prompt_tokens, u.completion_tokens].every(n => Number.isSafeInteger(n) && n >= 0)) throw new ModelError('INVALID_USAGE', partial)
-          const cached = object(u.prompt_tokens_details) ? u.prompt_tokens_details.cached_tokens : undefined
+          const cached = (object(u.prompt_tokens_details) ? u.prompt_tokens_details.cached_tokens : undefined) ?? u.prompt_cache_hit_tokens
           usage = { prompt_tokens: u.prompt_tokens, completion_tokens: u.completion_tokens,
             ...(Number.isSafeInteger(cached) && cached >= 0 && cached <= u.prompt_tokens ? { cached_prompt_tokens: cached } : {}) }
         }
@@ -236,6 +301,7 @@ export class ChatAdapter {
                 if (typeof part.function[k] !== 'string') invalid('INVALID_TOOL_DELTA', `${path}/function/${k}`, 'A string fragment')
                 else { retain(part.function[k]); call.function[k] += part.function[k] }
               }
+              if (!callIssues.has(part.index)) options?.onToolPreview?.(part.index, call.function.name, call.function.arguments)
             }
           }
         }
@@ -257,6 +323,7 @@ export class ChatAdapter {
       if (!finish && toolBatch === 'individual-receipts' && usage)
         throw new ModelError('MODEL_STREAM_MISSING_FINISH', partial, false, usage)
       if (!finish || (finish === 'stop' && calls.size) || (finish === 'tool_calls' && !calls.size)) throw new ModelError('MODEL_STREAM_INVALID_FINISH', partial)
+      if (this.prefixDiagnostics) this.report('prefix.usage', { sequence, input: usage?.prompt_tokens, hit: usage?.cached_prompt_tokens ?? null })
       const ordered = [...calls].sort(([a], [b]) => a - b)
       if (toolBatch === 'individual-receipts') {
         const issues: Record<number, InputIssue> = {}
@@ -324,6 +391,7 @@ export class ChatAdapter {
     } catch (caught) {
       if (signal.aborted && signal.reason !== modelRequestDeadline) throw new ModelError('MODEL_CANCELLED', partial, false, usage)
       const e = upstream ?? caught
+      if (config.protocol === 'anthropic' && !partial && e instanceof SyntaxError) throw new ModelError('INVALID_TOOL_ARGUMENTS')
       if (e instanceof ToolBatchError) throw e
       if (e instanceof ModelError) throw new ModelError(e.code, partial || e.partial, !partial && e.retryable, usage ?? e.usage, e.inputDiagnostic, e.formatDiagnostic, e.capacity)
       throw new ModelError(signal.aborted ? 'MODEL_CANCELLED' : partial ? 'MODEL_STREAM_INTERRUPTED' : 'MODEL_NETWORK_ERROR', partial, !partial && !signal.aborted, usage)
@@ -364,10 +432,10 @@ async function* sse(response: Response, signal: AbortSignal, stringBytes: number
     }
   } finally { signal.removeEventListener('abort', cancel); await reader.cancel().catch(() => {}); reader.releaseLock() }
 }
-async function boundedText(response: Response, signal: AbortSignal): Promise<string> {
+async function boundedText(response: Response, signal: AbortSignal, maximum = defaults.model.catalogue_bytes): Promise<string> {
   if (!response.body) throw new ModelError('INCOMPATIBLE_RESPONSE')
   const reader = response.body.getReader(); let bytes = 0; const chunks: Uint8Array[] = []
-  try { while (true) { if (signal.aborted) throw new ModelError('MODEL_CANCELLED'); const item = await reader.read(); if (item.done) break; bytes += item.value.byteLength; if (bytes > defaults.model.catalogue_bytes) throw new ModelError('MODEL_OUTPUT_LIMIT'); chunks.push(item.value) } }
+  try { while (true) { if (signal.aborted) throw new ModelError('MODEL_CANCELLED'); const item = await reader.read(); if (item.done) break; bytes += item.value.byteLength; if (bytes > maximum) throw new ModelError('MODEL_OUTPUT_LIMIT'); chunks.push(item.value) } }
   finally { await reader.cancel().catch(() => {}); reader.releaseLock() }
   return new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks))
 }

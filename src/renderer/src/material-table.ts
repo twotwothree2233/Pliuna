@@ -1,8 +1,7 @@
-const rowLimit = 50
 const columnLimit = 16
 
 // Parse a prefix without displaying a record that crosses the read boundary.
-export function materialTable(text: string, separator: ',' | '\t', partial: boolean) {
+export function materialTable(text: string, separator: ',' | '\t', partial: boolean, rowLimit = 50) {
   const rows: string[][] = []
   let row: string[] = [], field = '', columns = 0, clipped = partial
   let state: 'start' | 'plain' | 'quoted' | 'closed' = 'start'
@@ -40,5 +39,5 @@ export function materialTable(text: string, separator: ',' | '\t', partial: bool
     if (state === 'quoted') return null
     if (row.length || state !== 'start') endRow()
   }
-  return { rows, clipped }
+  return { rows, clipped, moreRows: rows.length === rowLimit && clipped }
 }

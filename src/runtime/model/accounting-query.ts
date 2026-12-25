@@ -2,14 +2,15 @@ import type Database from 'better-sqlite3'
 import { assertContract, ContractError } from '../../shared/validation'
 import { validateRunnerContract } from '../../shared/runner-validation'
 import type { RequestAccounting } from './accounting'
-import type { TaskUsageSummary } from '../../shared/types'
+import type { TaskContextUsage, TaskUsageSummary, ThreadContextView } from '../../shared/types'
 
 type Row = { id: string; payload_json: string }
 export function accountingFacts(rows: Row[]) {
   const requests = new Map<string, RequestAccounting & { event_id: string; dispatched: boolean }>()
   const owners = new Map<string, string>()
   for (const row of rows) {
-    const { run_id: runId, owner: rawOwner, ...value } = JSON.parse(row.payload_json)
+    const { run_id: runId, owner: rawOwner, delegated, ...value } = JSON.parse(row.payload_json)
+    if (delegated !== undefined && delegated !== true) throw new ContractError('ACCOUNTING_INVALID', 'Invalid delegation flag')
     const owner = rawOwner === undefined ? undefined : validateRunnerContract('runner_execution_scope', rawOwner)
     if (owner && owner.run_id !== runId) throw new ContractError('ACCOUNTING_INVALID', 'Accounting owner belongs to another Run')
     assertContract<RequestAccounting>('request_accounting', value)
@@ -60,6 +61,37 @@ function usageScope(run: string | undefined) {
   return "task_id=? AND kind='model.request.accounting' AND json_valid(payload_json)" +
     (run === undefined ? '' : " AND json_extract(payload_json,'$.run_id')=?")
 }
+export function latestTaskContext(db: Database.Database, task: string, model: string): TaskContextUsage | null {
+  const row = db.prepare(`SELECT json_extract(payload_json,'$.usage.prompt_tokens') AS reported,
+      json_extract(payload_json,'$.estimated_input_tokens') AS estimate
+    FROM records WHERE ${usageScope(undefined)}
+      AND json_extract(payload_json,'$.model_id')=? AND json_extract(payload_json,'$.purpose')='main'
+      AND json_extract(payload_json,'$.phase')='completed' AND json_type(payload_json,'$.run_id')='text'
+      AND json_extract(payload_json,'$.delegated') IS NULL ORDER BY sequence DESC LIMIT 1`)
+    .get(task, model) as { reported: number | null; estimate: number } | undefined
+  if (!row) return null
+  const tokens = row.reported ?? row.estimate
+  return Number.isSafeInteger(tokens) && tokens >= 0 ? { tokens, estimated: row.reported === null } : null
+}
+export function latestThreadContext(db: Database.Database, task: string, requests: string[], model: string, revision: number) {
+  if (!requests.length) return null
+  const row = db.prepare(`SELECT json_extract(event.payload_json,'$.usage.prompt_tokens') reported,
+      json_extract(event.payload_json,'$.input_bytes') input_bytes,
+      json_extract(event.payload_json,'$.usage.cached_prompt_tokens') cached,
+      json_extract(event.payload_json,'$.components.tools') tool_bytes,
+      json_extract(event.payload_json,'$.at') completed
+    FROM records event JOIN harness_runs run ON run.task_id=event.task_id AND run.id=json_extract(event.payload_json,'$.run_id')
+    WHERE event.task_id=? AND event.kind='model.request.accounting' AND run.request_id IN (SELECT value FROM json_each(?))
+      AND json_extract(event.payload_json,'$.model_id')=? AND json_extract(event.payload_json,'$.model_revision')=?
+      AND json_extract(event.payload_json,'$.purpose')='main' AND json_extract(event.payload_json,'$.phase')='completed'
+      AND json_type(event.payload_json,'$.delegated') IS NULL ORDER BY event.sequence DESC LIMIT 1`)
+    .get(task,JSON.stringify(requests),model,revision) as {reported:number|null;cached:number|null;tool_bytes:number;input_bytes:number;completed:string}|undefined
+  if (!row) return null
+  const last: ThreadContextView['last_main'] = { input_tokens:row.reported, measurement:row.reported === null ? 'unknown' : 'reported',
+    cached_tokens:row.cached, completed_at:Date.parse(row.completed) }
+  return { last, toolBytes:row.tool_bytes, estimatedInput:row.input_bytes > 0 ? Math.ceil(row.input_bytes / 4) : undefined }
+}
+
 export function usagePosition(db: Database.Database, task: string, run?: string): number {
   const scope = run === undefined ? [task] : [task, run]
   return (db.prepare(`SELECT sequence FROM records WHERE ${usageScope(run)} ORDER BY sequence DESC LIMIT 1`).get(...scope) as { sequence: number } | undefined)?.sequence ?? 0
@@ -99,10 +131,9 @@ export function usageSummary(db: Database.Database, task: string, through: numbe
   ), clean AS (
     SELECT input,output,CASE WHEN typeof(cached)='integer' AND cached BETWEEN 0 AND input THEN cached END AS cached FROM reported
   ) SELECT (SELECT COUNT(*) FROM dispatched) AS dispatched_requests,COUNT(*) AS reported_requests,
-    COUNT(cached) AS cache_reported_requests,TOTAL(input) AS input_tokens,TOTAL(output) AS output_tokens,TOTAL(cached) AS cached_input_tokens FROM clean`).get(...scope, through) as Omit<TaskUsageSummary, 'task_id' | 'through_sequence' | 'cache_hit_ratio'>
+    COUNT(cached) AS cache_reported_requests,TOTAL(input) AS input_tokens,TOTAL(output) AS output_tokens,TOTAL(cached) AS cached_input_tokens,
+    TOTAL(cached) / NULLIF(TOTAL(input) FILTER (WHERE cached IS NOT NULL), 0) AS cache_hit_ratio
+    FROM clean`).get(...scope, through) as Omit<TaskUsageSummary, 'task_id' | 'through_sequence'>
   if (!Number.isSafeInteger(totals.input_tokens + totals.output_tokens)) throw new ContractError('ACCOUNTING_RANGE', 'Usage exceeds the supported exact range')
-  return {
-    task_id: task, through_sequence: through, ...totals,
-    cache_hit_ratio: totals.input_tokens > 0 && totals.dispatched_requests === totals.cache_reported_requests ? totals.cached_input_tokens / totals.input_tokens : null
-  }
+  return { task_id: task, through_sequence: through, ...totals }
 }

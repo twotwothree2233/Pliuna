@@ -1,6 +1,7 @@
+import { translate } from './i18n'
 import { useEffect, useRef, useState } from 'react'
 // @ts-expect-error The reference plugin vendors the PDF.js build without its declarations.
-import { AnnotationMode, PDFWorker, getDocument } from '../../../reference-plugins/pdf-text/vendor/legacy/build/pdf.mjs'
+import { AnnotationMode, PDFWorker, TextLayer, getDocument } from '../../../reference-plugins/pdf-text/vendor/legacy/build/pdf.mjs'
 import PdfWorker from '../../../reference-plugins/pdf-text/vendor/legacy/build/pdf.worker.mjs?worker'
 
 const assets = import.meta.glob<string>([
@@ -27,6 +28,7 @@ class PdfAssets {
 type Draw = { promise: Promise<void>; cancel(): void }
 type Viewport = { width: number; height: number }
 type PdfPage = {
+  streamTextContent(): ReadableStream
   getViewport(options: { scale: number }): Viewport
   render(options: { canvas: HTMLCanvasElement; viewport: Viewport; annotationMode: number }): Draw
   cleanup(): void
@@ -34,21 +36,23 @@ type PdfPage = {
 type Document = { numPages: number; getPage(index: number): Promise<PdfPage> }
 type Loading = { promise: Promise<Document>; onPassword: () => void; destroy(): Promise<void> }
 
-export default function MaterialPdfPreview({ base64, name, initialPage = 1, onGuide }: { base64: string; name: string; initialPage?: number; onGuide?(page: number): Promise<void> }) {
+export default function MaterialPdfPreview({ base64, name, initialPage = 1, onPage, onGuide }: { base64: string; name: string; initialPage?: number; onPage?(page:number):void; onGuide?(page: number): Promise<void> }) {
   const [guideMessage, setGuideMessage] = useState('')
   const [document, setDocument] = useState<Document | null>(null)
   const [error, setError] = useState('')
   const [page, setPage] = useState(initialPage)
+  useEffect(() => { setPage(initialPage) },[initialPage])
   const [rendering, setRendering] = useState(true)
   const [pageError, setPageError] = useState(false)
   const canvas = useRef<HTMLCanvasElement>(null)
+  const layer = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
     let active = true, port: Worker | undefined, worker: { destroy(): void } | undefined, loading: Loading | undefined
     const fail = (message: string) => { if (active) setError(message) }
     try {
       port = new PdfWorker()
-      port.addEventListener('error', event => { event.preventDefault(); fail('无法启动 PDF 预览。') })
+      port.addEventListener('error', event => { event.preventDefault(); fail(translate("无法启动 PDF 预览。")) })
       // PDF.js can complete the draw after its operator stream has failed.
       port.addEventListener('message', event => {
         if (active && event.data?.reason?.message === 'Image exceeded maximum allowed size and was removed.') setPageError(true)
@@ -60,9 +64,9 @@ export default function MaterialPdfPreview({ base64, name, initialPage = 1, onGu
         canvasMaxAreaInBytes: 64_000_000, stopAtErrors: true, disableAutoFetch: true, verbosity: 0
       })
       loading = task
-      task.onPassword = () => fail('此 PDF 需要密码，已保存原件。')
-      void task.promise.then(value => { if (active) setDocument(value) }, () => fail('无法打开此 PDF。'))
-    } catch { fail('无法打开此 PDF。') }
+      task.onPassword = () => fail(translate("此 PDF 需要密码，已保存原件。"))
+      void task.promise.then(value => { if (active) setDocument(value) }, () => fail(translate("无法打开此 PDF。")))
+    } catch { fail(translate("无法打开此 PDF。")) }
     return () => {
       active = false
       // The supplied Worker belongs to this preview, including when loading is interrupted.
@@ -77,6 +81,11 @@ export default function MaterialPdfPreview({ base64, name, initialPage = 1, onGu
     const target = canvas.current
     if (!target || !document || error) return
     let active = true, draw: Draw | undefined, pdfPage: PdfPage | undefined
+    let textLayer: { cancel(): void } | undefined
+    const container = layer.current
+    const resize = new ResizeObserver(() => {
+      if (container && pdfPage) container.style.setProperty('--total-scale-factor', String(target.clientWidth / pdfPage.getViewport({ scale: 1 }).width))
+    })
     setRendering(true); setPageError(false)
     void document.getPage(page).then(source => {
       pdfPage = source
@@ -86,25 +95,34 @@ export default function MaterialPdfPreview({ base64, name, initialPage = 1, onGu
       target.width = Math.max(1, Math.round(viewport.width))
       target.height = Math.max(1, Math.round(viewport.height))
       draw = source.render({ canvas: target, viewport, annotationMode: AnnotationMode.DISABLE })
+      if (container?.closest('.library-drawer')) {
+        const text = new TextLayer({ textContentSource: source.streamTextContent(), container, viewport })
+        textLayer = text
+        resize.observe(target)
+        void text.render().catch(() => { if (active) container.replaceChildren() })
+      }
       return draw.promise
     }).catch(() => { if (active) setPageError(true) })
       .finally(() => { if (active) setRendering(false) })
-    return () => { active = false; draw?.cancel(); pdfPage?.cleanup() }
+    return () => { active = false; resize.disconnect(); textLayer?.cancel(); container?.replaceChildren(); draw?.cancel(); pdfPage?.cleanup() }
   }, [document, page, error])
 
   if (error) return <p className="muted" role="status">{error}</p>
-  if (!document) return <p className="record-caption" role="status">正在打开 PDF…</p>
-  if (page > document.numPages) return <p className="muted" role="status">原 PDF 中没有此页。</p>
-  return <section className="material-pdf" aria-label="PDF 预览">
+  if (!document) return <p className="record-caption" role="status">{translate("正在打开 PDF…")}</p>
+  if (page > document.numPages) return <p className="muted" role="status">{translate("原 PDF 中没有此页。")}</p>
+  return <section className="material-pdf" aria-label={translate("PDF 预览")}>
     <div className="material-format-tools">
-      <button disabled={page <= 1 || rendering} onClick={() => { setRendering(true); setPage(page - 1) }}>上一页</button>
-      <span aria-live="polite">第 {page} 页 / 共 {document.numPages} 页</span>
-      <button disabled={page >= document.numPages || rendering} onClick={() => { setRendering(true); setPage(page + 1) }}>下一页</button>
-      {onGuide && <button disabled={rendering} onClick={() => { setGuideMessage(''); void onGuide(page).catch(() => setGuideMessage('此页暂无可用文字索引。请先提取 PDF 文本。')) }}>就此页提问</button>}
+      <button disabled={page <= 1 || rendering} onClick={() => { setRendering(true); setPage(page - 1); onPage?.(page-1) }}>{translate("上一页")}</button>
+      <span aria-live="polite">{translate("第")} {page} {translate("页 / 共")} {document.numPages} {translate("页")}</span>
+      <button disabled={page >= document.numPages || rendering} onClick={() => { setRendering(true); setPage(page + 1); onPage?.(page+1) }}>{translate("下一页")}</button>
+      {onGuide && <button disabled={rendering} onClick={() => { setGuideMessage(''); void onGuide(page).catch(() => setGuideMessage(translate("此页暂无可用文字索引。请先提取 PDF 文本。"))) }}>{translate("就此页提问")}</button>}
     </div>
     {guideMessage && <p role="status">{guideMessage}</p>}
-    {rendering && <p className="record-caption" role="status">正在渲染页面…</p>}
-    {pageError && <p className="muted" role="status">无法显示此页。</p>}
-    <canvas ref={canvas} hidden={rendering || pageError} role="img" aria-label={`${name}，第 ${page} 页`} />
+    {rendering && <p className="record-caption" role="status">{translate("正在渲染页面…")}</p>}
+    {pageError && <p className="muted" role="status">{translate("无法显示此页。")}</p>}
+    <div className="pdf-note-page" hidden={rendering || pageError}>
+      <canvas ref={canvas} hidden={rendering || pageError} role="img" aria-label={translate("{0}，第 {1} 页", name, page)} />
+      <div ref={layer} className="pdf-note-layer" data-note-page={page} />
+    </div>
   </section>
 }

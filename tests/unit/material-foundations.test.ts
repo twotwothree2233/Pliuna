@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
 import sql from '../../src/shared/contracts/001-core.sql?raw'
+import { installHarnessSchema } from '../../src/runtime/harness/schema'
 import { readPluginBytes } from '../../src/runtime/plugins/resource-reader'
 import { PluginDerivations } from '../../src/runtime/plugins/derivations'
 import { assertContract } from '../../src/shared/validation'
@@ -18,6 +19,7 @@ const record = (task: string, kind: string, payload: unknown) => db.prepare('INS
 beforeEach(async () => {
   root = await mkdtemp(join(tmpdir(), 'pliuna-material-foundations-')); await mkdir(join(root, 'resources'))
   db = new Database(join(root, 'pliuna.sqlite')); db.exec(sql)
+  installHarnessSchema(db)
   db.prepare("INSERT INTO tasks VALUES ('task','synthetic','active',1,1)").run()
   db.prepare("INSERT INTO tasks VALUES ('other','synthetic','active',1,1)").run()
   for (const [id, bytes] of [['input', source], ['output', output]] as const) {
@@ -25,7 +27,7 @@ beforeEach(async () => {
     db.prepare('INSERT INTO resources VALUES (?,?,?,?,?,?,?)').run(id, id, hash(bytes), bytes.length, 'text/plain', id, 'now')
     db.prepare('INSERT INTO task_resources VALUES (?,?)').run('task', id)
   }
-  db.prepare("INSERT INTO calls (id,task_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES ('call','task','pdf','finalizing','sent','pending',?,?,1,'now')").run(JSON.stringify({ arguments: { resource_id: 'input' } }), JSON.stringify({ package_digest: 'a'.repeat(64), plugin_version: '1.0.0' }))
+  db.prepare("INSERT INTO calls (id,task_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at) VALUES ('call','task','plugin:pdf','finalizing','sent','pending',?,?,1,'now')").run(JSON.stringify({ arguments: { resource_id: 'input' } }), JSON.stringify({ package_digest: 'a'.repeat(64), plugin_version: '1.0.0' }))
   derived = new PluginDerivations(db, root)
 })
 afterEach(() => { db.close() }) // Retain isolated fault scenes for inspection.
@@ -65,7 +67,7 @@ it('binds provenance to real Call facts and survives restart without replay', as
     db.prepare("UPDATE calls SET state='ended',execution='success',delivery='delivered',commit_valid=0,result_json=? WHERE id='call'").run(JSON.stringify({ resources: [resource('output', output)] }))
   })()
   derived.settled('call'); const restarted = new PluginDerivations(db, root); restarted.validateStored()
-  expect(restarted.forOutput('task', 'output')).toMatchObject({ version: 1, capability_id: 'pdf', input: { id: 'input' }, output: { id: 'output' }, location_verification: 'tool_reported' })
+  expect(restarted.forOutput('task', 'output')).toMatchObject({ version: 1, capability_id: 'plugin:pdf', input: { id: 'input' }, output: { id: 'output' }, location_verification: 'tool_reported' })
   expect(restarted.forOutput('other', 'output')).toBeNull()
   expect(db.prepare('SELECT count(*) n FROM records').get()).toEqual({ n: 1 })
 })

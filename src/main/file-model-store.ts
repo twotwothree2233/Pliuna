@@ -10,8 +10,8 @@ const limit = 2 * 1024 * 1024
 type SettingsRecord = Omit<SavedConnection, 'key'> & { credential: string | null; validation: string }
 type Auth = Record<string, string>
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
-const channelBinding = (channel: SavedChannel) => digest({ id: channel.id, name: channel.name, base_url: channel.base_url, compatibility_profile: channel.compatibility_profile, revision: channel.revision, key: channel.key })
-const binding = (record: SavedConnection) => digest({ configuration: record.configuration, key: record.key, revision: record.revision, protocol: record.protocol, roles: record.roles })
+const channelBinding = (channel: SavedChannel) => digest({ id: channel.id, name: channel.name, base_url: channel.base_url, compatibility_profile: channel.compatibility_profile, revision: channel.revision, key: channel.key, protocol: channel.protocol })
+const binding = (record: SavedConnection) => digest({ configuration: record.configuration, key: record.key, revision: record.revision, protocol: record.protocol, roles: record.roles, capabilities: record.capabilities, automaticApproval: record.automaticApproval })
 
 // Main-process only. Never opens the legacy encrypted vault or another profile.
 export class FileModelStore {
@@ -46,7 +46,7 @@ export class FileModelStore {
       if (key === undefined) throw Error('SETTINGS_READ_FAILED')
       if (credential !== null) referenced[credential] = key
       const record = { ...saved, key } as SavedConnection
-      if (binding(record) !== validation) record.roles = []
+      if (binding(record) !== validation) { record.roles = []; delete record.capabilities; delete record.automaticApproval }
       return record
     })
     let channels: SavedChannel[] | undefined
@@ -59,7 +59,7 @@ export class FileModelStore {
         if (key === undefined) throw Error('SETTINGS_READ_FAILED')
         const { credential, validation, ...saved } = entry
         const channel = { ...saved, key } as SavedChannel
-        if (channelBinding(channel) !== validation) for (const record of records) if (record.configuration.channel_id === channel.id) record.roles = []
+        if (channelBinding(channel) !== validation) for (const record of records) if (record.configuration.channel_id === channel.id) { record.roles = []; delete record.capabilities; delete record.automaticApproval }
         if (credential !== null) referenced[credential] = key
         ids.add(entry.id); return channel
       })

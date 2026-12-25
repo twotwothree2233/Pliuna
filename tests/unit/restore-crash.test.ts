@@ -14,11 +14,15 @@ beforeAll(async () => {
   await esbuild.build({ entryPoints: ['tests/helpers/restore-crash.ts'], outfile: executable, bundle: true, platform: 'node', format: 'cjs', packages: 'external', loader: { '.txt': 'text', '.sql': 'text' } })
 })
 afterAll(() => rmSync(working, { recursive: true, force: true }))
-for (const point of ['registered', 'rollback_ready', 'sealed', 'selected', 'selected-corrupt', 'selected-both-corrupt', 'completed', 'delete_intent']) it('reconciles actual SIGKILL after restore ' + point + ' without replay or partial business access', async () => {
+for (const point of ['registered', 'rollback_ready', 'sealed', 'selected', 'selected-corrupt', 'selected-both-corrupt', 'completed', 'delete_intent','archive-sealed','archive-selected']) it('reconciles actual SIGKILL after restore ' + point + ' without replay or partial business access', async () => {
   const directory = mkdtempSync(join(tmpdir(), 'pliuna-restore-crash-data-'))
   let store = new RuntimeStore(directory), storeOpen = true
   const task = store.create('点内任务'), prep = store.handle({ type: 'maintenance.begin' }) as any
   await store.handle({ type: 'maintenance.create', token: prep.reservation.token, inputs_saved: true, replace_id: null })
+  if (point.startsWith('archive-')) {
+    const state=store.handle({type:'maintenance.begin'}) as {reservation:{token:string}}
+    await store.handle({type:'host.workspace.archive.internal',action:'export',token:state.reservation.token,file:join(directory,'sample.zip')})
+  }
   const newer = store.create('较新任务'); store.close(); storeOpen = false
   const child = fork(executable, [directory, point, task.task.id], { env: { ...process.env, NODE_PATH: join(process.cwd(), 'node_modules') }, stdio: ['ignore', 'ignore', 'pipe', 'ipc'] })
   let errors = ''; child.stderr!.on('data', data => { errors += data.toString() }); const exit = once(child, 'exit')
@@ -34,6 +38,11 @@ for (const point of ['registered', 'rollback_ready', 'sealed', 'selected', 'sele
     store = new RuntimeStore(directory); storeOpen = true
     const status = store.handle({ type: 'maintenance.status' }) as any
     expect(status.phase).toBe('idle')
+    if (point.startsWith('archive-')) {
+      expect(status.active.task_ids).toContain(newer.task.id)
+      expect(status.restore.last.phase).toBe(point==='archive-sealed'?'rolled_back':'completed')
+      expect(store.tasks().map(item=>item.id)).toEqual(point==='archive-sealed'?[newer.task.id,task.task.id]:[task.task.id])
+    }
     if (['registered', 'rollback_ready', 'sealed', 'selected-corrupt'].includes(point)) { expect(store.snapshot(newer.task.id)).toBeTruthy(); expect(status.restore.last.phase).toBe('rolled_back') }
     if (['selected', 'completed'].includes(point)) { expect(store.tasks().map(t => t.id)).toEqual([task.task.id]); expect(status.restore.last.phase).toBe('completed') }
     if (point === 'delete_intent') { expect(store.tasks().map(t => t.id)).toEqual([newer.task.id]); expect(status.active).toBeNull() }

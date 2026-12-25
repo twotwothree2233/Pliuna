@@ -26,18 +26,21 @@ it('caches only public data, restores offline, clears independently and never se
     restarted.clear(); expect(await restarted.lookup('https://api.openai.com/v1', 'openai', 'exact/ID')).toMatchObject({ candidate: null })
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
-it('binds a separately validated compaction service, locks it and rejects changed targets', async () => {
-  const { ModelService }=await import('../../src/runtime/model/service'),{ChatAdapter}=await import('../../src/runtime/model/adapter'),{frame}=await import('../helpers/model-server')
-  const result={schema_version:'0.1',coverage:{snapshot_id:'synthetic',through_sequence:0},goals:[],constraints:[],completed:[],evidence:[],pending:[],uncertainties:[]}
-  const service=new ModelService(new ChatAdapter(async()=>new Response(frame({content:JSON.stringify(result)})+frame({},'stop')+'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}})))
-  const config={id:'compact',base_url:'https://example.invalid/v1',wire_model_id:'compact-wire',context_tokens:100000,max_output_tokens:8192,compatibility_profile:'chat-max-tokens' as const}
-  service.configure({type:'model.configure',configuration:config,api_key:'synthetic',confirm_memory_only:true});await service.test('compact','compaction')
-  const main={...config,id:'main',compaction_model_id:'compact'}
-  await expect(service.configureConnection({type:'model.configure',configuration:main,api_key:'synthetic',confirm_memory_only:true})).rejects.toThrow('Explicitly confirm task history')
-  await service.configureConnection({type:'model.configure',configuration:main,api_key:'synthetic',confirm_memory_only:true,confirm_history_processing:true})
-  const saved=(service.list() as any[]).find(m=>m.id==='main');const lease={id:'main',revision:saved.revision,config:saved,release(){}}
-  const held=service.acquireCompaction(lease)!;expect(()=>service.configure({type:'model.configure',configuration:config,api_key:'synthetic',confirm_memory_only:true})).toThrow('occupied');held.release()
-  service.configure({type:'model.configure',configuration:{...config,wire_model_id:'changed'},api_key:'synthetic',confirm_memory_only:true});expect(()=>service.acquireCompaction(lease)).toThrow('Compaction service changed');service.close()
+it('drops retired compaction bindings on restore and rejects new ones', async () => {
+  const { ModelService } = await import('../../src/runtime/model/service')
+  const model = { id:'main', base_url:'https://example.invalid/v1', wire_model_id:'main-wire', compatibility_profile:'chat-max-tokens', thinking_mode:'high' }
+  const configuration = { ...model, compaction_model_id:'other', compaction_target:{ id:'other', revision:1, base_url:'https://other.invalid/v1' } }
+  const service = new ModelService(undefined, undefined, {
+    load: async () => ({ available:true, backend:'plain-file', records:[{ configuration, revision:1, protocol:'legacy', roles:[], key:'synthetic' }] }),
+    save: async () => { throw Error('Restoring settings must not rewrite them') },
+  })
+  await service.restore()
+  const [restored] = service.recoverySettings()
+  expect(restored).toMatchObject(model)
+  expect(restored).not.toHaveProperty('compaction_model_id')
+  expect(restored).not.toHaveProperty('compaction_target')
+  await expect(service.configureConnection({type:'model.configure', configuration, api_key:'synthetic', confirm_memory_only:true})).rejects.toMatchObject({code:'INVALID_REQUEST'})
+  service.close()
 })
 it('does not fetch the public directory for a same-name custom proxy',async()=>{
  const root=mkdtempSync(join(tmpdir(),'pliuna-directory-proxy-'));let requests=0

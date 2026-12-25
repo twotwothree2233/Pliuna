@@ -6,7 +6,7 @@ import { ContractError } from '../../shared/validation'
 
 export type Resource = { id: string; storage_key: string; byte_length: number; sha256: string }
 const fail = (): never => { throw new ContractError('RESOURCE_CORRUPT', 'Plugin result resource is missing, changed or not valid UTF-8; it was not repaired') }
-export async function verifiedResource<T>(root: string, resource: Resource, consume: (file: FileHandle) => Promise<T>, valid: () => void = () => {}, utf8 = false): Promise<T> {
+export async function verifiedResource<T>(root: string, resource: Resource, consume: (file: FileHandle) => Promise<T>, valid: () => void = () => {}, utf8 = false, inspect?: (chunk: Buffer, position: number) => void): Promise<T> {
   if (!/^[A-Za-z0-9_-]+$/.test(resource.storage_key) || !Number.isSafeInteger(resource.byte_length) || resource.byte_length < 0 || resource.byte_length > defaults.transport.resource_bytes) return fail()
   const path = managedFile(root, 'resources', resource.storage_key), initial = await lstat(path).catch(fail)
   if (!initial.isFile() || initial.isSymbolicLink() || initial.nlink !== 1 || initial.size !== resource.byte_length) return fail()
@@ -21,6 +21,7 @@ export async function verifiedResource<T>(root: string, resource: Resource, cons
       if (!bytesRead) return fail()
       const chunk = buffer.subarray(0, bytesRead)
       try { decoder?.decode(chunk, { stream: true }) } catch { return fail() }
+      inspect?.(chunk, position)
       hash.update(chunk); position += bytesRead
     }
     try { decoder?.decode() } catch { return fail() }
@@ -71,9 +72,10 @@ export async function readPluginBytes(root: string, resource: Resource, offset: 
 export async function verifyPluginFile(root: string, resource: Resource): Promise<string> {
   return verifiedResource(root, resource, async file => pluginFileIdentity(await fileHandleStat(file)))
 }
-export async function readResourceContent(root: string, resource: Resource, start: number, end: number, maxChars: number, valid: () => void, alignStart = false): Promise<{ text: string; chars: number; start: number; end: number }> {
+export async function readResourceContent(root: string, resource: Resource, start: number, end: number, maxChars: number, valid: () => void, alignStart = false, locate = false, inspect?: (chunk: Buffer, position: number) => void): Promise<{ text: string; chars: number; start: number; end: number; line?: number }> {
   if (![start, end, maxChars].every(Number.isSafeInteger) || start < 0 || end < start || end > resource.byte_length || maxChars < 1 || maxChars > defaults.read.content_max_chars) throw new ContractError('RESOURCE_RANGE_INVALID', 'Invalid text range or max_chars; UTF-8 byte boundaries and 1..32000 characters required')
   valid()
+  let line = 1
   const result = await verifiedResource(root, resource, async file => {
     valid()
     for (const [field, offset] of [['offset_bytes', start], ['end_bytes', end]] as const) {
@@ -109,8 +111,13 @@ export async function readResourceContent(root: string, resource: Resource, star
     try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, length)) } catch { return fail() }
     let selected = '', chars = 0
     for (const point of text) { if (chars === maxChars) break; selected += point; chars++ }
-    return { text: selected, chars, start, end: start + Buffer.byteLength(selected) }
-  })
+    return { text: selected, chars, start, end: start + Buffer.byteLength(selected), ...(locate ? { line } : {}) }
+  }, undefined, false, locate ? (chunk, position) => {
+    inspect?.(chunk, position)
+    if (position >= start) return
+    const prefix = chunk.subarray(0, start - position)
+    for (let index = prefix.indexOf(10); index !== -1; index = prefix.indexOf(10, index + 1)) line++
+  } : inspect)
   valid()
   return result
 }

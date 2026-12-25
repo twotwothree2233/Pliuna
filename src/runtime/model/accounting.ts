@@ -20,6 +20,7 @@ export function requestAccounting(lease: ModelLease, messages: ChatMessage[], to
   for (const message of messages) {
     let kind: keyof typeof components = message.role === 'system' ? 'rules' : message.role === 'tool' ? 'tool_results' : 'history'
     if (messageEvidence(message)?.kind === 'host-state') kind = 'current'
+    else if (messageEvidence(message)?.kind === 'summary') kind = 'summary'
     else if (message.role === 'user') { try { const value = JSON.parse(message.content ?? '{}'); if (value.working_summary) kind = 'summary'; else if (value.host_context || value.coverage || value.source_format || value.source) kind = 'current' } catch { /* Plain history remains history, not parsed authority. */ } }
     components[kind] += Buffer.byteLength(JSON.stringify(message))
   }

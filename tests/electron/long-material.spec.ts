@@ -1,3 +1,4 @@
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 import { sendTestRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp, writeFile } from 'node:fs/promises'
@@ -58,19 +59,20 @@ test('long plaintext selection, independent tail evidence, request accounting an
     const snapshot = await call({ type: 'task.snapshot', task_id: task }), run = snapshot.runs[0].id
     const before = server.exchanges.length
     await page.getByRole('button', { name: '更多 Agent 操作' }).click()
-    await page.getByRole('menuitem', { name: '本次请求详情' }).click()
-    await page.getByRole('button', { name: '用量', exact: true }).click()
-    const usage = page.getByRole('region', { name: '单次请求用量', exact: true }).first()
-    await usage.getByRole('button', { name: '查询单次请求用量', exact: true }).click()
-    await expect(usage.locator('details')).toHaveCount(3)
-    await usage.locator('summary').last().click(); await expect(usage).toContainText('输入 123 / 输出 7 token')
-    await usage.getByRole('button', { name: '查看此请求原用量事件', exact: true }).last().click(); await expect(usage.getByLabel('原用量事件')).toContainText('model.request.accounting')
-    await page.getByRole('dialog', { name: '本次请求详情' }).getByRole('button', { name: '关闭弹窗' }).click()
-    await page.getByRole('tab', { name: '材料', exact: true }).click()
-    const browser = page.getByRole('region', { name: '全部资源分页浏览', exact: true })
-    await browser.getByRole('button', { name: '刷新全部资源', exact: true }).click(); await browser.getByLabel('搜索全部资源已加载记录').fill(resource); await browser.locator('.material-list-row .record-row').click()
+    await page.getByRole('menuitem', { name: '任务模型用量' }).click()
+    const details = page.getByRole('dialog', { name: '任务模型用量' })
+    await expect(details.getByText('单次请求用量')).toHaveCount(0)
+    const ledger = await call({ type: 'host.run.accounting', task_id: task, run_id: run })
+    expect(ledger.requests).toHaveLength(3)
+    expect(ledger.requests.at(-1).usage).toMatchObject({ prompt_tokens: 123, completion_tokens: 7 })
+    await page.getByRole('dialog', { name: '任务模型用量' }).getByRole('button', { name: '关闭弹窗' }).click()
+    await openWorkspaceTab(page, '材料')
+    await page.getByRole('button', { name: '当前任务', exact: true }).click()
+    await page.getByLabel('搜索资料', { exact: true }).fill(resource)
+    await page.locator('.material-list-row .record-row').click()
+    const browser = page.getByRole('dialog', { name: '资料详情' })
     await browser.getByRole('button', { name: '来源与记录', exact: true }).click()
-    await browser.locator('summary').filter({ hasText: /^正文分段读取$/ }).click()
+    await browser.getByRole('button', { name: '正文分段读取' }).click()
     const reader = browser.getByRole('region', { name: '正文分段读取', exact: true })
     await reader.getByLabel('每段字符数').fill('32000'); await reader.getByRole('button', { name: '读取选定正文', exact: true }).click(); await expect(reader.getByRole('status')).toContainText('32000 字符')
     await reader.getByRole('button', { name: '读取下一段正文', exact: true }).click(); await expect(reader.locator('pre')).toContainText(marker)

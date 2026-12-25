@@ -17,4 +17,4 @@ export type LearningHelpRequest =
 export type HelpStatus = 'missing' | 'preparing' | 'ready' | 'opened' | 'failed' | 'unavailable' | 'locked'
 export type GuidanceState = { id: string; origin_request_id: string; mode: HelpMode; generation: number; source?: MaterialPosition;
   reply?: { message_id: string; text: string; fragment: boolean; sources: { key: string; label: string; page?: number }[] };
-  help: Partial<Record<CandidatePurpose, { state: HelpStatus; candidate_id?: string; text?: string; sources?: { key: string; label: string; page?: number }[] }>> }
+  help: Partial<Record<CandidatePurpose, { state: HelpStatus; candidate_id?: string; text?: string; preview?: string; sources?: { key: string; label: string; page?: number }[] }>> }

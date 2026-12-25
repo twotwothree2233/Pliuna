@@ -1,3 +1,4 @@
+import { translate } from './i18n'
 import { useCallback, useLayoutEffect, useRef, useSyncExternalStore } from 'react'
 import type { HostRequest, ManagedAnswerRetry } from '../../shared/types'
 import { hostRequest } from './ModelSettings'
@@ -142,7 +143,7 @@ export function useLearningSubmission(task: string, scope: SubmissionScope, opti
           || 'material_question' in payload.learning_feedback || payload.learning_feedback.answer_id !== scope[1]) return false
       }
       const saved = readKey(slot)
-      if (saved) { notify({ pending: { key: saved }, notice: '请先核对原提交。' }); return false }
+      if (saved) { notify({ pending: { key: saved }, notice: translate("请先核对原提交。") }); return false }
       entry.state = { ...entry.state, pending: { key: payload.request_key, draftVersion: draftVersion(), payload: structuredClone(payload) } }
       writeKey(slot, payload.request_key)
       if (typeof scope !== 'string' && scope[0] === 'managed-form') managedFormChanged()
@@ -163,12 +164,12 @@ export function useLearningSubmission(task: string, scope: SubmissionScope, opti
       if (mode === 'retry' && latest.current.verifyRetry) {
         try { checked = await latest.current.verifyRetry(original.payload!) }
         catch {
-          notice = '暂时无法核对原交卷资格，未重发。请稍后再试。'; return false
+          notice = translate("暂时无法核对原交卷资格，未重发。请稍后再试。"); return false
         }
         if (!owns()) return false
         if (checked.state === 'unavailable') {
           if (!['MAINTENANCE_BUSY', 'MAINTENANCE_BLOCKED'].includes(checked.code)) notify({ pending: { key: original.key } })
-          notice = `未重发原交卷：${checked.message}（${checked.code}）。仍可核对或放弃原提交。`
+          notice = translate("未重发原交卷：{0}（{1}）。仍可核对或放弃原提交。", checked.message, checked.code)
           return false
         }
       }
@@ -179,12 +180,12 @@ export function useLearningSubmission(task: string, scope: SubmissionScope, opti
       })
       if (!owns()) return false
       if (receipt?.state === 'abandoned' && receipt.task_id === task && receipt.request_key === original.key) {
-        release(); notice = '已放弃原提交。草稿仍可编辑或重新发送。'; latest.current.onAbandoned?.(); return false
+        release(); notice = translate("已放弃原提交。草稿仍可编辑或重新发送。"); latest.current.onAbandoned?.(); return false
       }
-      if (!receipt) { notice = '暂未查到原请求。已保留原提交键和草稿，请稍后再核对。'; return false }
+      if (!receipt) { notice = translate("暂未查到原请求。已保留原提交键和草稿，请稍后再核对。"); return false }
       if (!(receipt.task_id === task && (receipt.request_id || receipt.state === 'answer_accepted' && receipt.request_key === original.key && receipt.answer?.answer_id)
         || sending && original.payload?.type === 'answer.submit' && receipt.answer_id)) {
-        notice = '回执无法关联到原请求，请继续核对。'; return false
+        notice = translate("回执无法关联到原请求，请继续核对。"); return false
       }
       release()
       const accepted = { key: original.key, draftVersion: original.draftVersion }
@@ -196,18 +197,18 @@ export function useLearningSubmission(task: string, scope: SubmissionScope, opti
       if (!owns()) return false
       const { code, requestDispatch } = (error ?? {}) as { code?: string; requestDispatch?: 'unknown' | 'not_dispatched' }
       const failure = submissionFailure(error)
-      if (mode === 'check' || mode === 'abandon') notice = mode === 'check' ? '暂时无法核对原请求，请连接后重试。' : '暂时无法确认是否已放弃，请再核对原请求。'
-      else if (failure === 'workspace_changed') notice = '工作区已变化。请刷新后在原工作区核对。'
+      if (mode === 'check' || mode === 'abandon') notice = mode === 'check' ? translate("暂时无法核对原请求，请连接后重试。") : translate("暂时无法确认是否已放弃，请再核对原请求。")
+      else if (failure === 'workspace_changed') notice = translate("工作区已变化。请刷新后在原工作区核对。")
       else if (mode === 'submit' && failure === 'not_dispatched') {
-        release(); notice = '未送出。草稿已保留，连接后可重新发送。'
+        release(); notice = translate("未送出。草稿已保留，连接后可重新发送。")
       } else if (mode === 'submit' && failure === 'rejected') {
         release(); notice = latest.current.explain?.(error) ?? String(error)
       } else if (mode === 'retry' && requestDispatch !== 'unknown' && latest.current.verifyRetry
         && ['LEARNING_ANSWER_UNAVAILABLE', 'VERSION_CONFLICT', 'NOT_FOUND', 'REQUEST_TASK_INACTIVE', 'HARNESS_REQUEST_ABANDONED', 'ANSWER_INTENT_CONFLICT'].includes(code ?? '')) {
         // The original key may still have been accepted before this definite retry rejection.
         notify({ pending: { key: original.key } })
-        notice = '原交卷无法重试。请核对或放弃原提交。'
-      } else notice = '提交结果未知，请核对原请求。'
+        notice = translate("原交卷无法重试。请核对或放弃原提交。")
+      } else notice = translate("提交结果未知，请核对原请求。")
       return false
     } finally {
       if (entries.get(slot) === entry) notify({ busy: false, notice })

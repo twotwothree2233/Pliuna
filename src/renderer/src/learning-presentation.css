@@ -1,4 +1,70 @@
 .learning-presentation, .learning-medium, .learning-frames { min-width: 0; }
+.lesson-vector, .lesson-steps { background:var(--sunk,transparent); border-radius:var(--r,8px); padding:14px; overflow-wrap:anywhere }
+.lesson-vector { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr)); gap:12px; align-items:center }
+.lesson-vector figcaption { grid-column:1/-1 }
+.lesson-vector svg { width:100%; touch-action:none; cursor:crosshair; background:var(--surf,transparent); border-radius:8px }
+.lesson-vector label { display:flex; align-items:center; gap:8px; margin-block:8px }
+.lesson-vector input { min-width:0; flex:1; accent-color:#498eff }
+.lesson-vector output { font-variant-numeric:tabular-nums }
+.lesson-steps li:last-child { color:var(--accent,currentColor); font-weight:600 }
+.citation-tooltip { position:fixed; pointer-events:none; z-index:10000; width:min(320px,calc(100vw - 16px)); max-height:188px; overflow:hidden; padding:14px; background:var(--raise,Canvas); color:var(--fg,CanvasText); border:1px solid var(--line,#aaa); border-radius:var(--r,10px); box-shadow:0 8px 32px #0002; font-size:13px; line-height:1.65; overflow-wrap:anywhere }
+.citation-tooltip p { margin:5px 0 0 }
+.shell .compare-open, .shell .compare-reader button[aria-pressed=true], .shell .conversation-source { color:var(--accent); background:var(--accent-soft); padding:4px 9px; font-size:12px; border-radius:var(--radius-xs) }
+.shell .conversation-source { vertical-align:super; padding:1px 4px; font-size:.75em }
+.shell :is(.conversation-source,.compare-open)[data-learning-source] { display:inline-flex; vertical-align:middle; align-items:center; justify-content:center; gap:.3em; box-sizing:border-box; max-inline-size:min(18em,100%); min-inline-size:0; padding:1px 4px; font-size:12px; white-space:nowrap; line-height:1.5; text-decoration:none }
+.citation-name, .citation-location { min-inline-size:0; overflow:hidden; text-overflow:ellipsis; pointer-events:none }
+.citation-name { max-inline-size:11em }
+.citation-location { flex:0 0 auto; max-inline-size:100%; font-variant-numeric:tabular-nums }
+.shell .material-document[data-compact-citations] button[data-learning-source][data-citation-number] {
+  min-inline-size:1.6em; padding:0 .35em; margin-inline:.15em;
+  font-size:11px; font-weight:600; font-variant-numeric:tabular-nums; border-radius:6px; line-height:1.55;
+}
+.material-document[data-compact-citations] [data-citation-number] > span { display:none }
+.material-document[data-compact-citations] [data-citation-number]::before { content:attr(data-citation-number) }
+.material-document[data-compact-citations] .citation-tail { white-space:nowrap }
+.material-document .formatted-content-equation:has(> [data-learning-source]) {
+  display:flex; align-items:center; justify-content:center; gap:.4em;
+}
+.material-document .formatted-content-equation:has(> [data-learning-source]) > .katex {
+  min-inline-size:0; overflow-x:auto; scrollbar-width:none; padding-block:.25em;
+}
+.material-document .formatted-content-equation:has(> [data-learning-source]) math { inline-size:max-content }
+.shell .material-document .formatted-content-equation > button[data-learning-source] { flex:0 1 auto; max-inline-size:36%; min-inline-size:1.6em }
+.shell .learning-block[data-compared=true] { box-shadow:-3px 0 var(--accent); padding-inline-start:12px; scroll-margin-top:18px }
+.shell .material-workspace:has(> .compare-reader) > .material-layout[data-has-directory] { grid-template: minmax(0,1fr) / minmax(0,1fr) }
+.shell .material-workspace:has(> .compare-reader) .material-layout > .learning-scroll { grid-area:1/1 !important }
+.shell .material-workspace:has(> .compare-reader) .material-layout :is(.material-directory,.material-directory-header,.material-directory-compact-label,.material-directory-compact-toggle,.material-directory-wide-toggle) { display:none !important }
+.shell .material-workspace:has(> .compare-reader) .material-layout .material-reading:has(.material-document) { padding-inline:22px }
+.compare-reader { display:flex; flex-direction:column; flex-shrink:0; min-width:0; min-height:0; position:relative; background:var(--sunk); border-inline-start:1px solid var(--line); container:comparison / inline-size }
+.compare-divider { position:absolute; inset:0 auto 0 -5px; width:10px; cursor:col-resize; touch-action:none; z-index:1 }
+.compare-divider::after { content:''; position:absolute; left:3px; top:45%; height:40px; width:4px; border-radius:4px; background:var(--line-strong) }
+.compare-divider:is(:hover,:focus-visible)::after { background:var(--accent) }
+.compare-reader > header, .compare-tools, .compare-scroll nav { display:flex; align-items:center; gap:6px; flex-wrap:wrap }
+.compare-reader > header { padding:10px 14px 4px; flex-wrap:nowrap; justify-content:space-between }
+.compare-reader > header strong { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+.compare-tools { padding:4px 14px 10px; border-bottom:1px solid var(--line); font-variant-numeric:tabular-nums }
+.compare-tools select { min-width:0; flex:1 1 120px; max-width:100%; background:var(--surf); color:inherit; padding:6px; border-radius:var(--radius-xs); border:1px solid var(--line) }
+.compare-scroll { overflow:auto; min-height:0; flex:1; padding:14px; overscroll-behavior:contain }
+.compare-scroll nav { margin-bottom:12px }
+.compare-paper:not(:empty) { background:var(--surf); border:1px solid var(--line); box-shadow:0 2px 6px #0001; padding:clamp(10px,5cqw,28px); border-radius:var(--radius-xs) }
+.shell .compare-quote { line-height:1.9; font-size:15px; overflow-wrap:anywhere; user-select:text }
+.citation-reader [data-citation-target] { color:inherit; background:color-mix(in srgb,var(--accent) 16%,transparent); border-radius:4px; box-decoration-break:clone }
+.citation-reader :is(pre,.formatted-content-scroll) { max-inline-size:100%; overflow:auto }
+.citation-reader .material-markdown pre { white-space:pre-wrap; overflow-wrap:anywhere; line-height:1.65 }
+.compare-paper .material-pdf canvas:not([hidden]) { width:calc(100cqw - 80px); max-width:none }
+.shell .compare-quote > button { display:block; margin-bottom:12px; font-size:12px; padding:0; background:none; border:0; color:var(--accent) }
+.shell .compare-quote > button:hover { text-decoration:underline }
+.citation-tooltip > strong { display:block; margin-bottom:6px }
+.citation-tooltip .material-markdown { font:inherit }
+mark.citation-text { background:none; color:inherit; white-space:pre-wrap; overflow-wrap:anywhere }
+@media (min-width:901px) and (max-width:1399px) {
+  .shell-grid:has(.compare-reader) > :is(.sidebar,.shell-split.left) { display:none }
+}
+@media (max-width:900px) {
+  .shell .material-workspace:has(> .compare-reader) { flex-direction:column }
+  .compare-divider { display:none }
+  .compare-reader { border-inline-start:0; border-top:1px solid var(--line) }
+}
 .learning-presentation > div + div { margin-block-start: .8em; }
 .learning-presentation > div:first-child > div > :first-child { margin-block-start: 0; }
 .learning-medium { padding-block: .65rem; margin-block: .45rem; border-block: 1px solid var(--line, currentColor); }
@@ -6,7 +72,9 @@
 .learning-presentation figure { margin: .8rem 0; }
 .learning-presentation figcaption, .learning-presentation caption { text-align: start; font-weight: 600; padding-block-end: .45rem; }
 .learning-presentation img, .learning-presentation audio { max-inline-size: 100%; }
-.learning-table-scroll { margin-block: .7rem; overflow-x: auto; }
+.learning-table-scroll { margin-block: .7rem; max-width:100%; overflow-x:auto }
+.learning-table-scroll :is(th,td) > span { display:inline-block; width:max-content; max-width:20em; vertical-align:middle; overflow-wrap:anywhere }
+.learning-table-scroll .katex { display:inline-block; white-space:nowrap }
 .learning-frames svg { display: block; inline-size: min(100%, 18rem); }
 .learning-frames svg g { transform-origin: 120px 20px; }
 .learning-frame-motion g { transition: transform .68s ease-in-out; }
@@ -29,7 +97,6 @@
 .agent .agent-learning-input .learning-composer-form { max-height:none; overflow:visible; }
 .agent-learning-input .composer-key-hint { display: none; }
 .agent-learning-input .composer-materials { flex-wrap: wrap; }
-.agent-learning-input .composer-guidance { font-size:calc(11px * var(--text-scale)); white-space:nowrap; }
 .material-document { min-width: 0; scroll-margin-top: 16px; }
 .material-workspace:not([hidden]) { container: learning-material / inline-size; display: flex; flex: 1; min-width: 0; min-height: 0; }
 .material-layout { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); flex: 1; min-width: 0; min-height: 0; }
@@ -86,8 +153,6 @@
 }
 .material-document > h2 { margin: 0 0 16px; line-height: 1.35; overflow-wrap: anywhere; }
 .learning-block, [data-learning-section] { scroll-margin-block-start: 1rem; }
-.material-follow-up, .material-extras > summary { color: var(--muted); font-size: .85em; margin-block: .3em; }
-.material-extras > summary { width: fit-content; cursor: pointer; }
 .material-exercise { margin-block: .9rem 1.3rem; padding-block: .65rem; border-block: 1px solid var(--line); }
 .material-exercise h4 { margin-block: .25rem .6rem; }
 .material-exercise fieldset { border: 0; padding: 0; margin: .4rem 0; }

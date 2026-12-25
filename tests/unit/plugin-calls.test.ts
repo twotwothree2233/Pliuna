@@ -162,16 +162,18 @@ function harnessRequest(text: string, resources: string[] = []) {
  const run = call('request.submit', { task_id: task, request_key: crypto.randomUUID(), text, model_config_id: 'learning-model', resource_ids: resources, import_ids: [], learning_workspace: { delivery: 'material' } })
  return { id: run.run_id as string, status: () => call('request.status', { task_id: task, request_id: run.request_id }).run_state }
 }
-function material(id: string) {
+function material(id: string, text: string) {
  const operation_id = call('material.internal.register', { task_id: id, registration: materialRegistration(store, id), items: [{ display_name: 'Notes', source: 'text' }] }).items[0].operation_id
- const data = Buffer.from('A private test note')
+ const data = Buffer.from(text)
  call('material.internal.begin', { task_id: id, operation_id, byte_length: data.length, media_type: 'text/plain; charset=utf-8' })
  call('material.internal.chunk', { task_id: id, operation_id, offset: 0, data: data.toString('base64') })
  return call('material.internal.finish', { task_id: id, operation_id }).resource.id as string
 }
 it('confines a real harness plugin to its declared materials and task', async () => {
  const p = await plugin('read', 'fixture.harness-scoped', true), model = harnessModel(), other = store.create('Other task').task.id
- const ownMaterial = material(task), otherMaterial = material(other)
+ const ownMaterial = material(task, 'A private test note'), otherMaterial = material(other, 'Only in the other task')
+ expect(otherMaterial).not.toBe(ownMaterial)
+ expect(material(other, 'A private test note')).toBe(ownMaterial)
  const plan = await call('plugin.plan', { task_id: other, digest: p.digest })
  await call('plugin.enable', { task_id: other, digest: p.digest, fingerprint: plan.fingerprint, confirm_cross_task: true })
  const reference = (id: string) => ({ name: 'notes', target: { kind: 'resource', id } })
@@ -180,19 +182,24 @@ it('confines a real harness plugin to its declared materials and task', async ()
  const scenarios = [
   [read(task, ownMaterial), [], { status: 'ok', data: { data: { value: { rpc_error: expect.any(Object) } } } }],
   [read(other, otherMaterial), [reference(ownMaterial)], { status: 'ok', data: { data: { value: { rpc_error: expect.any(Object) } } } }],
+  [read(other, ownMaterial), [reference(ownMaterial)], { status: 'ok', data: { data: { value: { rpc_error: expect.any(Object) } } } }],
   [{ scoped_write: { task_id: other, mutation } }, [], { status: 'ok', data: { data: { value: { rpc_error: expect.any(Object) } } } }],
   ['wrong task reference', [reference(otherMaterial)], { status: 'failed', code: 'HARNESS_SCOPE_DENIED' }],
   [read(task, ownMaterial), [reference(ownMaterial)], { status: 'ok', data: { data: { value: { data: { id: ownMaterial, content: { text: 'A private test note' } } } } } }],
  ] as const
  for (const [i, [value, references, expected]] of scenarios.entries()) {
-  model.mockResolvedValueOnce(harnessInvoke(`read-${i}`, p.capability, value, [...references])).mockResolvedValueOnce(harnessText('Inspected'))
+  const callId = `read-${i}`
+  const dispatched = () => db.prepare('SELECT count(*) FROM calls').pluck().get() as number
+  const before = dispatched()
+  model.mockResolvedValueOnce(harnessInvoke(callId, p.capability, value, [...references])).mockResolvedValueOnce(harnessText('Inspected'))
   const request = harnessRequest(`Inspect ${i}`, [ownMaterial])
   await vi.waitFor(() => expect(request.status()).toBe('completed'), pluginWait)
-  const output = model.mock.calls.at(-1)![2].find(message => message.role === 'tool')!
+  const output = model.mock.calls.at(-1)![2].find(message => message.role === 'tool' && message.tool_call_id === callId)!
   expect(JSON.parse(output.content!)).toMatchObject(expected)
+  expect(dispatched()).toBe(before + (expected.status === 'failed' ? 0 : 1))
  }
  expect(db.prepare('SELECT count(*) total FROM task_data WHERE task_id IN (?,?)').get(task, other)).toEqual({ total: 0 })
- expect(db.prepare('SELECT count(*) total FROM calls').get()).toEqual({ total: 4 })
+ expect(db.prepare('SELECT count(*) total FROM calls').get()).toEqual({ total: 5 })
 })
 
 it('gives the model the declared plugin failure and the original operation to inspect without another invocation', async () => {

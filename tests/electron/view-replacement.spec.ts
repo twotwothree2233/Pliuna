@@ -1,8 +1,8 @@
 import { sendTestRequest } from '../helpers/submission-wire'
 import { expectLatestLearningRun, openPublishedContent, reflectionBundle, test } from '../helpers/desktop-learning-model'
-import { openTaskRecords } from '../helpers/workspace-ui'
+import { openTaskRecords, openWorkspaceTab } from '../helpers/workspace-ui'
 import { closeSettings, configureModel, openSettings, testRole } from '../helpers/settings-ui'
-import { _electron as electron, expect, type Dialog } from '@playwright/test'
+import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -74,7 +74,7 @@ test('recovers accepted and unaccepted form keys after another window replaces t
     await app.evaluate(({ BrowserWindow }, url) => { void new BrowserWindow({ width: 1440, height: 960 }).loadURL(url) }, origin)
     const web = await opening
     await web.locator('.task-row').filter({ hasText: title }).click()
-    await web.getByRole('tab', { name: '内容', exact: true }).click()
+    await openWorkspaceTab(web, '内容')
     const sends: Extract<HostRequest, { type: 'answer.submit' }>[] = []
     let failQuery = true, droppedIndependent = false
     await web.route(`${origin}/_pliuna/request`, async route => {
@@ -123,7 +123,7 @@ test('recovers accepted and unaccepted form keys after another window replaces t
     expect(sends[3]).toEqual(sends[2])
     await expect(web.getByText('第 1–10 项 / 共 11 项')).toBeVisible()
     await expect(first).toBeEnabled(); await expect(second).toBeDisabled()
-    await web.getByRole('tab', { name: '材料', exact: true }).click()
+    await openWorkspaceTab(web, '材料')
     source = await snapshot()
     const replacement = await send('换成新版题面')
     await desktop.locator('#pane-right .approval-card').getByRole('button', { name: '批准', exact: true }).click()
@@ -132,7 +132,7 @@ test('recovers accepted and unaccepted form keys after another window replaces t
     }).toContain(null)
     await desktop.locator('#pane-right .approval-card').getByRole('button', { name: '批准', exact: true }).click()
     await expect.poll(() => status(replacement.request_id)).toMatchObject({ run_state: 'completed' })
-    await web.getByRole('tab', { name: '内容', exact: true }).click()
+    await openWorkspaceTab(web, '内容')
     await expect(web.getByRole('heading', { name: '改版后的题面' })).toBeVisible()
     await retry('second').click()
     await expect(formRecovery('second')).toContainText('未重发')
@@ -172,7 +172,7 @@ for (const scenario of ['preserve', 'reset-cancel', 'reset-confirm', 'pending-in
   let app = await launch()
   try {
     let page = await app.firstWindow()
-    await expect(page.getByText('本地运行', { exact: true })).toBeVisible()
+    await expect(page.getByText('本地运行', { exact: true }).or(page.locator('.shell-connection[data-online=true]'))).toBeVisible()
     await configureModel(page, { id: 'replace-main', url: server.url, key: 'local-replacement-sentinel', model: 'wire-model', context: 1000000, output: 4096 })
     await openSettings(page)
     await testRole(page, '主模型')
@@ -258,33 +258,13 @@ for (const scenario of ['preserve', 'reset-cancel', 'reset-confirm', 'pending-in
     if (waitsForQuery) {
       await expect(page.getByRole('button', { name: '查询原替换结果并同步', exact: true })).toBeVisible()
       expect(await first.locator('[data-view]').evaluate(node => (node as HTMLElement).inert)).toBe(true)
-      expect(await page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(true)
-      // Electron vetoes unload without a native dialog; clear Playwright's dialog bookkeeping.
-      let unloadHandling: Promise<void> | undefined
-      const observeUnload = (dialog: Dialog) => {
-        unloadHandling = dialog.dismiss().catch(error => {
-          if (!String(error).includes('Protocol error (Page.handleJavaScriptDialog): No dialog is showing')) throw error
-        })
-      }
-      page.on('dialog', observeUnload)
-      try {
-        await app.evaluate(({ app, BrowserWindow }) => new Promise<void>((resolve, reject) => {
-          const contents = BrowserWindow.getAllWindows()[0]!.webContents
-          const blocked = () => { clearTimeout(timer); resolve() }
-          const timer = setTimeout(() => { contents.removeListener('will-prevent-unload', blocked); reject(new Error('Quit was not blocked')) }, 3000)
-          contents.once('will-prevent-unload', blocked)
-          app.quit()
-        }))
-        await expect.poll(() => !!unloadHandling).toBe(true)
-        await unloadHandling
-      } finally { page.removeListener('dialog', observeUnload) }
-      expect(page.isClosed()).toBe(false)
+      expect(await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(true)
       expect(await page.evaluate(async () => (await window.pliuna.request({ type: 'host.tasks' })).ok)).toBe(true)
       const requests = server.exchanges.length
       await app.evaluate(() => { globalThis.replacementEvidence.queryAllowed = true })
       if (scenario === 'unknown-focus-moved') {
-        await page.getByRole('searchbox', { name: '筛选任务' }).focus()
-        await expect(page.getByRole('searchbox', { name: '筛选任务' })).toBeFocused()
+        await page.locator('.sidebar-all').focus()
+        await expect(page.locator('.sidebar-all')).toBeFocused()
       }
       await page.evaluate(() => { Array.from(document.querySelectorAll('button')).find(button => button.textContent === '查询原替换结果并同步')!.click() })
       await expect(page.getByRole('button', { name: '查询原替换结果并同步', exact: true })).toHaveCount(0)
@@ -303,7 +283,7 @@ for (const scenario of ['preserve', 'reset-cancel', 'reset-confirm', 'pending-in
     expect(evidence.confirmations).toBe(1)
     expect(evidence.queries).toEqual(Array.from({ length: waitsForQuery ? 2 : pendingInput || scenario === 'lost-response' ? 1 : 0 }, () => evidence.actionId))
     if (checksFocus) {
-      if (scenario === 'unknown-focus-moved') await expect(page.getByRole('searchbox', { name: '筛选任务' })).toBeFocused()
+      if (scenario === 'unknown-focus-moved') await expect(page.locator('.sidebar-all')).toBeFocused()
       else {
         await expect(first.getByLabel('你的想法')).toBeFocused()
         expect(await first.getByLabel('你的想法').evaluate(node => { const input = node as HTMLTextAreaElement; return [input.selectionStart, input.selectionEnd, input.selectionDirection] })).toEqual([2, 5, 'forward'])
@@ -323,7 +303,7 @@ for (const scenario of ['preserve', 'reset-cancel', 'reset-confirm', 'pending-in
     const requests = server.exchanges.length
     await app.close(); app = await launch(); page = await app.firstWindow()
     await page.getByRole('button', { name: /替换草稿验收/ }).click()
-    await page.getByRole('tab', { name: '内容', exact: true }).click()
+    await openWorkspaceTab(page, '内容')
     await expect(page.locator('.managed').first().getByLabel('你的想法')).toHaveValue(scenario === 'reset-confirm' ? '新初值' : pendingInput ? '尚未防抖保存的输入' : '保留的旧答案')
     expect(server.exchanges).toHaveLength(requests)
   } finally { await app.close(); await server.close(); await rm(directory, { recursive: true, force: true }) }

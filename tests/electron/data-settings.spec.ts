@@ -1,0 +1,129 @@
+import { _electron as electron, expect, test } from '@playwright/test'
+import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createRequire } from 'node:module'
+import { modelServer, synthetic, textStream } from '../helpers/model-server'
+import type { HostRequest } from '../../src/shared/types'
+
+const executablePath:string=createRequire(import.meta.url)('electron')
+for (const transport of ['desktop','web']) test(`data settings on ${transport}`,async({},info)=>{
+  const directory=await mkdtemp(join(tmpdir(),'pliuna-settings-'))
+  const answer='用于历史清理的独立回答。'
+  const server=await modelServer(({body},response)=>{ if (!synthetic(body,response)) textStream(response,answer) })
+  const app=await electron.launch({executablePath,args:['.'],env:{...process.env,ELECTRON_RUN_AS_NODE:'',ELECTRON_RENDERER_URL:'',PLIUNA_TEST_DATA:directory,PLIUNA_WEB:transport==='web'?'1':'',PLIUNA_WEB_PORT:'0'}})
+  try {
+    const page=await app.firstWindow(), errors:string[]=[]
+    page.on('pageerror',error=>errors.push(error.message));page.setDefaultTimeout(6000)
+    const call=async <Result,>(request:HostRequest)=>page.evaluate(async input=>{
+      const result=await window.pliuna.request(input)
+      if (!result.ok) throw Error(result.error.code)
+      return result.data
+    },request) as Promise<Result>
+    const button=(name:string)=>page.getByRole('button',{name,exact:true})
+    const open=async()=>{await page.keyboard.press('Control+,');await button('数据与隐私').click()}
+    await expect(page.locator('.shell-connection')).toHaveAttribute('title',/v\d+\./)
+    await button('创建第一个任务').click()
+    await page.getByLabel('任务名称').fill('备份验证')
+    await button('创建任务').click()
+    await expect(page.getByRole('heading',{name:'还没有讲义'})).toBeVisible()
+    await open()
+    await expect(page.getByLabel('存储占用')).toContainText('磁盘可用')
+    await expect(page.getByLabel('存储占用')).toContainText('对话与事件')
+    await page.screenshot({path:info.outputPath('privacy.png')})
+    await page.setViewportSize({width:390,height:800})
+    expect(await page.locator('.settings-content').evaluate(node=>node.scrollWidth<=node.clientWidth+1)).toBe(true)
+    await page.screenshot({path:info.outputPath('compact.png')})
+    await page.setViewportSize({width:1320,height:820})
+    await button('预览清理').click()
+    await expect(button('确认清空对话')).toBeDisabled()
+    await button('取消清理').click()
+    if (transport==='desktop') {
+      const path=join(directory,'test.zip')
+      await app.evaluate(({dialog},filePath)=>{
+        dialog.showSaveDialog=async()=>({canceled:false,filePath})
+        dialog.showOpenDialog=async()=>({canceled:false,filePaths:[filePath]})
+      },path)
+      await button('导出 ZIP').click()
+      await expect(page.getByText(/备份已导出/)).toBeVisible()
+      expect((await readFile(path)).toString('ascii',0,2)).toBe('PK')
+      await call({type:'task.create',title:'导出后新增'})
+      expect(await call({type:'host.tasks'})).toHaveLength(2)
+      await button('选择 ZIP 并恢复').click()
+      await expect(page.getByText(/已恢复备份/)).toBeVisible()
+      expect(await call({type:'host.tasks'})).toHaveLength(1)
+    } else {
+      await expect(button('导出 ZIP')).toBeDisabled()
+      await expect(call({type:'host.application',action:'reveal_data'})).rejects.toThrow('FORBIDDEN')
+      await expect(call({type:'host.workspace.archive',action:'inspect'})).rejects.toThrow('FORBIDDEN')
+    }
+    await button('关于').click();await button('检查更新').click()
+    await expect(page.getByText(/未配置发布源/)).toBeVisible()
+    await page.screenshot({path:info.outputPath('about.png')})
+    await page.keyboard.press('Escape')
+    await call({type:'model.configure',configuration:{id:'settings',base_url:server.url,wire_model_id:'test',compatibility_profile:'chat-max-tokens',context_tokens:48000,max_output_tokens:1800},api_key:'isolated',confirm_memory_only:true})
+    await page.reload()
+    await expect(page.locator('.shell-connection')).toHaveAttribute('title',/v\d+\./)
+    const [{id:task_id}]=await call<[{id:string}]>({type:'host.tasks'})
+    await page.locator('.sidebar').getByText('备份验证',{exact:true}).first().click()
+    const {runtime_epoch,workspace_generation}=await call<{runtime_epoch:string;workspace_generation:string}>({type:'host.capabilities'})
+    await call({type:'request.submit',task_id,expected_epoch:runtime_epoch,request_key:crypto.randomUUID(),model_config_id:'settings',text:'短问题',resource_ids:[],import_ids:[],learning_workspace:{delivery:'sidebar'}})
+    await expect(page.locator('.agent')).toContainText(answer)
+    await page.evaluate(()=>{
+      Object.defineProperty(window,'SpeechSynthesisUtterance',{value:class { constructor(public text:string){} }})
+      Object.defineProperty(window,'speechSynthesis',{value:{
+        getVoices:()=>[{localService:true,lang:'zh-CN'}],
+        speak:(speech:SpeechSynthesisUtterance)=>{document.body.dataset.spoken=speech.text},
+        cancel:()=>{delete document.body.dataset.spoken}
+      }})
+      Object.defineProperty(window,'Notification',{value:class {
+        static permission='default'
+        static async requestPermission(){return 'denied'}
+        onclick?:()=>void
+        constructor(title:string, options:NotificationOptions){
+          const target=document.body.dataset
+          target.notice=options.body
+          target.count=String(Number(target.count??0)+1)
+          window.addEventListener('click-notice',()=>this.onclick?.(),{once:true})
+        }
+        close(){}
+      }})
+    })
+    await button('朗读').click()
+    await expect(page.locator('body')).toHaveAttribute('data-spoken',answer)
+    await page.screenshot({path:info.outputPath('speech.png')})
+    await button('停止朗读').click()
+    await expect(page.locator('body')).not.toHaveAttribute('data-spoken',answer)
+    await call({type:'host.learning.card',action:'create',task_id,front:'通知测试',back:'答案',workspace_generation,expected_epoch:runtime_epoch,operation_key:crypto.randomUUID()})
+    await page.keyboard.press('Control+,');await page.locator('.settings-navigation').getByText('学习',{exact:true}).click()
+    await page.getByLabel('复习提醒',{exact:true}).check()
+    await expect(page.getByLabel('复习提醒时间')).toHaveValue('21:00')
+    await page.getByLabel('复习提醒时间').fill('00:00')
+    await button('保存学习偏好').click()
+    await expect(page.getByText(/请在系统或浏览器设置中允许通知/)).toBeVisible()
+    expect(await call({type:'host.learning.preferences',action:'get'})).toMatchObject({reminder_time:null})
+    await page.evaluate(()=>{Object.defineProperty(Notification,'permission',{value:'granted'})})
+    await button('保存学习偏好').click()
+    await expect(page.locator('body')).toHaveAttribute('data-notice',/新卡 1 张/)
+    await button('保存学习偏好').click()
+    await expect(page.getByText('学习偏好已保存')).toBeVisible()
+    await expect(page.getByLabel('自动生成卡片').locator('..')).toHaveCSS('display','flex')
+    await page.screenshot({path:info.outputPath('reminder.png')})
+    await page.setViewportSize({width:320,height:780})
+    await page.getByLabel('复习提醒时间').scrollIntoViewIfNeeded()
+    expect(await page.locator('.settings-content').evaluate(node=>node.scrollWidth<=node.clientWidth+1)).toBe(true)
+    await page.screenshot({path:info.outputPath('study-compact.png')})
+    await page.setViewportSize({width:1320,height:820})
+    await page.keyboard.press('Escape')
+    await page.evaluate(()=>window.dispatchEvent(new Event('click-notice')))
+    await expect(page.getByRole('region',{name:'闪卡'}).locator('.flash-face')).toBeEnabled()
+    await page.locator('.shell-tabs').getByText('学习',{exact:true}).click()
+    await open();await button('预览清理').click();await button('确认清空对话').click()
+    await expect(page.getByText(/已清理独立对话/)).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.agent')).not.toContainText(answer)
+    await expect(page.locator('body')).toHaveAttribute('data-count','1')
+    expect(await call({type:'host.tasks'})).toHaveLength(1)
+    expect(errors).toEqual([])
+  } finally { await app.close();await server.close();await rm(directory,{recursive:true,force:true}) }
+})

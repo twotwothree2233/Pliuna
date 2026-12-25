@@ -1,3 +1,4 @@
+import { sendTestRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -6,7 +7,6 @@ import { createRequire } from 'node:module'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
-const capability = 'builtin:monty:v1'
 
 test('delivers native decimals, preserves rejection reasons and restores saved facts without replay', async () => {
   test.setTimeout(90000)
@@ -27,8 +27,10 @@ test('delivers native decimals, preserves rejection reasons and restores saved f
       if (synthetic(body, response)) return
       expect(body).not.toHaveProperty('max_tokens'); expect(body).not.toHaveProperty('max_completion_tokens')
       turn++
-      if (turn === 1) return toolStream(response, 'call', { capability, input_json: JSON.stringify({ code: current.code, inputs: current.inputs ?? {} }) })
-      const result = JSON.parse(body.messages.at(-1).content)
+      if (turn === 1) return toolStream(response, 'calculate_monty', { code: current.code, inputs: current.inputs ?? {} }, '', 'calculate-' + current.name)
+      const feedback = JSON.parse(body.messages.at(-1).content)
+      expect(feedback).toMatchObject({ status: 'ok' })
+      const result = feedback.data
       if (turn === 2) {
         saved.push(result)
         if (current.error) {
@@ -37,21 +39,21 @@ test('delivers native decimals, preserves rejection reasons and restores saved f
           return textStream(response, 'REJECTED_' + current.name)
         }
         expect(result).toMatchObject({ execution: 'success', delivery: 'delivered', data: { version: 1, value: { type: 'json', value: current.value } } })
-        if (current.name === 'nested') return toolStream(response, 'write', { operation: 'task_data.create', input_json: JSON.stringify({ data: { schema: { type: 'object', properties: { total: { type: 'number' } }, required: ['total'], additionalProperties: false }, value: { total: 246.8 }, references: [] } }) })
+        if (current.name === 'nested') return toolStream(response, 'save_monty_field', { operation_id: result.operation_id, field: 'total' }, '', 'save-total')
         return textStream(response, 'SAVED_' + current.name)
       }
       if (turn === 3 && current.name === 'nested') {
         expect(result.execution).toBe('success'); dataId = result.data.id
-        return toolStream(response, 'read', { kind: 'task_data', id: dataId })
+        return toolStream(response, 'read_monty_field', { operation_id: result.operation_id }, '', 'read-total')
       }
-      expect(result.data.data.value).toEqual({ total: 246.8 })
+      expect(result.id).toBe(dataId); expect(result.value).toEqual({ total: 246.8 })
       textStream(response, 'SAVED_AND_READ_nested')
-    } catch (error) { failure = String(error); response.writeHead(500); response.end() }
+    } catch (error) { failure = String(error); console.error(failure); response.writeHead(500); response.end() }
   })
   const launch = () => electron.launch({ executablePath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: root, PLIUNA_ENABLE_MONTY: '1' } })
   let app = await launch(), page = await app.firstWindow()
   const call = async (request: any): Promise<any> => {
-    const result = await page.evaluate(request => window.pliuna.request(request), request)
+    const result = await page.evaluate(sendTestRequest, request)
     if (!result.ok) throw Error(result.error.code)
     return result.data
   }
@@ -61,8 +63,8 @@ test('delivers native decimals, preserves rejection reasons and restores saved f
     const task = (await call({ type: 'task.create', title: 'Native decimal regression' })).task.id
     for (const entry of cases) {
       current = entry; turn = 0
-      const run = await call({ type: 'task.submit', task_id: task, text: 'Synthetic native case: ' + entry.name, model_config_id: 'floats', attachments: [] })
-      await expect.poll(async () => (await call({ type: 'task.snapshot', task_id: task })).runs.find((item: any) => item.id === run.run_id)?.state).toBe('completed')
+      const run = await call({ type: 'request.submit', request_key: crypto.randomUUID(), task_id: task, text: 'Synthetic native case: ' + entry.name, model_config_id: 'floats', resource_ids: [], import_ids: [] })
+      await expect.poll(async () => (await call({ type: 'request.status', task_id: task, request_id: run.request_id })).run_state).toBe('completed')
       expect(failure).toBeUndefined(); expect(turn).toBe(entry.name === 'nested' ? 4 : 2)
     }
     expect(saved).toHaveLength(cases.length)

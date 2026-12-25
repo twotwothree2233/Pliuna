@@ -1,5 +1,6 @@
 import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
 import { openSettings } from '../helpers/settings-ui'
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -27,7 +28,7 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
     await page.getByLabel('你的想法').fill('恢复点中的草稿'); await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
     await openSettings(page, '存储与恢复')
     let panel = page.getByRole('dialog', { name: '应用设置', exact: true })
-    page.once('dialog', dialog => dialog.accept()); await panel.getByRole('button', { name: '创建一致性恢复点', exact: true }).click()
+    await panel.getByRole('button', { name: '创建一致性恢复点', exact: true }).click()
     await expect(panel.getByRole('button', { name: '恢复此点的旧数据', exact: true })).toBeEnabled()
     await panel.getByRole('button', { name: /^返回工作台/ }).click()
     await page.getByLabel('你的想法').fill('恢复点之后的草稿'); await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
@@ -56,38 +57,26 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
       await panel.getByRole('button', { name: /^返回工作台/ }).click()
       const discard = page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true })
       await expect(discard).toBeEnabled()
-      // Limit the confirmation stub to this click; Electron's native dialog can race CDP teardown.
-      const confirmation = await discard.evaluate((button: HTMLButtonElement) => {
-        const confirm = window.confirm
-        let message: string | undefined
-        try {
-          window.confirm = value => { message = value; return true }
-          button.click()
-          return message
-        } finally { window.confirm = confirm }
-      })
-      expect(confirmation).toBe('放弃本地未保存输入并重新加载已保存版本？')
+      await discard.click()
       await expect(page.getByLabel('你的想法')).toHaveValue('恢复点之后的草稿')
       await expect(discard).toHaveCount(0)
     } else {
-      let confirmation = ''
-      page.once('dialog', async dialog => { confirmation = dialog.message(); if (scenario === 'cancel') await dialog.dismiss(); else await dialog.accept() })
-      await restore.click(); await expect(restore).toBeEnabled()
-      expect(confirmation).toContain('刚保存的输入也可能被旧草稿替换'); expect(confirmation).toContain('旧 Run、工具和审批不会续跑')
+      await expect(panel).toContainText('恢复会立即替换整个工作区')
       if (scenario === 'cancel') {
         expect((await inspect()).journal.operations).toHaveLength(0); expect((await inspect()).answers).toBe(1)
         await panel.getByRole('button', { name: /^返回工作台/ }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('恢复点之后的草稿')
         await expect(page.getByLabel('想从哪里开始？')).toHaveValue('绝不自动发送的恢复前消息')
       } else {
+        await restore.click(); await expect(restore).toBeEnabled()
         await expect(panel).toContainText('completed'); const after = await inspect()
         expect(after.answers).toBe(0); expect(JSON.parse(after.drafts[0].draft_json).response).toBe('恢复点中的草稿')
         expect(after.journal.operations).toHaveLength(1); expect(before.runs).toHaveLength(1); expect(after.runs).toEqual(before.runs); expect(after.runs[0].state).toBe('completed')
         const selectedFile = after.journal.selected
         await panel.getByRole('button', { name: /^返回工作台/ }).click()
         await expect(page.getByLabel('恢复前未发送文本')).toContainText('绝不自动发送的恢复前消息')
-        await page.getByRole('button', { name: /恢复验收任务/ }).click(); await page.getByRole('tab', { name: '内容', exact: true }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('恢复点中的草稿'); await expect(page.getByLabel('想从哪里开始？')).toHaveValue('')
+        await page.locator('.task-row').filter({ hasText: '恢复验收任务' }).click(); await openWorkspaceTab(page, '内容'); await expect(page.getByLabel('你的想法')).toHaveValue('恢复点中的草稿'); await expect(page.getByLabel('想从哪里开始？')).toHaveValue('')
         await app.close(); app = await launch(); page = await app.firstWindow(); page.on('pageerror', e => errors.push(e.message))
-        await page.getByRole('button', { name: /恢复验收任务/ }).click(); await page.getByRole('tab', { name: '内容', exact: true }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('恢复点中的草稿')
+        await page.locator('.task-row').filter({ hasText: '恢复验收任务' }).click(); await openWorkspaceTab(page, '内容'); await expect(page.getByLabel('你的想法')).toHaveValue('恢复点中的草稿')
         expect((await inspect()).journal.selected).toBe(selectedFile); expect((await inspect()).answers).toBe(0)
       }
     }

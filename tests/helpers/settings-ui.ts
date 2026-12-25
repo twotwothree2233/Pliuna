@@ -1,18 +1,43 @@
 import { expect, type Page } from '@playwright/test'
+import { palettes } from '../../src/renderer/src/shell-preferences'
+export const settingsButton = /^(?:应用设置|设置(?: (?:⌘ ,|Ctrl\+,))?)$/
 export async function openSettings(page: Page, section: '外观'|'模型服务'|'权限与审批'|'插件与主流程'|'存储与恢复'='模型服务') {
-  if (!await page.getByRole('dialog',{name:'应用设置',exact:true}).count()) await page.getByRole('button',{name:/^设置(?: (?:⌘ ,|Ctrl\+,))?$/}).click()
-  await expect(page.getByRole('dialog',{name:'应用设置',exact:true})).toBeVisible()
-  await page.getByRole('button',{name:section,exact:true}).click()
+  const dialog = page.getByRole('dialog',{name:'应用设置',exact:true})
+  await expect(page.locator('.shell-grid')).toBeAttached()
+  await expect(page.locator('.dialog-exiting')).toHaveCount(0)
+  if (!await dialog.isVisible()) {
+    const account = page.getByRole('button', { name: '用户菜单', exact: true })
+    if (await account.isVisible()) {
+      await account.click()
+      await page.getByRole('menuitem', { name: settingsButton }).click()
+    } else await page.keyboard.press('ControlOrMeta+,')
+  }
+  await expect(dialog).toBeVisible()
+  if (section === '存储与恢复') {
+    const search = dialog.getByRole('searchbox', { name: '搜索设置' })
+    await search.fill(section)
+    await search.press('Enter')
+    await expect(dialog.getByRole('heading', { name: '存储检查', exact: true })).toBeVisible()
+    return
+  }
+  const category = section === '插件与主流程' ? '插件' : section === '外观' ? section : 'AI 模型'
+  await dialog.getByRole('button',{name:category,exact:true}).click()
+  if (section === '外观' && !await dialog.locator('.look-advanced[open]').count()) await dialog.getByText('更多外观选项').click()
 }
 export async function closeSettings(page: Page) {
   await page.getByRole('button',{name:/^返回工作台/}).click()
   await expect(page.getByRole('dialog',{name:'应用设置',exact:true})).toHaveCount(0)
+  await expect(page.locator('.settings-scrim')).toHaveCount(0)
 }
 export async function chooseModel(page: Page, id: string) { await openSettings(page); await page.getByLabel('本次模型',{exact:true}).selectOption(id);await closeSettings(page) }
 export async function chooseTheme(page: Page, theme: string) {
   await openSettings(page,'外观')
-  if(theme==='system') await page.getByRole('checkbox',{name:'跟随系统',exact:true}).check()
-  else await page.locator(`.theme-option[data-theme=${theme}]`).click()
+  const migrated: Record<string, keyof typeof palettes> = { midnight: 'night', dusk: 'sunset', moss: 'forest', blueprint: 'sky' }
+  const palette = migrated[theme] ?? theme as keyof typeof palettes
+  const choice = page.getByRole('dialog', { name: '应用设置' }).getByRole('button', { name: palettes[palette], exact: true })
+  await choice.click()
+  await expect(choice).toHaveAttribute('aria-pressed', 'true')
+  await expect(page.locator('body')).toHaveClass(new RegExp(`\\bp-${palette}\\b`))
   await closeSettings(page)
 }
 export async function configureModel(page: Page, input: { id: string; url: string; key: string; model: string; context: number; output?: number; remember?: boolean }) {
@@ -27,16 +52,16 @@ export async function addChannel(page: Page, input: { name: string; url: string;
   await page.getByLabel('API Key',{exact:true}).fill(input.key)
   await page.getByRole('checkbox',{name:/^记住渠道连接/}).setChecked(input.remember??false)
   await page.getByRole('button',{name:'保存渠道',exact:true}).click()
-  await expect(page.getByRole('dialog',{name:'添加渠道',exact:true})).toHaveCount(0)
+  await expect(page.locator('.model-modal[aria-label="添加渠道"]')).toHaveCount(0)
 }
 export async function addModel(page: Page, input: { name: string; model: string; context: number; output?: number }) {
   await page.getByRole('button',{name:'＋ 添加模型',exact:true}).click()
   await page.getByLabel('模型名称').fill(input.name)
-  await page.getByLabel('精确模型标识').fill(input.model)
-  await page.getByLabel('已知上下文容量').fill(String(input.context))
-  if(input.output!==undefined) await page.getByLabel('输出上限（留空由服务决定）').fill(String(input.output))
+  await page.getByLabel('模型 ID').fill(input.model)
+  await page.getByLabel('上下文长度').fill(String(input.context))
+  if(input.output!==undefined) await page.getByLabel('最大输出长度').fill(String(input.output))
   await page.getByRole('button',{name:'保存模型',exact:true}).click()
-  await expect(page.getByRole('dialog',{name:'添加模型',exact:true})).toHaveCount(0)
+  await expect(page.locator('.model-modal[aria-label="添加模型"]')).toHaveCount(0)
 }
 export async function testRole(page: Page, role: '主模型'|'审批模型'|'压缩模型', name?: string) {
   const result = await page.evaluate(async ({ role, name }) => {

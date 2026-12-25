@@ -2,6 +2,8 @@ import type { ModelConfiguration } from '../../shared/contracts.generated'
 import type { SavedChannel } from './channels'
 import type { VaultLoad } from '../../main/secure-model-store'
 export interface SavedConnection {
+  automaticApproval?: true
+  capabilities?: import('./channels').CapabilityReport
   configuration: ModelConfiguration
   key: string | null
   revision: number

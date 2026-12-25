@@ -58,7 +58,8 @@ test('desktop and Web share task history when launched together', async () => {
     expect(fromDesktop).toMatchObject({ ok: true, data: { items: (await web(messages)).data.items } })
 
     const row = (page: Page) => page.locator('.task-row').filter({ hasText: 'Web 与桌面共用任务' })
-    const draft = desktop.locator('.learning-composer-form textarea')
+    const draft = desktop.locator('#message')
+    await desktop.reload()
     await row(desktop).click()
     await draft.fill('跨端归档前未发送的草稿')
     const webWindow = app.waitForEvent('window')
@@ -67,18 +68,29 @@ test('desktop and Web share task history when launched together', async () => {
       void window.loadURL(url)
     }, origin)
     const browser = await webWindow
-    await browser.getByRole('group', { name: '任务操作：Web 与桌面共用任务' }).getByRole('button', { name: '归档', exact: true }).click()
+    await row(browser).click({ button: 'right' })
+    await browser.getByRole('menuitem', { name: '归档', exact: true }).click()
     await expect(row(browser)).toHaveCount(0)
     await expect(desktop.getByRole('heading', { name: '尚无任务', exact: true })).toBeVisible()
     await expect(draft).toHaveCount(0)
-    await desktop.getByRole('button', { name: '已归档', exact: true }).click()
+    await expect(desktop.getByLabel('新任务草稿')).toHaveValue('')
+    const restore = async (page: Page, title: string) => {
+      await page.keyboard.press('ControlOrMeta+,')
+      const settings = page.getByRole('dialog', { name: '应用设置' })
+      await settings.getByRole('button', { name: '数据与隐私', exact: true }).click()
+      await settings.getByRole('button', { name: '归档', exact: true }).click()
+      await settings.getByRole('button', { name: `恢复任务：${title}` }).click()
+      await expect(settings.getByRole('status')).toHaveText(`已恢复「${title}」。`)
+      await page.keyboard.press('Escape')
+    }
+    await restore(desktop, 'Web 与桌面共用任务')
     await row(desktop).click()
     await expect(draft).toHaveValue('跨端归档前未发送的草稿')
 
     expect(await web({ type: 'task.create', title: '等待归档的草稿' })).toMatchObject({ ok: true })
     await browser.reload()
     const pendingRow = browser.locator('.task-row').filter({ hasText: '等待归档的草稿' })
-    const webDraft = browser.locator('.learning-composer-form textarea')
+    const webDraft = browser.locator('#message')
     await pendingRow.click()
     await webDraft.fill('归档前的文字')
     await browser.evaluate(() => {
@@ -86,7 +98,7 @@ test('desktop and Web share task history when launched together', async () => {
       window.fetch = async (input, init) => {
         if (input === '/_pliuna/request' && typeof init?.body === 'string' && JSON.parse(init.body).type === 'host.task.organize') {
           // Deliver a final edit in the same event turn, before the workspace becomes inert.
-          const draft = document.querySelector<HTMLTextAreaElement>('.learning-composer-form textarea')!
+          const draft = document.querySelector<HTMLTextAreaElement>('#message')!
           draft.setRangeText('归档开始时收到的文字', 0, draft.value.length)
           draft.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertReplacementText' }))
           document.body.dataset.archivePending = 'true'
@@ -96,12 +108,13 @@ test('desktop and Web share task history when launched together', async () => {
         return original(input, init)
       }
     })
-    await browser.getByRole('group', { name: '任务操作：等待归档的草稿' }).getByRole('button', { name: '归档', exact: true }).click()
+    await pendingRow.click({ button: 'right' })
+    await browser.getByRole('menuitem', { name: '归档', exact: true }).click()
     await expect(browser.locator('body')).toHaveAttribute('data-archive-pending', 'true')
-    await expect(browser.locator('#pane-slot-right')).toHaveJSProperty('inert', true)
+    await expect(browser.locator('#pane-right')).toHaveJSProperty('inert', true)
     await browser.evaluate(() => window.dispatchEvent(new Event('test:release-archive')))
     await expect(pendingRow).toHaveCount(0)
-    await browser.getByRole('button', { name: '已归档', exact: true }).click()
+    await restore(browser, '等待归档的草稿')
     await pendingRow.click()
     await expect(webDraft).toHaveValue('归档开始时收到的文字')
   } finally {
