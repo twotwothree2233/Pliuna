@@ -45,6 +45,10 @@ const validNote = new Ajv().compile<NoteRequest>({ oneOf: [
 
 export function standaloneNotes(db: Database.Database, raw: unknown, commit: (input: StudyWrite, apply: () => { task: string | null; receipt: object }) => unknown) {
   if (!validNote(raw) || ('note' in raw && !raw.note.trim())) throw new ContractError('INVALID_REQUEST', '请检查笔记内容')
+  const requireEditable = (task: string) => {
+    if (!db.prepare(`SELECT 1 FROM tasks LEFT JOIN task_organization org ON org.task_id=tasks.id
+      WHERE tasks.id=? AND tasks.state='active' AND coalesce(org.archived,0)=0`).get(task)) throw new ContractError('READ_ONLY', '当前任务不可编辑')
+  }
   if (raw.action === 'image_get') {
     const row = db.prepare('SELECT mime,data,final FROM study_note_images WHERE task_id=? AND image_id=? AND part=?')
       .get(raw.task_id, raw.image_id, raw.part) as { mime: string; data: Buffer; final: number } | undefined
@@ -53,8 +57,7 @@ export function standaloneNotes(db: Database.Database, raw: unknown, commit: (in
   }
   if (raw.action === 'image_put') return commit(raw, () => {
     const { task_id, part, mime, final } = raw
-    if (!db.prepare(`SELECT 1 FROM tasks LEFT JOIN task_organization org ON org.task_id=tasks.id
-      WHERE tasks.id=? AND tasks.state='active' AND coalesce(org.archived,0)=0`).get(task_id)) throw new ContractError('READ_ONLY', '当前任务不可编辑')
+    requireEditable(task_id)
     const data = Buffer.from(raw.data, 'base64')
     if (data.toString('base64') !== raw.data || (!final && data.length % 3) || (!!raw.image_id !== (part > 0)))
       throw new ContractError('INVALID_REQUEST', '笔记图片数据无效')
@@ -63,10 +66,10 @@ export function standaloneNotes(db: Database.Database, raw: unknown, commit: (in
       const signatures: Record<string, string> = { 'image/png': '89504e470d0a1a0a', 'image/jpeg': 'ffd8ff', 'image/gif': '47494638', 'image/webp': '52494646', 'image/avif': '66747970617669' }
       if (!data.subarray(mime === 'image/avif' ? 4 : 0, 12).toString('hex').startsWith(signatures[mime]!) ||
         mime === 'image/webp' && data.toString('ascii', 8, 12) !== 'WEBP') throw new ContractError('INVALID_REQUEST', '笔记图片数据无效')
-      db.prepare(`DELETE FROM study_note_images AS image WHERE task_id=? AND created_at < ?
-        AND NOT EXISTS (SELECT 1 FROM study_notes n JOIN study_note_links l ON l.note_id=n.id WHERE l.task_id=image.task_id AND instr(n.note,image.image_id))
-        AND NOT EXISTS (SELECT 1 FROM study_annotations a WHERE a.task_id=image.task_id AND instr(a.note,image.image_id))`)
-        .run(task_id, Date.now() - 7 * 86400000)
+      db.prepare(`DELETE FROM study_note_images WHERE task_id=? AND image_id IN (
+        SELECT image_id FROM study_note_images WHERE task_id=? GROUP BY image_id
+        HAVING max(final)=0 AND max(created_at) < ?)`)
+        .run(task_id, task_id, Date.now() - 7 * 86400000)
     } else if (!db.prepare('SELECT 1 FROM study_note_images WHERE task_id=? AND image_id=? AND mime=? AND part=? AND final=0').get(task_id, image_id, mime, part - 1)) {
       throw new ContractError('INVALID_REQUEST', '笔记图片数据无效')
     }
@@ -88,6 +91,8 @@ export function standaloneNotes(db: Database.Database, raw: unknown, commit: (in
     if (raw.action === 'create') {
       db.prepare('INSERT INTO study_notes(id,note,color,revision,updated_at) VALUES (?,?,?,?,?)').run(id, raw.note, raw.color, revision, updated_at)
     } else {
+      const owner = db.prepare('SELECT task_id FROM study_note_links WHERE note_id=?').get(id) as { task_id:string } | undefined
+      if (owner) requireEditable(owner.task_id)
       const result = raw.action === 'remove'
         ? db.prepare('DELETE FROM study_notes WHERE id=? AND revision=?').run(id, raw.expected_revision)
         : db.prepare('UPDATE study_notes SET note=?,color=?,revision=?,updated_at=? WHERE id=? AND revision=?').run(raw.note, raw.color, revision, updated_at, id, raw.expected_revision)
@@ -96,8 +101,7 @@ export function standaloneNotes(db: Database.Database, raw: unknown, commit: (in
     if (raw.action !== 'remove' && raw.task_id !== undefined) {
       if (!raw.task_id) db.prepare('DELETE FROM study_note_links WHERE note_id=?').run(id)
       else {
-        if (!db.prepare(`SELECT 1 FROM tasks LEFT JOIN task_organization org ON org.task_id=tasks.id
-          WHERE tasks.id=? AND tasks.state='active' AND coalesce(org.archived,0)=0`).get(raw.task_id)) throw new ContractError('READ_ONLY', '当前任务不可编辑')
+        requireEditable(raw.task_id)
         const message = raw.action === 'create' ? raw.message_id : undefined
         if (message && !db.prepare('SELECT 1 FROM records WHERE id=? AND task_id=?').get(message, raw.task_id)) throw new ContractError('NOT_FOUND', '原消息不可用')
         db.prepare(`INSERT INTO study_note_links(note_id,task_id,message_id) VALUES (?,?,?) ON CONFLICT(note_id)

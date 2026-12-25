@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { currentInput, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 const electronPath: string = createRequire(import.meta.url)('electron')
 
 test('A remembered connection works without verification after restart and removing its credential persists', async () => {
@@ -14,7 +14,7 @@ test('A remembered connection works without verification after restart and remov
     if (body.response_format) return textStream(res, JSON.stringify({ result: body.response_format.json_schema.schema.properties.result.enum[0] }))
     if (synthetic(body, res)) return
     if (body.messages[0]?.content === 'Reply with exactly PLIUNA_OK.') return textStream(res, 'PLIUNA_OK')
-    const request = body.messages.findLast((m: { role: string }) => m.role === 'user').content
+    const request = currentInput(body.messages)
     expect(request).toBe('仅回复 RESTORED_CONNECTION_OK')
     textStream(res, 'RESTORED_CONNECTION_OK')
   })

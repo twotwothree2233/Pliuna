@@ -27,7 +27,8 @@ for (const transport of ['desktop','web'] as const) test(`M8.5 ${transport} thre
     await expect(ring).toContainText('≈')
     await ring.press('Enter')
     await expect(panel).toContainText('空会话')
-    await expect(panel.locator('.context-last b')).toHaveText('—')
+    await expect(panel).not.toContainText('上次模型输入')
+    await expect(panel).toContainText('会话上下文（预计）')
     await page.keyboard.press('Escape')
     await expect(ring).toBeFocused()
     if (transport === 'web') await page.evaluate(() => {
@@ -50,7 +51,7 @@ for (const transport of ['desktop','web'] as const) test(`M8.5 ${transport} thre
     await page.getByRole('button',{name:'发送消息'}).click()
     await expect(page.locator('.agent')).toContainText('已收到代号。')
     await ring.click()
-    await expect(panel.locator('.context-last b')).toHaveText(/4,?200/)
+    await expect(panel.getByText('上次模型输入').locator('b')).toHaveText(/4,?200/)
     await expect(panel).toContainText('剩余可输入')
     await page.keyboard.press('Escape')
     if (transport === 'web') {
@@ -73,7 +74,7 @@ for (const transport of ['desktop','web'] as const) test(`M8.5 ${transport} thre
     await page.locator('.shell-bottom').getByRole('button',{name:'学习 Agent'}).click()
     await expect(ring).toHaveAttribute('data-phase','empty')
     await ring.click()
-    await expect(panel.locator('.context-last b')).toHaveText('—')
+    await expect(panel).not.toContainText('上次模型输入')
     await expect(panel).toContainText('空会话')
     await expect.poll(() => panel.evaluate(element => {
       const bounds = element.getBoundingClientRect()

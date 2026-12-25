@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import type { FlowDetail } from '../../src/shared/execution-flow'
 import type { Snapshot } from '../../src/shared/types'
 import { inspectRequest } from '../helpers/agent-ui'
-import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { currentInput, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { reflectionBundle } from '../helpers/desktop-learning-model'
 import { chooseModel, configureModel } from '../helpers/settings-ui'
 import { openWorkspaceTab, openTaskRecords } from '../helpers/workspace-ui'
@@ -150,7 +150,7 @@ test('opens official form feedback beside the exact submitted answer and retains
       expect(body.messages.some((message: { content?: string }) => message.content?.includes(answer))).toBe(true)
       return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: feedback }, '', 'official-feedback')
     }
-    const prompt = body.messages.findLast((message: { role: string }) => message.role === 'user')?.content ?? ''
+    const prompt = currentInput(body.messages)
     if (prompt === '给我一点提示') {
       expect(body.messages.some((message: { content?: string }) => message.content?.includes('"learning_target"'))).toBe(true)
       expect(body.tools.map((tool: { function: { name: string } }) => tool.function.name)).not.toContain('read_published_learning_page')

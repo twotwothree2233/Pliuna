@@ -70,7 +70,7 @@ test('starts without calculation, creates a task and restores it on the native d
     expect(await page.evaluate(() => document.documentElement.style.getPropertyValue('--text-scale'))).toBe('1.1')
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setSize(390, 650))
     await page.getByLabel('任务工具').click()
-    await expect(page.getByRole('button', { name: '应用设置', exact: true })).toBeVisible()
+    await expect(page.locator('#task-tools').getByRole('button', { name: '应用设置', exact: true })).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true)
     await page.keyboard.press('ControlOrMeta+,')
     await expect(page.getByRole('dialog', { name: '应用设置', exact: true })).toBeVisible()

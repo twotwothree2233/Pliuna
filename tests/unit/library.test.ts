@@ -113,7 +113,7 @@ it('consumes opaque drop tokens only once and rejects unrelated links before dis
     await expect(publicText('https://raw.githubusercontent.com/demo/source/main/test.vtt','subtitle')).resolves.toMatchObject({text:'笔记'})
   } finally { fetch.mockRestore() }
 })
-it('migrates only actual imports, excludes deleted material and does not merge names', () => {
+it('migrates only actual imports, excludes deleted material and indexes each surviving import once', async () => {
   const { origin, target, add, call, list, store, restart } = setup()
   const id = add('original'), removed = add('removed')
   call('material.delete', origin, { resource_id: removed, confirm: true })
@@ -121,6 +121,10 @@ it('migrates only actual imports, excludes deleted material and does not merge n
   database.exec('DROP TRIGGER library_import; DROP TRIGGER library_delete; DROP TABLE library_bindings; DROP TABLE library_items')
   restart()
   expect(list(target)).toMatchObject({ total: 1, items: [{ id, bound: false, bindings: [origin] }] })
+  await vi.waitFor(() => expect(list(target,'global',{query:'original'})).toMatchObject({total:1,items:[{id,processing:'done'}]}))
+  const job = list(target).items[0].job.job_id
+  restart()
+  expect(list(target).items[0].job.job_id).toBe(job)
 })
 it('preserves shared content when the importing task is deleted and marks missing originals unavailable', () => {
   const { root, origin, target, add, call, list, library, key, restart } = setup()

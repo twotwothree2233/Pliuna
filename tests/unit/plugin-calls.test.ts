@@ -1,4 +1,5 @@
 import { materialRegistration } from '../helpers/material-registration'
+import { currentInput } from '../helpers/current-input'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { createHash } from 'node:crypto'
@@ -237,7 +238,7 @@ it.each(['approve', 'expire', 'revoke', 'disable', 'cancel'] as const)('holds pl
    return last.tool_call_id === 'plugin-write' ? harnessTool('park-plugin', 'await_plugin_approval', { operation_id }) : harnessTool('execute-plugin', 'continue_plugin', { operation_id })
   }
   if (last?.role === 'tool') return harnessText('')
-  return last?.content === 'Unrelated foreground question' ? harnessTool('available', 'deliver_learning_reply', { delivery: 'coordination', text: 'Available', finish: true }) : harnessInvoke('plugin-write', p.capability, 'application')
+  return currentInput(messages) === 'Unrelated foreground question' ? harnessTool('available', 'deliver_learning_reply', { delivery: 'coordination', text: 'Available', finish: true }) : harnessInvoke('plugin-write', p.capability, 'application')
  })
  const request = harnessRequest('Write with approval'), a = await approval()
  await vi.waitFor(() => expect(request.status()).toBe('waiting'))

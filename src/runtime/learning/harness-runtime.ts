@@ -1762,7 +1762,7 @@ export class LearningHarnessRuntime {
             }) } : undefined
             const handoffs = replies.filter(reply => reply.acceptedRound === null && (reply.kind !== 'learning.clarification' || reply.state === 'answered')).map(reply => reply.id)
             const data = prefix ? { role: 'user' as const, content: JSON.stringify({ ...JSON.parse(inputContext?.content ?? '{}'), interrupted_answer: prefix }) } : inputContext
-            const frame = prior && workPrefix(this.db,prior,history,reset)
+            const frame = prior && workPrefix(this.db,prior,history,reset,messages)
             const render = (bound: ChatMessage | undefined) => {
               const view = (projection:typeof prior, tail:ChatMessage[]) => context.messages(tail,tools,bound,minimum,resumedInput,execution.skills,projection)
               return frame ? frame.build(view,summary,boundary) : { messages:view(prior,history), count:0, save:undefined }

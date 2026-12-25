@@ -6,7 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream } from '../helpers/model-server'
+import { currentInput, modelServer, synthetic, textStream } from '../helpers/model-server'
 import { readFileSync } from 'node:fs'
 import { demoProposal, enableDesktopDemoPlugin } from '../helpers/desktop-plugin'
 const approvalPrompt = readFileSync('src/runtime/model/prompts/approval-v0.1.txt', 'utf8')
@@ -125,7 +125,7 @@ for (const decision of ['approve', 'deny', 'escalate', 'invalid'] as const) test
       expect(JSON.stringify(body.messages)).not.toContain(privateHistory)
       textStream(res, decision === 'invalid' ? 'not valid approval JSON' : JSON.stringify({ decision, reason: 'local synthetic assessment only' })); return
     }
-    const request = body.messages.findLast((message: { role: string }) => message.role === 'user').content
+    const request = currentInput(body.messages)
     if (request === privateHistory) return textStream(res, '先前对话已记录。')
     demoProposal(body, res, { operation: 'create_data', text: 'updated' }, terminal)
   })

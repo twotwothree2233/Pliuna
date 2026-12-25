@@ -5,7 +5,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { currentInput, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { enableDesktopDemoPlugin, serveMutation, submitDesktopMutation, type FixtureMutation } from '../helpers/desktop-plugin'
 import { desktopPagePublication, staticPageBundle } from '../helpers/desktop-page-publication'
 const electronPath: string = createRequire(import.meta.url)('electron')
@@ -47,7 +47,7 @@ test('material list opens current page resources and hides retired page resource
     await rows.getByRole('button', { name: /managed-v1 bundle/ }).click()
     await expect(workspace.page.getByRole('dialog', { name: '资料详情' })).toContainText('Current page resource')
     await workspace.page.keyboard.press('Escape')
-    await expect(rows).toContainText('仅当前任务')
+    await expect(rows.getByText('当前任务', {exact:true})).toBeVisible()
     await materials().getByRole('button', { name: '全部资料', exact: true }).click()
     await expect(rows).toHaveCount(0)
     await expect(call({ type: 'task.query', task_id, query: { type: 'read', input: {
@@ -65,7 +65,7 @@ test('immutable resources: HTTP Agent, desktop continuation/reference/approval, 
   const mutations = new Map<string, FixtureMutation>()
   const server = await modelServer(({ body }, res) => {
     if (synthetic(body, res)) return
-    const request = body.messages.findLast((m: { role: string }) => m.role === 'user').content
+    const request = currentInput(body.messages)
     if (request !== '读取资源目录') return serveMutation(body, res, mutations.get(request)!)
     const last = body.messages.at(-1)
     if (last.role !== 'tool') return toolStream(res, 'list_request_materials', {}, '', 'resource-directory')

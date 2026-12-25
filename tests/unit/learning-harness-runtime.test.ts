@@ -1330,6 +1330,45 @@ it('M8.2 excludes superseded branches from prompts and history searches even wit
   expect(following.some(item => item.role==='tool' || item.tool_calls)).toBe(false)
 })
 
+it('repeated edits use the original predecessor and explicit quotes do not restore the discarded branch', async () => {
+  const {harness,send,done,binding} = contextFixture('legacy','continuous')
+  harness.complete.mockResolvedValue(text('answer'))
+  await done(send('root'))
+  const original = send('discarded question')
+  await done(original)
+  const later = send('discarded later')
+  await done(later)
+  const quote = harness.messages().find(item => item.request_id===later.request_id && item.role==='assistant')!
+  const edit = (request:Status, value:string) => {
+    const parent = binding(request).input_record_id
+    return done(send(value,{reply_intent:{kind:'edit_resend',parent_message_id:parent,base_version_id:parent}}))
+  }
+  await edit(original,'first edit')
+  await edit(original,'second edit')
+  const adapter = harness.reopen()
+  adapter.mockResolvedValue(text('reply'))
+  await done(send('explicit quote',{conversation_reference_id:quote.id}))
+  const prompt = adapter.mock.calls[0]![2]
+  expect(prompt.slice(1,6).map(item => item.content)).toEqual(['root','answer','second edit','answer','explicit quote'])
+  expect(JSON.stringify(prompt)).not.toMatch(/first edit|discarded/)
+  const link = prompt.find(item => item.content?.startsWith('{"referenced_message":'))
+  expect(JSON.parse(link!.content!).referenced_message).toEqual({message_id:quote.id,role:'assistant',text:'answer'})
+  await edit(later,'different branch')
+  expect(adapter.mock.calls[1]![2].slice(1,6).map(item => item.content)).toEqual(['root','answer','discarded question','answer','different branch'])
+})
+
+it('bounds completed snapshots without dropping the conversation after restart', async () => {
+  const {harness,send,done} = contextFixture('legacy','continuous')
+  harness.complete.mockResolvedValue(text('answer'))
+  for (let index=0; index<12; index++) await done(send(`turn ${index}`))
+  expect(harness.db().prepare('SELECT count(*) FROM context_snapshots').pluck().get()).toBe(8)
+  expect(harness.db().prepare('SELECT count(*) FROM context_dependencies').pluck().get()).toBeLessThanOrEqual(8*24)
+  const adapter = harness.reopen()
+  adapter.mockResolvedValue(text('continued'))
+  await done(send('resume'))
+  expect(adapter.mock.calls[0]![2].slice(1,25).map(item => item.content)).toEqual(Array.from({length:12},(_,index) => [`turn ${index}`,'answer']).flat())
+})
+
 it('M8.2 regenerates from the original prefix and continues a partial answer once across model changes', async () => {
   const {harness,send,done,binding} = contextFixture('legacy','continuous')
   harness.complete.mockResolvedValueOnce(text('root answer')).mockResolvedValueOnce(text('hidden answer'))

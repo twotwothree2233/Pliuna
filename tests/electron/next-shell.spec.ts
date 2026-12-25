@@ -33,19 +33,23 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
       return textStream(response, JSON.stringify([{ front: '什么是特征向量？', back: '变换后仍沿原直线的非零向量，满足 $Av=\\lambda v$。' },
         { front: '特征值表示什么？', back: '伸缩比例。' }, { front: '特征向量可以是零向量吗？', back: '不可以。' }]))
     }
-    if (body.messages[0]?.content?.includes('Regenerate an alternative')) {
+    const messages: { content?: string }[] = body.messages
+    const metadata = messages.findIndex(message => message.content?.startsWith('{"current_input"'))
+    const current = messages[metadata - 1]?.content
+    const rules = JSON.parse(messages.slice(metadata + 1).find(message => message.content?.startsWith('{"task_rules"'))?.content ?? '{}').task_rules
+    if (rules?.includes('Regenerate an alternative')) {
       if (++alternatives === 1) return textStream(response, alternate)
       response.writeHead(200, { 'content-type': 'text/event-stream' })
       response.write(frame({ role: 'assistant', content: '这次生成会停止' })); return
     }
-    if (body.messages[0]?.content?.includes('Continue the interrupted')) return textStream(response, '然后求特征向量。')
-    if (body.messages.at(-1)?.content === interrupt) {
+    if (rules?.includes('Continue the interrupted')) return textStream(response, '然后求特征向量。')
+    if (current === interrupt) {
       response.writeHead(200, { 'content-type': 'text/event-stream' })
       response.write(frame({ role: 'assistant', content: start })); return
     }
-    if (JSON.stringify(body.messages).includes(quote)) return textStream(response, '例如乘以负二。')
-    if (JSON.stringify(body.messages).includes(edit)) return textStream(response, '变换后是零向量。')
-    if (body.messages.some((message: { content?: string }) => message.content?.includes(followUp))) {
+    if (current?.includes(quote)) return textStream(response, '例如乘以负二。')
+    if (current?.includes(edit)) return textStream(response, '变换后是零向量。')
+    if (current?.includes(followUp)) {
       const context = body.messages.find((message: { content?: string }) => message.content?.startsWith('{"delivery_context"'))
       deliveryContext = JSON.parse(context?.content ?? '{}').delivery_context
       return textStream(response, explanation)

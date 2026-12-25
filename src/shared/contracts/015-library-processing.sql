@@ -22,6 +22,10 @@ CREATE TRIGGER IF NOT EXISTS library_enqueue AFTER INSERT ON library_items BEGIN
  INSERT INTO library_jobs(resource_id,job_id,version,processor,state)
  SELECT id,lower(hex(randomblob(16))),sha256,'local-1','queued' FROM resources WHERE id=NEW.resource_id;
 END;
+INSERT INTO library_jobs(resource_id,job_id,version,processor,state)
+ SELECT item.resource_id,lower(hex(randomblob(16))),asset.sha256,'local-1','queued'
+ FROM library_items item JOIN resources asset ON asset.id=item.resource_id
+ WHERE item.removed=0 AND NOT EXISTS (SELECT 1 FROM library_jobs job WHERE job.resource_id=item.resource_id);
 CREATE TRIGGER IF NOT EXISTS library_stop AFTER UPDATE OF removed ON library_items WHEN NEW.removed=1 BEGIN
  UPDATE library_jobs SET state='cancelled' WHERE resource_id=NEW.resource_id AND state IN ('queued','running');
 END;

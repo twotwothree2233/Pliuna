@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import type { ExportFeedbackPage, HostResponse, MaterialActivity, MaterialRegistration, Snapshot } from '../../src/shared/types'
 import type { PracticeState } from '../../src/shared/learning-practice'
 import type { LearningMaterialPage, MaterialQuestion } from '../../src/shared/learning-presentation'
-import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { currentInput, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 
 import { inspectRequest, openAttachments } from '../helpers/agent-ui'
 import { openWorkspaceTab, showTaskTools } from '../helpers/workspace-ui'
@@ -453,7 +453,8 @@ test('orders same-key admission and maintenance across desktop and two Web clien
   const provider = await modelServer(async ({ body }, response) => {
     if (synthetic(body, response)) return
     const messages = body.messages as { role: string; content?: string; tool_call_id?: string }[]
-    if (messages.some(item => item.content === 'Wait for this bound form.' || item.content === 'Competing bound form.' || item.content === 'Wait for cancellation in this form.')) {
+    const prompt = currentInput(messages)
+    if (['Wait for this bound form.', 'Competing bound form.', 'Wait for cancellation in this form.'].includes(prompt)) {
       if (messages.some(item => item.tool_call_id === 'matrix-exact-feedback')) return textStream(response, '')
       const checked = messages.find(item => item.tool_call_id === 'matrix-read-exact')
       if (checked) {
@@ -465,11 +466,10 @@ test('orders same-key admission and maintenance across desktop and two Web clien
     }
     if (messages.at(-1)?.tool_call_id === 'practice-seed') return toolStream(response, 'finish_work', {})
     if (messages.at(-1)?.role === 'tool') return textStream(response, '')
-    const prompt = [...messages].reverse().find(item => item.role === 'user')?.content
     if (prompt === 'Publish the matrix exercise.')
       return toolStream(response, 'publish_learning_material', { title: 'Admission exercise', blocks: [{ kind: 'exercise', label: 'Original question', question: 'Which mark is nearer?', choices: ['First', 'Second'] }] }, '', 'practice-seed')
     if (prompt === 'Publish the managed matrix question.') return toolStream(response, 'publish_learning_pages', { pages: [{ slot: 'form', bundle: { ...reflectionBundle, export: reflectionBundle.export.map(fragment => ({ ...fragment, category: 'learning' })) } }] }, '', 'managed-matrix-form')
-    const ordered = messages.find(item => item.content && formGates.has(item.content))?.content
+    const ordered = formGates.has(prompt) ? prompt : undefined
     if (ordered) {
       const gate = formGates.get(ordered)!
       gate.active = true; await gate.wait

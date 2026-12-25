@@ -13,11 +13,12 @@ import type { ExecutionHistory } from '../learning/execution-history'
 import { workHistoryTool } from '../harness/turn-context'
 import type { SkillPolicy } from '../skills/registry'
 import { conversationBoundary, type ConversationBinding } from './conversation'
-import { activeThread, authorizedHistoryIdentity, threadTimeline } from './conversation-query'
+import { activeThread, authorizedHistoryIdentity, threadQuote, threadTimeline } from './conversation-query'
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 type ContextModel = Pick<ModelLease,'id'|'revision'|'config'>
 type Turns = ReturnType<typeof threadTimeline>
+const retainedSnapshots = 8
 
 function historyMessages(turns: Turns, boundary:number, target?:ConversationBinding['reference']) {
   const rows = turns.flatMap(turn => turn.messages)
@@ -146,6 +147,7 @@ export class ThreadContext {
   bind(task: string, thread: string, input: string, conversation: ConversationBinding, parent?: string): ContextBindingV2 {
     if (!this.installed || this.policy === 'legacy') throw new ContractError('LEARNING_HISTORY_UNAVAILABLE','当前会话未启用连续上下文。')
     const through = conversation.through_sequence
+    if (parent && this.policy === 'continuous') threadTimeline(this.db,task,thread,through,[],through,parent)
     const predecessors = this.db.prepare(`SELECT h.request_id FROM harness_runs h JOIN records r ON r.id=h.input_record_id
       JOIN requests q ON q.id=h.request_id WHERE h.task_id=? AND r.task_id=h.task_id AND r.sequence<=?
       AND r.kind='message.user' AND coalesce(json_extract(r.payload_json,'$.agent_thread'),'default')=?
@@ -242,8 +244,10 @@ export class ThreadContext {
           })
         }
         const projection = historyMessages(turns,binding.through_sequence,binding.reference)
-        if (binding.reference && !projection.reference) throw unavailable()
-        return { ...projection, execution, snapshot,
+        const quote = binding.reference && !projection.reference
+          ? threadQuote(this.db,run.taskId,binding.thread_id,binding.through_sequence,binding.reference) : undefined
+        if (binding.reference && !projection.reference && !quote?.text?.trim()) throw unavailable()
+        return { ...projection, reference:projection.reference ?? quote, execution, snapshot,
           partition:[binding.workspace_generation,run.taskId,binding.thread_id] }
       } catch (error) { throw historyError(error) }
     }
@@ -326,6 +330,14 @@ export class ThreadContext {
     }
     const evidence = { policy:binding.policy, ...dispatch, turns:turns.length, candidates:sources.length, delta_from_index:dispatch && sources.length-dispatch.indexed,
       late:sources.filter(row => row.sequence>through).length, missing_reference, elapsed_ms:Math.round(performance.now()-started) }
+    this.db.prepare(`DELETE FROM context_snapshots WHERE snapshot_id IN (
+      SELECT snapshot_id FROM context_snapshots WHERE workspace_generation=? AND task_id=? AND thread_id=?
+      ORDER BY rowid DESC LIMIT -1 OFFSET ?
+    ) AND NOT EXISTS (SELECT 1 FROM harness_runs run WHERE run.task_id=context_snapshots.task_id
+      AND run.request_id=context_snapshots.request_id AND run.state IN ('queued','running','waiting'))
+      AND NOT EXISTS (SELECT 1 FROM thread_context_summary WHERE snapshot_id=context_snapshots.snapshot_id)
+      AND NOT EXISTS (SELECT 1 FROM thread_usage_anchor WHERE snapshot_id=context_snapshots.snapshot_id)`)
+      .run(this.generation,task,thread,retainedSnapshots - 1)
     const snapshot = randomUUID()
     const frozen = JSON.stringify(manifest.map((turn,index) => ({...turn,state:turns[index]!.state})))
     this.db.prepare(`INSERT INTO context_snapshots VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(snapshot,this.generation,task,thread,

@@ -6,7 +6,7 @@ import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
-import { toolStream, modelServer, synthetic } from '../helpers/model-server'
+import { currentInput, toolStream, modelServer, synthetic } from '../helpers/model-server'
 const require = createRequire(import.meta.url), electronPath: string = require('electron')
 const repairedPath = process.env.PLIUNA_CANDIDATE_EXECUTABLE || electronPath
 const repairedArgs = process.env.PLIUNA_CANDIDATE_EXECUTABLE ? [] : ['.']
@@ -80,8 +80,7 @@ for (const ending of ['cancel', 'quit'] as const) test(`ordinary plugin ${ending
     try{
       if(synthetic(body,res))return
       expect(body.max_tokens).toBe(4096)
-      const user=body.messages.findLast((message:any)=>message.role==='user')
-      expect(user.content).toBe('Synthetic cancellation')
+      expect(currentInput(body.messages)).toBe('Synthetic cancellation')
       const last=body.messages.at(-1)
       if(last.role!=='tool'){
         expect(stages).toEqual([])

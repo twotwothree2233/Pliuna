@@ -9,7 +9,7 @@ export async function openSettings(page: Page, section: '外观'|'模型服务'|
     const account = page.getByRole('button', { name: '用户菜单', exact: true })
     if (await account.isVisible()) {
       await account.click()
-      await page.getByRole('menuitem', { name: settingsButton }).click()
+      await page.getByRole('menuitem', { name: settingsButton }).click({ force: true })
     } else await page.keyboard.press('ControlOrMeta+,')
   }
   await expect(dialog).toBeVisible()

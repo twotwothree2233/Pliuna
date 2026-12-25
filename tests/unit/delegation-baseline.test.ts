@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { currentInput } from '../helpers/current-input'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -60,7 +61,8 @@ it('keeps ordinary learning effects stable and hands off ordinary work with fewe
       } finally { adapter.complete = originalComplete }
     }
     adapter.complete = async (_config, _key, messages, tools) => {
-      const parent = messages.find(item => item.role === 'user' && Object.values(fixtures).includes(item.content ?? ''))?.content
+      const input = currentInput(messages)
+      const parent = Object.values(fixtures).includes(input) ? input : undefined
       const child = messages.some(item => item.role === 'user' && item.content === 'Independently verify 3 divided by 12.')
       const pick = (): Completion => {
         if (child) {
@@ -92,7 +94,7 @@ it('keeps ordinary learning effects stable and hands off ordinary work with fewe
         if (!awaited) return call('await_work', { key: 'review' })
         if (baseline && !result(messages, 'work_status')) return call('work_status', { key: 'review' })
         const inbox = messages.filter(item => item.role === 'user' && item.content?.includes('"delegated_attention"'))
-          .map(item => JSON.parse(item.content!).delegated_attention)[0]
+          .map(item => JSON.parse(item.content!).delegated_attention).at(-1)
         expect(baseline ? result(messages, 'work_status').data.text : awaited.data.text ?? inbox?.results?.[0].text).toBe(privateResult)
         return text('核对后，不合格率是 25%。')
       }

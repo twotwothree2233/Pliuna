@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { LearningFragment, LearningMaterialPage } from '../../src/shared/learning-presentation'
 import type { PracticeReceipt, PracticeState } from '../../src/shared/learning-practice'
-import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { currentInput, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
 
@@ -16,7 +16,8 @@ test('daily learning keeps the lesson, local edit and exact practice receipt aft
   let edit: { documentId: string; version: string; blockId: string }
   const server = await modelServer(({ body }, response) => {
     if (synthetic(body, response)) return
-    const last = body.messages.at(-1)
+    const tail = body.messages.at(-1)
+    const last = tail.role === 'tool' ? tail : {content:currentInput(body.messages)}
     if (process.env.PLIUNA_SKILL_LOADING === 'progressive' && (last.content === create || last.content === revise)) {
       const group = last.content === create ? 'authoring' : 'editing'
       return toolStream(response, 'load_skill', { id: 'builtin:lecture', groups: [group] }, '', `daily-${group}`)

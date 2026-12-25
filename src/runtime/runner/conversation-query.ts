@@ -266,19 +266,29 @@ export function conversationHistoryIndex(db: Database.Database, task: string, th
   return { through_sequence: through, items }
 }
 
+const threadContent = `r.kind IN ('message.user','harness.answer','conversation.delivery')
+      AND json_type(q.input_json,'$.learning_feedback') IS NULL AND json_type(q.input_json,'$.learning_preparation') IS NULL
+      AND json_type(q.input_json,'$.learning_guidance') IS NULL AND ${visible} AND ${liveHistory}
+      AND NOT EXISTS (SELECT 1 FROM json_each(${payload},'$.sources') source JOIN library_items item
+        ON item.resource_id=json_extract(source.value,'$.resource_id') WHERE NOT EXISTS (
+        SELECT 1 FROM library_bindings link WHERE link.task_id=r.task_id AND link.resource_id=item.resource_id AND link.active=1))`
+
+export function threadQuote(db: Database.Database, task: string, thread: string, through: number, target: NonNullable<ConversationBinding['reference']>) {
+  return db.prepare(`SELECT r.id message_id, CASE WHEN ${user} THEN 'user' ELSE 'assistant' END role, ${field('text')} text
+    FROM records r JOIN requests q ON q.task_id=r.task_id AND q.id=${field('request_id')}
+    WHERE r.task_id=@task AND r.sequence<=@through AND r.id=@message AND q.id=@request AND ${threadContent}
+      AND coalesce(${field('delivery')},'')!='learning-coordination'`)
+    .get({task,thread,through,message:target.message_id,request:target.request_id}) as {message_id:string;role:'user'|'assistant';text:string} | undefined
+}
+
 export function threadTimeline(db: Database.Database, task: string, thread: string, through: number, predecessors: string[], cutoff: number, parent?: string) {
   const rows = db.prepare(`SELECT r.id,r.sequence,r.kind,${field('text')} body,${field('reply_to')} origin,
     ${field('request_id')} request,${field('clarification_id')} clarification,${field('reply_intent.kind')} intent,
     ${field('reply_intent.parent_message_id')} parent,${field('delivery')} delivery,${field('version_group')} version_group,h.state
     FROM records r JOIN requests q ON q.task_id=r.task_id AND q.id=${field('request_id')}
     LEFT JOIN harness_runs h ON h.task_id=q.task_id AND h.request_id=q.id
-    WHERE r.task_id=@task AND r.sequence<=@cutoff AND r.kind IN ('message.user','harness.answer','conversation.delivery')
+    WHERE r.task_id=@task AND r.sequence<=@cutoff AND ${threadContent}
       AND (r.sequence<=@through OR (r.kind!='message.user' AND q.id IN (SELECT value FROM json_each(@predecessors))))
-      AND json_type(q.input_json,'$.learning_feedback') IS NULL AND json_type(q.input_json,'$.learning_preparation') IS NULL
-      AND json_type(q.input_json,'$.learning_guidance') IS NULL AND ${visible} AND ${liveHistory}
-      AND NOT EXISTS (SELECT 1 FROM json_each(${payload},'$.sources') source JOIN library_items item
-        ON item.resource_id=json_extract(source.value,'$.resource_id') WHERE NOT EXISTS (
-        SELECT 1 FROM library_bindings link WHERE link.task_id=r.task_id AND link.resource_id=item.resource_id AND link.active=1))
     ORDER BY r.sequence`).all({task,thread,through,cutoff,predecessors:JSON.stringify(predecessors)}) as {
       id:string; sequence:number; kind:string; body:string; origin:string|null; request:string; clarification:string|null;
       intent:string|null; parent:string|null; delivery:string|null; state:string|null; version_group:string|null
@@ -286,20 +296,17 @@ export function threadTimeline(db: Database.Database, task: string, thread: stri
   const {versions, hidden} = replyVersions(db, task, cutoff, {through,predecessors})
   const excluded = new Set<string>(JSON.parse(hidden))
   type Turn = { input:string; request:string; state:string|null; messages:typeof rows }
-  const turns: Turn[] = [], owners = new Map<string, Turn>()
-  const truncate = (id: string) => {
-    const index = turns.findIndex(turn => turn.input === id)
-    if (index < 0) throw new Error('MISSING_BRANCH')
-    for (const turn of turns.splice(index)) for (const message of turn.messages) owners.delete(message.id)
-  }
+  const owners = new Map<string, Turn>()
+  const previous = new Map<string, Turn | undefined>()
+  let head: Turn | undefined
   for (const row of rows) {
     if (excluded.has(row.id) || row.delivery === 'learning-coordination') continue
     let turn: Turn | undefined
     if (row.kind === 'message.user' && !row.clarification) {
       if (row.intent && row.intent !== 'edit_resend') continue
-      if (row.intent === 'edit_resend') truncate(row.parent!)
       turn = { input:row.id, request:row.request, state:row.state, messages:[] }
-      turns.push(turn)
+      previous.set(row.id, row.intent === 'edit_resend' && row.parent ? previous.get(row.parent) : head)
+      head = turn
     } else {
       const version = versions.get(row.id)
       turn = owners.get(row.clarification ?? version?.question_id ?? row.origin ?? '')
@@ -308,8 +315,13 @@ export function threadTimeline(db: Database.Database, task: string, thread: stri
     turn.messages.push(row)
     owners.set(row.id, turn)
   }
-  if (parent) truncate(parent)
-  return turns
+  if (parent) {
+    if (!previous.has(parent)) return fail('CONVERSATION_REFERENCE_INVALID', '原消息已不可用，请重新选择。')
+    head = previous.get(parent)
+  }
+  const turns: Turn[] = []
+  for (; head; head = previous.get(head.input)) turns.push(head)
+  return turns.reverse()
 }
 
 export function recentConversationTurns(db: Database.Database, task: string, through: number, before = Number.MAX_SAFE_INTEGER) {

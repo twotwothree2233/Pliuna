@@ -40,7 +40,7 @@ function project(history: History, covered: number, content: string): History {
   const summary = attachEvidence<ChatMessage>({ role:'user', content }, { kind:'summary', representation:'conversation-summary' })
   const messages = [summary, ...history.messages.slice(offset)]
   const reference = history.reference && { ...history.reference }
-  if (reference) {
+  if (reference && 'history_position' in reference) {
     if (reference.history_position <= offset) {
       messages.push(history.messages[reference.history_position - 1]!)
       reference.history_position = messages.length
@@ -59,12 +59,16 @@ function invalidPrefix(): never {
   throw new ContractError('LEARNING_HISTORY_PREFIX_CHANGED', '原始工作记录与已发送的上下文前缀不一致。')
 }
 
-export function workPrefix(db: Database.Database, prior: History, history: ChatMessage[], reset = false) {
+export function workPrefix(db: Database.Database, prior: History, history: ChatMessage[], reset = false, original: readonly ChatMessage[] = history) {
   const snapshot = prior.snapshot
   const row = snapshot ? db.prepare('SELECT body,checksum FROM work_context_prefix WHERE snapshot_id=?').get(snapshot) as {body:string;checksum:string} | undefined : undefined
   if (row && row.checksum !== digest([snapshot,row.body])) throw new ContractError('LEARNING_HISTORY_SNAPSHOT_INVALID','工作上下文快照校验失败。')
-  const saved: WorkPrefix | undefined = row && !reset ? JSON.parse(row.body) : undefined
-  if (saved && (history.length < saved.sent || saved.transcript !== digest(history.slice(0,saved.sent)))) invalidPrefix()
+  let saved: WorkPrefix | undefined = row && !reset ? JSON.parse(row.body) : undefined
+  if (saved && history.length < saved.sent) invalidPrefix()
+  if (saved && saved.transcript !== digest(history.slice(0,saved.sent))) {
+    if (saved.transcript !== digest(original.slice(0,saved.sent))) invalidPrefix()
+    saved = undefined
+  }
   const cursor = saved?.cursor ?? 0
   const projected = saved?.summary ? project(prior,prior.turns.length,saved.summary) : prior
   const build = (render: (projection: History, tail: ChatMessage[]) => ChatMessage[], summary?:string, boundary = cursor) => {

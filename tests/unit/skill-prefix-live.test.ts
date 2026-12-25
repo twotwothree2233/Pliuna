@@ -30,7 +30,7 @@ async function capture(saved?: VaultLoad) {
     context_tokens: 48000, compatibility_profile: 'chat-max-tokens' }, api_key: 'synthetic', confirm_memory_only: true })
   const [model] = models.list() as { id: string }[]
   const root = mkdtempSync(join(tmpdir(), 'pliuna-prefix-'))
-  const store = new SubmissionFixtureStore(root, models, { viewReplacement: true, monty: false, skillLoading: 'progressive' })
+  const store = new SubmissionFixtureStore(root, models, { viewReplacement: true, monty: false, skillLoading: 'progressive', contextPolicy:'legacy' })
   try {
     const task_id = store.create('线性代数').task.id
     for (const text of [question, '请用一句话解释矩阵的秩。']) {

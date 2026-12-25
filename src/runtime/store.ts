@@ -3320,7 +3320,10 @@ export class RuntimeStore {
     if(this.monty?.busy(taskId))return
     this.journal.beforeDelete(taskId, this.db)
     this.db.transaction(() => {
+      const notes = this.db.prepare('SELECT note_id FROM study_note_links WHERE task_id=?').pluck().all(taskId) as string[]
       purgeRunnerTask(this.db, taskId)
+      const removeNote = this.db.prepare('DELETE FROM study_notes WHERE id=?')
+      for (const id of notes) removeNote.run(id)
       for (const table of ['harness_content_cursors', 'harness_content_reads', 'harness_content_positions', 'harness_content_operations', 'harness_content_heads', 'harness_content_versions', 'learning_content_history'])
         if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table)) this.db.prepare(`DELETE FROM ${table} WHERE task_id=?`).run(taskId)
       this.db.prepare('DELETE FROM approvals WHERE action_id IN (SELECT id FROM actions WHERE task_id=?)').run(taskId)

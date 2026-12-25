@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import type { Snapshot } from '../../src/shared/types'
-import { modelServer, synthetic, textStream, toolStream } from './model-server'
+import { currentInput, modelServer, synthetic, textStream, toolStream } from './model-server'
 
 export type PageFixture = { slot: string; bundle: Bundle }
 export async function desktopPagePublication(title: string, attempts: Record<string, PageFixture[]>) {
@@ -16,7 +16,7 @@ export async function desktopPagePublication(title: string, attempts: Record<str
     if (synthetic(body, output)) return
     const last = body.messages.at(-1)
     if (last.role === 'tool') { diagnostics.push(JSON.parse(last.content)); return textStream(output, 'Pages checked.') }
-    return toolStream(output, 'publish_learning_pages', { pages: attempts[last.content] }, '', 'fixture-publish')
+    return toolStream(output, 'publish_learning_pages', { pages: attempts[currentInput(body.messages)] }, '', 'fixture-publish')
   })
   const root = await mkdtemp(join(tmpdir(), 'pliuna-current-page-desktop-'))
   const launch = () => electron.launch({ executablePath: createRequire(import.meta.url)('electron'), args: ['.'], env: {

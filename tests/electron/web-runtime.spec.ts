@@ -8,10 +8,9 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { chooseModel, configureModel } from '../helpers/settings-ui'
-import { modelServer, synthetic, textStream } from '../helpers/model-server'
+import { currentInput, modelServer, synthetic, textStream } from '../helpers/model-server'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
-interface ProviderMessage { role: string; content: string | null; tool_calls?: unknown[] }
 
 async function unusedPort(): Promise<number> {
   const server = createServer()
@@ -25,8 +24,7 @@ test('desktop and Web share task history when launched together', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-shared-web-'))
   const server = await modelServer(({ body }, response) => {
     if (synthetic(body, response)) return
-    const input = body.messages.findLast((message: ProviderMessage) => message.role === 'user')
-    textStream(response, `收到：${input.content}`)
+    textStream(response, `收到：${currentInput(body.messages)}`)
   })
   let app: ElectronApplication | undefined
   try {

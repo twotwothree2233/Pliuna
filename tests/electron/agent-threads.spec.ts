@@ -10,8 +10,8 @@ for (const transport of ['web', 'desktop'] as const) test(`agent threads: ${tran
   const histories: string[][] = []
   const server = await modelServer(({body}, response) => {
     if (synthetic(body, response)) return
-    const navigation = body.messages.find((message: {content?:string}) => message.content?.startsWith('{"conversation_index":'))
-    histories.push(navigation ? JSON.parse(navigation.content).conversation_index.items.map((item:{message_id:string}) => item.message_id) : [])
+    const metadata = body.messages.findIndex((message: {content?:string}) => message.content?.startsWith('{"current_input":'))
+    histories.push(body.messages.slice(1,metadata-1).map((message:{content:string}) => message.content))
     textStream(response, `学习回复 ${histories.length}`)
   })
   const app = await launchShell(directory, transport)
@@ -58,7 +58,7 @@ for (const transport of ['web', 'desktop'] as const) test(`agent threads: ${tran
     await expect(chat).toContainText('学习回复 1')
     await expect(chat).not.toContainText('解释矩阵')
     await send('再举个例子', 3)
-    expect(histories[2]).toHaveLength(2)
+    expect(histories[2]).toEqual(['解释向量','学习回复 1'])
     await page.locator('#pane-right').screenshot({path: info.outputPath('threads.png')})
     await page.reload()
     await page.locator('#pane-left').getByText('多会话测试', {exact:true}).first().click()

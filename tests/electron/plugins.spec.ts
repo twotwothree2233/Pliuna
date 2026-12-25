@@ -7,7 +7,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { currentInput, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { demoProposal } from '../helpers/desktop-plugin'
 const electronPath: string = createRequire(import.meta.url)('electron')
 for (const scenario of ['echo-restart', 'independent-data', 'surface-preserve-reset', 'revoke-active', 'revoke-idle', 'mobile'] as const) test('isolated plugin desktop: '+scenario, async()=>{
@@ -16,7 +16,7 @@ for (const scenario of ['echo-restart', 'independent-data', 'surface-preserve-re
  const server=await modelServer(({body,url},res)=>{
   if(url==='/v1/models'){res.writeHead(200,{'content-type':'application/json'});res.end('{"data":[{"id":"fixture-model"}]}');return}
   if(synthetic(body,res))return
-  const current=body.messages.findLast((m:{role:string})=>m.role==='user').content as string,last=body.messages.at(-1)
+  const current=currentInput(body.messages),last=body.messages.at(-1)
   if(current.startsWith('propose:'))return demoProposal(body,res,{operation:current.slice(8),text:'new fixture value'},'PLUGIN_REQUEST_FINISHED')
   if(last.role!=='tool')return toolStream(res,'list_plugins',{},'','discover-capabilities')
   const result=JSON.parse(last.content)

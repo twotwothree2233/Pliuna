@@ -14,7 +14,7 @@ import type { LearningFragment, LearningMaterialPage, MaterialQuestion } from '.
 import type { FlowDetail } from '../../src/shared/execution-flow'
 import { annotationProjection } from '../../src/runtime/learning/annotation-projection'
 import { anchorFor, type Annotation, type Resolution } from '../../src/shared/annotations'
-import { frame, modelServer, toolStream, textStream } from '../helpers/model-server'
+import { currentInput, frame, modelServer, toolStream, textStream } from '../helpers/model-server'
 
 test('keeps published learning material in the center across desktop and two Web clients', async ({}, info) => {
   test.setTimeout(90000)
@@ -60,8 +60,9 @@ test('keeps published learning material in the center across desktop and two Web
   const sidebarInput = `Sidebar\n\n${'Keep all of my request in the conversation. '.repeat(26)}\n\nEnd of my request.`
   const sidebarAnswer = `AUTHORIZED_SIDEBAR\n\n${'Compare the marked intervals before comparing the total lengths. '.repeat(18)}\n\nEnd of the Agent response.`
   const upstream = await modelServer(async ({ body }, response) => {
-    const resumedInput = body.messages.find((item: { content?: string }) => item.content?.startsWith('{"resumed_input"'))
-    const lastTurnMessage = body.messages.findLast((item: { content?: string }) => !item.content?.startsWith('{"resumed_input"'))
+    const goal = currentInput(body.messages)
+    const resumedInput = body.messages.findLast((item: { content?: string }) => item.content?.startsWith('{"resumed_input"'))
+    const lastTurnMessage = body.messages.findLast((item: { role:string }) => item.role === 'tool') ?? {role:'user',content:goal}
     let input = lastTurnMessage?.content as string
     if (input?.startsWith('Hold feedback admission ')) { await admissionGate; return textStream(response, '') }
     const exercise = body.messages.find((item: { content?: string }) => item.content?.startsWith('{"original_question"'))?.content
@@ -93,7 +94,6 @@ test('keeps published learning material in the center across desktop and two Web
     const prep = body.messages.find((item: { content?: string }) => item.content?.startsWith('{"learning_target"'))?.content
     if (prep && JSON.parse(prep).learning_target === 'hint') return lastTurnMessage?.tool_call_id === 'help-candidate' ? textStream(response, '')
       : toolStream(response, 'deliver_learning_reply', { delivery: 'candidate', text: 'Look at one interval at a time.' }, '', 'help-candidate')
-    const goal = body.messages.findLast((message: { role: string; content?: string }) => message.role === 'user' && !message.content?.startsWith('{"resumed_input"'))?.content
     if (revisedExercise && goal === 'Revise the matrix question') {
       if (lastTurnMessage?.tool_call_id === 'rewrite-matrix-question') return textStream(response, '')
       if (lastTurnMessage?.tool_call_id === 'read-matrix-question') return toolStream(response, 'content_submit', {

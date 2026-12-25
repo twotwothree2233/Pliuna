@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 import { chooseModel, chooseTheme, configureModel } from '../helpers/settings-ui'
-import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { currentInput, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 const electronPath: string = createRequire(import.meta.url)('electron')
 
 test('continuous task reading: inline records, saved drafts, history and safe resources', async ({ reflectionModel }) => {
@@ -135,7 +135,7 @@ test('windowed answer actions use the selected answer independently of segmented
     if (synthetic(body, response)) return
     const last = body.messages.at(-1)
     if (last.role === 'tool') { textStream(response, ''); return }
-    const request = body.messages.findLast((message: { role: string }) => message.role === 'user').content as string
+    const request = currentInput(body.messages)
     requests.push(request)
     if (request === '等待作答操作测试') { pending.response = response; return }
     if (request !== '创建长作答练习') {
