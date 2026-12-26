@@ -6,9 +6,9 @@ import { join } from 'node:path'
 import { applicationEnvironment, legacyDatabaseFile } from '../../src/shared/branding'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import { RuntimeStore } from '../../src/runtime/store'
-import { RestoreJournal } from '../../src/runtime/restore-journal'
-import { checkBundle } from '../../src/runtime/managed'
-import { generateExportBody } from '../../src/runtime/export-generation'
+import { RestoreJournal } from '../../src/runtime/storage/restore-journal'
+import { checkBundle } from '../../src/runtime/views/managed'
+import { generateExportBody } from '../../src/runtime/exports/generation'
 import { readTextSize } from '../../src/renderer/src/text-size'
 
 const roots: string[] = []

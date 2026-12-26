@@ -5,8 +5,8 @@ import type { Bundle, ChapterDependency, ChapterManifest, ChapterRegion } from '
 import defaults from '../../shared/contracts/development-defaults.json'
 import { ContractError, validateBundle } from '../../shared/validation'
 import { localResourceName } from '../../shared/branding'
-import { checkBundle } from '../managed'
-import { checkExportFragments } from '../export-fragments'
+import { checkBundle } from '../views/managed'
+import { checkExportFragments } from '../views/export-fragments'
 import { parseContentMarkup } from './content-markup'
 
 type Node = DefaultTreeAdapterMap['node']

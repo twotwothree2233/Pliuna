@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
-import { checkExportFragments } from '../../src/runtime/export-fragments'
-import { checkBundle } from '../../src/runtime/managed'
+import { checkExportFragments } from '../../src/runtime/views/export-fragments'
+import { checkBundle } from '../../src/runtime/views/managed'
 import type { Bundle } from '../../src/shared/contracts.generated'
 
 const bundle = (): Bundle => ({ profile: 'managed-v1', html: '<section id="parent"><p id="child">One</p></section><p id="sibling">Two</p>', css: '', state: { schema: { type: 'object', properties: {}, additionalProperties: false }, initial: {}, compatibility_version: 'static' }, forms: [], behaviors: [], references: [], export: [] })

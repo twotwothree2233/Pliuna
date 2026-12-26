@@ -1,4 +1,5 @@
-import { closeStorageFixture, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
+import { closeStorageFixture, fixtureStorageOperation, openStorageFixture, publishStorageFixtureView } from '../helpers/business-fixture'
+import { managedControls } from '../helpers/managed-controls'
 import { beforeEach, afterEach, expect, it, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -49,6 +50,20 @@ it('M5 restores skill versions and package files together and rejects writes fro
   await restore(); restart()
   expect(store.handle({ type: 'host.skills.get', id: ref.id })).toMatchObject({ ...ref, instructions: 'Add', package_id: id, files: ['SKILL.md', 'scripts/add.py'] })
   expect(() => store.handle(edit)).toThrow(/workspace/)
+})
+it('publishes a Surface to the restored database and keeps its bundle after restart', async () => {
+  await point()
+  const epoch = store.epoch
+  await restore()
+  expect(store.epoch).not.toBe(epoch)
+  const run = openStorageFixture(store, task.task.id), bundle = managedControls()
+  try { publishStorageFixtureView(store, task.task.id, run, bundle) }
+  finally { closeStorageFixture(store, task.task.id, run) }
+  const published = store.snapshot(task.task.id)
+  expect(published.surface.revision).toBe(task.surface.revision + 1)
+  expect(published.views).toMatchObject([{ revision: 1, bundle }])
+  restart()
+  expect(store.snapshot(task.task.id).views).toEqual(published.views)
 })
 it('switches only after candidate and rollback validation while denying every ordinary write', async () => {
   await point(); const original = Database.prototype.backup

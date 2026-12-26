@@ -1,4 +1,4 @@
-import { backgroundExport } from './export-runner'
+import { backgroundExport } from './exports/runner'
 import { RuntimeStore } from './store'
 import { ChatAdapter, ModelError } from './model/adapter'
 import { ContractError } from '../shared/validation'

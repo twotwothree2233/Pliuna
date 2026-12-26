@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3'
 import { ContractError } from '../../shared/validation'
 import type { ModelRequest } from '../../shared/contracts.generated'
-import { materialRemoved } from '../material-removals'
+import { materialRemoved } from '../materials/removals'
 import { workspaceResourceSql } from './harness-identity'
 
 export class LearningToolGrant {

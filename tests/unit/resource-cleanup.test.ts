@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { RuntimeStore } from '../../src/runtime/store'
-import { digest } from '../../src/runtime/resources'
+import { digest } from '../../src/runtime/storage/resources'
 let root: string, store: RuntimeStore, task: string
 const state = (): any => store.handle({ type: 'maintenance.status' })
 const begin = (): string => (store.handle({ type: 'maintenance.begin' }) as any).reservation.token

@@ -8,8 +8,8 @@ import { createRequire } from 'node:module'
 import { fork } from 'node:child_process'
 import { once } from 'node:events'
 import { RuntimeStore } from '../../src/runtime/store'
-import { digest } from '../../src/runtime/resources'
-import { inspectStorage } from '../../src/runtime/storage-inspection'
+import { digest } from '../../src/runtime/storage/resources'
+import { inspectStorage } from '../../src/runtime/storage/inspection'
 it('real inspector SIGKILL preserves business/control/resource facts and allows a fresh read-only check', async () => {
   const root=fs.mkdtempSync(join(tmpdir(),'pliuna-inspection-kill-')),working=fs.mkdtempSync(join(tmpdir(),'pliuna-inspection-build-')),executable=join(working,'inspect.cjs')
   const store=new RuntimeStore(root),task=store.create('isolated crash').task.id,id=randomUUID(),body=Buffer.alloc(5*1024*1024,1)

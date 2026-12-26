@@ -3,8 +3,8 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
-import { generateExport, type ExportInput } from '../../src/runtime/export-generation'
-import type { ExportResource } from '../../src/runtime/export-control'
+import { generateExport, type ExportInput } from '../../src/runtime/exports/generation'
+import type { ExportResource } from '../../src/runtime/exports/control'
 let root:string
 beforeEach(()=>{root=mkdtempSync(join(tmpdir(),'pliuna-export-generator-'));mkdirSync(join(root,'resources'))})
 afterEach(()=>rmSync(root,{recursive:true,force:true}))

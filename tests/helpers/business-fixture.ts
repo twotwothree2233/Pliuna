@@ -4,19 +4,19 @@ import defaults from '../../src/shared/contracts/development-defaults.json'
 import type { Bundle, ModelRequest } from '../../src/shared/contracts.generated'
 import { ContractError, validateModel } from '../../src/shared/validation'
 import type { RuntimeStore } from '../../src/runtime/store'
+import type { SurfaceWrite } from '../../src/runtime/session'
+import type { SurfacePublisher } from '../../src/runtime/views/surface-publication'
 import type { PluginActionContext } from '../../src/runtime/plugins/actions'
 
 type Write = Extract<ModelRequest, { type: 'write' }>
 type Input<T extends Write['input']['type']> = Extract<Write['input'], { type: T }>
-type SurfaceWrite = { type: 'write'; input: Input<'surface.update'> }
 type Storage = {
   db: Database.Database
   epoch: string
   qualify(task: string, source: string): unknown
   resourceCreate(task: string, source: string, input: Input<'resource.create'>): unknown
   dataWrite(task: string, source: string, input: Input<'task_data.create' | 'task_data.replace' | 'task_data.remove'>, signal: AbortSignal): Promise<unknown>
-  publish(task: string, source: string | null, request: Write, context: PluginActionContext): unknown
-  replaceSurface(task: string, source: string, request: SurfaceWrite, signal: AbortSignal): Promise<unknown>
+  surfacePublisher: Pick<SurfacePublisher, 'create' | 'replace'>
   query(task: string, request: Extract<ModelRequest, { type: 'read' | 'list' }>, source: string): unknown
   pluginActions: { pending: Map<string, { task: string; input: unknown; context: PluginActionContext; controller: AbortController; timer: ReturnType<typeof setTimeout> }> }
   executePluginAction(task: string, input: unknown, context: PluginActionContext): Promise<unknown>
@@ -49,7 +49,7 @@ export function fixtureStorageOperation(store: RuntimeStore, task: string, sourc
   if (request.type === 'write' && request.input.type === 'resource.create') return api.resourceCreate(task, source, request.input)
   if (request.type === 'write' && request.input.type === 'surface.update')
     return withPluginStorageAction(api, task, request.input, context => {
-      try { return api.publish(task, null, request, context) }
+      try { return api.surfacePublisher.create(task, null, request as SurfaceWrite, context) }
       catch (error) {
         // Evidence preflight can reject before publication takes over this fixture's action.
         api.db.prepare("DELETE FROM actions WHERE id=? AND state='registered'").run(context.id)
@@ -67,7 +67,7 @@ export async function fixtureStorageAction(store: RuntimeStore, task: string, so
     return api.dataWrite(task, source, request.input, signal)
   if (request.type === 'write' && request.input.type === 'resource.create') return api.resourceCreate(task, source, request.input)
   const data = request.type === 'write' && request.input.type === 'surface.update' && request.input.operations.some(op => op.type !== 'view.create')
-    ? await api.replaceSurface(task, source, request as SurfaceWrite, signal) : fixtureStorageOperation(store, task, source, request)
+    ? await api.surfacePublisher.replace(task, source, request as SurfaceWrite, signal) : fixtureStorageOperation(store, task, source, request)
   return { request_type: request.type, execution: 'success', delivery: 'delivered', truncated: false, data }
 }
 

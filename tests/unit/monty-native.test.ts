@@ -1,12 +1,13 @@
-import { expect, it, vi } from 'vitest'
+import { expect, it } from 'vitest'
 import { join } from 'node:path'
-import { mkdtempSync,readFileSync,symlinkSync,writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { fork } from 'node:child_process'
 import { nativeMonty } from '../../src/runtime/monty/runner'
 import { montyAssets } from '../../src/runtime/monty/assets'
 import { materializeValue } from '../../src/runtime/monty/value'
 import { montyLimits, validateMontyInput } from '../../src/runtime/monty/contract'
+import { controlMontyDeadline } from '../helpers/monty-deadline'
 const assets = () => montyAssets(join(process.cwd(), 'out/main/monty-worker.js'))
 const run = (code: string, inputs = {}, signal = new AbortController().signal) => nativeMonty(assets(), { code, inputs }, signal, process.execPath, () => {}).result
 it('returns safe actionable native diagnostics with original code lines', async () => {
@@ -88,26 +89,39 @@ it('does not retain variables and cancels the wrapper and native worker before r
 it('uses published input/resource guards without adding model or hidden Run caps',()=>{
   expect(montyLimits).toMatchObject({memory_bytes:134217728,execution_ms:120000,wall_ms:180000,result_bytes:268435456})
   expect(()=>validateMontyInput({code:'result=1',inputs:{},extra:1})).toThrow()
-  expect(()=>validateMontyInput({code:'x'.repeat(1048576),inputs:{}})).toThrow(expect.objectContaining({ code: 'MONTY_INPUT_LIMIT' }))
+  expect(montyLimits.source_input_bytes).toBe(1_048_576)
+  const overhead = Buffer.byteLength(JSON.stringify({ code: '', inputs: {} }))
+  const code = '算' + 'x'.repeat(montyLimits.source_input_bytes - overhead - Buffer.byteLength('算'))
+  expect(validateMontyInput({ code, inputs: {} }).code).toBe(code)
+  expect(() => validateMontyInput({ code: code + 'x', inputs: {} })).toThrow(expect.objectContaining({
+    code: 'MONTY_INPUT_LIMIT',
+    diagnostic: expect.objectContaining({ issues: [expect.objectContaining({ code: 'SIZE_LIMIT' })] })
+  }))
   expect(()=>montyAssets('/synthetic-missing-worker')).toThrow('fallback')
 })
 it('rejects production print and allocator quota overflow without silently truncating',async()=>{
  for(const code of ['print("x" * 1048577)\nresult=1','result="x" * (256 * 1024 * 1024)','def f():\n    return f()\nresult=f()']) expect(await run(code)).toMatchObject({ok:false,execution:'failure'})
 },20000)
-it('kills the whole detached group at its external deadline even if no native PID was received',async()=>{
- const root=mkdtempSync(join(tmpdir(),'pliuna-monty-wall-')),runner=join(root,'hung.cjs');writeFileSync(runner,'process.on("message",()=>{});setInterval(()=>{},1000)')
- let start!:()=>void,pid=0;const started=new Promise<void>(resolve=>{start=resolve})
- const timers = vi.spyOn(globalThis, 'setTimeout')
- const execution=nativeMonty({...assets(),runner},{code:'result=1',inputs:{}},new AbortController().signal,process.execPath,value=>{pid=value;start()})
- const checked=expect(execution.result).rejects.toMatchObject({code:'MONTY_TIMEOUT'})
- try {
-   await started
-   const deadline = timers.mock.calls.find(([, delay]) => delay === montyLimits.wall_ms)
-   expect(deadline).toBeDefined()
-   deadline![0]()
-   await checked
-   expect(()=>process.kill(-pid,0)).toThrow()
- } finally {timers.mockRestore();await execution.stop()}
+it('kills the whole detached group at its external deadline even if no native PID was received', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pliuna-monty-wall-'))
+  const runner = join(root, 'hung.cjs')
+  writeFileSync(runner, 'process.on("message",()=>{});setInterval(()=>{},1000)')
+  let start!: (pid: number) => void
+  const started = new Promise<number>(resolve => { start = resolve })
+  const deadline = controlMontyDeadline()
+  const execution = nativeMonty({ ...assets(), runner }, { code: 'result=1', inputs: {} }, new AbortController().signal, process.execPath, start)
+  try {
+    const checked = expect(execution.result).rejects.toMatchObject({ code: 'MONTY_TIMEOUT' })
+    const pid = await started
+    deadline.fire()
+    await checked
+    expect(pid).toBeGreaterThan(0)
+    expect(() => process.kill(-pid, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }))
+  } finally {
+    deadline.restore()
+    await execution.stop()
+    rmSync(root, { recursive: true, force: true })
+  }
 })
 it('destroys wrapper and native worker after its owner is SIGKILLed rather than publishing late output',async()=>{
  const root=mkdtempSync(join(tmpdir(),'pliuna-monty-owner-')),supervisor=join(root,'owner.cjs'),a=assets()

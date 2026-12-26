@@ -3,7 +3,7 @@ import type Database from 'better-sqlite3'
 import type { LearningLink, LearningLinksRequest } from '../../shared/learning-presentation'
 import type { SourceRef } from '../../shared/types'
 import { ContractError } from '../../shared/validation'
-import type { ObjectQueries } from '../queries'
+import type { ObjectQueries } from '../workspace/queries'
 import { materialReleaseSql, materialVersionSql } from './material-publication'
 
 const id = { type:'string',minLength:1,maxLength:200 }

@@ -4,16 +4,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import Database from 'better-sqlite3'
-import { newTestIdentityEncoding } from '../../src/runtime/file-format'
-import { ExportControl } from '../../src/runtime/export-control'
+import { newTestIdentityEncoding } from '../../src/runtime/storage/file-format'
+import { ExportControl } from '../../src/runtime/exports/control'
 import { RuntimeStore } from '../../src/runtime/store'
-import { inspectStorage } from '../../src/runtime/storage-inspection'
-import { digest } from '../../src/runtime/resources'
+import { inspectStorage } from '../../src/runtime/storage/inspection'
+import { digest } from '../../src/runtime/storage/resources'
 import * as permissions from '../../src/platform/permissions'
 
 // Exercise Windows creation policy on every CI host without changing OS I/O.
-vi.mock('../../src/runtime/file-format', async importOriginal => {
-  const original = await importOriginal<typeof import('../../src/runtime/file-format')>()
+vi.mock('../../src/runtime/storage/file-format', async importOriginal => {
+  const original = await importOriginal<typeof import('../../src/runtime/storage/file-format')>()
   return { newTestIdentityEncoding: (root: string, env = process.env, platform = 'win32') => original.newTestIdentityEncoding(root, env, platform) }
 })
 const roots: string[] = [], opened: { close(): void }[] = []

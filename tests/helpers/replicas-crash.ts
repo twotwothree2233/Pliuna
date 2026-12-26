@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import Database from 'better-sqlite3'
 import { RuntimeStore } from '../../src/runtime/store'
-import { digest } from '../../src/runtime/resources'
+import { digest } from '../../src/runtime/storage/resources'
 const [directory, point, file] = process.argv.slice(2)
 if (!directory || !point || !file || !process.send) throw new Error('Requires isolated directory and IPC')
 const store = new RuntimeStore(directory)

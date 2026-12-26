@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest'
 import Ajv2020 from 'ajv/dist/2020.js'
 import { contractRepresentation, operationContract } from '../../src/runtime/model/operation-contracts'
-import { staticDocument } from '../../src/runtime/static-export'
+import { staticDocument } from '../../src/runtime/exports/static-document'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import { modelTools } from '../../src/runtime/model/tools'
 

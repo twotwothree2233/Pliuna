@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { InspectionRequest } from '../runtime/storage-inspection'
+import type { InspectionRequest } from '../runtime/storage/inspection'
 type Process = { postMessage(value: unknown): void; kill(): boolean; on(event: string, callback: (...args: any[]) => void): unknown }
 type Job = { id: string; phase: 'running' | 'completed' | 'cancelled' | 'failed'; started_at: string; progress: unknown; result: unknown }
 // Ephemeral, host-only observations. No authority or recovery facts are persisted here.

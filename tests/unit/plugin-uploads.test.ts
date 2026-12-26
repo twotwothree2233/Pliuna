@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { beforeEach, afterEach, expect, it } from 'vitest'
 import sql from '../../src/shared/contracts/001-core.sql?raw'
-import { StorageLifecycle } from '../../src/runtime/storage-lifecycle'
+import { StorageLifecycle } from '../../src/runtime/storage/lifecycle'
 import { PluginUploads } from '../../src/runtime/plugins/uploads'
-import { digest } from '../../src/runtime/resources'
+import { digest } from '../../src/runtime/storage/resources'
 import type { PluginIdentity } from '../../src/runtime/plugins/process'
 let root:string,db:Database.Database,storage:StorageLifecycle,uploads:PluginUploads,valid:boolean,task:string,call:string,identity:PluginIdentity
 const body=Buffer.from('完整上传 fixture')

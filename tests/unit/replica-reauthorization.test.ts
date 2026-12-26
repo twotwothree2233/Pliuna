@@ -5,10 +5,10 @@ import fs from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { RuntimeStore } from '../../src/runtime/store'
-import { digest } from '../../src/runtime/resources'
-import { RestoreJournal } from '../../src/runtime/restore-journal'
-import { RecoveryManager } from '../../src/runtime/recovery'
-import { validateRetirement, type Retirement } from '../../src/runtime/replicas'
+import { digest } from '../../src/runtime/storage/resources'
+import { RestoreJournal } from '../../src/runtime/storage/restore-journal'
+import { RecoveryManager } from '../../src/runtime/storage/recovery'
+import { validateRetirement, type Retirement } from '../../src/runtime/storage/replicas'
 
 let root: string, store: RuntimeStore, task: string
 const state = (): any => store.handle({ type: 'maintenance.status' })

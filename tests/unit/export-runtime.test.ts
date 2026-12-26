@@ -7,7 +7,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import Database from 'better-sqlite3'
 import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 import type { Bundle } from '../../src/shared/contracts.generated'
-import { imageUrl } from '../../src/runtime/view-resources'
+import { imageUrl } from '../../src/runtime/views/resources'
 let root: string, store: RuntimeStore, task: string, run: string, db: Database.Database
 beforeEach(() => { vi.useFakeTimers(); root = mkdtempSync(join(tmpdir(), 'pliuna-export-runtime-')); store = new RuntimeStore(root); task = store.create('Synthetic export').task.id; run = openStorageFixture(store, task); db = new Database(join(root, 'pliuna.sqlite')) })
 afterEach(() => { db.close(); store.close(); rmSync(root, { recursive: true, force: true }); vi.useRealTimers() })

@@ -9,7 +9,7 @@ import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-st
 import { operationContract } from '../../src/runtime/model/operation-contracts'
 import { modelToolRequest } from '../../src/runtime/model/tool-input'
 import type { Bundle } from '../../src/shared/contracts.generated'
-import { ObjectQueries } from '../../src/runtime/queries'
+import { ObjectQueries } from '../../src/runtime/workspace/queries'
 import { validateRunnerContract } from '../../src/shared/runner-validation'
 
 let root: string, store: RuntimeStore, task: string, run: string, db: Database.Database

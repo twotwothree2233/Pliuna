@@ -7,7 +7,7 @@ import { fork } from 'node:child_process'
 import { once } from 'node:events'
 import Database from 'better-sqlite3'
 import { RuntimeStore } from '../../src/runtime/store'
-import { digest } from '../../src/runtime/resources'
+import { digest } from '../../src/runtime/storage/resources'
 let working: string, executable: string
 beforeAll(async () => {
   working = mkdtempSync(join(tmpdir(), 'pliuna-gc-crash-')); executable = join(working, 'crash.cjs')

@@ -7,7 +7,7 @@ import { harnessRunProjection } from '../harness/projection'
 import { matchedReplyFrom } from '../learning/clarifications'
 import { currentLearningRunSql, learningIdentity, learningPageReceiptBindingSql } from '../learning/harness-identity'
 import { materialMessageSql } from '../learning/material-publication'
-import { materialRemoved } from '../material-removals'
+import { materialRemoved } from '../materials/removals'
 import { learningFormFeedback } from '../learning/practice'
 
 interface Cursors { read(binding: string, cursor: string): unknown; write(binding: string, value: unknown): string }

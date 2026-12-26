@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { readFileSync } from 'node:fs'
-import { answerValues, checkBundle, checkDraft } from '../../src/runtime/managed'
+import { answerValues, checkBundle, checkDraft } from '../../src/runtime/views/managed'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import { managedControls } from '../helpers/managed-controls'
 const example = (): Bundle => JSON.parse(readFileSync('tests/fixtures/contracts/01-bundle.json', 'utf8'))

@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync, unlinkSync, readFileSync, symlinkSy
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
-import * as files from '../../src/runtime/resources'
+import * as files from '../../src/runtime/storage/resources'
 import { RuntimeStore } from '../../src/runtime/store'
 import type { Snapshot } from '../../src/shared/types'
 let store: RuntimeStore, db: Database.Database, directory: string, task: Snapshot, other: Snapshot, run: string

@@ -2,7 +2,7 @@ import { expect, it } from 'vitest'
 import { RepresentationPager } from '../../src/runtime/model/representation'
 import { contractRepresentation, operationContract } from '../../src/runtime/model/operation-contracts'
 import { modelReadOptions, modelToolRequest } from '../../src/runtime/model/tool-input'
-import { checkBundle } from '../../src/runtime/managed'
+import { checkBundle } from '../../src/runtime/views/managed'
 
 it('preserves JSON root types and pages exact Unicode representation', () => {
   const pager = new RepresentationPager()

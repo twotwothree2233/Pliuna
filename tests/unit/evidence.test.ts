@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
 import { ModelService } from '../../src/runtime/model/service'
-import * as evidence from '../../src/runtime/evidence'
+import * as evidence from '../../src/runtime/views/evidence'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import type { Snapshot } from '../../src/shared/types'
 

@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import Database from 'better-sqlite3'
 import { RuntimeStore } from '../../src/runtime/store'
-import { generateExport, type ExportRunner, type ExportResult } from '../../src/runtime/export-generation'
+import { generateExport, type ExportRunner, type ExportResult } from '../../src/runtime/exports/generation'
 import type { Bundle } from '../../src/shared/contracts.generated'
 let root:string, store:RuntimeStore, db:Database.Database, task:string, run:string
 beforeEach(()=>{vi.useFakeTimers();root=mkdtempSync(join(tmpdir(),'pliuna-long-stability-'));store=new RuntimeStore(root);db=new Database(join(root,'pliuna.sqlite'));task=store.create('Synthetic long task').task.id;run=openStorageFixture(store, task)})

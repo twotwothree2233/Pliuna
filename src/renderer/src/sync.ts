@@ -1,5 +1,4 @@
-import type { Snapshot, View } from '../../shared/types'
-import type { SyncCursor, SyncReply } from '../../runtime/sync'
+import type { Snapshot, SyncCursor, SyncReply, View } from '../../shared/types'
 export function applySync(previous: Snapshot | null, cursor: SyncCursor | null, reply: SyncReply): Snapshot | null {
   if (reply.snapshot) return reply.snapshot
   if (!previous || !cursor || cursor.runtime_epoch !== reply.runtime_epoch || cursor.cache_generation !== reply.cache_generation) return null

@@ -1,6 +1,6 @@
 import core from '../../shared/contracts/core.schema.json'
 import { modelTools } from './tools'
-import { managedVocabulary } from '../managed'
+import { managedVocabulary } from '../views/managed'
 import type { ReadSelection } from './tool-input'
 import { ContractError } from '../../shared/validation'
 

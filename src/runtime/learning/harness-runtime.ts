@@ -12,7 +12,7 @@ import type { ReadingAnchor } from '../../shared/learning-practice'
 import type { LearningFragmentOwner,LearningFragmentRef,LearningMaterialFocus,LearningMediaResource,LearningPresentationRequest,MaterialQuestion } from '../../shared/learning-presentation'
 import type { SourceRef } from '../../shared/types'
 import { ContractError,structuredError } from '../../shared/validation'
-import type { ExportResource } from '../export-control'
+import type { ResourceDescriptor } from '../storage/resources'
 import type { ContentService } from '../harness/content-service'
 import { HarnessKernel,hostToolWait,type HarnessRun,type HostToolResult,type HostToolWait,type InputOwner,type InputReference,type InputReply,type Lane,type WaitKey } from '../harness/kernel'
 import { finishWorkGuidance,runModelWork,ToolWorkSuspended,workOutcomeGuidance,workOutcomeTools,type HarnessTool,type ModelCheckpoint,type ToolScope,type ToolWaitScope } from '../harness/model-turn'
@@ -35,7 +35,7 @@ import { checkpointMessages, compressThread, restoreThread, workPrefix } from '.
 import { normalizeToolInputJson } from '../model/json-normalization'
 import type { ModelLease,ModelService } from '../model/service'
 import { confirmedHarnessAnswerSql,type ConversationBinding } from '../runner/conversation'
-import { exportImageByteLimit } from '../view-resources'
+import { exportImageByteLimit } from '../views/resources'
 import { clarificationReceipt, learningClarificationResult, learningQuestion } from './clarifications'
 import { LearningContinuity } from './continuity'
 import { learningExecutionFlow } from './execution-flow'
@@ -562,7 +562,7 @@ export class LearningHarnessRuntime {
     return this.materials.open(task, source, false, true)
   }
 
-  links(input:unknown, queries:import('../queries').ObjectQueries) {
+  links(input:unknown, queries:import('../workspace/queries').ObjectQueries) {
     return learningLinks(this.db, queries, input, (task,ref) => this.materials.source(task,ref,false).source.display_name)
   }
 
@@ -586,7 +586,7 @@ export class LearningHarnessRuntime {
     const owner = this.fragmentOwner(task, { material_id: ref.document_id }, historical)
     if (!historical) this.presentation.assertVersion(owner, ref.version)
     const exported = this.presentation.exportVersion(owner, ref.version)
-    const resources = new Map<string, ExportResource>()
+    const resources = new Map<string, ResourceDescriptor>()
     const material: ExportLearningMaterial = { ...ref, title: exported.title, publication_pending: exported.publicationPending, blocks: [] }
     const binding: ExportMaterialBinding = { ...ref, omitted_block_ids: [], image_ids: [] }
     for (const { id, title, value, sources } of exported.blocks) {
@@ -601,7 +601,7 @@ export class LearningHarnessRuntime {
         else if (resource.mime !== 'image/png' && resource.mime !== 'image/jpeg') block.image_omission = 'LEARNING_IMAGE_FORMAT_UNSUPPORTED'
         else if (resource.byte_length > exportImageByteLimit) block.image_omission = 'LEARNING_IMAGE_SIZE_LIMIT'
         else {
-          let file: ExportResource | undefined
+          let file: ResourceDescriptor | undefined
           try { file = this.materials.exportImage(task, resource) }
           catch (error) { if (!(error instanceof ContractError)) throw error }
           if (file) { resources.set(file.id, file); block.image = { id: file.id, mime: resource.mime } }

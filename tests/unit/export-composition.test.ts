@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { EXPORT_COMPOSITION_BYTES, exportCompositionSummary, validateExportComposition, withExportComposition, type FrozenExportComposition } from '../../src/runtime/export-composition'
+import { EXPORT_COMPOSITION_BYTES, exportCompositionSummary, validateExportComposition, withExportComposition, type FrozenExportComposition } from '../../src/runtime/exports/composition'
 
 function working(): FrozenExportComposition {
   return { version: 1, task_id: 'task', surface_id: 'surface', surface_revision: 3, scope: null, manifest: null, state: 'partial', scope_pending: true, targets: [{ task_id: 'task', request_id: '<goal>', intent_revision: 2 }], publications: [], unresolved: [{ task_id: 'task', request_id: '<goal>', intent_revision: 2, requirement_id: '<missing>' }], omitted: [] }
