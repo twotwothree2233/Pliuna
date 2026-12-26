@@ -1636,12 +1636,12 @@ export class LearningHarnessRuntime {
           this.kernel.bind(run, `skill-shadow:${work.id}`, () => ({ legacyBytes: bytes(tools), proposedBytes, indexBytes: Buffer.byteLength(skills.guidance([])) }))
         }
         return { context, work, tools, savedCheckpoint, delegated, directDelegation, deliveryData, deliveryContext, publishReply, evidence, terminalReply, explanation, declaredOutcome, optionalSilentFinish, chatDefault, grants, validateReplySources, unresolvedMainReply, checkSkills,
-          continuous, skillPolicy: skills?.policy, skills: progressive ? skills : undefined, quizMode, quizHistory, currentDeliveryData, attemptData, selectSource: (item?: GuidanceEvidence) => { selectedSource = item } }
+          continuous, automatic, skillPolicy: skills?.policy, skills: progressive ? skills : undefined, quizMode, quizHistory, currentDeliveryData, attemptData, selectSource: (item?: GuidanceEvidence) => { selectedSource = item } }
       }).immediate()
       const { context, work, tools: activeTools, savedCheckpoint, delegated, directDelegation, deliveryData, currentDeliveryData, attemptData, deliveryContext, publishReply, evidence, selectSource, terminalReply, declaredOutcome, optionalSilentFinish, grants, validateReplySources, unresolvedMainReply } = execution
       const inputOwner: InputOwner = { taskId: run.taskId, requestId: run.requestId, inputRecordId: run.inputRecordId, runId: run.id, workId: work.id, generation: run.generation }
       const continuation = !delegated ? input.learning_workspace?.clarification_id : undefined
-      const { explanation } = execution
+      const { explanation, checkSkills, automatic } = execution
       const { quizMode } = execution
       const catalog = quizMode && execution.skills ? quizCatalog(lease.config, execution.skills.toolOrder, activeTools) : undefined
       if (catalog) activeTools.push(catalog.tool)
@@ -1658,7 +1658,7 @@ export class LearningHarnessRuntime {
       const saveSeenQuestions = () => { if (seenQuestions.length) { this.kernel.noteParentQuestions(run, work, seenQuestions); seenQuestions = [] } }
       const guard = () => {
         controller.signal.throwIfAborted(); this.kernel.guard(run, work)
-        execution.checkSkills()
+        checkSkills()
         if (continuation && (!this.resolveFlowResult(run.taskId, { kind: 'message', id: continuation }, continuation)
           || clarificationReceipt(this.db, run.taskId, continuation) && !learningClarificationResult(this.db, inputOwner, continuation)))
           throw new ContractError('LEARNING_CLARIFICATION_UNAVAILABLE', 'This work no longer has access to the formal answer.')
@@ -1752,6 +1752,7 @@ export class LearningHarnessRuntime {
             return history && restoreThread(this.db,history).prior
           }
           const accessChecks: (() => void)[] = []
+          const authorization = automatic?.authorization()
           const history = authorizedTranscript(messages, replayTools, false, accessChecks)
           const compose = (minimum = false, prior = readPrior(), summary?:string, boundary?:number, reset = false) => {
             const live = new Set(grants())
@@ -1767,7 +1768,7 @@ export class LearningHarnessRuntime {
             }) } : undefined
             const handoffs = replies.filter(reply => reply.acceptedRound === null && (reply.kind !== 'learning.clarification' || reply.state === 'answered')).map(reply => reply.id)
             const data = prefix ? { role: 'user' as const, content: JSON.stringify({ ...JSON.parse(inputContext?.content ?? '{}'), interrupted_answer: prefix }) } : inputContext
-            const frame = prior && workPrefix(this.db,prior,history,reset,messages)
+            const frame = prior && workPrefix(this.db,prior,history,reset,messages,authorization)
             const render = (bound: ChatMessage | undefined) => {
               const view = (projection:typeof prior, tail:ChatMessage[]) => context.messages(tail,tools,bound,minimum,resumedInput,execution.skills,projection)
               return frame ? frame.build(view,summary,boundary) : { messages:view(prior,history), count:0, save:undefined }
@@ -1787,6 +1788,7 @@ export class LearningHarnessRuntime {
           let rejectedBytes = Infinity
           const validate = () => {
             signal.throwIfAborted(); guard(); execution.continuous?.()
+            if (automatic?.authorization() !== authorization) throw new ContractError('SKILL_UNAVAILABLE', 'The authorized skill catalog changed before dispatch.')
             for (const check of accessChecks) check()
           }
           const acquire = (estimatedInput: number) => this.segments.acquire(run, work, { resource:'model', leaseMs:modelLeaseMs,
@@ -1994,7 +1996,10 @@ export class LearningHarnessRuntime {
           type ActiveAttempt = Awaited<ReturnType<typeof acquire>>
           let attempt: ActiveAttempt | undefined
           const contract = registeredTool(tool)
-          const authorize = () => authorizeTool(tool.definition.function.name, contract, input, 'invoke')
+          const authorize = () => {
+            checkSkills()
+            authorizeTool(tool.definition.function.name, contract, input, 'invoke')
+          }
           const review: ToolWaitScope['review'] = async (model, messages, reviewSignal, onText, valid, onRequest) => {
             valid()
             const capacity = capacityPlan(model.config, messages)
@@ -2019,6 +2024,7 @@ export class LearningHarnessRuntime {
           const guardAttempt = (active: ActiveAttempt, candidateAttemptId = active.id) => {
             if (candidateAttemptId !== active.id) throw new ContractError('HARNESS_LEASE_EXPIRED', 'The candidate belongs to a different tool attempt')
             active.valid()
+            checkSkills()
             this.kernel.guardOperationAttempt(work, operationKey, active.id)
           }
           const scopeFor = (active: ActiveAttempt): ToolScope => ({
@@ -2042,6 +2048,7 @@ export class LearningHarnessRuntime {
               const waitingValid = () => {
                 execution.signal.throwIfAborted()
                 if (!accepting) throw new ContractError('HARNESS_WAIT_INVALID', 'The original waiting callback has already ended')
+                checkSkills()
                 this.kernel.guardToolWait(run, work, waitId, operationKey)
               }
               const waitScope: ToolWaitScope = { valid: waitingValid,

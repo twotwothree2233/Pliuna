@@ -7,6 +7,7 @@ import { ModelService } from '../../src/runtime/model/service'
 import { continuousCapacity } from '../../src/runtime/model/capacity'
 import { skillPlan, skillPolicyKey, type SkillPolicy } from '../../src/runtime/skills/registry'
 import type { HarnessKernel } from '../../src/runtime/harness/kernel'
+import type { SegmentLedger } from '../../src/runtime/harness/segments'
 import type Database from 'better-sqlite3'
 import { runtimeFeatures } from '../../src/runtime/features'
 import { SubmissionFixtureStore } from '../helpers/submission-store'
@@ -164,6 +165,10 @@ for (const policy of ['legacy', 'progressive'] as const) test(`auto activation d
   expect(JSON.stringify(bodies)).not.toMatch(/HIDDEN_DESCRIPTION|OTHER_METHOD|NO_PERMISSION/)
   expect(names(bodies[1]!)).not.toContain('activate_skill')
   expect(bodies[1]!.messages.filter(message => message.content?.includes('PRIVATE_METHOD')).map(message => message.role)).toEqual(['user'])
+  const messages = bodies[1]!.messages
+  const anchors = messages.filter(message => message.content?.startsWith('{"current_input":'))
+  expect(anchors).toHaveLength(1)
+  expect(messages[messages.indexOf(anchors[0]!) + (policy === 'progressive' ? -1 : 1)]).toMatchObject({ role: 'user', content: '精读这段话' })
   const history = session.store().handle({ type: 'host.messages.page', task_id: session.task })
   expect(history).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ role: 'assistant', automatic_skill: { name: 'deep-read', files: 0 } })]) })
   expect(JSON.stringify(history)).not.toContain('PRIVATE_METHOD')
@@ -195,6 +200,75 @@ test('automatic activation rejects mixed batches, unapproved names and changed c
   await session.ask()
   expect(session.bindings('auto-skill:v1')).toEqual([])
   expect(JSON.stringify(session.bodies)).not.toMatch(/PRIVATE_METHOD|REPLACED/)
+  expect(session.store().handle({ type: 'host.learning.materials', task_id: session.task })).toMatchObject({ materials: [] })
+})
+
+test('a repeated activation cannot smuggle a publication into the same batch', async () => {
+  const session = fixture([[activate], [activate, publishLesson]])
+  manager(session).save({ trigger: 'auto' })
+  const bodies = await session.ask()
+  expect(names(bodies[1]!)).not.toContain('activate_skill')
+  expect(names(bodies[1]!)).toContain(publishLesson.name)
+  expect(lastResult(bodies[2]!)).toMatchObject({ status: 'invalid', code: 'HARNESS_TOOL_CALL_INVALID' })
+  expect(session.store().handle({ type: 'host.learning.materials', task_id: session.task })).toMatchObject({ materials: [] })
+})
+
+for (const continuous of [false, true]) test(`revoked skill descriptions disappear from discovery and replay (continuous=${continuous})`, async () => {
+  const actions: Step[] = [], session = fixture(actions, 'legacy', 48000, continuous), catalog = manager(session)
+  const first = catalog.save({ trigger: 'auto', description: 'FIRST_PRIVATE_DESCRIPTION' })
+  for (let index = 0; index < 3; index++) catalog.save({ name: `other-${index}`, trigger: 'both' })
+  const late = catalog.save({ name: 'paged', trigger: 'both', description: 'PAGED_PRIVATE_DESCRIPTION' })
+  actions.push([{ name: 'list_user_skills', args: { offset: 4 } }], () => {
+    catalog.save({ id: first.id, expected_revision: first.revision, trigger: 'manual' })
+    return [{ name: 'list_user_skills', args: {} }]
+  }, () => {
+    catalog.write('delete', { id: late.id, expected_revision: late.revision })
+    return [{ name: 'list_user_skills', args: {} }]
+  })
+  const bodies = await session.ask()
+  expect(JSON.stringify(bodies[1])).toContain('FIRST_PRIVATE_DESCRIPTION')
+  expect(JSON.stringify(bodies[1])).toContain('PAGED_PRIVATE_DESCRIPTION')
+  expect(JSON.stringify(bodies[2])).not.toContain('FIRST_PRIVATE_DESCRIPTION')
+  expect(JSON.stringify(bodies[3])).not.toMatch(/FIRST_PRIVATE_DESCRIPTION|PAGED_PRIVATE_DESCRIPTION/)
+  expect(JSON.stringify(bodies[3])).toContain('other-0')
+})
+
+test('only messages delivered after activation carry the automatic skill badge', async () => {
+  const progress = { name: 'deliver_learning_reply', args: { delivery: 'sidebar', message_role: 'progress', text: '正在阅读' } }
+  const session = fixture([[progress], [activate]])
+  const catalog = manager(session), ref = catalog.save({ trigger: 'auto' })
+  await session.ask()
+  catalog.write('delete', { id: ref.id, expected_revision: ref.revision })
+  session.reopen('legacy')
+  const page = session.store().handle({ type: 'host.messages.page', task_id: session.task }) as import('../../src/shared/types').TaskMessagePage
+  const before = page.items.find(item => item.text === '正在阅读')
+  expect(before).toBeDefined()
+  expect(before).not.toHaveProperty('automatic_skill')
+  expect(page.items.find(item => item.text === '完成')?.automatic_skill).toEqual({ name: 'deep-read', files: 0 })
+})
+
+for (const phase of ['acquire', 'dispatch'] as const) test(`revocation during tool ${phase} prevents material publication`, async () => {
+  const session = fixture([[activate], [publishLesson]]), catalog = manager(session)
+  const ref = catalog.save({ trigger: 'auto' })
+  const { learningHarness: { segments, kernel } } = session.store() as unknown as { learningHarness: { segments: SegmentLedger; kernel: HarnessKernel } }
+  const revoke = vi.fn(() => catalog.write('set_enabled', { id: ref.id, expected_revision: ref.revision, enabled: false }))
+  if (phase === 'acquire') {
+    const acquire = segments.acquire.bind(segments)
+    vi.spyOn(segments, 'acquire').mockImplementation(async (...args) => {
+      const attempt = await acquire(...args)
+      if (args[2].resource === 'tool' && session.bodies.length === 2) revoke()
+      return attempt
+    })
+  } else {
+    const dispatch = kernel.dispatchOperation.bind(kernel)
+    vi.spyOn(kernel, 'dispatchOperation').mockImplementation((...args) => {
+      dispatch(...args)
+      if (session.bodies.length === 2) revoke()
+    })
+  }
+  const request = session.submit(session.task, '创建讲义')
+  await vi.waitFor(() => expect(session.status(session.task, request.request_id).run_state).toMatch(/blocked|failed|cancelled/), { timeout: 4000 })
+  expect(revoke).toHaveBeenCalledTimes(1)
   expect(session.store().handle({ type: 'host.learning.materials', task_id: session.task })).toMatchObject({ materials: [] })
 })
 

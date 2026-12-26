@@ -271,6 +271,7 @@
   "工作区已变化，请刷新后重试。": "The workspace changed. Refresh and try again.",
   "技能已更改或不可用。请保留所需内容，返回列表查看最新版本后重新编辑。": "This skill changed or is unavailable. Copy your edits, then return to the list and reopen the current version.",
   "保存结果未知，请重试同一操作以确认结果。": "Save status unknown. Retry this operation to confirm the result.",
+  "保存结果未知，暂时离开？返回技能设置后可重试同一操作。刷新或关闭窗口将丢失待确认的操作。": "Save status unknown. Leave for now? Return to Skills to retry the same operation. Reloading or closing this window will lose the pending operation.",
   "请修正 SKILL.md 中的 {0} 格式。": "Correct the {0} format in SKILL.md.",
   "description 必须为 1–1024 个字符。": "description must contain 1–1024 characters.",
   "compatibility 必须为 1–500 个字符。": "compatibility must contain 1–500 characters.",

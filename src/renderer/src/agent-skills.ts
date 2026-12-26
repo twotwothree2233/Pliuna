@@ -1,10 +1,12 @@
 import { parseManifest, validSkillName } from '../../shared/skill-manifest'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { teachingMethods, type SkillDetail, type SkillItem, type SkillPage, type SkillRef, type SkillManifest } from '../../shared/skill-package'
+import { teachingMethods, type SkillDetail, type SkillItem, type SkillPage, type SkillRef, type SkillManifest, type SkillRequest } from '../../shared/skill-package'
 import { translate, useLanguage } from './i18n'
 import { hostRequest } from './host-request'
 
 export type AgentSkill = { name: string; display_name?: string; trigger?: SkillItem['trigger']; manifest?: SkillManifest; description: string; instructions: string; bundle?: { id: string; files: string[]; directory?: string }; item?: SkillItem }
+export type SkillWrite = Extract<SkillRequest, { operation_id: string }>
+type SkillRetry = { request: SkillWrite; draft?: AgentSkill; original?: AgentSkill; accepted: boolean }
 export const skillsKey = 'pliuna.agent-skills.v1'
 const reserved = new Set(['attach', 'model', 'usage', 'skills'])
 
@@ -99,6 +101,7 @@ export async function skillList() {
 
 export function useSkills(generation?: string) {
   const language = useLanguage()
+  const [retry, setSkillRetry] = useState<SkillRetry>()
   const sequence = useRef(0)
   const [warning, setWarning] = useState('')
   const [state, setState] = useState<{ generation: string; skills: AgentSkill[]; error?: string }>()
@@ -126,6 +129,7 @@ export function useSkills(generation?: string) {
   }, [generation, reloadSkills])
   const active = state?.generation === generation ? state : undefined
   return { skills: active?.skills ?? [], skillError: active?.error, skillWarning: warning, skillsLoaded: !!active, reloadSkills,
+    skillRetry: retry?.request.workspace_generation === generation ? retry : undefined, setSkillRetry,
     skillsChanged() {
       try { localStorage.setItem(changed, crypto.randomUUID()) } catch {}
       return reloadSkills()

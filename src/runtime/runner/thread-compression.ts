@@ -50,6 +50,7 @@ function project(history: History, covered: number, content: string): History {
 }
 
 type WorkPrefix = {
+  authorization?: string
   cursor: number; summary?: string; sent: number; identity: string; transcript: string
   frames: { at: number; messages: ChatMessage[] }[]
   latest: string[]
@@ -59,11 +60,12 @@ function invalidPrefix(): never {
   throw new ContractError('LEARNING_HISTORY_PREFIX_CHANGED', '原始工作记录与已发送的上下文前缀不一致。')
 }
 
-export function workPrefix(db: Database.Database, prior: History, history: ChatMessage[], reset = false, original: readonly ChatMessage[] = history) {
+export function workPrefix(db: Database.Database, prior: History, history: ChatMessage[], reset = false, original: readonly ChatMessage[] = history, authorization?: string) {
   const snapshot = prior.snapshot
   const row = snapshot ? db.prepare('SELECT body,checksum FROM work_context_prefix WHERE snapshot_id=?').get(snapshot) as {body:string;checksum:string} | undefined : undefined
   if (row && row.checksum !== digest([snapshot,row.body])) throw new ContractError('LEARNING_HISTORY_SNAPSHOT_INVALID','工作上下文快照校验失败。')
   let saved: WorkPrefix | undefined = row && !reset ? JSON.parse(row.body) : undefined
+  if (saved?.authorization !== authorization) saved = undefined
   if (saved && history.length < saved.sent) invalidPrefix()
   if (saved && saved.transcript !== digest(history.slice(0,saved.sent))) {
     if (saved.transcript !== digest(original.slice(0,saved.sent))) invalidPrefix()
@@ -92,7 +94,7 @@ export function workPrefix(db: Database.Database, prior: History, history: ChatM
       offset = frame.at
     }
     messages.push(...history.slice(offset))
-    const state: WorkPrefix = { cursor:boundary, summary:summary ?? previous?.summary, sent:history.length,
+    const state: WorkPrefix = { authorization, cursor:boundary, summary:summary ?? previous?.summary, sent:history.length,
       identity, transcript:digest(history), frames, latest }
     return { messages, count, save() {
       if (!snapshot) invalidPrefix()

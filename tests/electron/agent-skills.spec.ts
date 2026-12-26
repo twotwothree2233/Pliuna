@@ -128,6 +128,58 @@ test('desktop and Web manage the same skill without replacing a pinned draft', a
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
+test('Web can leave a skill save with a lost response and retry the original operation', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'pliuna-skill-retry-'))
+  const app = await launchShell(directory, 'web')
+  try {
+    const page = await app.firstWindow()
+    await openSettings(page)
+    const settings = page.getByRole('dialog', { name: '应用设置' })
+    const skills = settings.getByRole('button', { name: '技能', exact: true })
+    await skills.click()
+    const writes: string[] = []
+    let committed = false
+    await page.route('**/_pliuna/request', async route => {
+      const request = route.request().postDataJSON()
+      if (request.type !== 'host.skills.save') return route.continue()
+      writes.push(request.operation_id)
+      if (writes.length === 1) {
+        committed = (await (await route.fetch()).json()).ok
+        return route.abort()
+      }
+      return route.continue()
+    })
+    await settings.getByRole('button', { name: '新建技能' }).click()
+    await settings.getByLabel('技能名').fill('retry-demo')
+    await settings.getByLabel('技能描述').fill('重试测试')
+    const instructions = settings.getByLabel('技能指令')
+    await instructions.fill('保留我的草稿')
+    await settings.getByRole('button', { name: '保存', exact: true }).click()
+    const unknown = settings.getByRole('alert').filter({ hasText: '保存结果未知' })
+    await expect(unknown).toBeVisible()
+    expect(committed).toBe(true)
+    page.once('dialog', dialog => dialog.dismiss())
+    await page.keyboard.press('Escape')
+    await expect(instructions).toHaveValue('保留我的草稿')
+    page.once('dialog', dialog => dialog.accept())
+    await settings.getByRole('button', { name: '返回技能列表' }).click()
+    await expect(instructions).toHaveCount(0)
+    page.once('dialog', dialog => dialog.accept())
+    await settings.getByRole('button', { name: '通用', exact: true }).click()
+    await skills.click()
+    await expect(unknown).toBeVisible()
+    page.once('dialog', dialog => dialog.accept())
+    await closeSettings(page)
+    await page.keyboard.press('ControlOrMeta+,')
+    await expect(instructions).toHaveValue('保留我的草稿')
+    expect(writes).toHaveLength(1)
+    await unknown.getByRole('button', { name: '重试' }).click()
+    await expect(unknown).toHaveCount(0)
+    await expect(settings.getByText('/retry-demo', { exact: true })).toHaveCount(1)
+    expect(writes).toEqual([writes[0], writes[0]])
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
+})
+
 for (const transport of ['desktop', 'web'] as const) test(`Agent skills: ${transport} sends only the selected skill with the current question`, async ({}, info) => {
   test.setTimeout(90000)
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-skills-'))

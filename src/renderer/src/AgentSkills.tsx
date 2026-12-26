@@ -1,14 +1,13 @@
 import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from 'react'
-import { skillTriggers, type SkillRequest, type SkillTrigger } from '../../shared/skill-package'
+import { skillTriggers, type SkillTrigger } from '../../shared/skill-package'
 import { validDescription } from '../../shared/skill-manifest'
 import { WorkspaceIcon } from './WorkspaceIcon'
-import { skillDetail, validateSkill, type AgentSkill, type useSkills } from './agent-skills'
+import { skillDetail, validateSkill, type AgentSkill, type SkillWrite, type useSkills } from './agent-skills'
 import { importSkill } from './skill-import'
 import { hostRequest } from './host-request'
 import { translate } from './i18n'
 
 export type SkillNavigation = { leave(): boolean }
-type Write = Extract<SkillRequest, { operation_id: string }>
 type Catalog = ReturnType<typeof useSkills>
 const blank: AgentSkill = { name: '', description: '', instructions: '' }
 const triggerLabels = { manual: '仅手动', both: '手动和自动', auto: '仅自动' }
@@ -37,20 +36,19 @@ function Resources({ skill, monty }: { skill: AgentSkill; monty: boolean }) {
 export function AgentSkills({ ref, catalog, generation, monty, locked, onBusy }: {
   ref: Ref<SkillNavigation>; catalog: Catalog; generation: string; monty: boolean; locked: boolean; onBusy(value: boolean): void
 }) {
-  const { skills, skillError, skillWarning, skillsLoaded, reloadSkills, skillsChanged } = catalog
+  const { skills, skillError, skillWarning, skillsLoaded, reloadSkills, skillsChanged, skillRetry: retry, setSkillRetry } = catalog
   const file = useRef<HTMLInputElement>(null), directory = useRef<HTMLInputElement>(null)
   const root = useRef<HTMLDivElement>(null)
   const previous = useRef<{ scroll: number; focus?: string } | null>(null)
   const pending = useRef<string | undefined>(undefined)
   const [busy, setBusy] = useState(false)
-  const [retry, setRetry] = useState<Write>()
-  const [draft, setDraft] = useState<AgentSkill>()
-  const [original, setOriginal] = useState<AgentSkill>()
+  const [draft, setDraft] = useState<AgentSkill | undefined>(retry?.draft)
+  const [original, setOriginal] = useState<AgentSkill | undefined>(retry?.original)
   const [error, setError] = useState('')
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
   const [builtin, setBuiltin] = useState(false)
-  const [accepted, setAccepted] = useState(false)
+  const [accepted, setAccepted] = useState(retry?.accepted ?? false)
   const readonly = !!draft?.item && draft.item.source !== 'user'
   const importing = !original && !!draft?.manifest
   const mismatch = importing && draft?.bundle?.directory && draft.bundle.directory !== draft.manifest?.name
@@ -63,7 +61,9 @@ export function AgentSkills({ ref, catalog, generation, monty, locked, onBusy }:
     if (id) void hostRequest({ type: 'host.skill.package', action: 'discard', id }).catch(() => {})
   }
   function leave() {
-    if (busy || retry || dirty && !confirm(translate('放弃未保存的技能更改？'))) return false
+    if (busy) return false
+    if (retry) return confirm(translate('保存结果未知，暂时离开？返回技能设置后可重试同一操作。刷新或关闭窗口将丢失待确认的操作。'))
+    if (dirty && !confirm(translate('放弃未保存的技能更改？'))) return false
     discard()
     return true
   }
@@ -113,23 +113,28 @@ export function AgentSkills({ ref, catalog, generation, monty, locked, onBusy }:
     input.value = ''
     if (files.length) void read(() => importSkill(files, folder))
   }
-  async function commit(request: Write) {
+  async function commit(request: SkillWrite) {
     if (busy || locked) return
     setBusy(true); setError('')
     try {
       await hostRequest(request)
-      setRetry(undefined); pending.current = undefined
+      setSkillRetry(undefined); pending.current = undefined
       await skillsChanged()
       if (request.type !== 'host.skills.set_enabled') {
-        if (!original) { setBuiltin(false); setQuery(''); setFilter('all') }
+        if (!request.id) { setBuiltin(false); setQuery(''); setFilter('all') }
         setDraft(undefined); setOriginal(undefined)
       }
     } catch (reason) {
       const failure = reason as { code?: string; requestDispatch?: string }
-      if (failure.requestDispatch === 'unknown' || !failure.code) {
-        setRetry(request); setError(translate('保存结果未知，请重试同一操作以确认结果。'))
+      if (failure.requestDispatch === 'unknown' || !failure.code || retry && failure.requestDispatch === 'not_dispatched') {
+        pending.current = undefined
+        setSkillRetry(retry ?? { request, draft, original, accepted })
       } else {
-        setRetry(undefined)
+        if (retry) {
+          setDraft(retry.draft); setOriginal(retry.original); setAccepted(retry.accepted)
+          if (!retry.original) pending.current = retry.draft?.bundle?.id
+          setSkillRetry(undefined)
+        }
         if (failure.code === 'SKILL_REVISION_CONFLICT' || failure.code === 'SKILL_UNAVAILABLE') {
           setError(translate('技能已更改或不可用。请保留所需内容，返回列表查看最新版本后重新编辑。'))
           void reloadSkills()
@@ -158,7 +163,7 @@ export function AgentSkills({ ref, catalog, generation, monty, locked, onBusy }:
   })
   return <div ref={root} className="agent-skills">
     {draft ? <form onSubmit={event => { event.preventDefault(); save() }}>
-      <button type="button" className="skill-back" disabled={disabled} onClick={back}>← {translate('返回技能列表')}</button>
+      <button type="button" className="skill-back" disabled={busy || locked} onClick={back}>← {translate('返回技能列表')}</button>
       <h1>{importing ? translate('导入预览') : original ? original.display_name || `/${original.name}` : translate('新建技能')}</h1>
       {draft.item && <p>{translate(draft.item.source === 'user' ? '我的技能' : '内置技能')} · {translate('修订 {0}', draft.item.revision)}{draft.item.unavailable && ` · ${translate('需渐进模式')}`}</p>}
       <fieldset disabled={disabled}>
@@ -232,6 +237,8 @@ export function AgentSkills({ ref, catalog, generation, monty, locked, onBusy }:
       })}
     </>}
     {error && <p role="alert">{error}</p>}
-    {retry && <button disabled={busy} onClick={() => void commit(retry)}>{translate('重试')}</button>}
+    {retry && <div role="alert">{translate('保存结果未知，请重试同一操作以确认结果。')}
+      <button disabled={busy || locked} onClick={() => void commit(retry.request)}>{translate('重试')}</button>
+    </div>}
   </div>
 }
