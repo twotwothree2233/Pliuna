@@ -69,6 +69,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
   try {
     const page = await app.firstWindow()
     page.setDefaultTimeout(12000)
+    await page.setViewportSize({ width: 1320, height: 860 })
     const errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
     await expect(page.locator('.shell-connection')).toHaveAttribute('title', /v\d+\./)
@@ -104,11 +105,14 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
       }
     }
     await page.getByLabel('收起任务栏').click()
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setContentSize(1244, 905))
-    await expect(page.locator('.study-hero')).toHaveCSS('width', '1000px')
+    await page.setViewportSize({ width: 1244, height: 905 })
+    await expect.poll(() => page.locator('.study-dashboard').evaluate(dashboard => {
+      const scrollbar = dashboard.getBoundingClientRect().width - dashboard.clientWidth
+      return dashboard.querySelector<HTMLElement>('.study-hero')!.offsetWidth + scrollbar
+    })).toBe(1000)
     await page.locator('.shell-main').screenshot({ path: info.outputPath('overview-wide.png') })
     await page.getByLabel('展开左栏').click()
-    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setContentSize(1320, 828))
+    await page.setViewportSize({ width: 1320, height: 828 })
     const configured = await page.evaluate(base_url => window.pliuna.request({ type: 'model.configure', configuration: {
       id: 'shell-fixture', base_url, wire_model_id: 'shell-fixture', compatibility_profile: 'chat-max-tokens', context_tokens: 48000, max_output_tokens: 1800
     }, api_key: 'isolated', confirm_memory_only: true }), upstream.url)
@@ -364,11 +368,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
       await expect(page.locator(selector).nth(1)).toHaveAttribute('data-section-number', '02')
     }
     for (const width of [1440, 1024, 900, 899, 390, 320, 1320]) {
-      await app.evaluate(({ BrowserWindow }, size) => {
-        const window = BrowserWindow.getAllWindows()[0]!
-        window.setMinimumSize(320, 500)
-        window.setContentSize(size, 800)
-      }, width)
+      await page.setViewportSize({ width, height: 800 })
       await expect.poll(() => page.evaluate(() => innerWidth)).toBe(width)
       await expect(nav.getByRole('button')).toHaveCount(width < 900 ? 6 : 4)
       await expect(page.locator('.shell-rail')).toHaveCount(0)
@@ -713,6 +713,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
       await app.close()
       app = await launch()
       const restored = await app.firstWindow()
+      await restored.setViewportSize({ width: 1320, height: 828 })
       await expect(restored.locator('.material-document')).toContainText(paragraph)
       await expect(restored.locator('.task-switcher .task-progress')).toHaveText('50%')
       await expect(restored.locator('.material-outline .section-check')).toHaveCount(1)
@@ -729,7 +730,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
       await expect(restored.locator('.flash-face')).toHaveAttribute('data-back', 'false')
       await restored.locator('.shell-tabs').getByText('学习', { exact: true }).click()
       await expect.poll(() => restored.evaluate(() => CSS.highlights.get('study-p')?.size)).toBeGreaterThan(1)
-      await restored.getByLabel('主导航').getByText('概览').click()
+      await restored.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '概览', exact: true }).click()
       await expect(restored.locator('.study-hero h1')).toContainText('75 分钟')
       await expect(restored.getByLabel('复习方程')).toBeChecked()
       await expect(restored.locator('.study-heat button').last()).toHaveAttribute('title', /1 次作答 · 3 次评分/)
