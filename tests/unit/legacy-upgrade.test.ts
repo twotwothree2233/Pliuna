@@ -7,8 +7,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { applicationDirectory } from '../../src/main/application-data'
 import { RuntimeStore } from '../../src/runtime/store'
-import { digest } from '../../src/runtime/resources'
-import { readBusinessSchema } from '../../src/runtime/schema-upgrade'
+import { digest } from '../../src/runtime/storage/resources'
+import { readBusinessSchema } from '../../src/runtime/storage/schema-upgrade'
 import type { Bundle } from '../../src/shared/contracts.generated'
 
 type Row = Record<string, any>

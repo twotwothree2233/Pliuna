@@ -3,7 +3,7 @@ import { contractRepresentation, operationContract } from '../../src/runtime/mod
 import { modelReadOptions, modelToolRequest, modelToolSuggestion } from '../../src/runtime/model/tool-input'
 import { ContractError, assertContract } from '../../src/shared/validation'
 import { ReadCursors } from '../../src/runtime/model/read-cursor'
-import { staticDocument } from '../../src/runtime/static-export'
+import { staticDocument } from '../../src/runtime/exports/static-document'
 
 it('discovers branch required fields with complete valid Surface operation examples', () => {
   const contract = operationContract('surface.update')!

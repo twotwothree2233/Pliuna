@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, rm, writeFile, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readPluginResource, readResourceContent } from '../../src/runtime/plugins/resource-reader'
-import { digest } from '../../src/runtime/resources'
+import { digest } from '../../src/runtime/storage/resources'
 let root: string
 beforeEach(async()=>{root=await mkdtemp(join(tmpdir(),'pliuna-plugin-read-'));await mkdir(join(root,'resources'))})
 afterEach(async()=>{await rm(root,{recursive:true,force:true})})

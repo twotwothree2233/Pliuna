@@ -1,8 +1,26 @@
 import { expect, it, vi } from 'vitest'
-import { TaskSync } from '../../src/runtime/sync'
+import { TaskSync } from '../../src/runtime/workspace/sync'
 import { applySync } from '../../src/renderer/src/sync'
 import type { Snapshot } from '../../src/shared/types'
 const snapshot = (revision = 1): Snapshot => ({ runtime_epoch: 'epoch', task: { id: 'task', title: 'test', state: 'active', revision }, surface: { id: 'surface', revision: 1 }, views: [], task_data: { items: [], total: 0 }, runs: [], records: [], approvals: [], answers: [], answer_total: 0, surface_updates: [] })
+it('reuses only unchanged snapshots on the same page and resets them with the cursor', () => {
+  const sync = new TaskSync()
+  const load = vi.fn(() => snapshot())
+  const first = sync.subscribePage('task', 0, 'initial', load)
+  expect(sync.subscribePage('task', 0, 'initial', load, first).snapshot).toBeUndefined()
+  expect(load).toHaveBeenCalledTimes(1)
+  const second = sync.subscribePage('task', 10, 'initial', load, first)
+  expect(load).toHaveBeenCalledTimes(2)
+  expect(second.snapshot).toEqual(snapshot())
+  expect(sync.subscribePage('task', 10, 'initial', load, second).snapshot).toBeDefined()
+  expect(sync.subscribePage('task', 10, 'initial', load, { ...second, view_offset: 10 }).snapshot).toBeUndefined()
+  load.mockReturnValue(snapshot(2))
+  const changed = sync.subscribePage('task', 0, 'changed', load, first)
+  expect(applySync(first.snapshot!, first, changed)).toEqual(snapshot(2))
+  sync.clear()
+  expect(sync.subscribePage('task', 0, 'changed', load, changed).snapshot).toEqual(snapshot(2))
+  expect(load).toHaveBeenCalledTimes(4)
+})
 it('binds a consistent initial snapshot and sends only subsequent bounded changes', () => {
  const sync=new TaskSync(), first=sync.subscribe(snapshot());expect(first.snapshot).toEqual(snapshot())
  const cursor={runtime_epoch:first.runtime_epoch,cache_generation:first.cache_generation,sequence:first.sequence}, noChange=sync.subscribe(snapshot(),cursor);expect(noChange.deltas).toEqual([]);expect(noChange.snapshot).toBeUndefined()

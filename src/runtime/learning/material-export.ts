@@ -1,7 +1,7 @@
 import { renderContentMarkup, renderInlineContentMarkup as inline } from '../../shared/formatted-content'
 import type { LearningBlock, LearningFragmentRef } from '../../shared/learning-presentation'
 import { ContractError } from '../../shared/validation'
-import type { ExportCitation } from '../static-export'
+import type { ExportCitation } from '../exports/static-document'
 
 type Prediction = Extract<LearningBlock, { kind: 'prediction' }>
 export type ExportLearningBody = Exclude<LearningBlock, { kind: 'prediction' | 'exercise' }>

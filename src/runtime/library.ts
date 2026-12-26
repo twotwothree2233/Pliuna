@@ -6,9 +6,9 @@ import type { StudyWrite } from '../shared/study-home'
 import type { SourceRef } from '../shared/types'
 import { ContractError } from '../shared/validation'
 import { currentConversationMessage } from './runner/conversation-query'
-import { isMaterialRemoved, materialRemoved } from './material-removals'
+import { isMaterialRemoved, materialRemoved } from './materials/removals'
 import { workspaceResourceRowSql, workspaceResourceSql } from './learning/harness-identity'
-import type { ObjectQueries } from './queries'
+import type { ObjectQueries } from './workspace/queries'
 
 const id = { type: 'string', minLength: 1, maxLength: 256 }
 const page = { cursor: id, limit: { type: 'integer', minimum: 1, maximum: 100 } }

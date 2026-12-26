@@ -1,11 +1,11 @@
 import { expect, it } from 'vitest'
 import { Worker } from 'node:worker_threads'
 import { join } from 'node:path'
-import { captureCheck, generateCheck } from '../../src/runtime/export-check'
-import { generateExport } from '../../src/runtime/export-generation'
+import { captureCheck, generateCheck } from '../../src/runtime/exports/check'
+import { generateExport } from '../../src/runtime/exports/generation'
 import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { digest } from '../../src/runtime/resources'
+import { digest } from '../../src/runtime/storage/resources'
 
 it('runs the built worker with transferred verified bytes and exact corrupt-image diagnostics', async () => {
   const root = mkdtempSync(join(tmpdir(), 'pliuna-check-worker-')); mkdirSync(join(root, 'resources'))

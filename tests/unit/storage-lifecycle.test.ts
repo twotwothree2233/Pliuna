@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import Database from 'better-sqlite3'
 import { RuntimeStore } from '../../src/runtime/store'
-import { StorageLifecycle } from '../../src/runtime/storage-lifecycle'
-import * as resources from '../../src/runtime/resources'
+import { StorageLifecycle } from '../../src/runtime/storage/lifecycle'
+import * as resources from '../../src/runtime/storage/resources'
 import type { Snapshot } from '../../src/shared/types'
 
 let root: string, store: RuntimeStore, db: Database.Database, task: Snapshot, run: string, life: StorageLifecycle

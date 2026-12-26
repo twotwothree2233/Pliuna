@@ -1,7 +1,7 @@
 import { ContractError } from '../../src/shared/validation'
 import { describe, expect, it } from 'vitest'
 import type { Bundle } from '../../src/shared/contracts.generated'
-import { staticDocument } from '../../src/runtime/static-export'
+import { staticDocument } from '../../src/runtime/exports/static-document'
 
 const bundle = (): Bundle => ({ profile: 'managed-v1', html: '<section id="lesson"><p id="question">Original question</p><input id="answer" type="text"><button id="submit">Submit</button></section><p id="feedback">PRIVATE_FEEDBACK</p>', css: '', state: { schema: { type: 'object', additionalProperties: false, properties: { answer: { type: 'string' } } }, initial: { answer: '' }, compatibility_version: 'v1' }, forms: [{ id: 'answer', fields: ['/answer'] }], behaviors: [{ type: 'input', element_id: 'answer', field: '/answer', control: 'text' }, { type: 'submit', element_id: 'submit', form_id: 'answer' }], references: [], export: [{ id: 'lesson', category: 'learning', source: { type: 'element', element_id: 'lesson' } }, { id: 'feedback', category: 'feedback', source: { type: 'element', element_id: 'feedback' } }] })
 const view = (b = bundle()) => ({ bundle: b, resolve: () => { throw Error('Unexpected resource') } })

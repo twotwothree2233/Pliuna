@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { RuntimeStore } from '../../src/runtime/store'
-import { digest } from '../../src/runtime/resources'
+import { digest } from '../../src/runtime/storage/resources'
 let root: string, store: RuntimeStore, db: Database.Database, taskId: string
 const begin = (): string => (store.handle({ type: 'maintenance.begin' }) as any).reservation.token
 const preview = (token = begin(), after = 0): any => store.handle({ type: 'maintenance.gc.preview', token, inputs_saved: true, after })

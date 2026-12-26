@@ -4,9 +4,9 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import Database from 'better-sqlite3'
-import { ExportControl } from '../../src/runtime/export-control'
+import { ExportControl } from '../../src/runtime/exports/control'
 import { RuntimeStore } from '../../src/runtime/store'
-import { RestoreJournal } from '../../src/runtime/restore-journal'
+import { RestoreJournal } from '../../src/runtime/storage/restore-journal'
 const roots: string[] = [], close: { close(): void }[] = []
 const root = () => { const r = mkdtempSync(join(tmpdir(), 'pliuna-export-control-')); roots.push(r); return r }
 const open = (r: string, established = false) => { const c = new ExportControl(r, established); close.push(c); return c }

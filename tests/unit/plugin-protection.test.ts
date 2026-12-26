@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PluginControl } from '../../src/runtime/plugins/control'
 import { RuntimeStore } from '../../src/runtime/store'
-import { RestoreJournal } from '../../src/runtime/restore-journal'
-import { RecoveryManager } from '../../src/runtime/recovery'
+import { RestoreJournal } from '../../src/runtime/storage/restore-journal'
+import { RecoveryManager } from '../../src/runtime/storage/recovery'
 let root: string, store: RuntimeStore | undefined, plugins: PluginControl | undefined
 const read = (name: string, table: string): any => { const db = new Database(join(root, name)); try { return JSON.parse((db.prepare(`SELECT manifest FROM ${table}`).get() as any).manifest) } finally { db.close() } }
 const recovery = () => read('recovery-control.sqlite', 'control')

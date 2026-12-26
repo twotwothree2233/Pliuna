@@ -14,9 +14,9 @@ import type { ModelService } from './model/service'
 import { ModelError } from './model/adapter'
 import { capacityPlan } from './model/capacity'
 import summaryPrompt from './model/prompts/library-summary.txt?raw'
-import { resourceBody } from './resources'
+import { resourceBody, type ResourceDescriptor as Resource } from './storage/resources'
 import { catalogue, segmentMatch, taskResources } from './library'
-import type { ObjectQueries } from './queries'
+import type { ObjectQueries } from './workspace/queries'
 
 const processor = 'local-1'
 const moduleURL = typeof __filename === 'string' ? pathToFileURL(__filename) : new URL(import.meta.url)
@@ -39,7 +39,6 @@ const valid = new Ajv().compile<ProcessRequest | JobRequest>({ oneOf: [
   command('result', { id, version: id }, { ...page, stage: { enum: ['extract','chunk','index','summarize'] } }),
   command('search', { query: { type: 'string', minLength: 1 } }, { ...page, task_id: id, id, version: id, kind: { enum: libraryKinds } })
 ] })
-type Resource = Parameters<typeof resourceBody>[1]
 type Job = LibraryJob & { resource_id: string; version: string; summary_revision: number | null }
 type Commit = (request: StudyWrite, apply: () => { task: null; receipt: object }) => unknown
 const fail = (code: string, message: string): never => { throw new ContractError(code, message) }

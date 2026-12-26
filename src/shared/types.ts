@@ -4,7 +4,7 @@ import type { LearningHelpRequest } from './learning-guidance'
 import type { LearningDeliveryKind, LearningMaterialFocus, LearningPresentationRequest } from './learning-presentation'
 import type { MaterialHelpPurpose } from './learning-guidance'
 import type { LearningContinuityRequest } from './learning-continuity'
-import type { Bundle, DeliveryRecord, ExecutionScope, IpcRequest, HostModelRequest, HostPluginRequest, RunnerRun } from './contracts.generated'
+import type { Bundle, DeliveryRecord, ExecutionScope, IpcRequest, HostModelRequest, HostPluginRequest, RunnerRun, SyncDelta } from './contracts.generated'
 export type { ArtifactCandidate, ArtifactIndex, ChapterDependency, ChapterInheritance, ChapterIntent, ChapterManifest, ChapterOwnership, ChapterProposal, ChapterPublication, ChapterRegion, ChapterReplacement, ChapterUpdate, CompositionBatch, CompositionScope, ConsumptionStage, ContentLineage, ContentNode, ContentOperation, ContentOperationPlan, ContentTree, ContributionInventory, ContributionInventoryRef, DeliveryQuery, DeliveryRecord, ExecutionAttempt, ExecutionScope, ContentPlan, InputEvent, LogicalWork, Outline, OutlineSection, OutcomeRequirement, PresentationPlan, PublicationEntry, PublicationManifest, RunnerRun, WorkDependency, WorkOutputDeclaration } from './contracts.generated'
 export type MaterialRegistration = Extract<IpcRequest, { type: 'material.activity' }>['registration']
 export type MaterialImportFact = { operation_id: string; batch_id: string; state: 'waiting' | 'importing' | 'success' | 'failed' | 'cancelled'; registration?: MaterialRegistration }
@@ -178,6 +178,8 @@ export interface TaskUsageSummary {
   cache_hit_ratio: number | null
 }
 export interface RunUsageSummary extends TaskUsageSummary { run_id: string }
+export type SyncCursor = NonNullable<Extract<IpcRequest, { type: 'sync.subscribe' }>['after']>
+export interface SyncReply extends SyncCursor { snapshot?: Snapshot; deltas: SyncDelta[] }
 export interface Snapshot {
   harness?: HarnessTaskProjection
   task_archived?: boolean

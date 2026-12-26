@@ -3,7 +3,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import coreSchema from '../../src/shared/contracts/001-core.sql?raw'
 import type { ExecutionScope } from '../../src/shared/contracts.generated'
 import type { PluginIdentity } from '../../src/runtime/plugins/process'
-import { RuntimeStore } from '../../src/runtime/store'
+import { PluginInteractions } from '../../src/runtime/plugins/interactions'
 
 const databases: Database.Database[] = []
 afterEach(() => { for (const db of databases.splice(0)) db.close() })
@@ -26,14 +26,15 @@ function setup(storedOwner: ExecutionScope | null = owner(), currentOwner: Execu
   const sources = new Map(callId ? [[callId, active]] : [])
   const cancel = vi.fn((id: string) => { db.prepare('UPDATE calls SET commit_valid=0 WHERE id=?').run(id) })
   const status = vi.fn((id: string) => ({ call_id: id, result: JSON.parse((db.prepare('SELECT result_json FROM calls WHERE id=?').get(id) as { result_json: string }).result_json) }))
-  const host: ToolBoundary = Object.assign(Object.create(RuntimeStore.prototype), {
-    db,
-    epoch: 'epoch',
+  const host: ToolBoundary = Object.assign(Object.create(PluginInteractions.prototype), {
+    session: { db, epoch: 'epoch' },
     pluginChildOwners: new Map([['child', 'instance']]),
-    pluginProcesses: { live: vi.fn(() => true) },
-    pluginCalls: { source: vi.fn((id: string) => sources.get(id)), cancel, status },
-    qualifyPlugin: vi.fn(),
-    plugins: { available: vi.fn(() => true) }
+    host: {
+      pluginProcesses: { live: vi.fn(() => true) },
+      pluginCalls: { source: vi.fn((id: string) => sources.get(id)), cancel, status },
+      plugins: { available: vi.fn(() => true) }
+    },
+    qualifyPlugin: vi.fn()
   })
   const identity: PluginIdentity = { instance_id: 'instance', digest: 'digest', task_id: 'task', call_id: callId }
   return { db, valid, cancel, status, sources, invoke: (method: string) => host.pluginToolCallback(identity, method, { call_id: 'child' }) }

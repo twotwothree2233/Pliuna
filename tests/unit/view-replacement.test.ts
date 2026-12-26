@@ -8,7 +8,7 @@ import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-st
 import { ModelService } from '../../src/runtime/model/service'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import type { Snapshot, TaskListItem } from '../../src/shared/types'
-import { replacementDraft } from '../../src/runtime/surface-transition'
+import { replacementDraft } from '../../src/runtime/views/surface-transition'
 
 const cleanups: (() => void)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) cleanup(); await Promise.resolve(); vi.useRealTimers() })
@@ -123,6 +123,21 @@ describe('Plugin View replacement', () => {
     expect((await result).error).toMatchObject({ code: 'SURFACE_NOT_CONFIRMED' })
     expect(workspaceTasks(store, 'workspace_review')).toEqual([])
     expect(store.snapshot(task.task.id).views[0]!.revision).toBe(1)
+  })
+  it('isolates discard checks by task and consumes the response before publication completes', async () => {
+    const { store, task } = setup(), other = store.create('Another task')
+    const result = invoke(store, task, request(store, task, true))
+    await tick(); approve(store, task); await tick()
+    const [pending] = store.snapshot(task.task.id).surface_updates
+    const confirmation = { type: 'surface.respond', action_id: pending!.action_id, task_id: task.task.id, proceed: true, confirm_discard: true }
+    expect(store.snapshot(other.task.id).surface_updates).toEqual([])
+    await expect(store.handle({ ...confirmation, task_id: other.task.id })).rejects.toMatchObject({ code: 'SOURCE_INVALID' })
+    const first = store.handle(confirmation)
+    expect(store.snapshot(task.task.id).surface_updates).toEqual([])
+    await expect(store.handle(confirmation)).rejects.toMatchObject({ code: 'SOURCE_INVALID' })
+    await expect(first).resolves.toMatchObject({ accepted: true, state: 'ended', result: 'success' })
+    expect((await result).error).toBeUndefined()
+    expect(store.snapshot(task.task.id).views[0]!.revision).toBe(2)
   })
   it('explicit reset installs initial but does not change old immutable answers', async () => {
     const { store, task, path } = setup(); save(store, task, '旧题作答')

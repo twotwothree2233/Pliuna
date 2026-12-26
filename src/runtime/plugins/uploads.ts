@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import { join } from 'node:path'
 import defaults from '../../shared/contracts/development-defaults.json'
 import { assertContract,ContractError } from '../../shared/validation'
-import type { StorageLifecycle } from '../storage-lifecycle'
+import type { StorageLifecycle } from '../storage/lifecycle'
 import type { PluginIdentity } from './process'
 
 type Row = Record<string, any>

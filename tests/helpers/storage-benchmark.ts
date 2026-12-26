@@ -5,9 +5,9 @@ import { tmpdir, platform, arch, totalmem } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { RuntimeStore } from '../../src/runtime/store'
-import { RestoreJournal } from '../../src/runtime/restore-journal'
-import { inspectStorage } from '../../src/runtime/storage-inspection'
-import { digest } from '../../src/runtime/resources'
+import { RestoreJournal } from '../../src/runtime/storage/restore-journal'
+import { inspectStorage } from '../../src/runtime/storage/inspection'
+import { digest } from '../../src/runtime/storage/resources'
 const scenario=process.argv[2]??'',root=fs.mkdtempSync(join(tmpdir(),'pliuna-scale-'))
 const report:any={scenario,platform:platform(),arch:arch(),node:process.versions.node,memory_gib:Math.round(totalmem()/1024**3),cache:'first observation and repeated OS-cache-warm; no cache flush',complete:false,metrics:{}}
 const originalUsage=process.resourceUsage(),start=performance.now()

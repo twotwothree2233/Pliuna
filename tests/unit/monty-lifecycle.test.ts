@@ -5,8 +5,8 @@ import { join } from 'node:path'
 import { fork } from 'node:child_process'
 import { processEnvironment } from '../../src/platform/process-tree'
 import { nativeMonty, type MontyExecution } from '../../src/runtime/monty/runner'
-import { montyLimits } from '../../src/runtime/monty/contract'
 import { hostMontyTarget } from '../../src/shared/native-targets.mjs'
+import { controlMontyDeadline } from '../helpers/monty-deadline'
 import { processFixtures } from '../helpers/process-fixtures'
 
 let directory: string, built: string
@@ -20,15 +20,6 @@ function launch(runner: string, code: string, signal = new AbortController().sig
   active.push(execution); return execution
 }
 function fixture(name: string, body: string): string { const file = join(directory, name + '.cjs'); writeFileSync(file, body); return file }
-function deadlineControl(): () => void {
-  const schedule = globalThis.setTimeout
-  let fire!: () => void
-  vi.spyOn(globalThis, 'setTimeout').mockImplementation(((callback: (...args: any[]) => void, ms?: number, ...args: any[]) => {
-    if (ms === montyLimits.wall_ms) fire = () => callback(...args)
-    return schedule(callback, ms, ...args)
-  }) as typeof setTimeout)
-  return () => fire()
-}
 it('cancels before dispatch without accepting a late successful result', async () => {
   const runner = fixture('late', `process.on('message',()=>setTimeout(()=>process.stdout.write(JSON.stringify({ok:true,value:{type:'json',value:1},stdout:'',stderr:''}),()=>process.exit(0)),100));`)
   const controller = new AbortController()
@@ -40,19 +31,19 @@ it('enforces the outer deadline even without a worker PID', async () => {
   const runner = fixture('hung', `process.on('message',()=>{});setInterval(()=>{},1000)`)
   let started!: () => void
   const ready = new Promise<void>(done => { started = done })
-  const fireDeadline = deadlineControl()
+  const deadline = controlMontyDeadline()
   const execution = launch(runner, 'result=1', undefined, () => started())
   const checked = expect(execution.result).rejects.toMatchObject({ code: 'MONTY_TIMEOUT' })
-  await ready; fireDeadline(); await checked
+  await ready; deadline.fire(); await checked
 })
 it('retains cancellation as the primary reason when its deadline also fires', async () => {
   const runner = fixture('primary', `process.on('message',()=>{});setInterval(()=>{},1000)`)
   const controller = new AbortController()
   let started!: () => void; const ready = new Promise<void>(done => { started = done })
-  const fireDeadline = deadlineControl()
+  const deadline = controlMontyDeadline()
   const execution = launch(runner, 'result=1', controller.signal, () => started())
   const checked = expect(execution.result).rejects.toMatchObject({ code: 'MONTY_CANCELLED' })
-  await ready; controller.abort(); fireDeadline(); await checked
+  await ready; controller.abort(); deadline.fire(); await checked
 })
 it('never trusts a reported foreign worker PID as a termination target', async () => {
   const runner = fixture('foreign', `process.on('message',()=>{process.send({worker_pid:${process.pid}});process.stdout.write(JSON.stringify({ok:true,value:{type:'json',value:2},stdout:'',stderr:''}),()=>process.exit(0))})`)

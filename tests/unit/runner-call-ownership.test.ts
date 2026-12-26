@@ -10,7 +10,7 @@ import type { PluginDirectory } from '../../src/runtime/plugins/directory'
 import type { PluginExecution, PluginProcesses } from '../../src/runtime/plugins/process'
 import { MontyCalls, type MontyCallSource } from '../../src/runtime/monty/calls'
 import type { MontyOutput, MontyRunner } from '../../src/runtime/monty/runner'
-import type { StorageLifecycle } from '../../src/runtime/storage-lifecycle'
+import type { StorageLifecycle } from '../../src/runtime/storage/lifecycle'
 
 const cleanups: (() => void | Promise<void>)[] = []
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup() })

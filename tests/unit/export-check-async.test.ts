@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import Database from 'better-sqlite3'
 import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-store'
-import { captureCheck, generateCheck, ExportChecks, type CheckSnapshot, type CheckResult } from '../../src/runtime/export-check'
-import { generateExport } from '../../src/runtime/export-generation'
+import { captureCheck, generateCheck, ExportChecks, type CheckSnapshot, type CheckResult } from '../../src/runtime/exports/check'
+import { generateExport } from '../../src/runtime/exports/generation'
 import { operationContract } from '../../src/runtime/model/operation-contracts'
 import type { Bundle } from '../../src/shared/contracts.generated'
 
@@ -89,7 +89,7 @@ it('rejects foreign lookup, invalid offset and extra fields', () => {
   expect(() => store.handle({ type: 'export.check.cancel', task_id: task, check_id: check.id, offset: 0 })).toThrow(expect.objectContaining({ code: 'INVALID_REQUEST' }))
 })
 it('keeps verified bytes independent of later disk writes and preserves image omission parity', () => {
-  const view = publish(), resolved = (store as any).resolveExportSelection({ type: 'export.check.start', ...selection(view) }), captured = captureCheck(resolved.input)
+  const view = publish(), resolved = (store as any).exportDispatcher.resolveExportSelection({ type: 'export.check.start', ...selection(view) }), captured = captureCheck(resolved.input)
   const resource = resolved.input.resources[0], old = readFileSync(join(root, 'resources', resource.storage_key))
   writeFileSync(join(root, 'resources', resource.storage_key), Buffer.alloc(resource.byte_length))
   expect(generateCheck(captured.snapshot).complete).toBe(true)
@@ -129,7 +129,7 @@ it('clears checks on task deletion while the worker exits independently', async 
   await store.handle({ type: 'task.delete', task_id: task })
   expect(pending[0]!.stop).toHaveBeenCalledTimes(1)
   pending[0]!.exit(); await Promise.resolve(); await Promise.resolve()
-  expect((store as any).exportChecks.busy()).toBe(false)
+  expect((store as any).exportDispatcher.exportChecks.busy()).toBe(false)
   expect(store.tasks()).toEqual([])
 })
 it('enforces personal selection and includes immutable original-question diagnostics', async () => {

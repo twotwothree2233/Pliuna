@@ -37,8 +37,9 @@ it('measures synchronous selection preflight and a queued independent read withi
       const samples: unknown[] = []
       for (let attempt = 0; attempt <= (count === 50 ? 5 : 20); attempt++) {
         let resolve_ms = 0
-        const resolve = (store as any).resolveExportSelection.bind(store)
-        const measured = vi.spyOn(store as any, 'resolveExportSelection').mockImplementation((request: any) => {
+        const dispatcher = (store as any).exportDispatcher
+        const resolve = dispatcher.resolveExportSelection.bind(dispatcher)
+        const measured = vi.spyOn(dispatcher, 'resolveExportSelection').mockImplementation((request: any) => {
           const started = performance.now(), result = resolve(request)
           resolve_ms += performance.now() - started
           return result

@@ -1,4 +1,4 @@
-import { inspectStorage } from '../../src/runtime/storage-inspection'
+import { inspectStorage } from '../../src/runtime/storage/inspection'
 void inspectStorage(process.argv[2]!, { scope: 'resources' }, progress => {
   if (progress.phase === 'hashing') {
     process.send?.({ boundary: 'hashing' })

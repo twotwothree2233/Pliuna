@@ -407,7 +407,7 @@ it('only shows and exports plugin pages whose publication belongs to the current
   expect(read('resource', currentResource).data.content.value.html).toContain('Independent plugin')
   expect(read('resource', imported.data.id).data.content.text).toBe('Ordinary reference')
   const callback = store as unknown as { pluginProcesses: PluginProcesses; plugins: PluginControl; pluginCalls: PluginCalls;
-    pluginCallback(identity: { task_id: string; instance_id: string; digest: string; call_id: string }, method: string, params: Record<string, unknown>): Promise<{ base64: string }> }
+    interactions: { pluginCallback(identity: { task_id: string; instance_id: string; digest: string; call_id: string }, method: string, params: Record<string, unknown>): Promise<{ base64: string }> } }
   const identity = { task_id: taskId, instance_id: 'plugin-instance', digest: 'fixture', call_id: 'live-plugin-call' }
   const controller = new AbortController()
   vi.spyOn(callback.pluginProcesses, 'live').mockReturnValue(true)
@@ -416,7 +416,7 @@ it('only shows and exports plugin pages whose publication belongs to the current
     controller, settled: Promise.resolve(), source: { run_id: null, chain: [], signal: controller.signal, valid() {}, async approve() {}, checkApproval() {} } })
   db.prepare(`INSERT INTO calls (id,task_id,capability_id,state,dispatch,delivery,input_json,limits_json,commit_valid,created_at)
     VALUES (?,?, 'plugin:fixture','executing','sent','pending','{}','{}',1,?)`).run(identity.call_id, taskId, at)
-  const readBytes = (resource_id: string) => callback.pluginCallback(identity, 'resources.read_bytes', { task_id: taskId, resource_id, offset: 0, length: 256 })
+  const readBytes = (resource_id: string) => callback.interactions.pluginCallback(identity, 'resources.read_bytes', { task_id: taskId, resource_id, offset: 0, length: 256 })
   expect(Buffer.from((await readBytes(imported.data.id)).base64, 'base64').toString()).toBe('Ordinary reference')
   const activeRun = openStorageFixture(store, taskId)
   const publishFromResource = (id: string) => fixtureStorageOperation(store, taskId, activeRun, { type: 'write', input: {

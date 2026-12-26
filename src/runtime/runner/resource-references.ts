@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3'
 import { ContractError } from '../../shared/validation'
-import { readBusinessSchema } from '../schema-upgrade'
+import { readBusinessSchema } from '../storage/schema-upgrade'
 import { assertRunnerId } from './limits'
 
 export interface RunnerResourceReference {

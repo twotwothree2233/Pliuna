@@ -4,7 +4,7 @@ import { PluginCalls, type CallSource } from '../../src/runtime/plugins/calls'
 import type { PluginControl } from '../../src/runtime/plugins/control'
 import type { PluginDirectory } from '../../src/runtime/plugins/directory'
 import type { PluginExecution, PluginProcesses } from '../../src/runtime/plugins/process'
-import { upgradeCandidate } from '../../src/runtime/schema-upgrade'
+import { upgradeCandidate } from '../../src/runtime/storage/schema-upgrade'
 import coreSql from '../../src/shared/contracts/001-core.sql?raw'
 
 function deferred() {
