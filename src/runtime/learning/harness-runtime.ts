@@ -1752,8 +1752,17 @@ export class LearningHarnessRuntime {
             return history && restoreThread(this.db,history).prior
           }
           const accessChecks: (() => void)[] = []
-          const authorization = automatic?.authorization()
-          const history = authorizedTranscript(messages, replayTools, false, accessChecks)
+          const catalogChanged = new Error('Refresh skill discovery before dispatch.')
+          let authorization = automatic?.authorization()
+          let history = authorizedTranscript(messages, replayTools, false, accessChecks)
+          const refreshDiscovery = () => {
+            const current = automatic?.authorization()
+            if (current?.catalog === authorization?.catalog) return
+            authorization = current
+            accessChecks.length = 0
+            history = authorizedTranscript(messages, replayTools, false, accessChecks)
+            tools = refreshTools()
+          }
           const compose = (minimum = false, prior = readPrior(), summary?:string, boundary?:number, reset = false) => {
             const live = new Set(grants())
             const replies = this.kernel.inputReplies(run, work, live, reference => this.readInput(inputOwner, reference))
@@ -1768,7 +1777,7 @@ export class LearningHarnessRuntime {
             }) } : undefined
             const handoffs = replies.filter(reply => reply.acceptedRound === null && (reply.kind !== 'learning.clarification' || reply.state === 'answered')).map(reply => reply.id)
             const data = prefix ? { role: 'user' as const, content: JSON.stringify({ ...JSON.parse(inputContext?.content ?? '{}'), interrupted_answer: prefix }) } : inputContext
-            const frame = prior && workPrefix(this.db,prior,history,reset,messages,authorization)
+            const frame = prior && workPrefix(this.db,prior,history,reset,messages,authorization?.preview)
             const render = (bound: ChatMessage | undefined) => {
               const view = (projection:typeof prior, tail:ChatMessage[]) => context.messages(tail,tools,bound,minimum,resumedInput,execution.skills,projection)
               return frame ? frame.build(view,summary,boundary) : { messages:view(prior,history), count:0, save:undefined }
@@ -1788,7 +1797,7 @@ export class LearningHarnessRuntime {
           let rejectedBytes = Infinity
           const validate = () => {
             signal.throwIfAborted(); guard(); execution.continuous?.()
-            if (automatic?.authorization() !== authorization) throw new ContractError('SKILL_UNAVAILABLE', 'The authorized skill catalog changed before dispatch.')
+            if (automatic?.authorization().catalog !== authorization?.catalog) throw catalogChanged
             for (const check of accessChecks) check()
           }
           const acquire = (estimatedInput: number) => this.segments.acquire(run, work, { resource:'model', leaseMs:modelLeaseMs,
@@ -1838,6 +1847,7 @@ export class LearningHarnessRuntime {
             let actual: number | undefined
             try {
               guard()
+              refreshDiscovery()
               const prior = readPrior()
               const uses = prior?.execution?.uses
               if (execution.skills && uses?.length && firstTurn && !minimum) {
@@ -1866,7 +1876,7 @@ export class LearningHarnessRuntime {
                       ? earlier : pending
                     const summaryPlan = workSummaryCapacity(lease.config,batch.input,composed.messages,anchor)
                     const end = composed.messages.lastIndexOf(batch.source.at(-1)!)
-                    const raw = await summarize(batch.input,batch.source,summaryPlan,composed.messages.slice(0,end+1))
+                    const raw = await summarize(batch.input,batch.source,summaryPlan,automatic ? [] : composed.messages.slice(0,end+1))
                     validate()
                     if (!raw?.trim()) throw rejectedContext(lease.config,batch.input,undefined,'summary-install')
                     const compact = compose(minimum,prior,batch.handoff(raw),batch.end)
@@ -1942,13 +1952,22 @@ export class LearningHarnessRuntime {
               if (measured) this.threadContext?.measure(attempt.id,'main',measured,actual)
             }
           }
-          try { return await send(false, initial.messages) }
-          catch (error) {
-            if (!(error instanceof ModelError) || error.code !== 'MODEL_CONTEXT_LENGTH_EXCEEDED') throw error
-            const reduced = compose(true).messages
-            if (execution.continuous) rejectedBytes = continuousCapacity(lease.config,attempted,tools).input_bytes
-            else if (Buffer.byteLength(JSON.stringify(reduced)) >= Buffer.byteLength(JSON.stringify(attempted))) throw error
-            return send(true, reduced)
+          let minimum = false
+          for (;;) {
+            try { return await send(minimum, attempted) }
+            catch (error) {
+              if (error === catalogChanged) {
+                refreshDiscovery()
+                attempted = compose(minimum, readPrior(true)).messages
+                continue
+              }
+              if (minimum || !(error instanceof ModelError) || error.code !== 'MODEL_CONTEXT_LENGTH_EXCEEDED') throw error
+              const reduced = compose(true).messages
+              if (execution.continuous) rejectedBytes = continuousCapacity(lease.config,attempted,tools).input_bytes
+              else if (Buffer.byteLength(JSON.stringify(reduced)) >= Buffer.byteLength(JSON.stringify(attempted))) throw error
+              attempted = reduced
+              minimum = true
+            }
           }
         },
         guard,

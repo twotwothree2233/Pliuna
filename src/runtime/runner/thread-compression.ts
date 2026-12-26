@@ -51,6 +51,8 @@ function project(history: History, covered: number, content: string): History {
 
 type WorkPrefix = {
   authorization?: string
+  coveredTranscript?: string
+  originalTranscript?: string
   cursor: number; summary?: string; sent: number; identity: string; transcript: string
   frames: { at: number; messages: ChatMessage[] }[]
   latest: string[]
@@ -65,11 +67,16 @@ export function workPrefix(db: Database.Database, prior: History, history: ChatM
   const row = snapshot ? db.prepare('SELECT body,checksum FROM work_context_prefix WHERE snapshot_id=?').get(snapshot) as {body:string;checksum:string} | undefined : undefined
   if (row && row.checksum !== digest([snapshot,row.body])) throw new ContractError('LEARNING_HISTORY_SNAPSHOT_INVALID','工作上下文快照校验失败。')
   let saved: WorkPrefix | undefined = row && !reset ? JSON.parse(row.body) : undefined
-  if (saved?.authorization !== authorization) saved = undefined
+  let refreshFrames = false
   if (saved && history.length < saved.sent) invalidPrefix()
-  if (saved && saved.transcript !== digest(history.slice(0,saved.sent))) {
-    if (saved.transcript !== digest(original.slice(0,saved.sent))) invalidPrefix()
-    saved = undefined
+  if (saved) {
+    const changed = saved.transcript !== digest(history.slice(0,saved.sent))
+    if (changed && (saved.originalTranscript ?? saved.transcript) !== digest(original.slice(0,saved.sent))) invalidPrefix()
+    const previousPreview = saved.authorization?.slice(0,authorization?.length)
+    if (changed || previousPreview !== authorization) {
+      if (saved.summary && saved.coveredTranscript === digest(history.slice(0,saved.cursor))) refreshFrames = true
+      else saved = undefined
+    }
   }
   const cursor = saved?.cursor ?? 0
   const projected = saved?.summary ? project(prior,prior.turns.length,saved.summary) : prior
@@ -84,9 +91,10 @@ export function workPrefix(db: Database.Database, prior: History, history: ChatM
     if (previous && previous.identity !== identity) invalidPrefix()
     const host = full.slice(count,full.length-tail.length)
     const latest = host.map(digest)
-    const changes = host.filter((_,index) => !previous?.latest.includes(latest[index]!))
-    const frames = previous?.frames.slice() ?? []
-    if (changes.length) frames.push({ at:previous ? history.length : boundary, messages:changes })
+    const cached = refreshFrames ? undefined : previous
+    const changes = host.filter((_,index) => !cached?.latest.includes(latest[index]!))
+    const frames = cached?.frames.slice() ?? []
+    if (changes.length) frames.push({ at:cached ? history.length : boundary, messages:changes })
     const messages = [...head]
     let offset = boundary
     for (const frame of frames) {
@@ -95,9 +103,11 @@ export function workPrefix(db: Database.Database, prior: History, history: ChatM
     }
     messages.push(...history.slice(offset))
     const state: WorkPrefix = { authorization, cursor:boundary, summary:summary ?? previous?.summary, sent:history.length,
+      coveredTranscript: summary && authorization ? digest(history.slice(0,boundary)) : previous?.coveredTranscript,
       identity, transcript:digest(history), frames, latest }
     return { messages, count, save() {
       if (!snapshot) invalidPrefix()
+      if (authorization && history.some((message,index) => message.role === 'tool' && message !== original[index])) state.originalTranscript = digest(original)
       const body = JSON.stringify(state)
       const checksum = digest([snapshot,body])
       const installed = row ? db.prepare('UPDATE work_context_prefix SET body=?,checksum=? WHERE snapshot_id=? AND checksum IN (?,?)')

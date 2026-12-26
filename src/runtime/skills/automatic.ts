@@ -9,6 +9,7 @@ import { automaticSkill } from './catalog'
 type Activation = SkillRef & { name: string; files: number }
 type Effect = <Result>(scope: ToolScope, apply: () => Result) => Result
 const key = 'auto-skill:v1'
+const pageSize = 4
 const unavailable = (): never => { throw new ContractError('SKILL_UNAVAILABLE', 'This skill is unavailable. Continue without it.') }
 
 export function automaticSkills(db: Database.Database, kernel: HarnessKernel, run: HarnessRun) {
@@ -19,15 +20,18 @@ export function automaticSkills(db: Database.Database, kernel: HarnessKernel, ru
   const allowed = db.prepare(`SELECT 1 FROM skill_catalog c JOIN skill_revision_details d USING(id,revision)
     WHERE c.id=? AND c.revision=? AND c.enabled=1 AND c.deleted=0 AND d.trigger_mode IN ('auto','both')`)
   const current = (ref: SkillRef) => !!allowed.get(ref.id, ref.revision)
-  const authorization = () => candidates.map(ref => current(ref) ? '1' : '0').join('')
+  function authorization() {
+    const catalog = candidates.map(ref => current(ref) ? '1' : '0').join('')
+    return { catalog, preview: catalog.slice(0, pageSize) }
+  }
   function check() {
     if (selected && !current(selected)) unavailable()
   }
   const describe = db.prepare('SELECT substr(description,1,?) FROM skill_revisions WHERE id=? AND revision=?').pluck()
   function page(offset: number, limit = 1024) {
-    const items = candidates.slice(offset, offset + 4).filter(current).map(({ id, revision, name }) =>
+    const items = candidates.slice(offset, offset + pageSize).filter(current).map(({ id, revision, name }) =>
       ({ name, description: describe.get(limit, id, revision) as string }))
-    return { items, next_offset: offset + 4 < candidates.length ? offset + 4 : null }
+    return { items, next_offset: offset + pageSize < candidates.length ? offset + pageSize : null }
   }
   function metadata() {
     if (selected) return { selected_skill: { name: selected.name, instructions: selected.instructions } }

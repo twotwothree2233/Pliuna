@@ -233,6 +233,85 @@ for (const continuous of [false, true]) test(`revoked skill descriptions disappe
   expect(JSON.stringify(bodies[3])).toContain('other-0')
 })
 
+for (const activated of [false, true]) test(`refreshes discovery when another skill is revoked in the model queue (activated=${activated})`, async () => {
+  const session = fixture(activated ? [[activate]] : [], 'legacy', 48000, true), catalog = manager(session)
+  catalog.save({ trigger: 'auto' })
+  const other = catalog.save({ name: 'other', trigger: 'auto', description: 'REVOKED_DESCRIPTION' })
+  const { learningHarness: { segments } } = session.store() as unknown as { learningHarness: { segments: SegmentLedger } }
+  const acquire = segments.acquire.bind(segments)
+  let revoked = false
+  vi.spyOn(segments, 'acquire').mockImplementation(async (...args) => {
+    const attempt = await acquire(...args)
+    if (!revoked && args[2].resource === 'model' && session.bodies.length === Number(activated)) {
+      catalog.write('set_enabled', { id: other.id, expected_revision: other.revision, enabled: false })
+      revoked = true
+    }
+    return attempt
+  })
+  const bodies = await session.ask()
+  expect(revoked).toBe(true)
+  expect(bodies).toHaveLength(activated ? 2 : 1)
+  const last = bodies.at(-1)!
+  expect(JSON.stringify(last)).not.toContain('REVOKED_DESCRIPTION')
+  expect(JSON.stringify(last)).toContain(activated ? 'PRIVATE_METHOD' : 'deep-read')
+  expect(names(last).includes('activate_skill')).toBe(!activated)
+})
+
+test('refreshes tools and withholds earlier discovery receipts if the last candidate changes just before dispatch', async () => {
+  const session = fixture([[{ name: 'list_user_skills', args: {} }]], 'legacy', 48000, true)
+  const catalog = manager(session), other = catalog.save({ trigger: 'auto', description: 'REVOKED_DESCRIPTION' })
+  const { learningHarness: { models } } = session.store() as unknown as { learningHarness: { models: ModelService } }
+  const request = models.request.bind(models)
+  vi.spyOn(models, 'request').mockImplementationOnce(request).mockImplementationOnce((...args) => {
+    catalog.write('delete', { id: other.id, expected_revision: other.revision })
+    return request(...args)
+  })
+  const bodies = await session.ask()
+  expect(bodies).toHaveLength(2)
+  expect(JSON.stringify(bodies[1])).not.toContain('REVOKED_DESCRIPTION')
+  expect(names(bodies[1]!)).not.toContain('activate_skill')
+  expect(lastResult(bodies[1]!)).toMatchObject({ code: 'LEARNING_SOURCE_UNAVAILABLE' })
+})
+
+for (const paged of [false, true]) test(`keeps a compacted work handoff when an unrelated candidate changes (paged=${paged})`, async () => {
+  const steps: Step[] = [[combined], [reference]]
+  const session = fixture(steps, 'progressive', 48000, true), catalog = manager(session)
+  const { learningHarness: { models } } = session.store() as unknown as { learningHarness: { models: ModelService } }
+  const request = models.request.bind(models)
+  vi.spyOn(models, 'request').mockImplementationOnce(request).mockImplementationOnce(async (...args) => ({
+    ...await request(...args), usage: { prompt_tokens: 43200, completion_tokens: 10 },
+  }))
+  if (paged) for (let index = 0; index < 4; index++) catalog.save({ name: `first-${index}`, trigger: 'auto' })
+  const other = catalog.save({ name: 'other', trigger: 'auto', description: 'REVOKED_DESCRIPTION' })
+  steps.push(() => new Response(frame({ content: 'SAVED_HANDOFF' }) + frame({}, 'stop') + 'data: [DONE]\n\n',
+    { headers: { 'content-type': 'text/event-stream' } }), () => {
+    catalog.write('delete', { id: other.id, expected_revision: other.revision })
+    return [query]
+  })
+  const bodies = await session.ask()
+  expect(bodies).toHaveLength(5)
+  expect(JSON.stringify(bodies[2])).not.toContain('REVOKED_DESCRIPTION')
+  expect(bodies[3]!.messages[1]?.content).toContain('SAVED_HANDOFF')
+  expect(bodies[4]!.messages[1]?.content).toContain('SAVED_HANDOFF')
+  expect(JSON.stringify(bodies[4])).not.toContain('REVOKED_DESCRIPTION')
+  expect(bodies[4]!.messages.filter(message => message.role === 'tool').map(message => message.tool_call_id)).toEqual(['call-2-0', 'call-4-0'])
+  expect(lastResult(bodies[4]!).status).toBe('ok')
+})
+
+test('discards a handoff that covered a revoked discovery receipt', async () => {
+  const steps: Step[] = [[{ name: 'list_user_skills', args: {} }], () => Response.json({ error: { code: 'context_length_exceeded' } }, { status: 400 })]
+  const session = fixture(steps, 'legacy', 48000, true), catalog = manager(session)
+  const other = catalog.save({ trigger: 'auto', description: 'REVOKED_DESCRIPTION'.repeat(50) })
+  steps.push(() => new Response(frame({ content: 'REVOKED_HANDOFF' }) + frame({}, 'stop') + 'data: [DONE]\n\n',
+    { headers: { 'content-type': 'text/event-stream' } }), () => {
+    catalog.write('delete', { id: other.id, expected_revision: other.revision })
+    return [query]
+  })
+  const bodies = await session.ask()
+  expect(bodies[3]!.messages[1]?.content).toContain('REVOKED_HANDOFF')
+  expect(JSON.stringify(bodies[4])).not.toMatch(/REVOKED_DESCRIPTION|REVOKED_HANDOFF/)
+})
+
 test('only messages delivered after activation carry the automatic skill badge', async () => {
   const progress = { name: 'deliver_learning_reply', args: { delivery: 'sidebar', message_role: 'progress', text: '正在阅读' } }
   const session = fixture([[progress], [activate]])
