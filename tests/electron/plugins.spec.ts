@@ -99,5 +99,8 @@ for (const scenario of ['echo-restart', 'independent-data', 'surface-preserve-re
    const result=await call({type:'task.query',task_id:task,query:{type:'read',input:{target:{kind:'call',id:calls.items[0].id}}}});expect(result.data.execution).not.toBe('success')
   }
   expect(errors).toEqual([])
- }finally{await app.evaluate(({BrowserWindow})=>{for(const w of BrowserWindow.getAllWindows())w.destroy()}).catch(()=>{});await app.close();await server.close();await rm(root,{recursive:true,force:true})}
+ }finally{
+  try{await app.close()}
+  finally{await server.close();await rm(root,{recursive:true,force:true})}
+ }
 })

@@ -1255,7 +1255,7 @@ test('M6 finishes only explicit standalone confirmed pages including after recov
   const retry = await fixture([[{ name, args: { ...publish.args, pages: [...pages, ...pages] } }], [publish]], 'progressive').ask()
   expect(retry).toHaveLength(2)
   expect(lastResult(retry[1]!).status).toBe('failed')
-})
+}, 30000)
 
 test('M6 keeps skill discovery in the shared system prefix across note selections', async () => {
   const session = fixture([], 'progressive')

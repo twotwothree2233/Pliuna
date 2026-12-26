@@ -41,6 +41,8 @@ settings.json
 # Project documentation and local planning artifacts stay local.
 /docs/
 /src/renderer/prototype/
+/examples/skills/
+/examples/sidebar-preview/
 *.md
 *.mdx
 *.rst

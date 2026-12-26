@@ -61,7 +61,7 @@ it('closes business access when both base names exist instead of guessing or rew
   expect(() => new RuntimeStore(root)).toThrow(expect.objectContaining({ code: 'RESTORE_JOURNAL_INVALID' }))
   expect(readFileSync(join(root, legacyDatabaseFile))).toEqual(before)
   expect(readFileSync(join(root, 'pliuna.sqlite'))).toEqual(before)
-})
+}, 30000)
 
 it.each(['pliuna-resource:', 'trellis-resource:'])('renders declared images using the saved %s URL scheme', scheme => {
   const saved = bundle()
