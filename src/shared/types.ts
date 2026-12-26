@@ -34,6 +34,7 @@ export interface TaskMessage extends Partial<ReplyVersion> {
   note_previews?: string[]
   practice_previews?: string[]
   skill_name?: string
+  automatic_skill?: { name: string; files: number }
   retry_of?: string
   id: string; sequence: number; created_at: string; role: 'user' | 'assistant'; kind: string
   text: string; truncated: boolean; request_id: string | null; run_id: string | null; reply_to: string | null; reference_message_id: string | null

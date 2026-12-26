@@ -54,7 +54,7 @@ function fixture(actions: Step[] = [], skillLoading: SkillPolicy = 'legacy', con
   const submit = (owner: string, text: string, workspace: object = {}, resource_ids: string[] = []) => store.handle({ type: 'request.submit', task_id: owner, text, model_config_id: 'pilot', resource_ids, import_ids: [],
     learning_workspace: { delivery: 'material', ...workspace } }) as { request_id: string; run_id: string }
   const status = (owner: string, request_id: string) => store.handle({ type: 'request.status', task_id: owner, request_id }) as { run_state: string }
-  async function ask(workspace: object = {}, restart: boolean | 'create_quiz' | 'create_flashcard' | 'create_study_plan' | 'publish_learning_pages' = false, text = '解释特征值', resourceIds: string[] = []) {
+  async function ask(workspace: object = {}, restart: boolean | 'activate_skill' | 'create_quiz' | 'create_flashcard' | 'create_study_plan' | 'publish_learning_pages' = false, text = '解释特征值', resourceIds: string[] = []) {
     const internals = store as unknown as { db: Database.Database; learningHarness: { kernel: HarnessKernel } }
     if (restart) {
       const kernel = internals.learningHarness.kernel, settle = kernel.settleCall.bind(kernel)
@@ -127,6 +127,110 @@ function manager(session: ReturnType<typeof fixture>) {
   const save = (fields: object = {}) => write('save', { name: 'deep-read', description: '精读', instructions: 'PRIVATE_METHOD', ...fields })
   return { call, write, save, list: (fields: object = {}) => call('list', fields) as SkillPage }
 }
+
+const activate = { name: 'activate_skill', args: { name: 'deep-read' } }
+
+test('automatic invocation is opt-in, separate from enablement and enforced at admission', async () => {
+  const session = fixture(), catalog = manager(session)
+  const ref = catalog.save()
+  expect(catalog.call('get', ref)).toMatchObject({ trigger: 'manual' })
+  expect(() => catalog.save({ name: 'other', trigger: 'bad' })).toThrow()
+  expect(() => catalog.save({ name: 'other', migrate: true, trigger: 'auto' })).toThrow()
+  await session.ask()
+  expect(names(session.bodies[0]!)).not.toContain('activate_skill')
+  const auto = catalog.save({ id: ref.id, expected_revision: ref.revision, trigger: 'auto' })
+  await expect(session.ask({ skill_refs: [auto] })).rejects.toMatchObject({ code: 'SKILL_UNAVAILABLE' })
+  const off = catalog.write('set_enabled', { id: ref.id, expected_revision: auto.revision, enabled: false })
+  await session.ask()
+  expect(JSON.stringify(session.bodies.at(-1))).not.toMatch(/deep-read|activate_skill/)
+  const on = catalog.write('set_enabled', { id: ref.id, expected_revision: off.revision, enabled: true })
+  expect(catalog.list({ source: 'user' }).items).toMatchObject([{ trigger: 'auto', enabled: true }])
+  const both = catalog.save({ id: ref.id, expected_revision: on.revision, trigger: 'both' })
+  await session.ask({ skill_refs: [both] })
+  expect(names(session.bodies.at(-1)!)).not.toContain('activate_skill')
+  await session.ask({ skill_refs: [{ id: 'builtin:socratic', revision: 1 }] })
+  expect(JSON.stringify(session.bodies.at(-1))).not.toMatch(/deep-read|activate_skill|PRIVATE_METHOD/)
+})
+
+for (const policy of ['legacy', 'progressive'] as const) test(`auto activation discloses only approved metadata then one method (${policy})`, async () => {
+  const session = fixture([[activate]], policy, 48000, policy === 'progressive'), catalog = manager(session)
+  catalog.save({ trigger: 'auto', manifest: { name: 'original', 'allowed-tools': 'NO_PERMISSION' } })
+  catalog.save({ name: 'private', description: 'HIDDEN_DESCRIPTION', instructions: 'OTHER_METHOD' })
+  const bodies = await session.ask({ delivery: 'sidebar' }, policy === 'progressive' ? 'activate_skill' : false, '精读这段话')
+  expect(names(bodies[0]!)).toContain('activate_skill')
+  expect(JSON.stringify(bodies[0])).toContain('精读')
+  expect(JSON.stringify(bodies[0])).toContain('deep-read')
+  expect(JSON.stringify(bodies[0])).not.toContain('PRIVATE_METHOD')
+  expect(JSON.stringify(bodies)).not.toMatch(/HIDDEN_DESCRIPTION|OTHER_METHOD|NO_PERMISSION/)
+  expect(names(bodies[1]!)).not.toContain('activate_skill')
+  expect(bodies[1]!.messages.filter(message => message.content?.includes('PRIVATE_METHOD')).map(message => message.role)).toEqual(['user'])
+  const history = session.store().handle({ type: 'host.messages.page', task_id: session.task })
+  expect(history).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ role: 'assistant', automatic_skill: { name: 'deep-read', files: 0 } })]) })
+  expect(JSON.stringify(history)).not.toContain('PRIVATE_METHOD')
+  await session.ask()
+  expect(JSON.stringify(bodies.at(-1))).not.toContain('PRIVATE_METHOD')
+  expect(session.bindings('auto-skill:v1')).toHaveLength(1)
+})
+
+test('automatic discovery pages the directory without exposing instructions or other skills', async () => {
+  const session = fixture([[{ name: 'list_user_skills', args: { offset: 4 } }], [activate]]), catalog = manager(session)
+  for (let index = 0; index < 4; index++) catalog.save({ name: `another-${index}`, trigger: 'both', instructions: 'OTHER_BODY' })
+  catalog.save({ trigger: 'both', description: '精读'.repeat(300) + 'END_OF_DESCRIPTION' })
+  const bodies = await session.ask()
+  expect(JSON.stringify(bodies[0])).not.toContain('deep-read')
+  expect(lastResult(bodies[1]!)).toMatchObject({ data: { items: [{ name: 'deep-read', description: expect.stringContaining('END_OF_DESCRIPTION') }], next_offset: null } })
+  expect(JSON.stringify(bodies[1])).not.toContain('PRIVATE_METHOD')
+  expect(JSON.stringify(bodies[2])).toContain('PRIVATE_METHOD')
+  expect(JSON.stringify(bodies)).not.toContain('OTHER_BODY')
+})
+
+test('automatic activation rejects mixed batches, unapproved names and changed candidates', async () => {
+  const actions: Step[] = [], session = fixture(actions), catalog = manager(session)
+  const ref = catalog.save({ trigger: 'both' })
+  catalog.save({ name: 'private' })
+  actions.push([activate, publishLesson], [{ name: 'activate_skill', args: { name: 'private' } }], () => {
+    catalog.save({ id: ref.id, expected_revision: ref.revision, trigger: 'both', instructions: 'REPLACED' })
+    return [activate]
+  })
+  await session.ask()
+  expect(session.bindings('auto-skill:v1')).toEqual([])
+  expect(JSON.stringify(session.bodies)).not.toMatch(/PRIVATE_METHOD|REPLACED/)
+  expect(session.store().handle({ type: 'host.learning.materials', task_id: session.task })).toMatchObject({ materials: [] })
+})
+
+test('revoking automatic access before the answer prevents publication', async () => {
+  const actions: Step[] = [], session = fixture(actions), catalog = manager(session)
+  const ref = catalog.save({ trigger: 'both' })
+  actions.push([activate], () => {
+    catalog.save({ id: ref.id, expected_revision: ref.revision, trigger: 'manual' })
+    return [publishLesson]
+  })
+  const request = session.submit(session.task, '创建讲义')
+  await vi.waitFor(() => expect(session.status(session.task, request.request_id).run_state).toMatch(/blocked|failed|cancelled/), { timeout: 4000 })
+  expect(session.bodies).toHaveLength(2)
+  expect(session.store().handle({ type: 'host.learning.materials', task_id: session.task })).toMatchObject({ materials: [] })
+})
+
+test('skill details follow revisions, survive legacy edits and never authorize tools', async () => {
+  const session = fixture([], 'progressive'), catalog = manager(session)
+  const manifest = { name: 'original', license: 'MIT', metadata: { author: 'Ada' }, compatibility: 'Linux', 'allowed-tools': 'private-tool' }
+  const input = { operation_id: crypto.randomUUID(), display_name: '精读课', manifest }
+  const first = catalog.save(input)
+  expect(catalog.save(input)).toEqual(first)
+  expect(catalog.list({ query: '精读课' }).items).toMatchObject([{ ...first, name: 'deep-read', display_name: '精读课' }])
+  expect(catalog.list({ query: '/deep' }).items[0]).not.toHaveProperty('manifest')
+  const next = catalog.save({ id: first.id, expected_revision: first.revision })
+  const off = catalog.write('set_enabled', { id: first.id, expected_revision: next.revision, enabled: false })
+  expect(catalog.call('get', off)).toMatchObject({ manifest, display_name: '精读课', enabled: false })
+  const on = catalog.write('set_enabled', { id: first.id, expected_revision: off.revision, enabled: true })
+  const edited = catalog.save({ id: first.id, expected_revision: on.revision, display_name: '' })
+  expect(catalog.call('get', edited)).not.toHaveProperty('display_name')
+  expect(catalog.call('get', first)).toMatchObject({ manifest, display_name: '精读课' })
+  expect(() => catalog.save({ name: 'invalid', manifest: { name: 'other', metadata: { key: [] } } })).toThrow()
+  expect(JSON.stringify((await session.ask({ skill_refs: [edited] }))[0])).not.toContain('private-tool')
+  catalog.write('delete', { id: edited.id, expected_revision: edited.revision })
+  expect(() => catalog.call('get', first)).toThrow()
+})
 
 test('M5 binds one selected method with domain refs, rejects stale edits and revokes disabled methods', async () => {
   const session = fixture([], 'progressive'), catalog = manager(session)
@@ -206,7 +310,14 @@ test('M5 interleaved packages stay isolated, support paged Unicode and withhold 
   const instructions = '📝'.repeat(8192) + '正文'
   const first = catalog.save({ package_id: ids[0], instructions })
   expect(() => catalog.save({ package_id: ids[1] })).toThrow()
-  const second = catalog.save({ package_id: ids[1], name: 'another' })
+  const manifest = { name: 'original', 'allowed-tools': 'run_skill_script' }
+  const imported = catalog.save({ package_id: ids[1], name: 'another', manifest })
+  const second = catalog.save({ id: imported.id, expected_revision: imported.revision, name: 'another', display_name: '展示' })
+  expect(catalog.call('get', second)).toMatchObject({ package_id: ids[1], manifest, display_name: '展示' })
+  const pending = crypto.randomUUID()
+  await transfer(pending, { action: 'chunk', index: 0, body: 'YQ==' })
+  await transfer(pending, { action: 'discard' })
+  await expect(transfer(pending, { action: 'preview', count: 1, format: 'folder' })).rejects.toThrow()
   expect(catalog.call('get', first)).toMatchObject({ files: ['SKILL.md', `scripts/${ids[0]}.py`], next_offset: 8192 })
   expect(catalog.call('get', { ...first, offset: 8192 })).toMatchObject({ instructions: '正文', next_offset: null })
   expect(catalog.call('get', second)).toMatchObject({ files: ['SKILL.md', `scripts/${ids[1]}.py`] })

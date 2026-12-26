@@ -1,10 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto'
 import type Database from 'better-sqlite3'
-import { teachingMethods, type SkillRequest, type SkillDetail, type SkillRef, type SkillItem } from '../../shared/skill-package'
+import { skillTriggers, teachingMethods, type SkillRequest, type SkillDetail, type SkillRef, type SkillItem, type SkillTrigger } from '../../shared/skill-package'
 import defaults from '../../shared/contracts/development-defaults.json'
 import { ContractError } from '../../shared/validation'
 import type { SkillPackages } from '../skill-package'
 import { domainSkills } from './registry'
+import { manifestFields, validDescription, validSkillName } from '../../shared/skill-manifest'
 
 const builtins: SkillDetail[] = [
   ...teachingMethods.map(method => ({ ...method, id: `builtin:${method.name}`, revision: 1, source: 'method' as const, enabled: true })),
@@ -21,7 +22,8 @@ type State = SkillRef & { enabled: number; deleted: number }
 
 export function skillRevocations(db: Database.Database, selected?: string) {
   const query = db.prepare(`SELECT id FROM skill_catalog WHERE id GLOB 'builtin:*' AND enabled=0
-    UNION ALL SELECT id FROM skill_catalog WHERE id=? AND enabled=0`).pluck()
+    UNION ALL SELECT c.id FROM skill_catalog c LEFT JOIN skill_revision_details d USING(id,revision)
+    WHERE c.id=? AND (c.enabled=0 OR d.trigger_mode='auto')`).pluck()
   return () => query.all(selected ?? null) as string[]
 }
 
@@ -41,7 +43,10 @@ function detail(db: Database.Database, id: string, revision?: number): SkillDeta
     .get(id, revision ?? current) as SkillDetail | undefined
   if (!row) return conflict()
   if (row.package_id && !db.prepare("SELECT 1 FROM skill_files WHERE package_id=? AND path='SKILL.md'").get(row.package_id)) return unavailable()
-  return { ...row, enabled, source: 'user' }
+  const extra = db.prepare('SELECT display_name,manifest,trigger_mode FROM skill_revision_details WHERE id=? AND revision=?')
+    .get(id, row.revision) as { display_name: string | null; manifest: string | null; trigger_mode: SkillTrigger } | undefined
+  return { ...row, enabled, source: 'user', trigger: extra?.trigger_mode ?? 'manual', ...(extra?.display_name && { display_name: extra.display_name }),
+    ...(extra?.manifest && { manifest: JSON.parse(extra.manifest) }) }
 }
 
 export function resolveSkills(db: Database.Database, refs: SkillRef[] = [], admission = false) {
@@ -49,13 +54,25 @@ export function resolveSkills(db: Database.Database, refs: SkillRef[] = [], admi
   let method: SkillDetail | undefined
   for (const ref of refs) {
     const item = detail(db, ref.id, admission ? undefined : ref.revision)
-    if (!item.enabled) return unavailable()
+    if (!item.enabled || item.trigger === 'auto') return unavailable()
+    if (!admission && item.source === 'user' && skillRevocations(db, item.id)().includes(item.id)) return unavailable()
     if (item.revision !== ref.revision) return conflict()
     if (item.source === 'domain') domains.push({ id: item.id, revision: domainSkills.find(domain => domain.id === item.id)!.revision })
     else if (method) return invalid()
     else method = item
   }
   return { method, domains }
+}
+
+export function automaticCandidates(db: Database.Database) {
+  return db.prepare(`SELECT c.id,c.revision,c.name FROM skill_catalog c JOIN skill_revision_details d USING(id,revision)
+    WHERE c.enabled=1 AND c.deleted=0 AND d.trigger_mode IN ('auto','both') ORDER BY c.name`).all() as (SkillRef & { name: string })[]
+}
+
+export function automaticSkill(db: Database.Database, ref: SkillRef) {
+  const item = detail(db, ref.id)
+  if (!item.enabled || item.revision !== ref.revision || item.trigger !== 'both' && item.trigger !== 'auto') return unavailable()
+  return item
 }
 
 export function manageSkills(db: Database.Database, packages: SkillPackages, input: SkillRequest, generation: string, progressive: boolean) {
@@ -79,12 +96,13 @@ export function manageSkills(db: Database.Database, packages: SkillPackages, inp
       const { enabled, revision } = detail(db, id)
       return { id, name, description, source, enabled, revision, ...(!progressive && source === 'domain' && { unavailable: 'SKILL_PROGRESSIVE_REQUIRED' }) }
     })
-    const users = db.prepare(`SELECT c.id,c.revision,c.name,c.enabled,substr(r.description,1,512) description FROM skill_catalog c
-      JOIN skill_revisions r ON c.id=r.id AND c.revision=r.revision WHERE c.deleted=0 ORDER BY c.rowid DESC`).all() as SkillItem[]
-    items.push(...users.map(item => ({ ...item, enabled: !!item.enabled, source: 'user' as const })))
+    const users = db.prepare(`SELECT c.id,c.revision,c.name,c.enabled,d.display_name,coalesce(d.trigger_mode,'manual') AS trigger,substr(r.description,1,1024) description FROM skill_catalog c
+      JOIN skill_revisions r ON c.id=r.id AND c.revision=r.revision
+      LEFT JOIN skill_revision_details d ON d.id=c.id AND d.revision=c.revision WHERE c.deleted=0 ORDER BY c.rowid DESC`).all() as SkillItem[]
+    items.push(...users.map(({ display_name, ...item }) => ({ ...item, ...(display_name && { display_name }), enabled: !!item.enabled, source: 'user' as const })))
     const catalog_revision = hash(items)
-    const query = input.query?.trim().toLowerCase() ?? ''
-    const results = items.filter(item => (!input.source || item.source === input.source) && `${item.name} ${item.description}`.toLowerCase().includes(query))
+    const query = input.query?.trim().replace(/^\//, '').toLowerCase() ?? ''
+    const results = items.filter(item => (!input.source || item.source === input.source) && `${item.name} ${item.display_name ?? ''} ${item.description}`.toLowerCase().includes(query))
     const prefix = hash([catalog_revision, query, input.source]) + ':'
     const offset = input.cursor === undefined ? 0 : Number(String(input.cursor).slice(prefix.length))
     if (input.cursor !== undefined && (input.cursor !== prefix + offset || !version(offset) || offset >= results.length)) return conflict()
@@ -94,7 +112,7 @@ export function manageSkills(db: Database.Database, packages: SkillPackages, inp
   if (!uuid(input.operation_id)) return invalid()
   const save = input.type === 'host.skills.save'
   const common = ['operation_id','workspace_generation','id','expected_revision']
-  if (save) fields(...common, 'name','description','instructions','package_id','migrate')
+  if (save) fields(...common, 'name','description','instructions','package_id','migrate','display_name','manifest','trigger')
   else if (input.type === 'host.skills.set_enabled' && typeof input.enabled === 'boolean') fields(...common, 'enabled')
   else if (input.type === 'host.skills.delete') fields(...common)
   else return invalid()
@@ -111,7 +129,10 @@ export function manageSkills(db: Database.Database, packages: SkillPackages, inp
     if (current && current.source !== 'user' && (save || deleted || current.source === 'domain' && !progressive)) return unavailable()
     let name = current?.name ?? ''
     if (save) {
-      if (input.migrate !== undefined && (input.migrate !== true || current) || typeof input.name !== 'string' || input.name.length > 64 || !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(input.name)) return invalid()
+      if (input.migrate !== undefined && (input.migrate !== true || current) || !validSkillName(input.name)) return invalid()
+      if (input.trigger !== undefined && (input.migrate || !skillTriggers.includes(input.trigger))) return invalid()
+      if (input.display_name !== undefined && (typeof input.display_name !== 'string' || input.display_name.length > 256)) return invalid()
+      if (!input.migrate && input.description !== current?.description && !validDescription(input.description)) return invalid()
       for (const value of [input.description, input.instructions]) if (typeof value !== 'string' || !value.trim() || Buffer.byteLength(value) > defaults.data.object_bytes) return invalid()
       name = input.name
       for (let index = 1; reserved.has(name) || db.prepare('SELECT 1 FROM skill_catalog WHERE name=? AND deleted=0 AND id<>?').get(name, id); index++) {
@@ -139,7 +160,16 @@ export function manageSkills(db: Database.Database, packages: SkillPackages, inp
     }
     if (!deleted && (!current || current.source === 'user')) {
       const body = save ? input : current!
-      db.prepare('INSERT INTO skill_revisions VALUES(?,?,?,?,?,?,?)').run(id, revision, name, body.description, body.instructions, body.package_id ?? null, digest)
+      const display = (body.display_name ?? current?.display_name)?.trim()
+      let manifest = current?.manifest
+      if (save && input.manifest !== undefined) {
+        try { manifest = manifestFields(input.manifest) } catch { return invalid() }
+        if (Buffer.byteLength(JSON.stringify(manifest)) > defaults.data.object_bytes) return invalid()
+      }
+      db.prepare('INSERT INTO skill_revisions VALUES(?,?,?,?,?,?,?)').run(id, revision, name, body.description, body.instructions, body.package_id ?? current?.package_id ?? null, digest)
+      const trigger = body.trigger ?? current?.trigger ?? 'manual'
+      if (display || manifest || trigger !== 'manual') db.prepare('INSERT INTO skill_revision_details(id,revision,display_name,manifest,trigger_mode) VALUES(?,?,?,?,?)')
+        .run(id, revision, display || null, manifest ? JSON.stringify(manifest) : null, trigger)
     }
     db.prepare('INSERT INTO skill_operations VALUES(?,?,?,?)').run(operation, digest, id, revision)
     return { id, revision }

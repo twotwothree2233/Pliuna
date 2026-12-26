@@ -25,7 +25,7 @@ it('growth reports counts and sizes without hashing files or mutating logical fa
 it('checks portable backup before switching, imports resources and keeps an independent rollback point',async()=>{
   const original=resource(), file=join(root,'snapshot.zip'), type='host.workspace.archive.internal'
   const saved = store.handle({ type:'host.skills.save', workspace_generation:store.snapshot(task).workspace_generation,
-    operation_id:randomUUID(), name:'archived', description:'portable', instructions:'Original skill' }) as { id:string }
+    operation_id:randomUUID(), name:'archived', display_name:'归档', manifest:{name:'portable',license:'MIT'}, description:'portable', instructions:'Original skill' }) as { id:string }
   const begin=(runtime:RuntimeStore)=>(runtime.handle({type:'maintenance.begin'}) as {reservation:{token:string}}).reservation.token
   fs.writeFileSync(join(root,'private.key'),'not-in-archive')
   await store.handle({type,action:'export',token:begin(store),file})
@@ -51,7 +51,7 @@ it('checks portable backup before switching, imports resources and keeps an inde
     const {preview_id}=await preview()
     await target.handle({type,action:'restore',preview_id,token:begin(target)})
     expect(target.tasks().map(item=>item.id)).toEqual([task])
-    expect(target.handle({ type:'host.skills.get', id:saved.id })).toMatchObject({ instructions:'Original skill' })
+    expect(target.handle({ type:'host.skills.get', id:saved.id })).toMatchObject({ instructions:'Original skill', display_name:'归档', manifest:{name:'portable',license:'MIT'} })
     expect(fs.readFileSync(join(other,'resources',original),'utf8')).toBe('original')
     const {active}=target.handle({type:'maintenance.status'}) as {active:{id:string;database_sha256:string}}
     await target.handle({type:'maintenance.restore',token:begin(target),point_id:active.id,database_sha256:active.database_sha256,inputs_saved:true,confirm_replace_newer_data:true})

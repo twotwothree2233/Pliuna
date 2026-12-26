@@ -4,8 +4,8 @@ import { createPortal } from 'react-dom'
 import type { LearningFragment } from '../../shared/learning-presentation'
 import type { HostCapabilities } from '../../shared/types'
 import { WorkspaceIcon, type WorkspaceGlyph } from './WorkspaceIcon'
-import { AgentSkills } from './AgentSkills'
-import { skillDraft, type AgentSkill } from './agent-skills'
+import { skillDraft, type useSkills } from './agent-skills'
+import { useSubmissionWorkspace } from './submission-workspace'
 
 export type AgentCommand = { name: string; label: string; icon: WorkspaceGlyph; skill?: boolean; run(): void }
 
@@ -23,9 +23,6 @@ export const StudyContext = createContext<{
   saveReply(message: { id: string; text: string }): void
   taskNotes(task: import('../../shared/types').TaskListItem): void
   commands: AgentCommand[]
-  skills: AgentSkill[]
-  skillError?: string
-  setSkills(skills: AgentSkill[]): void
   suggestions: HTMLDivElement | null
   setSuggestions(node: HTMLDivElement | null): void
   capabilities?: HostCapabilities
@@ -35,7 +32,7 @@ export const StudyContext = createContext<{
   publish(value?: StudyDocument): void
   learn(): void
   ask(): void
-} | null>(null)
+} & ReturnType<typeof useSkills> | null>(null)
 
 export function StudyContextBar() {
   const study = useContext(StudyContext)
@@ -52,8 +49,12 @@ export function isAgentCommand(text: string) {
 
 export function useAgentDraft(value: string) {
   const study = useContext(StudyContext)
-  const skills = study?.skills.filter(({ item }) => item?.enabled && !item.unavailable) ?? []
-  return { ...skillDraft(value, skills), skills }
+  const { selectedSkill, selectSkill } = useSubmissionWorkspace()
+  const skills = study?.skills.filter(({ item }) => item?.enabled && !item.unavailable && item.trigger !== 'auto') ?? []
+  const draft = skillDraft(value, selectedSkill ? [selectedSkill, ...skills] : skills)
+  const ref = draft.skill?.item
+  const stale = !!ref && !skills.some(({ item }) => item?.id === ref.id && item.revision === ref.revision)
+  return { ...draft, skills, stale, selectedSkill, selectSkill }
 }
 
 export function AgentInput({ value, change, attach, onKeyDown, onCommandChange, ...props }: Omit<ComponentProps<'textarea'>, 'value'> & {
@@ -61,8 +62,10 @@ export function AgentInput({ value, change, attach, onKeyDown, onCommandChange, 
 }) {
   const study = useContext(StudyContext)
   const [focused, setFocused] = useState(false)
-  const [managing, setManaging] = useState(false)
-  const { skill, question, skills } = useAgentDraft(value)
+  const { skill, question, skills, stale, selectedSkill, selectSkill } = useAgentDraft(value)
+  useLayoutEffect(() => {
+    if (skill !== selectedSkill) selectSkill?.(skill)
+  }, [skill, selectedSkill, selectSkill])
   const input = useRef<HTMLTextAreaElement | null>(null)
   const restoreCaret = useRef<number | null>(null)
   const [caret, setCaret] = useState<number | null>(null)
@@ -73,15 +76,14 @@ export function AgentInput({ value, change, attach, onKeyDown, onCommandChange, 
   const start = before.lastIndexOf('/')
   const prefix = before.slice(0, start)
   const token = before.slice(start)
-  const candidate = focused && !managing && !props.disabled && start >= 0 && isAgentCommand(token)
+  const candidate = focused && !props.disabled && start >= 0 && isAgentCommand(token)
     && !/[:/]$|(?:https?:\/\/|www\.)\S*$|\/[^\s/]+$/i.test(prefix)
   const query = token.slice(1).toLowerCase()
   const commands: AgentCommand[] = []
   if (candidate) {
     if (attach) commands.push({ name: 'attach', label: translate('引用资料'), icon: 'doc', run: attach })
     commands.push(...study?.commands ?? [])
-    if (study) commands.push({ name: 'skills', label: translate('管理技能'), icon: 'plugin', run: () => setManaging(true) })
-    for (const item of skills) if (query || item.item?.source !== 'domain') commands.push({ name: item.name, label: item.description, skill: true, icon: 'sparkle', run: () => replaceCommand('', item) })
+    for (const item of skills) if (query || item.item?.source !== 'domain') commands.push({ name: item.name, label: [item.display_name, item.description].filter(Boolean).join(' · '), skill: true, icon: 'sparkle', run: () => replaceCommand('', item) })
   }
   const matches = commands.filter(item => item.name.includes(query) || item.label.toLowerCase().includes(query))
     .sort((left, right) => Number(right.name === query) - Number(left.name === query) || Number(right.name.startsWith(query)) - Number(left.name.startsWith(query)))
@@ -89,6 +91,8 @@ export function AgentInput({ value, change, attach, onKeyDown, onCommandChange, 
   const selected = matches[index]
   const open = candidate && (matches.length > 0 || isAgentCommand(question))
   useLayoutEffect(() => { onCommandChange(open) }, [open, onCommandChange])
+  const reloadSkills = study?.reloadSkills
+  useLayoutEffect(() => { if (candidate) void reloadSkills?.() }, [candidate, reloadSkills])
   useLayoutEffect(() => {
     if (restoreCaret.current === null) return
     input.current?.setSelectionRange(restoreCaret.current, restoreCaret.current)
@@ -101,6 +105,7 @@ export function AgentInput({ value, change, attach, onKeyDown, onCommandChange, 
     else if (option.offsetTop + option.offsetHeight > menu.scrollTop + menu.clientHeight) menu.scrollTop = option.offsetTop + option.offsetHeight - menu.clientHeight
   }, [open, index, value])
   function replaceCommand(replacement: string, nextSkill = skill) {
+    if (nextSkill !== skill) selectSkill?.(nextSkill)
     const position = start + replacement.length
     restoreCaret.current = position
     setCaret(position); setHighlight(0)
@@ -111,11 +116,9 @@ export function AgentInput({ value, change, attach, onKeyDown, onCommandChange, 
     command.run()
   }
   return <>
-    {managing && study?.capabilities && <AgentSkills key={study.capabilities.workspace_generation} generation={study.capabilities.workspace_generation}
-      monty={study.capabilities.features.some(feature => feature.id === 'monty' && feature.available)} warning={study.skillError}
-      custom={study.skills} update={study.setSkills} choose={item => { setManaging(false); change(`/${item.name} ${question}`) }} close={() => setManaging(false)} />}
+    {stale && <span role="alert">{translate('技能已变更或不可用，请重新选择后发送。')}</span>}
     {skill && <button className="agent-skill-chip" type="button" disabled={props.disabled} title={skill.description} aria-label={translate('移除技能 /{0}', skill.name)} onClick={() => change(question)}>
-      <WorkspaceIcon name="sparkle" /><b>/{skill.name}</b> ×
+      <WorkspaceIcon name="sparkle" /><b>{skill.display_name ?? `/${skill.name}`}</b> ×
     </button>}
     {open && <div className="agent-commands" onMouseDown={event => event.preventDefault()}>
       <div ref={list} id={id} role="listbox" aria-label={translate('命令')}>

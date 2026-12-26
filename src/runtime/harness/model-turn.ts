@@ -361,10 +361,11 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
         next: 0, started: false, advanced: false, reachedLimit: false, unknownWrite: false }
       if (host.skillRevision) {
         group.skillSnapshot = { revision: host.skillRevision, contractDigest: contractDigest(group.toolNames!), schemaDigest: digest(offered) }
-        if (group.calls.length > 1 && group.calls.some(call => call.function.name === 'load_skill')) {
-          group.callIssues = Object.fromEntries(group.calls.map((_, index) => [index, issue('SKILL_LOAD_REQUIRES_SINGLE_CALL',
-            `/tool_calls/${index}/function/name`, 'A standalone skill load', 'No calls ran. Load the skill alone, then use the next catalog.')]))
-        }
+      }
+      if (group.calls.length > 1 && group.calls.some(call => host.skillRevision && call.function.name === 'load_skill' ||
+        call.function.name === 'activate_skill' && offered.some(tool => tool.function.name === 'activate_skill'))) {
+        group.callIssues = Object.fromEntries(group.calls.map((_, index) => [index, issue('SKILL_LOAD_REQUIRES_SINGLE_CALL',
+          `/tool_calls/${index}/function/name`, 'A standalone skill load', 'No calls ran. Load the skill alone, then use the next catalog.')]))
       }
       accept(state(round), 'tool_calls')
     }

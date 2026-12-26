@@ -66,7 +66,7 @@ type FlowPractice = Extract<FlowTodo, { kind: 'practice' }>
 type FormLocation = { key: string; target: FlowPractice | Pick<FlowPractice, 'view_id' | 'revision' | 'form_id'> }
 type AnswerSubmission = Extract<HostRequest, { type: 'answer.submit' }>
 type WorkspaceTab = 'learning' | 'surface' | 'data' | 'answers' | 'execution' | 'resources' | 'published-version'
-type ComposerLinks = { practiceTarget?: 'quiz' | 'cards'; practice?: import('../../shared/learning-practice').PracticeReference[]; notes?: import('./RequestComposer').NoteDraft[]; message?: MessageLink; guidance?: GuidanceSelection; material?: MaterialDraft[]; clarification?: string }
+type ComposerLinks = { skill?: import('./agent-skills').AgentSkill; practiceTarget?: 'quiz' | 'cards'; practice?: import('../../shared/learning-practice').PracticeReference[]; notes?: import('./RequestComposer').NoteDraft[]; message?: MessageLink; guidance?: GuidanceSelection; material?: MaterialDraft[]; clarification?: string }
 interface ViewEditor { taskId: string; hold(reason?: 'page'): () => void; save(token?: string): Promise<void> }
 type SurfaceActionPage = { metadata: { state: string; result?: string | null }; data: { result_data?: { code?: string; error?: { code?: string } }; text?: string }; representation?: string; truncated?: boolean; next_cursor?: string | null }
 async function surfaceOutcome(taskId: string, actionId: string): Promise<{ settled: boolean; error: string }> {
@@ -399,7 +399,7 @@ function App() {
       if (!value.practice?.length || patch.message || patch.clarification || patch.guidance) delete value.practice
       if (patch.message || patch.clarification || patch.guidance) delete value.practiceTarget
       if (patch.guidance || patch.material || patch.clarification || patch.notes || patch.practice || patch.practiceTarget) delete value.message
-      if (value.practiceTarget || value.practice || value.notes || value.message || value.guidance || value.material || value.clarification) next.set(key, value)
+      if (value.skill || value.practiceTarget || value.practice || value.notes || value.message || value.guidance || value.material || value.clarification) next.set(key, value)
       else next.delete(key)
       return next
     })
@@ -415,6 +415,7 @@ function App() {
   }
   const [title, setTitle] = useState('')
   const [firstQuestion, setFirstQuestion] = useState('')
+  const [firstSkill, setFirstSkill] = useState<ComposerLinks['skill']>()
   const [draftCommandOpen, setDraftCommandOpen] = useState(false)
   const taskNameComposing = useRef(false)
   const [creating, setCreating] = useState(false)
@@ -1171,6 +1172,8 @@ function App() {
     } : undefined
   } : null}><SubmissionWorkspace.Provider value={{ epoch: snapshot?.runtime_epoch ?? '', generation: snapshot?.workspace_generation ?? '', modelId, beginLocate, configureModel: () => void settings('models'),
     agentThread: snapshot?.agent_thread,
+    selectedSkill: snapshot ? draftLinks?.skill : firstSkill,
+    selectSkill: skill => snapshot ? editComposerLinks(snapshot.task.id, { skill }) : setFirstSkill(skill),
     practice: draftLinks?.practice,
     practiceTarget: draftLinks?.practiceTarget,
     setPracticeTarget: target => {
@@ -1429,6 +1432,8 @@ function App() {
         const next = await request<Snapshot>({ type: 'task.create', title })
         if (!snapshot && firstQuestion.trim()) {
           composerDrafts.current.set(draftKey(next), firstQuestion)
+          if (firstSkill) setComposerLinks(current => new Map(current).set(draftKey(next), { skill: firstSkill }))
+          setFirstSkill(undefined)
           setFirstQuestion('')
         }
         changeSelection(next.task.id); installSnapshot(next); setCreating(false); setTitle(''); await refresh(); focusComposer()

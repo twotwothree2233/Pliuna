@@ -31,6 +31,7 @@ function toolLabel(name: string) {
   const labels: Record<string, string> = {
     list_skill_files: translate('浏览技能包'), read_skill_file: translate('读取技能文件'), run_skill_script: translate('运行技能脚本'),
     list_skills: translate('查找技能'), load_skill: translate('加载技能'), read_skill_resource: translate('读取技能参考资料'),
+    list_user_skills: translate('查找技能'), activate_skill: translate('自动调用技能'),
     list_plugins: translate('查看可用插件'), invoke_plugin: translate('调用插件'),
     await_plugin_approval: translate('等待审批'), continue_plugin: translate('继续执行插件'),
     list_request_materials: translate('查看资料列表'), read_request_material: translate('读取资料'),

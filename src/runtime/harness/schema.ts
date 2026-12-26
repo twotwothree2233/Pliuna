@@ -17,6 +17,10 @@ export function installHarnessSchema(db: Database.Database): void {
       description TEXT NOT NULL, instructions TEXT NOT NULL, package_id TEXT, digest TEXT NOT NULL,
       PRIMARY KEY(id,revision)
     );
+    CREATE TABLE IF NOT EXISTS skill_revision_details (
+      id TEXT NOT NULL, revision INTEGER NOT NULL, display_name TEXT, manifest TEXT,
+      PRIMARY KEY(id,revision), FOREIGN KEY(id,revision) REFERENCES skill_revisions(id,revision) ON DELETE CASCADE
+    );
     CREATE TABLE IF NOT EXISTS skill_operations (
       operation_id TEXT PRIMARY KEY, digest TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL
     );
@@ -271,6 +275,8 @@ export function installHarnessSchema(db: Database.Database): void {
       task_id,json_extract(source_json,'$.harness.run_id'),json_extract(source_json,'$.harness.operation_key'))
       WHERE json_extract(source_json,'$.type')='learning.publication';
   `)
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('skill_revision_details') WHERE name='trigger_mode'").get())
+      db.exec("ALTER TABLE skill_revision_details ADD COLUMN trigger_mode TEXT NOT NULL DEFAULT 'manual' CHECK(trigger_mode IN ('manual','both','auto'))")
     const fields = new Set((db.pragma('table_info(harness_operation_state)') as { name: string }[]).map(column => column.name))
     for (const [name, type] of Object.entries({ contract_version: 'INTEGER', effect: 'TEXT', evidence_json: 'TEXT', result_json: 'TEXT', attempt_id: 'TEXT' }))
       if (!fields.has(name)) db.exec(`ALTER TABLE harness_operation_state ADD COLUMN ${name} ${type}`)

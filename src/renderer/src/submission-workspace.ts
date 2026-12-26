@@ -6,6 +6,8 @@ export const SubmissionWorkspace = createContext<{ epoch: string; generation: st
   configureModel?(): void
   practice?: PracticeReference[]
   agentThread?: string
+  selectedSkill?: import('./agent-skills').AgentSkill
+  selectSkill?(skill?: import('./agent-skills').AgentSkill): void
   practiceTarget?: 'quiz' | 'cards'
   setPracticeTarget?(target?: 'quiz' | 'cards'): void
   askPractice?(task: string, reference: PracticeReference): void

@@ -6,7 +6,7 @@ import type { ModelConfiguration } from '../../shared/contracts.generated'
 import { ContractError } from '../../shared/validation'
 
 const selector = 'select_tools'
-const core = new Set(['load_skill', selector, 'read_learning_practice', 'create_quiz', 'read_work_history', 'finish_work'])
+const core = new Set(['load_skill', 'activate_skill', 'list_user_skills', selector, 'read_learning_practice', 'create_quiz', 'read_work_history', 'finish_work'])
 const sources = new Set(['list_request_materials', 'search_request_material', 'read_request_material'])
 
 function selection(history: readonly ChatMessage[]): string[] {

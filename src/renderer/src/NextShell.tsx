@@ -43,7 +43,7 @@ export interface Navigation {
   canLeave(): boolean
   navigate(view: Exclude<View, 'home'>): void
   create(): void
-  settings(page?: 'appearance' | 'storage' | 'study' | 'data' | 'about' | 'models' | 'archive'): void
+  settings(page?: import('./ApplicationSettings').SettingsPage): void
   openStudy(task: string, ref?: (Partial<import('../../shared/study-home').StudyTarget> & { selection?: import('./LearningMaterialWorkspace').MaterialLocation['selection']; question_revision?: number }) | null): void
   askPlan(text: string, task?: string): void
   askNote(task: string, note: import('./RequestComposer').NoteDraft): void
@@ -445,6 +445,7 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
     { name: 'model', label: translate('AI 模型'), icon: 'sparkle', run: () => navigation.settings('models') },
   ]
   if (snapshot) agentCommands.push({ name: 'usage', label: translate('任务模型用量'), icon: 'usage', run: () => setUsageKey(taskKey) })
+  agentCommands.push({ name: 'skills', label: translate('管理技能'), icon: 'plugin', run: () => navigation.settings('skills') })
   function insertNote(task: string, markdown: string) {
     if (task !== snapshot?.task.id || !navigation.canLeave()) return false
     document.getSelection()?.removeAllRanges()

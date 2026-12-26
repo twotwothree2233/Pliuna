@@ -24,6 +24,23 @@ test('application settings groups channels, preserves workspace and restores sha
  let page=await app.firstWindow();const errors:string[]=[];page.on('pageerror',e=>errors.push(e.message))
  await expect(page.locator('.shell-grid')).toBeVisible()
  await expect(page.getByRole('complementary',{name:'Agent 面板'})).toBeHidden();await expect(page.getByRole('button',{name:'布局',exact:true})).toHaveCount(0)
+ for (const query of ['技能', 'Skill']) {
+   await page.keyboard.press('ControlOrMeta+,')
+   const dialog = page.getByRole('dialog', { name: '应用设置' })
+   const search = dialog.getByRole('searchbox', { name: '搜索设置' })
+   await search.fill(query)
+   await search.press('Enter')
+   await expect(dialog.getByRole('heading', { name: '技能', exact: true })).toBeVisible()
+   await expect(dialog.getByText(/还没有自定义技能/)).toBeVisible()
+   await dialog.getByRole('button', { name: '内置技能' }).click()
+   await dialog.getByRole('button', { name: '查看技能 /socratic' }).click()
+   await expect(dialog.getByLabel('技能指令')).not.toBeEditable()
+   await expect(dialog.getByRole('button', { name: '删除' })).toHaveCount(0)
+   await dialog.getByRole('button', { name: '返回', exact: true }).click()
+   await expect(dialog.locator('[data-skill-focus="builtin:socratic"]')).toBeFocused()
+   await page.keyboard.press('Escape')
+   await expect(page.locator('.settings-scrim')).toHaveCount(0)
+ }
  await page.getByRole('button',{name:'新建学习任务',exact:true}).click();await page.getByLabel('任务名称').fill('设置回归任务');await page.getByRole('button',{name:'创建任务',exact:true}).click()
  await expect(page.getByRole('complementary',{name:'Agent 面板'})).toBeVisible()
  await page.locator('#message').fill('打开设置后仍保留的草稿')
@@ -74,7 +91,7 @@ test('application settings groups channels, preserves workspace and restores sha
  await page.keyboard.press('ControlOrMeta+,');await expect(settings).toBeVisible();await page.getByRole('button',{name:'AI 模型',exact:true}).click();await page.screenshot({path:test.info().outputPath('pliuna-settings-real-models.png')})
  for(const width of [760,390]) {
    await app.evaluate(({BrowserWindow},width)=>BrowserWindow.getAllWindows()[0]!.setContentSize(width,850),width)
-   for(const name of ['通用','外观','AI 模型','插件','学习','数据与隐私','归档','存储与恢复','关于']) {
+   for(const name of ['通用','外观','AI 模型','技能','插件','学习','数据与隐私','归档','存储与恢复','关于']) {
      await settings.getByRole('button',{name,exact:true}).click()
      expect(await page.locator('.settings-content').evaluate(element=>element.scrollWidth<=element.clientWidth+1),name).toBe(true)
      await page.screenshot({path:test.info().outputPath(`settings-${width}-${name}.png`)})

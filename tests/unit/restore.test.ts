@@ -35,12 +35,22 @@ it('restores only the selected effective point, retains newer files and persists
   expect(state().active.id).toBe(old.id); restart(); expect(store.tasks()).toHaveLength(1); expect(state().restore.last.phase).toBe('completed')
   expect(store.create('恢复后新建')).toBeTruthy()
 })
+it('upgrades a database without skill details without duplicating legacy imports', () => {
+  const save = { type: 'host.skills.save', name: 'legacy', description: 'old', instructions: 'read', migrate: true,
+    operation_id: crypto.randomUUID(), workspace_generation: task.workspace_generation }
+  const ref = store.handle(save) as { id: string }
+  const db = current()
+  try { db.exec('DROP TABLE skill_revision_details') } finally { db.close() }
+  restart()
+  expect(store.handle({ ...save, operation_id: crypto.randomUUID(), workspace_generation: store.snapshot(task.task.id).workspace_generation })).toEqual(ref)
+  expect(store.handle({ type: 'host.skills.get', id: ref.id })).toMatchObject({ name: 'legacy', instructions: 'read', trigger: 'manual' })
+})
 it('M5 restores skill versions and package files together and rejects writes from the previous workspace', async () => {
   const id = crypto.randomUUID(), transfer = { type: 'host.skill.package', id }
   const files = ['SKILL.md', 'scripts/add.py'].map(path => ({ path, body: Buffer.from(path).toString('base64') }))
   await store.handle({ ...transfer, action: 'chunk', index: 0, body: Buffer.from(JSON.stringify(files)).toString('base64') })
   await store.handle({ ...transfer, action: 'preview', count: 1, format: 'folder' })
-  const save = { type: 'host.skills.save', name: 'addition', description: 'Demo', instructions: 'Add', package_id: id,
+  const save = { type: 'host.skills.save', name: 'addition', description: 'Demo', instructions: 'Add', trigger: 'both', package_id: id, display_name: '加法', manifest: { name: 'add' },
     operation_id: crypto.randomUUID(), workspace_generation: task.workspace_generation }
   const ref = store.handle(save) as { id: string; revision: number }
   expect(store.handle(save)).toEqual(ref)
@@ -48,7 +58,7 @@ it('M5 restores skill versions and package files together and rejects writes fro
   const edit = { ...save, id: ref.id, expected_revision: ref.revision, instructions: 'New', operation_id: crypto.randomUUID() }
   store.handle(edit)
   await restore(); restart()
-  expect(store.handle({ type: 'host.skills.get', id: ref.id })).toMatchObject({ ...ref, instructions: 'Add', package_id: id, files: ['SKILL.md', 'scripts/add.py'] })
+  expect(store.handle({ type: 'host.skills.get', id: ref.id })).toMatchObject({ ...ref, trigger: 'both', display_name: '加法', manifest: save.manifest, instructions: 'Add', package_id: id, files: ['SKILL.md', 'scripts/add.py'] })
   expect(() => store.handle(edit)).toThrow(/workspace/)
 })
 it('publishes a Surface to the restored database and keeps its bundle after restart', async () => {

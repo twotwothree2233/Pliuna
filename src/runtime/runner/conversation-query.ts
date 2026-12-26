@@ -517,6 +517,8 @@ export function conversationPage(db: Database.Database, task: string, cursors: C
       ORDER BY r.sequence ${forward ? 'ASC' : 'DESC'} LIMIT ${pageSize + 1}`).all({ task, thread, low, high, through, exact }) as (Row & { quiz: number | null; practice: string | null; notes: string | null; passage: string | null; skill: string | null })[]
     const versions = rows.some(row => row.delivery === 'learning-sidebar') ? replyVersions(db, task, latest).versions : undefined
     const items: TaskMessage[] = []
+    const activatedSkill = db.prepare(`SELECT json_extract(body_json,'$.name') name,json_extract(body_json,'$.files') files
+      FROM harness_bindings WHERE run_id=? AND binding_key='auto-skill:v1'`)
     const requestState = db.prepare("SELECT id,state,json_extract(input_json,'$.code') AS code FROM requests WHERE task_id=? AND id=?")
     const materialNames = db.prepare(`SELECT asset.display_name FROM records r,json_each(${payload},'$.resource_ids') selection
       JOIN task_resources owned ON owned.task_id=r.task_id AND owned.resource_id=selection.value
@@ -531,6 +533,7 @@ export function conversationPage(db: Database.Database, task: string, cursors: C
     for (const { quiz, practice, notes, passage, skill, preview, bytes: fullSize, retry_of, edit_parent_id, learning_object_id, learning_guidance_origin, delivery, learning_fragment, learning_document_id, learning_document_title, learning_document_block_id, learning_history_id, learning_history_revision, ...row } of rows.slice(0, pageSize)) {
       const truncated = fullSize > preview.length
       const execution = harnessRunProjection(db, task, row.run_id, row.role === 'user' ? row.id : null, learningIdentity)
+      const automatic = execution && row.role === 'assistant' ? activatedSkill.get(execution.id) as TaskMessage['automatic_skill'] : undefined
       const request_state = row.role === 'user' && row.request_id ? requestState.get(task, row.request_id) as MessageRequestState | undefined : undefined
       const references = row.kind === 'message.user' ? materialNames.all({ task, id: row.id }).filter((name): name is string => typeof name === 'string') : []
       const sources = row.kind === 'harness.answer' ? (sourceLabels.all(task, row.id) as { key: string; label: string; page: number | null }[]).map(item => ({ key: item.key, label: item.label, ...(item.page !== null ? { page: item.page } : {}) })) : []
@@ -540,6 +543,7 @@ export function conversationPage(db: Database.Database, task: string, cursors: C
         ...(quiz ? { quiz_only: true } : {}),
         ...(passage ? { learning_selection: JSON.parse(passage) } : {}),
         ...(skill ? { skill_name: skill } : {}),
+        ...(automatic && { automatic_skill: automatic }),
         ...(notes ? { note_previews: JSON.parse(notes).map((note: { text: string }) => note.text.slice(0, 160)) } : {}),
         ...(practice ? { practice_previews: JSON.parse(practice).map((item: { question: string }) => item.question.slice(0, 160)) } : {}),
         ...(references.length ? { material_reference_names: references } : {}),

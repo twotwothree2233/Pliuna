@@ -43,7 +43,7 @@ export function RequestComposer({children,taskId,thread,hidden,epoch,isCurrent,a
  const offerPrompts = !clarificationId && !guidance && !link
  const [commandOpen, setCommandOpen] = useState(false)
  const command = commandOpen || isAgentCommand(text)
- const { skill, question: prompt } = useAgentDraft(text)
+ const { skill, question: prompt, stale } = useAgentDraft(text)
  const importUnknown = useUnknownMaterialWrite(materialWrites, taskId, 'composer')
  const [picking, setPicking] = useState(false)
  const [resolutionUnknown, setResolutionUnknown] = useState(false)
@@ -57,7 +57,7 @@ export function RequestComposer({children,taskId,thread,hidden,epoch,isCurrent,a
    if (list) list.scrollLeft = list.scrollWidth
  }, [materialDrafts.at(-1)?.key, noteDrafts.at(-1)?.id, practice.at(-1)?.id, selected.at(-1)?.id, clarificationId])
  const continueTask=!practiceTarget&&!practice.length&&!noteDrafts.length&&!passage&&!prompt.trim()&&!link&&!clarificationId&&!guidance
- const usable=!command && (!!prompt.trim()||continueTask||!!passage||!!noteDrafts.length||!!practice.length||!!practiceTarget)
+ const usable=!stale && !command && (!!prompt.trim()||continueTask||!!passage||!!noteDrafts.length||!!practice.length||!!practiceTarget)
  const [starting, setStarting] = useState<string>()
  const [stopping, setStopping] = useState(false)
  const submission = useLearningSubmission(taskId, 'composer', {

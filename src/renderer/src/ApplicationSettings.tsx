@@ -8,20 +8,26 @@ import { DialogFocus } from './Dialog'
 import { ModelSettings, hostRequest, type ModelState } from './ModelSettings'
 import { textSizes, type TextSize } from './text-size'
 import { WorkspaceIcon } from './WorkspaceIcon'
-export type SettingsPage = 'general' | 'appearance' | 'models' | 'plugins' | 'archive' | 'storage' | 'study' | 'data' | 'about'
+import { AgentSkills, type SkillNavigation } from './AgentSkills'
+export type SettingsPage = 'general' | 'appearance' | 'models' | 'skills' | 'plugins' | 'archive' | 'storage' | 'study' | 'data' | 'about'
 const sections: [SettingsPage, string, ...string[]][] = [
   ['general','通用','界面语言','启动时打开','减少动态效果','折叠侧栏'],
   ['appearance','外观','推荐组合','随机搭配','风格','颜色','重点色','讲义字号','文字大小','讲义行宽','显示本节目录'],
-  ['models','AI 模型','模型服务','本次模型','回答风格','权限与审批','审批方式','审批模型'], ['plugins','插件','插件与主流程'],
+  ['models','AI 模型','模型服务','本次模型','回答风格','权限与审批','审批方式','审批模型'],
+  ['skills','技能','Skills','我的技能','内置技能','导入技能','SKILL.md'], ['plugins','插件','插件与主流程'],
   ['study','学习','学习偏好','每日目标','复习提醒','每日新卡上限','自动生成卡片','统计时区'],
   ['data','数据与隐私','存储占用'], ['about','关于','版本','检查更新'],
   ['archive','归档'], ['storage','存储与恢复','应用缓存']
 ]
-export function ApplicationSettings({ page, setPage, close, locked, textSize, setTextSize, models, reloadModels, modelId, setModelId, onBusy, plugins, archive, storage, data }: { page: SettingsPage; setPage(page: SettingsPage): void; close(): void; locked: boolean; textSize: TextSize; setTextSize(size: TextSize): void; models: ModelState; reloadModels(): Promise<void>; modelId: string; setModelId(id: string): void; onBusy(busy: boolean): void; plugins: ReactNode; archive: ReactNode; storage: ReactNode; data:ReactNode }) {
+export function ApplicationSettings({ page, setPage: navigate, close: dismiss, locked, textSize, setTextSize, models, reloadModels, modelId, setModelId, onBusy, plugins, archive, storage, data }: { page: SettingsPage; setPage(page: SettingsPage): void; close(): void; locked: boolean; textSize: TextSize; setTextSize(size: TextSize): void; models: ModelState; reloadModels(): Promise<void>; modelId: string; setModelId(id: string): void; onBusy(busy: boolean): void; plugins: ReactNode; archive: ReactNode; storage: ReactNode; data:ReactNode }) {
+  const skills = useRef<SkillNavigation>(null)
+  function close() { if (!locked && skills.current?.leave() !== false) dismiss() }
+  function setPage(next: SettingsPage) { if (!locked && page !== next && skills.current?.leave() !== false) navigate(next) }
   const [update,setUpdate]=useState('')
   const [search, setSearch] = useState('')
   const [cacheStatus,setCacheStatus] = useState(''), [cacheBusy,setCacheBusy] = useState(false)
-  const host = useContext(StudyContext)?.capabilities
+  const study = useContext(StudyContext)
+  const host = study?.capabilities
   const application = host?.features.some(item => item.id === 'host.application' && item.available)
   const pages = sections.filter(([id]) => id==='data' || id==='about' ? application : id !== 'study' || host?.features.some(item => item.id === 'host.learning.preferences' && item.available))
   const scroll = useRef<HTMLDivElement>(null), heading = useRef<HTMLElement>(null)
@@ -31,7 +37,7 @@ export function ApplicationSettings({ page, setPage, close, locked, textSize, se
   useEffect(()=>{onBusy(cacheBusy);return()=>onBusy(false)},[cacheBusy,onBusy])
   useEffect(()=>{const key=(event:KeyboardEvent)=>{const dialogs=document.querySelectorAll('[role=dialog]');if(dialogs.length>1||event.isComposing)return;if(event.key==='Escape'||((event.metaKey||event.ctrlKey)&&event.key===',')){event.preventDefault();if(!locked)close()}};document.addEventListener('keydown',key);return()=>document.removeEventListener('keydown',key)},[close,locked])
   async function clearCache(type:'host.cache.clear'|'host.directory.clear') {setCacheBusy(true);try{await hostRequest({type});setCacheStatus(translate("缓存已清理，任务、连接和凭据均保留。"))}catch(error){setCacheStatus(String(error))}finally{setCacheBusy(false)}}
-  const matches = pages.filter(([, ...terms]) => terms.some(term => translate(term).toLowerCase().includes(search.trim().toLowerCase())))
+  const matches = pages.filter(([, ...terms]) => terms.some(term => [term, translate(term)].some(label => label.toLowerCase().includes(search.trim().toLowerCase()))))
   const category = (id: SettingsPage) => id === 'archive' || id === 'storage' ? 'data' : id
   const link = ([id, label]: typeof sections[number]) => <button type="button" key={id} disabled={locked} aria-current={page === id ? 'page' : undefined}
     data-group={category(page) === id} onClick={() => { setSearch(''); setPage(id) }}>{translate(label)}</button>
@@ -55,6 +61,8 @@ export function ApplicationSettings({ page, setPage, close, locked, textSize, se
   {page==='models'&&<ModelSettings state={models} reload={reloadModels} onBusy={onBusy} selection={{ id: modelId, set: setModelId, locked }}>
     {host && <StudySettings host={host} busy={onBusy} model />}
   </ModelSettings>}
+  {page==='skills' && (study && host ? <AgentSkills ref={skills} key={host.workspace_generation} catalog={study} generation={host.workspace_generation}
+    monty={host.features.some(feature => feature.id === 'monty' && feature.available)} locked={locked} onBusy={onBusy} /> : <p>{translate('等待工作区连接…')}</p>)}
   {page==='plugins'&&plugins}
   {(page==='data'||page==='about')&&!application&&<p>{translate("当前宿主未提供应用设置，请检查连接或升级宿主。")}</p>}
   {page==='data'&&application&&data}

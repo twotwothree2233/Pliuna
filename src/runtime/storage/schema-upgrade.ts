@@ -73,7 +73,7 @@ function installTaskOrganization(db: Database.Database, fresh = false): void {
     db.prepare('INSERT OR IGNORE INTO study_card_flow(id,default_policy) VALUES(1,?)').run(fresh ? 'unlimited' : 'limit')
     db.exec(librarySql)
     db.exec(processingSql)
-    for (const table of ['skill_files', 'skill_catalog', 'skill_revisions', 'skill_operations', 'study_card_flow', 'study_card_flow_events', 'study_card_reinforcement', 'study_card_flow_undo', 'study_card_extra_seen']) for (const event of ['INSERT', 'UPDATE', 'DELETE']) {
+    for (const table of ['skill_files', 'skill_catalog', 'skill_revisions', 'skill_revision_details', 'skill_operations', 'study_card_flow', 'study_card_flow_events', 'study_card_reinforcement', 'study_card_flow_undo', 'study_card_extra_seen']) for (const event of ['INSERT', 'UPDATE', 'DELETE']) {
       db.exec(`CREATE TRIGGER IF NOT EXISTS business_v2_${table}_${event.toLowerCase()} AFTER ${event} ON ${table} BEGIN UPDATE business_upgrade_state SET v2_writes=1 WHERE id=1 AND v2_writes=0; END`)
     }
     if (!db.prepare("SELECT 1 FROM pragma_table_info('library_jobs') WHERE name='summary_model'").get()) {
