@@ -18,6 +18,38 @@ async function setup() {
   const model=(id:string,wire='wire')=>({type:'model.channel.model',channel_id:channel.id,configuration:{id,base_url:channel.base_url,compatibility_profile:channel.compatibility_profile,wire_model_id:wire,context_tokens:100000,max_output_tokens:1024}})
   return {service,create,server,root,channel,saveChannel,model}
 }
+it('saves reasoning per model without changing its channel, capacity or approval selection', async () => {
+  const { service, create, saveChannel, model } = await setup()
+  await saveChannel()
+  await service.configureChannelModel(model('first'))
+  await service.configureChannelModel(model('second', 'wire-two'))
+  await service.setApprovalModel('first')
+  const lease = service.acquire('first', 'main')
+  const change = { type: 'model.thinking', model_id: 'first', expected_revision: lease.revision, thinking_mode: 'high' } as const
+  await expect(service.setThinking(change)).rejects.toMatchObject({ code: 'CONFIGURATION_BUSY' })
+  lease.release()
+  await service.setThinking(change)
+  await expect(service.setThinking({ ...change, thinking_mode: 'low' })).rejects.toMatchObject({ code: 'CONFIGURATION_BUSY' })
+  const restored = await create()
+  expect(restored.approvalModel).toBe('first')
+  expect(restored.list()).toMatchObject([
+    { id: 'first', thinking_mode: 'high', channel_id: 'channel-a', context_tokens: 100000, max_output_tokens: 1024 },
+    expect.not.objectContaining({ thinking_mode: 'high' }),
+  ])
+})
+it('persists capability checks only for the original channel binding', async () => {
+  const { service, create, channel, model } = await setup()
+  const save = (protocol: string, reuse = false) => service.configureChannel({ type: 'model.channel.configure', channel: { ...channel, protocol }, api_key: reuse ? '' : 'test', use_saved_credential: reuse, confirm_memory_only: true, remember_connection: true, confirm_plaintext_storage: true })
+  await save('openai')
+  await service.configureChannelModel(model('first'))
+  const report = await service.testCapabilities('first')
+  expect((await create()).list()).toMatchObject([{ protocol: 'openai', capabilities: report }])
+  await expect(save('anthropic', true)).rejects.toThrow('credential is unavailable')
+  await save('anthropic')
+  const restored = await create()
+  expect(restored.list()).toMatchObject([{ protocol: 'anthropic', roles: [] }])
+  expect(JSON.stringify(restored.list())).not.toContain('tested_at')
+})
 it('saves empty channels and adds multiple models with a single persisted credential',async()=>{
  const {service,create,root,saveChannel,model,server}=await setup();await saveChannel()
  expect((await create()).channelList()).toMatchObject([{id:'channel-a',name:'Shared',credential_missing:false}])

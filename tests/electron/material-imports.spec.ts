@@ -1,6 +1,6 @@
+import { showTaskTools, openWorkspaceTab } from '../helpers/workspace-ui'
 import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron,expect,test } from '@playwright/test'
-import { expectLatestLearningRun } from '../helpers/desktop-learning-model'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { configureModel } from '../helpers/settings-ui'
 import { mkdtemp,rm,writeFile,readFile } from 'node:fs/promises'
@@ -17,21 +17,30 @@ for(const scenario of ['text-restart','files-partial-retry','safe-source','markd
  const choose=async(paths:string[])=>app.evaluate(({dialog},paths)=>{(dialog as any).showOpenDialog=async()=>({canceled:!paths.length,filePaths:paths})},paths)
  try{
   await page.getByRole('button',{name:'创建第一个任务'}).click();await page.getByLabel('任务名称').fill('导入保留任务');await page.getByRole('button',{name:'创建任务',exact:true}).click();const task=(await call({type:'host.tasks'}))[0].id
-  await page.getByRole('tab',{name:'材料',exact:true}).click();const panel=page.getByRole('region',{name:'材料导入'}),ops=panel.getByRole('region',{name:'导入操作'}),resources=panel.getByRole('region',{name:'全部资源分页浏览'}),history=panel.getByRole('button',{name:/^导入记录/});await panel.getByRole('button',{name:'粘贴文本',exact:true}).click()
+  await openWorkspaceTab(page, '材料');const panel=page.getByRole('region',{name:'材料导入'}),ops=panel.getByRole('region',{name:'导入操作'}),resources=panel.getByRole('region',{name:'全局资料库'}),history=panel.getByRole('button',{name:/^导入记录/});await panel.getByRole('button',{name:'粘贴文本',exact:true}).click()
+  const current = resources.getByRole('button', { name: '当前任务', exact: true })
+  const detail = page.getByRole('dialog', { name: '资料详情' })
   if(scenario==='text-restart'){
-   await panel.getByLabel('材料名称').fill('人工文本');await panel.getByLabel('添加为材料的文本').fill('IMPORT_TEXT_READY');await panel.getByRole('button',{name:'将文本保存为材料'}).click();await expect(panel.getByLabel('添加为材料的文本')).toHaveValue('');const row=resources.getByRole('button',{name:/人工文本/});await expect(row).toBeVisible();await expect(ops).toHaveCount(0);await row.click();await expect(resources.getByRole('article')).toContainText('IMPORT_TEXT_READY');await history.click();await expect(ops).toContainText('已导入');await expect(resources).toHaveCount(0);await panel.getByRole('button',{name:'材料列表',exact:true}).click();await expect(row).toHaveAttribute('aria-expanded','true');expect((await call({type:'task.snapshot',task_id:task})).runs).toEqual([])
+   await panel.getByLabel('材料名称').fill('人工文本');await panel.getByLabel('添加为材料的文本').fill('IMPORT_TEXT_READY');await panel.getByRole('button',{name:'将文本保存为材料'}).click();await expect(panel.getByLabel('添加为材料的文本')).toHaveValue('')
+   await current.click()
+   const row=resources.getByRole('button',{name:/人工文本/})
+   await expect(row).toBeVisible();await expect(ops).toHaveCount(0);await row.click()
+   await expect(detail).toContainText('IMPORT_TEXT_READY')
+   await page.keyboard.press('Escape');await history.click();await expect(ops).toContainText('已导入')
+   await expect(row).toHaveCount(0);await current.click();await expect(row).toHaveAttribute('aria-expanded','false');expect((await call({type:'task.snapshot',task_id:task})).runs).toEqual([])
    const old=(await call({type:'material.list',task_id:task})).items[0];await app.close();app=await electron.launch({executablePath:electronPath,args:['.'],env:{...process.env,ELECTRON_RUN_AS_NODE:'',PLIUNA_TEST_DATA:data,PLIUNA_ENABLE_VIEW_REPLACEMENT:'1'}});page=await app.firstWindow();expect(await call({type:'material.status',task_id:task,operation_id:old.operation_id})).toMatchObject({state:'success',resource:old.resource});expect((await call({type:'task.snapshot',task_id:task})).runs).toEqual([])
   }else if(scenario==='files-partial-retry'){
    const good=join(root,'good.txt'),bad=join(root,'missing.txt');await writeFile(good,'GOOD_SOURCE');await choose([good,bad]);await panel.getByRole('button',{name:'选择文件导入',exact:true}).click();await expect(history).toContainText('1 项失败');await history.click();await expect(ops).toContainText('已导入');await expect(ops).toContainText('失败');const original=(await call({type:'material.list',task_id:task})).items,success=original.find((r:any)=>r.state==='success'),failure=original.find((r:any)=>r.state==='failed');await writeFile(bad,'RETRY_SOURCE');await choose([bad]);await ops.locator('.material-operation-toggle').filter({hasText:'missing.txt'}).click();await ops.getByRole('button',{name:'选择来源重试此失败项'}).click();await panel.getByRole('button',{name:'选择文件导入（仅重试此项）'}).click();await expect.poll(async()=>{const r=await call({type:'material.list',task_id:task});return r.items.filter((x:any)=>x.state==='success').length}).toBe(2);const rows=(await call({type:'material.list',task_id:task})).items;expect(rows).toHaveLength(3);expect(rows.find((r:any)=>r.operation_id===success.operation_id).resource.id).toBe(success.resource.id);expect(rows.find((r:any)=>r.retry_of===failure.operation_id).state).toBe('success');expect(await readFile(good,'utf8')).toBe('GOOD_SOURCE')
   }else if(scenario==='markdown-preview'){
    const file = join(root, 'guide.md')
-   await writeFile(file, '# 材料导读\n\n- 第一项\n\n```js\nconst answer = 42\n```\n\n<script>window.MATERIAL_EXECUTED=true</script>\n\n![示例图片](https://invalid.example/image.jpg)\n\n[外部链接](https://invalid.example/)\n\n' + '正文。'.repeat(2700) + '\n\n## 结尾标记')
+   await writeFile(file, '# 材料导读\n\n- 第一项\n\n```js\nconst answer = 42\n```\n\n<script>window.MATERIAL_EXECUTED=true</script>\n\n![示例图片](https://invalid.example/image.jpg)\n\n[外部链接](https://invalid.example/)\n\n' + '正文。'.repeat(11000) + '\n\n## 结尾标记')
    const external: string[] = []
    page.on('request', request => { if (request.url().startsWith('https://invalid.example')) external.push(request.url()) })
    await choose([file])
    await panel.getByRole('button', { name: '选择文件导入', exact: true }).click()
+   await current.click()
    await resources.getByRole('button', { name: /guide\.md/ }).click()
-   const detail = resources.getByRole('article', { name: '材料详情' }), preview = detail.getByRole('region', { name: '材料正文' })
+   const preview = detail.getByRole('region', { name: '材料正文' })
    await expect(preview.getByRole('heading', { name: '材料导读' })).toBeVisible()
    await expect(preview.getByRole('listitem')).toHaveText('第一项')
    await expect(preview.locator('pre code')).toHaveText('const answer = 42\n')
@@ -45,12 +54,14 @@ for(const scenario of ['text-restart','files-partial-retry','safe-source','markd
    await detail.getByRole('button', { name: '来源与记录' }).click()
    await expect(preview).toHaveCount(0)
    await expect(detail.getByText('只读原记录')).toBeVisible()
-   await detail.getByRole('button', { name: '正文', exact: true }).click()
+   await detail.getByRole('button', { name: '预览', exact: true }).click()
    await expect(preview.getByRole('heading', { name: '结尾标记' })).toBeVisible()
    expect(await page.evaluate(() => 'MATERIAL_EXECUTED' in window)).toBe(false)
    expect(external).toEqual([])
   }else if(scenario==='safe-source'||scenario==='large-text'){
-   const body=scenario==='safe-source'?'<script>window.MATERIAL_EXECUTED=true;fetch("https://invalid.example")</script><img src="https://invalid.example/x">':'字'.repeat(90000),file=join(root,scenario==='safe-source'?'active.html':'long.txt');await writeFile(file,body);const external:string[]=[];page.on('request',request=>{if(request.url().startsWith('https://invalid.example'))external.push(request.url())});await choose([file]);await panel.getByRole('button',{name:'选择文件导入',exact:true}).click();await resources.getByRole('button',{name:scenario==='safe-source'?/active\.html/:/long\.txt/}).click();const detail=resources.getByRole('article');if(scenario==='large-text'){await detail.getByRole('button',{name:'来源与记录'}).click();await detail.getByText('正文分段读取',{exact:true}).click();await detail.getByRole('button',{name:'读取选定正文'}).click();await expect(detail).toContainText('本段字节 [0, 12000)');await detail.getByRole('button',{name:'读取下一段正文'}).click();await expect(detail).toContainText('本段字节 [12000, 24000)')}else{await expect(detail).toContainText('<script>');expect(await page.evaluate(()=>(window as any).MATERIAL_EXECUTED)).toBeUndefined();expect(external).toEqual([])}
+   const body=scenario==='safe-source'?'<script>window.MATERIAL_EXECUTED=true;fetch("https://invalid.example")</script><img src="https://invalid.example/x">':'字'.repeat(90000),file=join(root,scenario==='safe-source'?'active.html':'long.txt');await writeFile(file,body);const external:string[]=[];page.on('request',request=>{if(request.url().startsWith('https://invalid.example'))external.push(request.url())});await choose([file]);await panel.getByRole('button',{name:'选择文件导入',exact:true}).click()
+   await current.click();await resources.getByRole('button',{name:scenario==='safe-source'?/active\.html/:/long\.txt/}).click()
+   if(scenario==='large-text'){await detail.getByRole('button',{name:'来源与记录'}).click();await detail.getByText('正文分段读取',{exact:true}).click();await detail.getByRole('button',{name:'读取选定正文'}).click();await expect(detail).toContainText('本段字节 [0, 12000)');await detail.getByRole('button',{name:'读取下一段正文'}).click();await expect(detail).toContainText('本段字节 [12000, 24000)')}else{await expect(detail).toContainText('<script>');expect(await page.evaluate(()=>(window as any).MATERIAL_EXECUTED)).toBeUndefined();expect(external).toEqual([])}
   }else if(scenario==='cancel'){
    const file=join(root,'cancel.txt');await writeFile(file,'x'.repeat(1024*1024));await choose([file]);
    await app.evaluate(async()=>{
@@ -60,11 +71,12 @@ for(const scenario of ['text-restart','files-partial-retry','safe-source','markd
    await panel.getByRole('button',{name:'选择文件导入',exact:true}).click();await expect(history).toContainText('1 项导入中');await history.click();await ops.locator('.material-operation-toggle').first().click();await expect(ops.getByRole('button',{name:'取消此项导入'})).toBeVisible();await ops.getByRole('button',{name:'取消此项导入'}).click();await expect(ops).toContainText('已取消');await expect(history).not.toContainText('项导入中');await page.waitForTimeout(1700);const rows=(await call({type:'material.list',task_id:task})).items;expect(rows).toHaveLength(1);expect(rows[0]).toMatchObject({state:'cancelled',resource:null});expect((await call({type:'task.query',task_id:task,query:{type:'list',input:{kind:'resource'}}})).items).toEqual([])
 
   }else if(scenario==='unsaved-input'){
-   await panel.getByLabel('添加为材料的文本').fill('不要丢失的文本');await page.getByRole('tab',{name:/内容/}).click();await expect(panel).toBeVisible();await expect(panel.getByLabel('添加为材料的文本')).toHaveValue('不要丢失的文本');await panel.getByRole('button',{name:'丢弃未导入文本'}).click();await page.getByRole('dialog',{name:'丢弃未导入文本'}).getByRole('button',{name:'取消',exact:true}).click();await expect(panel.getByLabel('添加为材料的文本')).toHaveValue('不要丢失的文本');await panel.getByRole('button',{name:'丢弃未导入文本'}).click();await page.getByRole('dialog',{name:'丢弃未导入文本'}).getByRole('button',{name:'确认丢弃',exact:true}).click();await expect(panel.getByLabel('添加为材料的文本')).toHaveValue('')
+   await panel.getByLabel('添加为材料的文本').fill('不要丢失的文本');await showTaskTools(page);await page.getByRole('tab',{name:'内容',exact:true}).click();await expect(panel).toBeVisible();await expect(panel.getByLabel('添加为材料的文本')).toHaveValue('不要丢失的文本');await panel.getByRole('button',{name:'丢弃未导入文本'}).click();await page.getByRole('dialog',{name:'丢弃未导入文本'}).getByRole('button',{name:'取消',exact:true}).click();await expect(panel.getByLabel('添加为材料的文本')).toHaveValue('不要丢失的文本');await panel.getByRole('button',{name:'丢弃未导入文本'}).click();await page.getByRole('dialog',{name:'丢弃未导入文本'}).getByRole('button',{name:'确认丢弃',exact:true}).click();await expect(panel.getByLabel('添加为材料的文本')).toHaveValue('')
   }else if(scenario==='internal-denied'){
-   const response=await page.evaluate(task=>window.pliuna.request({type:'material.internal.register',task_id:task,registration:{batch_id:`material-v2:${crypto.randomUUID()}`,expected_epoch:'fixture',workspace_generation:'fixture'},items:[{display_name:'forged',source:'file'}]}),task);expect(response).toMatchObject({ok:false,error:{code:'FORBIDDEN'}});await choose([]);await panel.getByRole('button',{name:'选择文件导入',exact:true}).click();expect((await call({type:'material.list',task_id:task})).items).toEqual([]);await panel.getByLabel('添加为材料的文本').fill('AFTER_NATIVE_CANCEL');await panel.getByRole('button',{name:'将文本保存为材料'}).click();await expect(resources.getByRole('button',{name:/文本材料/})).toBeVisible()
+   const response=await page.evaluate(task=>window.pliuna.request({type:'material.internal.register',task_id:task,registration:{batch_id:`material-v2:${crypto.randomUUID()}`,expected_epoch:'fixture',workspace_generation:'fixture'},items:[{display_name:'forged',source:'file'}]}),task);expect(response).toMatchObject({ok:false,error:{code:'FORBIDDEN'}});await choose([]);await panel.getByRole('button',{name:'选择文件导入',exact:true}).click();expect((await call({type:'material.list',task_id:task})).items).toEqual([]);await panel.getByLabel('添加为材料的文本').fill('AFTER_NATIVE_CANCEL');await panel.getByRole('button',{name:'将文本保存为材料'}).click();await expect(panel.getByLabel('添加为材料的文本')).toHaveValue('')
+   await current.click();await expect(resources.getByRole('button',{name:/文本材料/})).toBeVisible()
   }else{
-   await app.evaluate(({ipcMain})=>{const handlers=(ipcMain as any)._invokeHandlers,original=handlers.get('pliuna:request');handlers.set('pliuna:request',async(event:any,r:any)=>{const response=await original(event,r);return r.type==='material.text'&&response.ok?{ok:false,error:{code:'UNKNOWN_RESULT',message:'isolated lost response'}}:response})});await panel.getByLabel('添加为材料的文本').fill('UNKNOWN_RESULT_KEEP');await panel.getByRole('button',{name:'将文本保存为材料'}).click();await expect(panel.getByLabel('添加为材料的文本')).toHaveValue('UNKNOWN_RESULT_KEEP');await expect(ops).toContainText('已导入');await expect(panel.getByRole('button',{name:'将文本保存为材料'})).toBeEnabled();expect((await call({type:'material.list',task_id:task})).items).toHaveLength(1)
+   await app.evaluate(({ipcMain})=>{const handlers=(ipcMain as any)._invokeHandlers,original=handlers.get('pliuna:request');handlers.set('pliuna:request',async(event:any,r:any)=>{const response=await original(event,r);return r.type==='host.library.import'&&r.action==='text'&&response.ok?{ok:false,error:{code:'UNKNOWN_RESULT',message:'isolated lost response'}}:response})});await panel.getByLabel('添加为材料的文本').fill('UNKNOWN_RESULT_KEEP');await panel.getByRole('button',{name:'将文本保存为材料'}).click();await expect(panel.getByLabel('添加为材料的文本')).toHaveValue('UNKNOWN_RESULT_KEEP');await expect(ops).toContainText('已导入');await expect(panel.getByRole('button',{name:'将文本保存为材料'})).toBeEnabled();expect((await call({type:'material.list',task_id:task})).items).toHaveLength(1)
   }
   expect(errors).toEqual([])
  }finally{await closeIsolatedDesktop(app);await rm(root,{recursive:true,force:true})}
@@ -72,7 +84,7 @@ for(const scenario of ['text-restart','files-partial-retry','safe-source','markd
 
 test('material discard uses explicit in-app confirmation without browser dialog automation',async()=>{
  const root=await mkdtemp(join(tmpdir(),'pliuna-material-discard-'));const app=await electron.launch({executablePath:electronPath,args:['.'],env:{...process.env,ELECTRON_RUN_AS_NODE:'',ELECTRON_RENDERER_URL:'',PLIUNA_TEST_DATA:root}})
- try{const page=await app.firstWindow();await page.getByRole('button',{name:'创建第一个任务'}).click();await page.getByLabel('任务名称').fill('丢弃确认回归');await page.getByRole('button',{name:'创建任务',exact:true}).click();await page.getByRole('tab',{name:'材料',exact:true}).click();await page.getByRole('button',{name:'粘贴文本',exact:true}).click();const input=page.getByLabel('添加为材料的文本');await input.fill('确认前必须保留');await page.getByRole('tab',{name:/内容/}).click();await expect(input).toHaveValue('确认前必须保留');await page.getByRole('button',{name:'丢弃未导入文本'}).click();const dialog=page.getByRole('dialog',{name:'丢弃未导入文本'});await expect(dialog).toBeVisible({timeout:2000});await dialog.getByRole('button',{name:'取消',exact:true}).click();await expect(input).toHaveValue('确认前必须保留');await page.getByRole('button',{name:'丢弃未导入文本'}).click();await dialog.getByRole('button',{name:'确认丢弃',exact:true}).click();await expect(input).toHaveValue('');await page.waitForTimeout(1200);await expect(input).toHaveValue('');await page.getByRole('tab',{name:/内容/}).click();await expect(page.getByRole('region',{name:'材料导入'})).toHaveCount(0);const r=await page.evaluate(()=>window.pliuna.request({type:'host.tasks'}));expect(r.ok).toBe(true)
+ try{const page=await app.firstWindow();await page.getByRole('button',{name:'创建第一个任务'}).click();await page.getByLabel('任务名称').fill('丢弃确认回归');await page.getByRole('button',{name:'创建任务',exact:true}).click();await openWorkspaceTab(page, '材料');await page.getByRole('button',{name:'粘贴文本',exact:true}).click();const input=page.getByLabel('添加为材料的文本');await input.fill('确认前必须保留');await showTaskTools(page);await page.getByRole('tab',{name:'内容',exact:true}).click();await expect(input).toHaveValue('确认前必须保留');await page.getByRole('button',{name:'丢弃未导入文本'}).click();const dialog=page.getByRole('dialog',{name:'丢弃未导入文本'});await expect(dialog).toBeVisible({timeout:2000});await dialog.getByRole('button',{name:'取消',exact:true}).click();await expect(input).toHaveValue('确认前必须保留');await page.getByRole('button',{name:'丢弃未导入文本'}).click();await dialog.getByRole('button',{name:'确认丢弃',exact:true}).click();await expect(input).toHaveValue('');await page.waitForTimeout(1200);await expect(input).toHaveValue('');await openWorkspaceTab(page, '内容');await expect(page.getByRole('region',{name:'材料导入'})).toHaveCount(0);const r=await page.evaluate(()=>window.pliuna.request({type:'host.tasks'}));expect(r.ok).toBe(true)
  }finally{await closeIsolatedDesktop(app);await rm(root,{recursive:true,force:true})}
 })
 
@@ -84,7 +96,7 @@ test('an import transfers once when the utility registration reply arrives after
     await page.getByRole('button', { name: '创建第一个任务', exact: true }).click()
     await page.getByLabel('任务名称').fill('Delayed import registration')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
-    await page.getByRole('tab', { name: '材料', exact: true }).click()
+    await openWorkspaceTab(page, '材料')
     const tasks = await page.evaluate(sendTestRequest, { type: 'host.tasks' } as const)
     if (!tasks.ok) throw Error(tasks.error.code)
     const task_id = (tasks.data as { id: string }[])[0]!.id
@@ -107,7 +119,7 @@ test('an import transfers once when the utility registration reply arrives after
         return post.call(this, value, ...extra)
       }
       handlers.set('pliuna:request', (event: unknown, input: HostRequest) => {
-        if (input.type !== 'material.text') return invoke(event, input)
+        if (input.type !== 'host.library.import' || input.action !== 'text') return invoke(event, input)
         const timer = globalThis.setTimeout
         globalThis.setTimeout = ((fn: () => void, ms?: number, ...args: unknown[]) => timer(fn, ms === deadline ? 5 : ms, ...args)) as typeof setTimeout
         try { return invoke(event, input) } finally { globalThis.setTimeout = timer }
@@ -155,10 +167,11 @@ test('deleting a material excludes it from new requests and preserves existing r
     const task_id = (await call<{ id: string }[]>({ type: 'host.tasks' }))[0]!.id
     const source = join(root, '待删.txt'), kept = join(root, '保留.txt')
     await Promise.all([writeFile(source, 'HISTORICAL MATERIAL'), writeFile(kept, 'ACTIVE MATERIAL')])
-    await page.getByRole('tab', { name: '材料', exact: true }).click()
+    await openWorkspaceTab(page, '材料')
     await expect(page.getByRole('region', { name: '材料导入' })).toBeVisible()
     await app.evaluate(({ dialog }, paths) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: paths }) }, [source, kept])
     await page.getByRole('button', { name: '选择文件导入', exact: true }).click()
+    await page.getByRole('button', { name: '当前任务', exact: true }).click()
     const row = page.getByRole('group', { name: '待删.txt', exact: true })
     await expect(row).toBeVisible()
     await expect(page.getByRole('group', { name: '保留.txt', exact: true })).toBeVisible()
@@ -172,17 +185,21 @@ test('deleting a material excludes it from new requests and preserves existing r
     const submit = { type: 'request.submit' as const, task_id, text: '材料范围验收', model_config_id: modelId, resource_ids: [], import_ids: [] }
     const before = await call<{ request_id: string; materials: { id: string }[] }>({ ...submit, resource_ids: [resource_id] })
     expect(before.materials.map(value => value.id)).toContain(resource_id)
-    await expectLatestLearningRun(page, 'completed')
+    const expectCompleted = async (request_id: string) => {
+      await expect.poll(async () => (await call<{ run_state: string }>({ type: 'request.status', task_id, request_id })).run_state).toBe('completed')
+    }
+    await expectCompleted(before.request_id)
     expect(visibleToModel).toEqual([['待删.txt']])
 
     await row.getByRole('button', { name: /待删\.txt/ }).click()
     await expect(page.getByRole('region', { name: '材料正文' })).toContainText('HISTORICAL MATERIAL')
-    await row.getByRole('button', { name: '删除', exact: true }).click()
-    const confirm = page.getByRole('dialog', { name: '删除材料' })
-    await expect(confirm.getByText('待删.txt', { exact: true })).toBeVisible()
+    await page.keyboard.press('Escape')
+    await row.getByRole('button', { name: '删除资料', exact: true }).click()
+    const confirm = page.getByRole('dialog', { name: '删除资料' })
+    await expect(confirm.getByRole('heading')).toContainText('待删.txt')
     await confirm.getByRole('button', { name: '取消', exact: true }).click()
     await expect(row).toBeVisible()
-    await row.getByRole('button', { name: '删除', exact: true }).click()
+    await row.getByRole('button', { name: '删除资料', exact: true }).click()
     await confirm.getByRole('button', { name: '确认删除', exact: true }).click()
     await expect(row).toHaveCount(0)
     await expect(page.getByRole('region', { name: '材料正文' })).toHaveCount(0)
@@ -190,16 +207,22 @@ test('deleting a material excludes it from new requests and preserves existing r
     expect(await textNames()).toEqual(['保留.txt'])
     const original = await call<{ materials: { id: string; state: string }[] }>({ type: 'request.status', task_id, request_id: before.request_id })
     expect(original.materials).toMatchObject([{ id: resource_id, state: 'removed' }])
-    await call(submit)
-    await expectLatestLearningRun(page, 'completed')
+    await expectCompleted((await call<{ request_id: string }>(submit)).request_id)
     expect(visibleToModel).toEqual([['待删.txt'], ['保留.txt']])
     await expect(page.getByRole('button', { name: /导入记录/ })).toBeVisible()
     await page.getByRole('button', { name: /导入记录/ }).click()
     await expect(page.getByRole('region', { name: '导入操作' }).getByRole('button', { name: /待删\.txt.*已删除/ })).toBeVisible()
 
-    for (const selection of [{ resource_ids: [resource_id] }, { import_ids: [item.operation_id] }]) {
-      expect(await call({ ...submit, ...selection })).toMatchObject({ materials: [{ id: resource_id, state: 'removed' }] })
-      await expectLatestLearningRun(page, 'completed')
+    const selections = [{ resource_ids: [resource_id] }, { import_ids: [item.operation_id] }]
+    for (const selection of selections) {
+      expect(await request({ ...submit, ...selection })).toMatchObject({ ok: false, error: { code: 'REQUEST_MATERIAL_UNAVAILABLE' } })
+    }
+    expect(visibleToModel).toEqual([['待删.txt'], ['保留.txt']])
+    expect(await call(remove)).toMatchObject({ removed: true })
+    for (const selection of selections) {
+      const removed = await call<{ request_id: string }>({ ...submit, ...selection })
+      expect(removed).toMatchObject({ materials: [{ id: resource_id, state: 'removed' }] })
+      await expectCompleted(removed.request_id)
       expect(visibleToModel.at(-1)).toEqual([])
     }
     expect(await call(remove)).toMatchObject({ removed: true })

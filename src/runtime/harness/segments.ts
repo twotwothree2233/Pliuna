@@ -106,6 +106,9 @@ export class SegmentLedger {
       this.qualify(run, work, attempt)
       if (!this.db.prepare('UPDATE harness_attempts SET dispatched=1 WHERE id=? AND dispatched=0').run(attempt.id).changes)
         fail('HARNESS_ATTEMPT_DISPATCHED', 'The same attempt cannot be dispatched twice')
+      this.db.prepare(`INSERT INTO harness_events(run_id,kind,ref_id,created_at)
+        SELECT run_id,?,id,? FROM harness_attempts WHERE id=? AND resource='model'`)
+        .run(attempt.reviewing ? 'approval.requested' : 'model.requested', this.clock(), attempt.id)
     }).immediate()
   }
 

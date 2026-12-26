@@ -5,7 +5,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic } from '../helpers/model-server'
+import { currentInput, modelServer, synthetic } from '../helpers/model-server'
 import { enableDesktopDemoPlugin, serveMutation, submitDesktopMutation, type FixtureMutation } from '../helpers/desktop-plugin'
 import type { Snapshot } from '../../src/shared/types'
 const electronPath: string = createRequire(import.meta.url)('electron')
@@ -17,7 +17,7 @@ test('versioned data references: stale navigation, blocked removal, unlink/deny/
   const mutations = new Map<string, FixtureMutation>()
   const server = await modelServer(({ body }, res) => {
     if (synthetic(body, res)) return
-    const request = body.messages.findLast((m: { role: string }) => m.role === 'user').content
+    const request = currentInput(body.messages)
     return serveMutation(body, res, mutations.get(request)!)
   })
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-reference-desktop-'))

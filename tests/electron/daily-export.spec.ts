@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import type { LearningFragment, LearningMaterialPage } from '../../src/shared/learning-presentation'
 import type { PracticeReceipt, PracticeState } from '../../src/shared/learning-practice'
-import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { currentInput, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
 
@@ -16,19 +16,24 @@ test('daily learning keeps the lesson, local edit and exact practice receipt aft
   let edit: { documentId: string; version: string; blockId: string }
   const server = await modelServer(({ body }, response) => {
     if (synthetic(body, response)) return
-    const last = body.messages.at(-1)
+    const tail = body.messages.at(-1)
+    const last = tail.role === 'tool' ? tail : {content:currentInput(body.messages)}
+    if (process.env.PLIUNA_SKILL_LOADING === 'progressive' && (last.content === create || last.content === revise)) {
+      const group = last.content === create ? 'authoring' : 'editing'
+      return toolStream(response, 'load_skill', { id: 'builtin:lecture', groups: [group] }, '', `daily-${group}`)
+    }
     if (last.tool_call_id === 'daily-material') return toolStream(response, 'finish_work', {})
     if (last.tool_call_id === 'daily-read') {
       expect(JSON.parse(last.content).data.source.blockId).toBe(edit.blockId)
       return toolStream(response, 'content_submit', { documentId: edit.documentId, version: edit.version,
         edits: [{ type: 'replace', blockId: edit.blockId, body: '## Compare the ratios\n\nUse a common denominator.' }] }, '', 'daily-edit')
     }
-    if (last.role === 'tool') return textStream(response, '')
+    if (last.role === 'tool' && !['daily-authoring', 'daily-editing'].includes(last.tool_call_id)) return textStream(response, '')
     if (body.messages.some((item: { content?: string }) => item.content?.startsWith('{"original_question"'))) {
       return toolStream(response, 'deliver_learning_reply', { delivery: 'practice_feedback', text: 'You compared equal sized parts.' }, '', 'daily-feedback')
     }
-    if (last.content === revise) return toolStream(response, 'content_read', edit, '', 'daily-read')
-    if (last.content === create) return toolStream(response, 'publish_learning_material', { title, blocks: [
+    if (last.content === revise || last.tool_call_id === 'daily-editing') return toolStream(response, 'content_read', edit, '', 'daily-read')
+    if (last.content === create || last.tool_call_id === 'daily-authoring') return toolStream(response, 'publish_learning_material', { title, blocks: [
       { kind: 'markdown', text: '## Read the ratios\n\nStart with two fractions.' },
       { kind: 'markdown', text: '## Compare the ratios\n\nCompare their values.' },
       { kind: 'exercise', label: 'Daily check', question: 'Which is larger, 1/2 or 1/3?', choices: ['1/2', '1/3'] },
@@ -48,7 +53,7 @@ test('daily learning keeps the lesson, local edit and exact practice receipt aft
     await call({ type: 'model.configure', configuration: { id: 'daily', base_url: server.url, wire_model_id: 'wire', context_tokens: 48000, compatibility_profile: 'chat-max-tokens' }, api_key: 'synthetic', confirm_memory_only: true })
     await call({ type: 'model.test', model_id: 'daily', role: 'main', confirm_cost: true })
     const task_id = (await call<{ task: { id: string } }>({ type: 'task.create', title: title + ' workspace' })).task.id
-    const open = () => page.getByRole('button', { name: /Daily ratios workspace/ }).click()
+    const open = () => page.locator('button.task-row').filter({ hasText: 'Daily ratios workspace' }).click()
     await page.reload(); await open()
     const submit = async (text: string) => {
       const request_key = randomUUID()

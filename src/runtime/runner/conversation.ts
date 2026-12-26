@@ -65,6 +65,8 @@ const tailBytes = 256 * 1024, tailCount = 64, navigationBytes = 64 * 1024
 interface ConversationRow { id: string; sequence: number; kind: string; bytes: number; payload_json: string | null; request_id: string | null }
 const safePayload = (alias: string) => `CASE WHEN json_valid(${alias}.payload_json) THEN ${alias}.payload_json ELSE '{}' END`
 const payload = safePayload('r')
+export const retainedHistory = `(r.task_id,r.id) NOT IN (SELECT cleared.task_id,hidden.value FROM records cleared, json_each(cleared.payload_json,'$.messages') hidden
+  WHERE cleared.kind='conversation.cleared' AND hidden.type='text')`
 export function confirmedHarnessAnswerSql(record: string): string {
   const body = safePayload(record)
   return `(${record}.kind='harness.answer' AND json_type(${body},'$.text')='text'
@@ -144,7 +146,7 @@ function rows(db: Database.Database, task: string, through: number): Conversatio
     CASE WHEN length(CAST(r.payload_json AS BLOB))<=${recordBytes} THEN r.payload_json END AS payload_json,
     COALESCE(json_extract(${payload},'$.request_id'),json_extract(${payload},'$.runner_input.request_id'),
       (SELECT request_id FROM runs WHERE task_id=r.task_id AND id=json_extract(${payload},'$.run_id'))) AS request_id
-    FROM records r WHERE r.task_id=@task AND r.sequence<=@through AND (${kinds})
+    FROM records r WHERE r.task_id=@task AND r.sequence<=@through AND (${kinds}) AND ${retainedHistory}
     ORDER BY r.sequence DESC LIMIT ${recordCount + 1}`).all({ task, through }) as ConversationRow[]
 }
 function originalMessage(row: ConversationRow, task: string): ChatMessage | null {

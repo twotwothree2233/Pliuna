@@ -1,3 +1,4 @@
+import { showTaskTools } from '../helpers/workspace-ui'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { cp, mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
@@ -30,7 +31,8 @@ test('keeps preflight responsive, cancels safely, saves a full document and forg
     const task = sample.task, initial = await call({ type: 'task.snapshot', task_id: task }), view = initial.views[0], selection = { task_id: task, answer_ids: [], view_ids: sample.views, expected_revision: initial.surface.revision }
     // New synthetic credentials are never configured; no model endpoint is involved.
     expect(await call({ type: 'model.list' })).toMatchObject({ models: [] })
-    await page.getByRole('button', { name: /Async export acceptance synthetic/ }).click()
+    await page.locator('.task-row').filter({ hasText: 'Async export acceptance synthetic' }).click()
+    await showTaskTools(page)
     await page.getByRole('button', { name: '导出内容', exact: true }).click()
     const ui: number[] = []
     for (let i = 0; i < 20; i++) {

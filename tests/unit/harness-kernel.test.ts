@@ -15,6 +15,7 @@ import { delegatedInput, workQuestionTools, workTools } from '../../src/runtime/
 import { operationStatusTool } from '../../src/runtime/harness/operation-tools'
 import { executionFlow } from '../../src/runtime/harness/execution-flow'
 import { harnessCursor, harnessEvents, harnessRunProjection, harnessTaskProjection } from '../../src/runtime/harness/projection'
+import { runTimeline } from '../../src/runtime/run-activity'
 import type { FlowDetail, FlowResult } from '../../src/shared/execution-flow'
 import type { ToolResultRef } from '../../src/runtime/harness/tool-contract'
 import { ContractError, structuredError } from '../../src/shared/validation'
@@ -268,6 +269,22 @@ function admission(task: string, variant: HarnessVariant) {
   return { taskId: task, requestId: `request-${task}`, inputRecordId: `record-${task}`, requestKey: 'same-client-key',
     engine: 'harness' as const, targetId: 'new', generation: 1, variant: variant.identity }
 }
+
+it('pages the complete work timeline in cursor order without exposing internal references', () => {
+  const db = database(); upgradeCandidate(db)
+  const kernel = new HarnessKernel(db, [dialogue])
+  const run = kernel.accept(admission('a', dialogue))
+  const insert = db.prepare("INSERT INTO harness_events(run_id,kind,ref_id,created_at) VALUES (?,'model.requested','internal-reference',?)")
+  for (let index = 0; index < 135; index++) insert.run(run.id, index)
+  const first = runTimeline(db, 'a', run.id, 0)
+  expect(first.next).toBe(first.items.at(-1)?.cursor)
+  const second = runTimeline(db, 'a', run.id, first.next!)
+  expect(second.next).toBeNull()
+  const items = [...first.items, ...second.items]
+  expect(items.map(step => step.created_at)).toEqual(Array.from({ length:135 }, (_, index) => index))
+  expect(JSON.stringify(items)).not.toContain('internal-reference')
+  expect(runTimeline(db, 'b', run.id, 0)).toEqual({ items:[], next:null })
+})
 
 it('projects different Harness variants and keeps each task and variant event stream isolated', () => {
   const db = database(); upgradeCandidate(db)

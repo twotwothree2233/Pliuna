@@ -23,8 +23,9 @@ it('real inspector SIGKILL preserves business/control/resource facts and allows 
     let errors='';child.stderr!.on('data',data=>{errors+=data});const exit=once(child,'exit')
     await new Promise<void>((resolve,reject)=>{const timer=setTimeout(()=>reject(Error('inspector boundary timeout: '+errors)),10000);child!.once('message',()=>{clearTimeout(timer);resolve()});child!.once('exit',()=>{clearTimeout(timer);reject(Error(errors))})})
     child.kill('SIGKILL');await exit
-    expect(files.map(file=>fs.readFileSync(join(root,file)))).toEqual(before);expect(fs.readFileSync(join(root,'resources',id))).toEqual(body)
-    const result=await inspectStorage(root,{scope:'resources'},()=>{});expect(result.complete).toBe(true);expect(result.items[0].state).toBe('verified');expect(files.map(file=>fs.readFileSync(join(root,file)))).toEqual(before)
+    const unchanged = () => files.forEach((file,index) => expect(fs.readFileSync(join(root,file)).equals(before[index]!),file).toBe(true))
+    unchanged();expect(fs.readFileSync(join(root,'resources',id)).equals(body)).toBe(true)
+    const result=await inspectStorage(root,{scope:'resources'},()=>{});expect(result.complete).toBe(true);expect(result.items[0].state).toBe('verified');unchanged()
   } finally {
     if(child?.exitCode===null&&child.signalCode===null){const exited=once(child,'exit');child.kill('SIGKILL');await exited}
     fs.rmSync(root,{recursive:true,force:true});fs.rmSync(working,{recursive:true,force:true})

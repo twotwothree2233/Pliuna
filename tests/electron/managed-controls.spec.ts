@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { managedControls } from '../helpers/managed-controls'
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 const electronPath: string = createRequire(import.meta.url)('electron')
 
 test('declared controls: local interactions, field-isolated answers and offline restart', async () => {
@@ -29,7 +30,7 @@ test('declared controls: local interactions, field-isolated answers and offline 
     const task = (await call({ type: 'host.tasks' }))[0]
     await call({ type: 'request.submit', task_id: task.id, request_key: randomUUID(), text: 'Publish controls', model_config_id: 'controls', resource_ids: [], import_ids: [] })
     await expect(page.getByText('CONTROLS_READY', { exact: true })).toBeVisible()
-    await page.getByRole('tab', { name: '内容', exact: true }).click()
+    await openWorkspaceTab(page, '内容')
     const count = server.exchanges.length
     const view = page.locator('.managed')
     await expect(view.getByText('Local details', { exact: true })).toBeHidden()
@@ -45,7 +46,10 @@ test('declared controls: local interactions, field-isolated answers and offline 
     await expect(view.getByLabel('Radio A', { exact: true })).not.toBeChecked()
     await view.getByLabel('Range', { exact: true }).fill('7')
     await expect(view.locator('[id$="-range-text"]')).toHaveText('7')
-    await view.getByLabel('Note', { exact: true }).fill('separate note')
+    const note = view.getByLabel('Note', { exact: true })
+    await note.pressSequentially('jk/?')
+    await expect(note).toHaveValue('jk/?')
+    await note.fill('separate note')
     await expect(view.getByRole('status')).toHaveText('已保存')
     expect(server.exchanges).toHaveLength(count)
     await view.getByRole('button', { name: 'Submit choices', exact: true }).click()
@@ -61,7 +65,7 @@ test('declared controls: local interactions, field-isolated answers and offline 
     await expect(view.getByRole('status')).toContainText('提交成功')
     await app.close(); app = await launch(); page = await app.firstWindow()
     await page.getByRole('button', { name: /Declared controls/ }).click()
-    await page.getByRole('tab', { name: '内容', exact: true }).click()
+    await openWorkspaceTab(page, '内容')
     await expect(page.getByLabel('Choice', { exact: true })).toHaveValue('b')
     await expect(page.getByLabel('Multiple', { exact: true })).toHaveValues(['x', 'y'])
     await expect(page.getByLabel('Radio B', { exact: true })).toBeChecked()

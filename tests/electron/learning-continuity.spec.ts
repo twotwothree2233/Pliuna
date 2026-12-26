@@ -1,3 +1,5 @@
+import { inspectRequest } from '../helpers/agent-ui'
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { createHash, randomUUID } from 'node:crypto'
@@ -125,9 +127,7 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     await page!.getByLabel('任务名称').fill('接续与回执验收')
     await page!.getByRole('button', { name: '创建任务', exact: true }).click()
     task = (await call<{ id: string }[]>({ type: 'host.tasks' }))[0]!.id
-    await agent().getByRole('button', { name: '开始辅导' }).click()
-    await agent().getByLabel('想从哪里开始？').fill(topic)
-    await agent().getByRole('button', { name: '发送消息' }).click()
+    await submit(topic, { learning_guidance: { kind: 'new', mode: 'explain' } })
     await expect(content()).toContainText(original)
     expect((await call<Snapshot>({ type: 'task.snapshot', task_id: task })).views).toEqual([])
     const object_id = (await dueNow()).id
@@ -300,7 +300,7 @@ test('chat tutoring restores its review and exact form feedback after lost recei
           await panel().getByRole('button', { name: '核对原操作' }).click()
           await expect.poll(() => pending).toBe(true)
           await panel().getByRole('button', { name: '关闭弹窗' }).click()
-          await page.locator('#tab-resources').click()
+          await openWorkspaceTab(page, '材料')
         } finally { release() }
         await openPanel()
         await expect(panel().getByRole('button', { name: '核对原操作' })).toBeEnabled()
@@ -326,9 +326,7 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     await panel().getByRole('button', { name: '关闭弹窗' }).click()
 
     const secondDraft = await draft(response, firstDraft.state_revision)
-    await page.getByRole('tab', { name: '执行流程', exact: true }).click()
-    const row = page.locator(`[data-flow-request="${parked.request_id}"]`), expand = row.locator('[data-flow-control="expand"]')
-    if (await expand.getAttribute('aria-expanded') !== 'true') await expand.click()
+    const row = await inspectRequest(page, parked.request_id)
     await row.getByRole('button', { name: '打开原练习', exact: true }).click()
     await expect(page.getByLabel('你的想法')).toHaveValue(response)
     const answers: Extract<HostRequest, { type: 'answer.submit' }>[] = []
@@ -404,7 +402,7 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     const exercise = page.locator('#learning-panel').getByRole('region', { name: '变式练习' })
     await expect(exercise).toContainText(transfer)
     expect((await catalog()).materials.map(entry => entry.document_id)).toEqual([material.document_id])
-    await page.locator('#tab-surface').click()
+    await openWorkspaceTab(page, '内容')
     let releaseSave!: () => void
     const saved = new Promise<void>(resolve => { releaseSave = resolve })
     await page.route('**/_pliuna/request', async route => {

@@ -1,3 +1,4 @@
+import { inspectRequest } from '../helpers/agent-ui'
 import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { randomUUID } from 'node:crypto'
@@ -186,14 +187,10 @@ test('reconciles the original plugin receipt through desktop and agent after pro
     const openTask = async (from: Page) => {
       const task = from.getByRole('button', { name: /Plugin receipt task/ }).first()
       await task.click()
-      await from.getByRole('tab', { name: '执行流程', exact: true }).click()
     }
     const openPending = async (requestId: string, from = page) => {
       await openTask(from)
-      const row = from.locator(`[data-flow-request="${requestId}"]`)
-      const expand = row.locator('[data-flow-control="expand"]')
-      await expect(expand).toBeVisible()
-      if (await expand.getAttribute('aria-expanded') !== 'true') await expand.click()
+      const row = await inspectRequest(from, requestId)
       await row.getByRole('button', { name: '查看原操作', exact: true }).last().click()
       return from.getByRole('dialog', { name: '原操作结果' })
     }

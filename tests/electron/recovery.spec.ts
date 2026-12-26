@@ -8,7 +8,8 @@ import { tmpdir } from 'node:os'
 import { createRequire } from 'node:module'
 import type { MaterialActivity, MaterialRegistration, Snapshot } from '../../src/shared/types'
 import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
-import { openTaskRecords } from '../helpers/workspace-ui'
+import { openTaskRecords, openWorkspaceTab, showTaskTools } from '../helpers/workspace-ui'
+import { openAttachments } from '../helpers/agent-ui'
 const electronPath: string = createRequire(import.meta.url)('electron')
 
 for (const boundary of ['answer-before', 'answer-after', 'feedback-before', 'feedback-after'] as const) {
@@ -39,7 +40,7 @@ for (const boundary of ['answer-before', 'answer-after', 'feedback-before', 'fee
       await page.locator('.task-row').filter({ hasText: title }).click()
       const { request_id } = await call<{ request_id: string }>({ type: 'request.submit', task_id, text: 'Publish a managed question.', model_config_id: model, resource_ids: [], import_ids: [] })
       await expect.poll(() => call({ type: 'request.status', task_id, request_id })).toMatchObject({ run_state: 'completed' })
-      await page.getByRole('tab', { name: '内容', exact: true }).click()
+      await openWorkspaceTab(page, '内容')
       await page.getByLabel('你的想法').fill('Saved response before interruption.')
       await expect(page.locator('.managed').getByRole('status')).toHaveText('已保存')
       const submit = page.getByRole('button', { name: '提交答案', exact: true })
@@ -65,7 +66,6 @@ for (const boundary of ['answer-before', 'answer-after', 'feedback-before', 'fee
       const status = () => call<import('../../src/shared/types').LearningFormFeedbackStatus>({ type: 'host.learning.form-feedback.status', task_id, answer_id: answerId })
       if (feedback) {
         await openTaskRecords(page, '作答记录'); await page.getByText('第 1 次提交', { exact: true }).click()
-        page.once('dialog', dialog => dialog.accept())
         await page.getByRole('button', { name: '基于已保存作答继续' }).click()
         await expect.poll(() => providerEntered).toBe(true)
         await expect.poll(async () => !!(await status()).feedback).toBe(committed)
@@ -139,9 +139,9 @@ test('keeps only the managed form identity and original key through restart', as
     const legacy = `pliuna.learning.submission.v4:${JSON.stringify([snapshot.workspace_generation, task_id, ['managed-form', view.id, form, view.revision]])}`
     const slot = `pliuna.learning.managed-answer.v2:${JSON.stringify([snapshot.workspace_generation, task_id, ['managed-form', view.id, form, view.revision]])}`
     await page.evaluate(legacy => localStorage.setItem(legacy, crypto.randomUUID()), legacy)
-    const content = () => page.getByRole('tab', { name: '内容', exact: true }).click()
+    const content = () => openWorkspaceTab(page, '内容')
     const lookup = () => page.getByRole('button', { name: '查询已保存作答状态' })
-    await page.getByRole('tab', { name: '材料', exact: true }).click(); await content()
+    await openWorkspaceTab(page, '材料'); await content()
     await expect(lookup()).toHaveCount(0)
     await app.evaluate(({ ipcMain }) => {
       const handlers = (ipcMain as any)._invokeHandlers, original = handlers.get('pliuna:request')
@@ -160,9 +160,9 @@ test('keeps only the managed form identity and original key through restart', as
     const originalKey = await app.evaluate(({ ipcMain }) => (ipcMain as { formKey?: string }).formKey)
     expect(typeof originalKey).toBe('string')
     expect(await page.evaluate(() => Object.entries(localStorage).filter(([key]) => key.startsWith('pliuna.learning.managed-answer.v2:') && key.includes('managed-form')))).toEqual([[slot, originalKey]])
-    await page.getByRole('tab', { name: '材料', exact: true }).click(); await content()
+    await openWorkspaceTab(page, '材料'); await content()
     await expect(page.getByRole('button', { name: '用原内容重试' })).toBeEnabled()
-    await page.getByRole('tab', { name: '材料', exact: true }).click()
+    await openWorkspaceTab(page, '材料')
     await app.close(); app = await launch(); page = await app.firstWindow()
     await page.locator('.task-row').filter({ hasText: '原交卷重启' }).click()
     await expect(lookup()).toBeEnabled(); await expect(page.getByRole('button', { name: '放弃原提交' })).toBeEnabled()
@@ -222,9 +222,8 @@ for (const scenario of ['save-cancel-replace-delete', 'input-conflict', 'save-fa
     await page.getByRole('button', { name: '提交答案', exact: true }).click()
     if (scenario === 'answer-unknown') {
       await expect(page.locator('.managed').getByRole('alert').filter({ hasText: '答案提交结果未知' })).toBeVisible()
-      await page.getByRole('tab', { name: '记录', exact: true }).click()
-      await expect(page.getByRole('tab', { name: '记录', exact: true })).toHaveAttribute('aria-selected', 'true')
-      await page.getByRole('tab', { name: '内容', exact: true }).click()
+      await openWorkspaceTab(page, '记录')
+      await openWorkspaceTab(page, '内容')
       await expect(page.getByRole('button', { name: '用原内容重试', exact: true })).toBeEnabled()
       await openSettings(page, '存储与恢复')
       const modal = page.getByRole('dialog', { name: '应用设置', exact: true }); await modal.getByRole('button', { name: '创建一致性恢复点', exact: true }).click()
@@ -249,17 +248,10 @@ for (const scenario of ['save-cancel-replace-delete', 'input-conflict', 'save-fa
       await expect(page.getByLabel('你的想法')).toHaveValue('必须保留的冲突输入')
       expect((await inspect()).control.active).toBeNull()
       const status = await page.evaluate(() => window.pliuna.request({ type: 'maintenance.status' })); expect(status.ok && (status.data as any).phase).toBe('idle')
-      // Avoid the intentional unsaved-input close veto in this isolated negative test only.
       await panel.getByRole('button', { name: /^返回工作台/ }).click()
-      const confirmed = new Promise<void>((resolve, reject) => page.once('dialog', d => { d.accept().then(resolve, reject) }))
-      await page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }).click(); await confirmed
+      await page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }).click()
       await expect(page.getByLabel('你的想法')).toHaveValue('已保存答案')
     } else {
-      page.once('dialog', d => d.dismiss())
-      // Same event turn beats draft debounce and tests maintenance's explicit save barrier.
-      await page.getByLabel('你的想法').evaluate(element => { const input = element as HTMLTextAreaElement; input.value = '屏障保存的输入'; input.dispatchEvent(new Event('input', { bubbles: true })); Array.from(document.querySelectorAll('button')).find(b => b.textContent === '创建一致性恢复点')!.click() })
-      await expect(button).toBeEnabled(); expect((await inspect()).control.active).toBeNull(); expect(JSON.parse((await inspect()).drafts[0].draft_json).response).toBe('屏障保存的输入')
-      await expect(page.getByLabel('你的想法')).toHaveValue('屏障保存的输入'); await expect(page.getByLabel('想从哪里开始？')).toHaveValue('不应自动发送的草稿')
       if (scenario === 'unknown-result') await app.evaluate(({ ipcMain }) => {
         const handlers = (ipcMain as any)._invokeHandlers, original = handlers.get('pliuna:request')
         let lost = false
@@ -270,17 +262,19 @@ for (const scenario of ['save-cancel-replace-delete', 'input-conflict', 'save-fa
           return result
         })
       })
-      page.once('dialog', d => d.accept()); await button.click(); await expect(panel.getByRole('button', { name: '创建新点并替换旧点', exact: true })).toBeEnabled()
+      await page.getByLabel('你的想法').evaluate(element => { const input = element as HTMLTextAreaElement; input.value = '屏障保存的输入'; input.dispatchEvent(new Event('input', { bubbles: true })); Array.from(document.querySelectorAll('button')).find(button => button.textContent === '创建一致性恢复点')!.click() })
+      await expect(panel.getByRole('button', { name: '创建新点并替换旧点', exact: true })).toBeEnabled()
+      await expect(page.getByLabel('你的想法')).toHaveValue('屏障保存的输入'); await expect(page.getByLabel('想从哪里开始？')).toHaveValue('不应自动发送的草稿')
       if (scenario === 'unknown-result') { await expect(panel.getByRole('alert')).toContainText('UNKNOWN_RESULT'); expect((await inspect()).control.retired).toHaveLength(0) }
       const first = await inspect(true); expect(first.answers).toBe(1); expect(first.actions).toEqual(before.actions); expect(JSON.parse(first.drafts[0].draft_json).response).toBe('屏障保存的输入')
-      page.once('dialog', d => d.dismiss()); await panel.getByRole('button', { name: '创建新点并替换旧点' }).click(); expect((await inspect()).control.active.id).toBe(first.control.active.id)
-      page.once('dialog', d => d.accept()); await panel.getByRole('button', { name: '创建新点并替换旧点' }).click(); await expect(panel.getByRole('button', { name: '创建新点并替换旧点' })).toBeEnabled()
+      await panel.getByRole('button', { name: '创建新点并替换旧点' }).click(); await expect(panel.getByRole('button', { name: '创建新点并替换旧点' })).toBeEnabled()
       const next = await inspect(); expect(next.control.active.id).not.toBe(first.control.active.id); expect(next.control.retired).toContain(first.control.active.id)
       await panel.getByRole('button', { name: /^返回工作台/ }).click()
       await app.close(); app = await launch(); page = await app.firstWindow(); page.on('pageerror', e => errors.push(e.message))
-      await page.getByRole('button', { name: /维护输入验收/ }).click(); await page.getByRole('tab', { name: '内容', exact: true }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('屏障保存的输入')
+      await page.getByRole('button', { name: /维护输入验收/ }).click(); await openWorkspaceTab(page, '内容'); await expect(page.getByLabel('你的想法')).toHaveValue('屏障保存的输入')
       expect((await inspect()).control.active.id).toBe(next.control.active.id)
       let confirmations = 0; page.on('dialog', async d => { confirmations++; if (confirmations === 2) await d.dismiss(); else await d.accept() })
+      await showTaskTools(page)
       await page.getByLabel('任务管理', { exact: true }).click()
       await page.getByRole('button', { name: '删除', exact: true }).click(); await expect(page.getByRole('button', { name: '删除', exact: true })).toBeEnabled(); expect((await inspect()).control.active.id).toBe(next.control.active.id)
       page.removeAllListeners('dialog'); page.on('dialog', d => d.accept())
@@ -314,8 +308,17 @@ test('cancels and confirms deletion of a task protected by an unavailable recove
     const status = () => call({ type: 'material.status', task_id, operation_id: items[0].operation_id })
     await expect.poll(async () => (await status()).state).toBe('success')
     const { resource } = await status()
-    const { reservation } = await call({ type: 'maintenance.begin' })
-    const { active } = await call({ type: 'maintenance.create', token: reservation.token, inputs_saved: true, replace_id: null })
+    let token: string | undefined
+    await expect.poll(async () => {
+      const result = await page.evaluate(sendTestRequest, { type: 'maintenance.begin' } as const)
+      if (!result.ok) {
+        if (result.error.code === 'MAINTENANCE_EXECUTION_ACTIVE') return false
+        throw Error(result.error.code)
+      }
+      token = (result.data as { reservation: { token: string } }).reservation.token
+      return true
+    }).toBe(true)
+    const { active } = await call({ type: 'maintenance.create', token: token!, inputs_saved: true, replace_id: null })
     await app.evaluate((_electron, { directory, id }) => {
       const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3')
       const copy = new Database(`${directory}/recovery/${id}.sqlite`)
@@ -323,7 +326,7 @@ test('cancels and confirms deletion of a task protected by an unavailable recove
       copy.close()
     }, { directory, id: active.id })
     await app.close(); app = await launch(); page = await app.firstWindow()
-    await page.getByRole('button', { name: /Task protected by retained point/ }).click()
+    await page.locator('.task-row').filter({ hasText: 'Task protected by retained point' }).click()
     expect(await call({ type: 'maintenance.status' })).toMatchObject({ active: null, restore_enabled: false, protected_point: { id: active.id, task_ids: expect.arrayContaining([task_id]) } })
     const { reservation: rejected } = await call({ type: 'maintenance.begin' })
     const restoreInput: HostRequest = { type: 'maintenance.restore', token: rejected.token, point_id: active.id,
@@ -331,6 +334,7 @@ test('cancels and confirms deletion of a task protected by an unavailable recove
     const restore = await page.evaluate(sendTestRequest, restoreInput)
     expect(restore).toMatchObject({ ok: false, error: { code: 'SCHEMA_VERSION' } })
     await call({ type: 'maintenance.cancel', token: rejected.token })
+    await showTaskTools(page)
     await page.getByLabel('任务管理', { exact: true }).click()
     let count = 0
     page.on('dialog', d => ++count === 2 ? d.dismiss() : d.accept())
@@ -362,6 +366,12 @@ for (const entry of ['composer', 'library'] as const) test(`checks material writ
     const { items } = await call({ type: 'material.text', task_id: task.id, display_name: 'Saved reference', text: 'Only pick the existing material.' })
     await expect.poll(() => call({ type: 'material.status', task_id: task.id, operation_id: items[0].operation_id })).toMatchObject({ state: 'success' })
     await page.locator('.task-row').filter({ hasText: 'Material maintenance preflight' }).click()
+    if (await page.locator('.shell').count()) {
+      await openSettings(page, '外观')
+      await page.getByRole('dialog').getByRole('button', { name: '通用' }).click()
+      await page.getByRole('dialog').getByRole('button', { name: '概览' }).click()
+      await closeSettings(page)
+    }
     const { reservation } = await call({ type: 'maintenance.begin' })
     await call({ type: 'maintenance.create', token: reservation.token, inputs_saved: true, replace_id: null })
     const source = join(directory, 'tracked.txt')
@@ -380,7 +390,7 @@ for (const entry of ['composer', 'library'] as const) test(`checks material writ
       }
       handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
         if (input.type === 'maintenance.begin') facts.begins++
-        if (input.type === 'material.pick') {
+        if ((input.type === 'material.pick' || input.type === 'host.library.import' && input.action === 'pick')) {
           facts.sends++
           const saved = await original(event, input)
           if (!saved.ok) return saved
@@ -419,11 +429,11 @@ for (const entry of ['composer', 'library'] as const) test(`checks material writ
       }
       await closeSettings(page)
     }
-    const openMaterials = () => page.getByRole('button', { name: /导入或选择学习资料|本次请求材料/ }).click()
+    const openMaterials = () => openAttachments(page)
     if (entry === 'composer') {
       await openMaterials(); await page.getByRole('button', { name: '选择新文件并绑定请求' }).click()
     } else {
-      await page.getByRole('tab', { name: '材料', exact: true }).click()
+      await openWorkspaceTab(page, '材料')
       await page.getByRole('button', { name: '选择文件导入', exact: true }).click()
     }
     await expect.poll(async () => (await tracked()).picked).toBe(true)
@@ -434,7 +444,6 @@ for (const entry of ['composer', 'library'] as const) test(`checks material writ
     await expect(acknowledge).toBeVisible()
     await expect.poll(async () => (await tracked()).active).toBeGreaterThan(0)
     await acknowledge.click()
-    if (entry === 'composer') await page.getByRole('button', { name: '确认已核对' }).click()
     await app.evaluate(({ ipcMain }) => { (ipcMain as any).materialPreflight.disconnect = true })
     await checkAll()
     await page.reload()
@@ -442,7 +451,7 @@ for (const entry of ['composer', 'library'] as const) test(`checks material writ
     await checkAll()
     await page.locator('.task-row').filter({ hasText: 'Material maintenance preflight' }).click()
     if (entry === 'library') {
-      await page.getByRole('tab', { name: '材料', exact: true }).click()
+      await openWorkspaceTab(page, '材料')
       await page.getByRole('button', { name: /^导入记录/ }).click()
     }
     if (entry === 'library') await expect.poll(async () => (await tracked()).oldList).toBe(true)
@@ -460,7 +469,7 @@ for (const entry of ['composer', 'library'] as const) test(`checks material writ
       expect(await page.evaluate(generation => localStorage.getItem(`pliuna.material-registration.v2:${generation}`), registration.workspace_generation)).toBeNull()
       expect((await tracked()).reads).toBe(readsBeforeStaleList)
     }
-    if (entry === 'composer') await page.getByRole('tab', { name: '材料', exact: true }).click()
+    if (entry === 'composer') await openWorkspaceTab(page, '材料')
     await page.getByRole('button', { name: '粘贴文本', exact: true }).click()
     await page.getByLabel('添加为材料的文本').fill('Unsaved material text')
     await checkAll()
@@ -474,8 +483,8 @@ for (const entry of ['composer', 'library'] as const) test(`checks material writ
     page.once('dialog', dialog => { confirmations++; return dialog.dismiss() })
     await page.getByRole('button', { name: buttons[0], exact: true }).click()
     await expect.poll(async () => (await tracked()).begins).toBe(1)
-    await expect.poll(() => confirmations).toBe(1)
     await expect.poll(() => call({ type: 'maintenance.status' })).toMatchObject({ phase: 'idle', reservation: null })
+    expect(confirmations).toBe(0)
     expect((await tracked()).sends).toBe(1)
     await info.attach('material-maintenance-preflight', { contentType: 'application/json', body: JSON.stringify({ entry, blocked: buttons.map(button => ({ button, sends: 0 })), cases: ['writing', 'confirmed active with lost receipt and disconnected check', 'reload without selected task', 'unsaved'], zeroReservationCalls: 20, afterClear: await tracked(), confirmations }) })
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
@@ -502,7 +511,7 @@ for (const transport of ['desktop', 'web'] as const) test(`settles an unregister
     if (transport === 'web') {
       await page.route('**/_pliuna/request', async route => {
         const input = route.request().postDataJSON() as HostRequest
-        if (input.type !== 'material.pick') return route.continue()
+        if (input.type !== 'material.pick' && !(input.type === 'host.library.import' && input.action === 'pick')) return route.continue()
         registration = input.registration; webSends++
         await route.abort('failed')
       })
@@ -512,7 +521,7 @@ for (const transport of ['desktop', 'web'] as const) test(`settles an unregister
         const facts = host.unregisteredMaterial = { sends: 0 } as any
         dialog.showOpenDialog = () => new Promise(resolve => { facts.cancel = () => resolve({ canceled: true, filePaths: [] }) })
         handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
-          if (input.type !== 'material.pick') return original(event, input)
+          if (input.type !== 'material.pick' && !(input.type === 'host.library.import' && input.action === 'pick')) return original(event, input)
           facts.sends++; facts.registration = input.registration
           const result = await original(event, input)
           if (!result.ok || !result.data.cancelled) return result
@@ -522,7 +531,7 @@ for (const transport of ['desktop', 'web'] as const) test(`settles an unregister
     }
     const sends = () => transport === 'web' ? webSends : app.evaluate(({ ipcMain }) => (ipcMain as any).unregisteredMaterial.sends as number)
     await page.locator('.task-row').filter({ hasText: task.title }).click()
-    await page.getByRole('tab', { name: '材料', exact: true }).click()
+    await openWorkspaceTab(page, '材料')
     await page.getByRole('button', { name: '选择文件导入', exact: true }).click()
     await expect.poll(sends).toBe(1)
     if (transport === 'desktop') {
@@ -546,9 +555,7 @@ for (const transport of ['desktop', 'web'] as const) test(`settles an unregister
     expect(await call({ type: 'material.list', task_id: task.id })).toMatchObject({ items: [] })
     expect(await sends()).toBe(1)
     await openSettings(page, '存储与恢复')
-    const confirmation = page.waitForEvent('dialog')
     await page.getByRole('button', { name: '创建一致性恢复点', exact: true }).click()
-    await (await confirmation).dismiss()
     await expect.poll(() => call({ type: 'maintenance.status' })).toMatchObject({ phase: 'idle', reservation: null })
   } finally { await releasePicker().catch(() => {}); await app.close(); await rm(directory, { recursive: true, force: true }) }
 })
@@ -580,7 +587,7 @@ test('keeps current material tracking when a previous workspace activity reply a
         return post.call(this, input, ...rest)
       }
       handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
-        if (input.type === 'material.pick' && input.registration) trace.registrations.push(input.registration)
+        if ((input.type === 'material.pick' || input.type === 'host.library.import' && input.action === 'pick') && input.registration) trace.registrations.push(input.registration)
         if (input.type === 'maintenance.begin') trace.begins++
         const result = await original(event, input)
         if (input.type === 'material.activity' && input.registration.batch_id === trace.registrations[0]?.batch_id && result.data?.state === 'settled') {
@@ -596,7 +603,7 @@ test('keeps current material tracking when a previous workspace activity reply a
     })
     const releaseTransfer = (index: number) => app.evaluate(({ ipcMain }, index) => (ipcMain as any).oldMaterialScope.transfers[index](), index)
     const releaseRead = () => app.evaluate(({ ipcMain }) => { (ipcMain as any).oldMaterialScope.release?.() })
-    const library = () => page.getByRole('tab', { name: '材料', exact: true }).click()
+    const library = () => openWorkspaceTab(page, '材料')
     const pick = () => page.getByRole('button', { name: '选择文件导入', exact: true }).click()
     const stored = (generation: string) => page.evaluate(generation => JSON.parse(localStorage.getItem(`pliuna.material-registration.v2:${generation}`) ?? '[]'), generation)
     await page.locator('.task-row').filter({ hasText: title }).click()
@@ -663,14 +670,14 @@ for (const boundary of ['before-registration', 'after-registration', 'after-sett
           return emit.call(this, name, message, ...rest)
         }
         handlers.set('pliuna:request', async (event: unknown, input: HostRequest) => {
-          if (input.type !== 'material.pick' || !input.registration) return original(event, input)
+          if (input.type !== 'material.pick' && !(input.type === 'host.library.import' && input.action === 'pick') || !input.registration) return original(event, input)
           state.sends.push(input.registration)
           await original(event, input)
           return { ok: false, error: { code: 'UNKNOWN_RESULT', requestDispatch: 'unknown', message: 'Original registration reply lost' } }
         })
       }, { source, boundary })
       const select = () => page.locator('.task-row').filter({ hasText: title }).click()
-      const library = () => page.getByRole('tab', { name: '材料', exact: true }).click()
+      const library = () => openWorkspaceTab(page, '材料')
       const trace = () => app.evaluate(({ ipcMain }) => (ipcMain as any).materialCrash as { sends: MaterialRegistration[]; boundaryReached: boolean })
       await select(); await library(); await page.getByRole('button', { name: '选择文件导入', exact: true }).click()
       await expect.poll(async () => (await trace()).boundaryReached).toBe(true)
@@ -691,7 +698,7 @@ for (const boundary of ['before-registration', 'after-registration', 'after-sett
         const host = ipcMain as any, handlers = host._invokeHandlers, original = handlers.get('pliuna:request')
         host.materialCrash = { sends: [], boundaryReached: false }
         handlers.set('pliuna:request', (event: unknown, input: HostRequest) => {
-          if (input.type === 'material.pick' || input.type === 'material.text') host.materialCrash.sends.push(input.registration)
+          if ((input.type === 'material.pick' || input.type === 'host.library.import' && input.action === 'pick') || input.type === 'material.text') host.materialCrash.sends.push(input.registration)
           return original(event, input)
         })
       })

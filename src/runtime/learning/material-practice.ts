@@ -2,7 +2,9 @@ import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import Ajv from 'ajv'
-import type { LearningPracticeRequest, PracticeReceipt, PracticeResponse, PracticeState, ReadingAnchor } from '../../shared/learning-practice'
+import type { Assessment, LearningPracticeRequest, PracticeReceipt, PracticeResponse, PracticeState, ReadingAnchor } from '../../shared/learning-practice'
+import { grade } from './assessment'
+import { recordMistake } from './mistakes'
 import type { MaterialExercise, MaterialQuestion } from '../../shared/learning-presentation'
 import { ContractError } from '../../shared/validation'
 import type { HarnessRun } from '../harness/kernel'
@@ -167,13 +169,28 @@ export class MaterialPractice {
     else this.db.prepare("INSERT INTO learning_material_attempts VALUES (?,?,?,?,?,'formal',?,NULL,?)").run(...identity(task, q), intent, answer, body)
     const object = this.object(task, q, target, true)!
     this.continuity.materialAttempt(task, q, object, answer, true)
-    return { answer_id: answer, question: q, response }
+    const assessment = grade(target.body, response, Date.now())
+    this.assess(task, q, answer, target.body, response, assessment)
+    return { answer_id: answer, question: q, response, assessment }
+  }
+
+  private assessment(task: string, answer: string): Assessment {
+    const fact = this.continuity.formalById(task, answer)
+    return fact?.assessment ?? { result: fact?.result ?? 'unassessed' }
+  }
+
+  private assess(task: string, question: MaterialQuestion, answer: string, body: MaterialExercise, response: PracticeResponse, assessment: Assessment) {
+    this.db.prepare(`UPDATE learning_facts SET body=json_set(body,'$.assessment',json(?),'$.result',?) WHERE task_id=? AND id=?`)
+      .run(JSON.stringify(assessment), assessment.result, task, `formal:${answer}`)
+    if (assessment.result === 'incorrect') recordMistake(this.db, task, { question: { document_id: question.document_id, block_id: question.block_id, question_revision: question.question_revision } }, {
+      attempt_id: answer, at: assessment.graded_at!, prompt: body.question, response: 'choice' in response ? body.choices![response.choice]! : response.text,
+      correct: assessment.correct, explanation: assessment.reason, feedback_ref: assessment.feedback_ref })
   }
 
   receipt(task: string, question: MaterialQuestion, intent_key: string): PracticeReceipt | null {
     const saved = this.load(task, { material_question: question, intent_key })
     return saved?.answer_id && saved.body
-      ? { answer_id: saved.answer_id, question, response: JSON.parse(saved.body) as PracticeResponse }
+      ? { answer_id: saved.answer_id, question, response: JSON.parse(saved.body) as PracticeResponse, assessment: this.assessment(task, saved.answer_id) }
       : null
   }
 
@@ -186,12 +203,16 @@ export class MaterialPractice {
   submitted(task: string, intent: string) {
     const question = this.db.prepare('SELECT document_id,block_id,question_revision FROM learning_material_attempts WHERE task_id=? AND intent_key=? AND answer_id IS NOT NULL').get(task, intent) as MaterialQuestion | undefined
     if (!question) return false
+    return this.canRead(task, question)
+  }
+
+  canRead(task: string, question: MaterialQuestion) {
     try { return !this.read(task, question).retired } catch (error) { if (error instanceof ContractError) return false; throw error }
   }
 
-  commit(run: HarnessRun, binding: MaterialFeedback, text: string, practiceRequest = run.requestId) {
+  commit(run: HarnessRun, binding: MaterialFeedback, text: string, practiceRequest = run.requestId, result?: Assessment['result']) {
     const q = binding.material_question
-    this.read(run.taskId, q)
+    const target = this.read(run.taskId, q)
     const attempt = this.load(run.taskId, binding) ?? denied()
     if (!attempt.body || !binding.formative && !attempt.answer_id)
       return fail('LEARNING_ANSWER_UNAVAILABLE', 'The exact original response has not been submitted.')
@@ -200,6 +221,18 @@ export class MaterialPractice {
     const id = randomUUID()
     this.db.prepare('INSERT INTO learning_material_feedback VALUES (?,?,?,?,?)').run(run.taskId, binding.intent_key, run.requestId, id, text)
     this.continuity.feedback(run.taskId, attempt.answer_id ? `formal:${attempt.answer_id}` : `attempt:${practiceRequest}`, id)
+    const latest = this.feedback(run.taskId, binding.intent_key)
+    const superseded = latest && this.db.prepare('SELECT 1 FROM requests WHERE id=? AND rowid>(SELECT rowid FROM requests WHERE id=?)').get(latest.request_id, run.requestId)
+    if (attempt.answer_id && !binding.formative && !superseded) {
+      const previous = this.assessment(run.taskId, attempt.answer_id)
+      if (previous.result === 'unassessed' && (!result || result === 'unassessed')) return id
+      const assessment: Assessment = { ...previous, feedback_ref: id, reason: text }
+      if (previous.result === 'unassessed' && result && result !== 'unassessed') {
+        assessment.result = result; assessment.graded_at = Date.now()
+      }
+      this.assess(run.taskId, q, attempt.answer_id, target.body, JSON.parse(attempt.body!), assessment)
+      if (assessment.result === 'incorrect') this.db.prepare('UPDATE study_mistake_events SET explanation=?,feedback_ref=? WHERE attempt_id=?').run(text, id, attempt.answer_id)
+    }
     return id
   }
 
@@ -258,7 +291,7 @@ export class MaterialPractice {
         const latest_request = row.request_id ? feedbackProgress(this.db, task, { question: q, intentKey: row.intent_key }) : null
         return { kind: row.kind, intent_key: row.intent_key, response: JSON.parse(row.body!), state: latest_request?.state ?? 'submitted', latest_request,
         in_progress: ['queued','confirmation_required','running','waiting'].includes(latest_request?.state ?? ''),
-        ...(row.request_id ? { request_id: row.request_id } : {}), ...(row.answer_id ? { answer_id: row.answer_id } : {}),
+        ...(row.request_id ? { request_id: row.request_id } : {}), ...(row.answer_id ? { answer_id: row.answer_id, assessment: this.assessment(task, row.answer_id) } : {}),
         ...(confirmed ? { feedback: confirmed.text, feedback_id: confirmed.id, feedback_request_id: confirmed.request_id } : {}),
         }
       }) }

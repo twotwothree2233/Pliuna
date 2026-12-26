@@ -1,6 +1,9 @@
+import { translate } from './i18n'
 import { useLayoutEffect, useRef } from 'react'
 import { managedThemeStyles, themeManagedInlineStyles } from './managed-theme'
 import { managedTextStyles, scaleManagedInlineText } from './text-size'
+import scrollbarStyles from './scrollbars.css?inline'
+import { autoHideScrollbars } from './scrollbars'
 
 export type PublishedFlowContent = { id: string; task_id: string; runtime_epoch: string; view_id: string; revision: number; html: string; css: string }
 
@@ -9,7 +12,7 @@ export function PublishedFlowVersion({ value, onClose }: { value: PublishedFlowC
   useLayoutEffect(() => {
     const element = root.current!, shadow = element.shadowRoot ?? element.attachShadow({ mode: 'open' })
     const style = document.createElement('style')
-    style.textContent = `:host{display:block} [data-view]{overflow-wrap:anywhere;max-width:100%} ${managedTextStyles(value.css)}\n${managedThemeStyles(value.css)}`
+    style.textContent = `:host{display:block} [data-view]{overflow-wrap:anywhere;max-width:100%} ${managedTextStyles(value.css)}\n${managedThemeStyles(value.css)}\n${scrollbarStyles}`
     const article = document.createElement('article')
     article.dataset.view = 'v-' + value.view_id
     article.innerHTML = value.html
@@ -25,6 +28,7 @@ export function PublishedFlowVersion({ value, onClose }: { value: PublishedFlowC
     themeManagedInlineStyles(article); scaleManagedInlineText(article)
     shadow.replaceChildren(style, article)
     title.current?.focus()
+    return autoHideScrollbars(shadow)
   }, [value])
-  return <section className="execution-flow-history"><header className="section-heading"><h2 ref={title} tabIndex={-1}>已发布内容 · 版本 {value.revision}</h2><button type="button" onClick={onClose}>返回执行流程</button></header><div ref={root} /></section>
+  return <section className="published-version"><header className="section-heading"><h2 ref={title} tabIndex={-1}>{translate("已发布内容 · 版本")} {value.revision}</h2><button type="button" onClick={onClose}>{translate("回到当前内容")}</button></header><div ref={root} /></section>
 }

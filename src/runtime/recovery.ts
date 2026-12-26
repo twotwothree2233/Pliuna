@@ -2,14 +2,15 @@ import { currentMaterialRegistration } from './material-imports'
 import { fileLstatSync as lstatSync, assertDirectorySync, entryExistsSync as existsSync, flushDirectorySync, flushFileSync, managedFile, managedRegularFile, regularFile } from '../platform/files'
 import Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
-import { closeSync,mkdirSync,openSync,readdirSync,readFileSync } from 'node:fs'
+import { closeSync,mkdirSync,openSync,readdirSync,readFileSync,writeFileSync,unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 import { protectPrivatePath } from '../platform/permissions'
 import defaults from '../shared/contracts/development-defaults.json'
 import { ContractError } from '../shared/validation'
 import type { PluginCopy } from './plugins/package'
 import { validatePluginProtection,verifyPluginProtection } from './plugins/protection'
-import { digest,resourceBody } from './resources'
+import { digest,publishResourceFile,resourceBody } from './resources'
+import { exportWorkspace, inspectWorkspace } from './workspace-archive'
 import { describeDatabase,flushFile,RestoreJournal,verifyDatabase } from './restore-journal'
 import { assertCurrentBusinessFormat,readBusinessSchema,upgradeCandidate,type BusinessSchema } from './schema-upgrade'
 import { validateRunnerResourceReferences } from './runner/resource-references'
@@ -40,6 +41,7 @@ export function ownDirectory(root: string): Database.Database {
 }
 
 export class RecoveryManager {
+  private archivePreview?: {id:string;hash:string;file:string;expires:number;point:string|null;workspace:string}
   private control?: Database.Database
   private state: Control = { version: 2, active: null, candidates: [], retired: [], invalidated: [] }
   private reservation: { token: string; expires: number; phase: 'preparing' | 'creating' | 'restoring' | 'collecting'; inputs: Set<string> } | null = null
@@ -254,9 +256,58 @@ export class RecoveryManager {
     this.operation = this.restorePoint(token)
     return this.operation
   }
-  private async restorePoint(token: string): Promise<unknown> {
+  async archive(action:string, file:string, token:string, previewId:string, authorized:()=>boolean) {
+    if (action==='inspect') {
+      this.assertWrite()
+      const data=inspectWorkspace(this.db,this.root,file,this.journal.deleted())
+      this.journal.assertMaterials(data.resources)
+      const preview_id=randomUUID(), point=this.state.active?.id ?? null
+      this.archivePreview={id:preview_id,file,hash:data.hash,expires:Date.now()+300000,point,workspace:this.journal.workspaceIdentity()}
+      return {preview_id,created_at:data.created_at,tasks:data.image.tasks.length,resources:data.resources.length,replace_point:!!point,requires_disconnect:authorized()}
+    }
+    if (!token || !this.reservation || this.reservation.inputs.size) return fail('MAINTENANCE_EXPIRED','请先保存输入并预约维护')
+    this.assertWrite(token); this.journal.assertRecoverySafe(this.db)
+    if (this.busy()) return fail('MAINTENANCE_EXECUTION_ACTIVE','请等待运行结束')
+    if (action==='export') {
+      this.reservation.phase='creating'; clearTimeout(this.timer)
+      try {
+        this.operation=exportWorkspace(this.db,this.root,file)
+        const result=await this.operation
+        this.release('exported'); return result
+      } catch (error) { this.release('export_failed'); throw error }
+      finally { this.operation=undefined }
+    }
+    const preview=this.archivePreview
+    if (action!=='restore' || !preview || preview.id!==previewId || preview.expires<=Date.now() || preview.workspace!==this.journal.workspaceIdentity() || preview.point!==(this.state.active?.id ?? null)) return fail('STALE_PREVIEW','请重新检查备份')
+    if (authorized()) return fail('ARCHIVE_AUTHORITY','请先移除模型连接、渠道及插件授权')
+    this.assertRestoreReady?.(this.db)
+    const data=inspectWorkspace(this.db,this.root,preview.file,this.journal.deleted(),preview.hash)
+    this.journal.assertMaterials(data.resources)
+    this.archivePreview=undefined
+    const point:Point={id:randomUUID(),created_at:data.created_at,app_version:'0.1.0',schema_version:2,tasks:data.image.tasks,resources:data.resources.map(({id,storage_key,sha256,byte_length})=>({id,storage_key,sha256,byte_length})),plugins:[],settings:{},database_sha256:digest(data.database)}
+    await this.create(token,preview.point)
+    const next=this.begin() as {reservation:{token:string}}
+    try {
+      if (authorized()) return fail('ARCHIVE_AUTHORITY','授权状态已改变')
+      for (const [index,item] of data.resources.entries()) {
+        if (!existsSync(managedFile(this.root,'resources',item.storage_key))) publishResourceFile(this.root,item.storage_key,data.entries[index]![1])
+        else resourceBody(this.root,item)
+      }
+      const target=managedRegularFile(this.root,'recovery',point.id+'.sqlite')
+      const descriptor=openSync(target,'wx',0o600)
+      try { writeFileSync(descriptor,data.database) } finally { closeSync(descriptor) }
+      this.verify(point)
+    } catch (error) { this.cancel(next.reservation.token); throw error }
+    this.reservation!.token=token; this.reservation!.phase='restoring'; clearTimeout(this.timer)
+    this.operation=this.restorePoint(token,point)
+    try { await this.operation } finally {
+      try { unlinkSync(managedRegularFile(this.root,'recovery',point.id+'.sqlite')) } catch {}
+    }
+    return {job_id:token,restored:true}
+  }
+  private async restorePoint(token: string, point = this.state.active!): Promise<unknown> {
     let switched = false, prepared = false
-    const point = this.state.active!, businessVersion = readBusinessSchema(this.db)
+    const businessVersion = readBusinessSchema(this.db)
     try {
       await this.beforeRebind()
       this.verify(point)
@@ -264,7 +315,7 @@ export class RecoveryManager {
       let op: ReturnType<RestoreJournal['prepare']>
       try {
         const target = describeDatabase(source, '')
-        op = this.journal.prepare(token, point.id, { ...describeDatabase(this.db, this.journal.selected()), plugins: this.pluginCopies() }, { schema_version: businessVersion, tasks: target.tasks, resources: target.resources, plugins: point.plugins }); prepared = true
+        op = this.journal.prepare(token, this.state.active!.id, { ...describeDatabase(this.db, this.journal.selected()), plugins: this.pluginCopies() }, { schema_version: businessVersion, tasks: target.tasks, resources: target.resources, plugins: point.plugins }); prepared = true
         for (const file of [op.target.file, op.rollback.file]) { const fd = openSync(join(this.root, file), 'wx', 0o600); closeSync(fd) }
         await this.db.backup(join(this.root, op.rollback.file))
         await source.backup(join(this.root, op.target.file))

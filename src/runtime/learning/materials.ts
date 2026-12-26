@@ -7,6 +7,7 @@ import type { HarnessTool } from '../harness/model-turn'
 import type { LearningSource, SourceRef } from '../../shared/types'
 import type { MaterialPosition } from '../../shared/learning-guidance'
 import { materialRemoved } from '../material-removals'
+import { citationMarkup } from '../../shared/formatted-content'
 import { readPluginBytes, readResourceContent, type Resource } from '../plugins/resource-reader'
 import type { QueryCursors } from '../harness/query-cursors'
 import { workspaceResourceSql } from './harness-identity'
@@ -19,6 +20,26 @@ const textMedia = new Set(['text/plain', 'text/plain; charset=utf-8'])
 const id = { type: 'string', minLength: 1, maxLength: 200 }
 const offset = { type: 'integer', minimum: 0 }
 const pageChars = 2048
+function sourceLines(part: { line?: number; text: string }) {
+  if (!part.line) return {}
+  return { line: part.line, end_line: part.line + part.text.trimEnd().split('\n').length - 1 }
+}
+
+export function passageEvidence(ref: SourceRef, text: string) {
+  if (Buffer.byteLength(text) !== ref.end_offset - ref.start_offset) return []
+  let offset = ref.start_offset
+  return text.split('\n').flatMap((raw, index) => {
+    const start = offset
+    offset += Buffer.byteLength(raw) + 1
+    const passage = raw.trim()
+    if (!passage || (ref.pdf && /^--- Page \d+ ---$/.test(passage))) return []
+    const start_offset = start + Buffer.byteLength(raw.slice(0, raw.length - raw.trimStart().length))
+    const key = `S0${ref.key.slice(1)}${String(index + 1).padStart(4, '0')}`
+    const line = ref.line && ref.line + index
+    return [{ text: passage, ref: { ...ref, key, start_offset, end_offset: start_offset + Buffer.byteLength(passage),
+      ...(line ? { line, end_line: line } : {}) } }]
+  })
+}
 const materialReadDiagnostic = diagnosticContext('read_request_material', 'operation_input', 'resubmit_tool_call')
 const badRead = (code: string, field: string, expected: string, fix: string, observed?: string | number): never => {
   throw structuredError(code, materialReadDiagnostic, [{ ...issue(code, `/${field}`, expected, fix), observed }])
@@ -50,6 +71,8 @@ export class LearningMaterials {
   available(task: string, resource: string): boolean { return !!this.active(task, resource) }
 
   imports(task: string, operations?: readonly string[]): string[] {
+    if (!operations) return this.db.prepare(`SELECT r.id ${materialRows} JOIN library_bindings link ON link.task_id=t.task_id AND link.resource_id=r.id
+      WHERE ${live} AND link.active=1 ORDER BY r.id`).pluck().all(task) as string[]
     return this.db.prepare(`SELECT DISTINCT r.id ${materialRows} JOIN actions a ON a.task_id=t.task_id AND r.id=json_extract(a.result_json,'$.resource.id')
       WHERE ${live} AND a.state='ended' AND a.result='success' AND json_extract(a.request_json,'$.type')='material.import'
       AND (? IS NULL OR a.id IN (SELECT value FROM json_each(?))) ORDER BY r.id`)
@@ -129,12 +152,12 @@ export class LearningMaterials {
       const start = byteStart(range.start, range.end)
       return { source, body, start, end: range.end, tail: false, page: range.page, partial: index.partial }
     }
-    const list = (input: Readonly<Record<string, unknown>>, includeKeys = true) => {
+    const list = (input: Readonly<Record<string, unknown>>) => {
       const cursor = Number(input.cursor ?? 0), name = String(input.name_query ?? '')
       const rows = this.db.prepare(`SELECT r.id,r.display_name,r.media_type,r.byte_length,r.sha256 AS version ${materialRows}
         WHERE ${live} AND r.id IN (SELECT value FROM json_each(?)) AND instr(lower(r.display_name),lower(?))>0
         ORDER BY r.id LIMIT 11 OFFSET ?`).all(task, JSON.stringify([...allowed()]), name, cursor) as MaterialEntry[]
-      return { items: rows.slice(0, 10).map(row => includeKeys ? { ...row, material_key: keyFor(row.id) } : row), next_cursor: rows.length > 10 ? cursor + 10 : null }
+      return { items: rows.slice(0, 10).map(row => ({ ...row, material_key: keyFor(row.id) })), next_cursor: rows.length > 10 ? cursor + 10 : null }
     }
     const entries = (name: string) => this.db.prepare(`SELECT r.id,r.display_name,r.media_type,r.byte_length,r.sha256 AS version ${materialRows}
       WHERE ${live} AND r.id IN (SELECT value FROM json_each(?)) AND instr(lower(r.display_name),lower(?))>0 ORDER BY r.id`)
@@ -160,22 +183,16 @@ export class LearningMaterials {
         } } },
         interruptibleRead: true, refreshResult: !!cursors,
         validateReplay: (input, previous) => {
-          if (cursors) {
-            if (typeof input.cursor === 'string') cursors.load<MaterialCursor>(input.cursor)
-            const active = new Map(entries('').map(row => [row.id, row]))
-            for (const item of (previous as ReturnType<typeof liveList> | undefined)?.items ?? []) {
-              const row = active.get(item.id)
-              if (!row || row.version !== item.version || row.display_name !== item.display_name) fail('LEARNING_SOURCE_UNAVAILABLE', 'A material from this page is no longer authorized.')
-            }
-            return
+          if (cursors && typeof input.cursor === 'string') cursors.load<MaterialCursor>(input.cursor)
+          const permitted = allowed()
+          for (const item of (previous as {items?:MaterialEntry[]} | undefined)?.items ?? []) {
+            if (!permitted.has(item.id) || this.active(task,item.id)?.sha256 !== item.version)
+              fail('LEARNING_SOURCE_UNAVAILABLE', 'A material from this page is no longer authorized.')
           }
-          const saved = previous as { items?: { material_key?: string }[] } | undefined
-          if (saved && JSON.stringify(saved) !== JSON.stringify(list(input, saved.items?.some(row => !!row.material_key))))
-            fail('MATERIAL_LIST_CHANGED', 'This cached page changed; ask for the current material list in a new request.')
         },
         run: input => cursors ? liveList(input) : list(input),
       }, {
-        definition: { type: 'function', function: { name: 'read_request_material', description: 'Read text or indexed PDF. Use material_key or a listed resource_id. Continue with next_offset, version and (PDF only) derived_resource_id. For a text tail, set tail=true without offset. The returned source_key is for publication.', parameters: {
+        definition: { type: 'function', function: { name: 'read_request_material', description: 'Read text or indexed PDF. Use material_key or a listed resource_id. Continue with next_offset, version and (PDF only) derived_resource_id. For a text tail, set tail=true without offset. passage_citations maps each citation marker to its exact source passage. Copy the marker supporting each claim. Use citation only for the entire excerpt.', parameters: {
           type: 'object', oneOf: [{ required: ['material_key'] }, { required: ['resource_id'] }], additionalProperties: false,
           properties: { material_key: current ? id : { type: 'string', pattern: '^M[1-9][0-9]*$' }, resource_id: id, version: id, offset, tail: { type: 'boolean' }, page: { type: 'integer', minimum: 1 }, derived_resource_id: id },
         } } },
@@ -200,14 +217,16 @@ export class LearningMaterials {
             if (current.source.sha256 !== read.source.sha256 || current.body.id !== read.body.id || current.body.sha256 !== read.body.sha256 || current.start !== read.start || current.end !== read.end)
               fail('READ_VERSION_CHANGED', 'Material or page index changed during reading.')
           }
-          const part = await readResourceContent(this.root, read.body, read.start, read.end, pageChars, valid, read.tail)
+          const part = await readResourceContent(this.root, read.body, read.start, read.end, pageChars, valid, read.tail, read.page === undefined)
           if (!(read.page === undefined ? part.text : part.text.replace(/^--- Page \d+ ---\n/, '')).trim() && part.end === read.end && input.offset === undefined)
             return fail('MATERIAL_NO_TEXT', 'The selected material or page has no text to quote.')
           const [round, ordinal] = scope.operationKey.split(':').map(Number)
           const key = `S${round}.${ordinal! + 1}`
-          const source_ref: SourceRef = { key, task_id: task, resource_id: read.source.id, version: read.source.sha256, start_offset: part.start, end_offset: part.end,
+          const source_ref: SourceRef = { key, task_id: task, resource_id: read.source.id, version: read.source.sha256, start_offset: part.start, end_offset: part.end, ...sourceLines(part),
             ...(read.page !== undefined ? { pdf: { page: read.page, derived_resource_id: read.body.id, derived_version: read.body.sha256 } } : {}) }
+          const passages = passageEvidence(source_ref, part.text)
           return { material_key: keyFor(read.source.id), source_key: part.text.trim() ? key : null, resource_id: read.source.id, version: read.source.sha256, text: part.text, start_offset: part.start, end_offset: part.end,
+            ...(passages.length > 1 || read.page !== undefined ? { passage_citations: Object.fromEntries(passages.map(item => [`[[${item.ref.key}]]`, item.text])) } : {}),
             next_offset: part.end < read.end ? part.end : null, citation: part.text.trim() ? `[[${key}]]` : null, source_ref,
             ...(read.page !== undefined ? { original_page: read.page, derived_resource_id: read.body.id, partial_extraction: read.partial } : {}) }
         },
@@ -283,10 +302,23 @@ export class LearningMaterials {
     return { source, body }
   }
 
-  async open(task: string, ref: SourceRef, historical = true): Promise<LearningSource> {
+  async open(task: string, ref: SourceRef, historical = true, display = false): Promise<LearningSource> {
     const { source, body } = this.source(task, ref, historical)
-    const part = await readResourceContent(this.root, body, ref.start_offset, ref.end_offset, pageChars, () => { this.source(task, ref, historical) })
+    const markdown = display && !ref.pdf && ['md', 'markdown', 'tex'].includes(materialExtension(source.display_name))
+    const radius = 16 * 1024
+    const start = Math.max(0, ref.start_offset - radius), end = Math.min(body.byte_length, ref.end_offset + radius)
+    const before = markdown ? Buffer.alloc(ref.start_offset - start) : undefined
+    const after = markdown ? Buffer.alloc(end - ref.end_offset) : undefined
+    const part = await readResourceContent(this.root, body, ref.start_offset, ref.end_offset, pageChars, () => { this.source(task, ref, historical) }, false, !ref.pdf,
+      before && after ? (chunk, position) => {
+        if (position >= end || position + chunk.length <= start) return
+        if (position < ref.start_offset) chunk.copy(before, Math.max(0, position - start), Math.max(0, start - position))
+        if (position + chunk.length > ref.end_offset) chunk.copy(after, Math.max(0, position - ref.end_offset), Math.max(0, ref.end_offset - position))
+      } : undefined)
     if (part.end !== ref.end_offset) return fail('LEARNING_SOURCE_UNAVAILABLE', 'The saved range is no longer readable.')
-    return { label: source.display_name, text: part.text, ...(ref.pdf ? { original_pdf: { resource_id: source.id, version: ref.version, byte_length: source.byte_length, page: ref.pdf.page } } : {}) }
+    const display_markup = before && after ? citationMarkup(before.toString(), part.text, after.toString()) : undefined
+    return { label: source.display_name, text: part.text, ...sourceLines(part), ...(display_markup && display_markup !== part.text ? { display_markup } : {}),
+      ...(display && !ref.pdf && !historical ? { original_text: { resource_id: source.id, version: ref.version, start_offset: part.start, end_offset: part.end } } : {}),
+      ...(ref.pdf ? { original_pdf: { resource_id: source.id, version: ref.version, byte_length: source.byte_length, page: ref.pdf.page } } : {}) }
   }
 }

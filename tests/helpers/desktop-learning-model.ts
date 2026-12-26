@@ -1,13 +1,14 @@
 import { expect, test as base, type Page } from '@playwright/test'
 import type { Bundle } from '../../src/shared/contracts.generated'
 import type { HarnessRunProjection } from '../../src/shared/types'
-import { modelServer, synthetic, textStream, toolStream } from './model-server'
+import { currentInput, modelServer, synthetic, textStream, toolStream } from './model-server'
 import { chooseModel, configureModel } from './settings-ui'
+import { openWorkspaceTab } from './workspace-ui'
 
 export const reflectionModelId = 'desktop-test-model'
 export async function openPublishedContent(page: Page) {
   await expect(page.getByLabel('想从哪里开始？')).toHaveValue('')
-  await page.getByRole('tab', { name: '内容', exact: true }).click()
+  await openWorkspaceTab(page, '内容')
 }
 
 export async function expectLatestLearningRun(page: Page, state: HarnessRunProjection['state']) {
@@ -37,13 +38,13 @@ export const test = base.extend<{ reflectionModel: (page: Page, mode?: 'reply' |
     const configured = new WeakSet<Page>()
     const server = await modelServer(({ body }, res) => {
       if (synthetic(body, res)) return
-      const prompt = body.messages.findLast((message: { role: string }) => message.role === 'user')?.content ?? ''
+      const prompt = currentInput(body.messages)
       if (prompt === 'held fixture' || /^held request \d+$/.test(prompt)) return // Held until the test cancels the request.
       const last = body.messages.at(-1)
       if (mode === 'reply') {
         const messages = body.messages as { role: string; content?: string; tool_call_id?: string }[]
         if (messages.some(message => message.tool_call_id === 'await-test-import')) return textStream(res, '已读取导入结果。')
-        if (messages.some(message => message.role === 'user' && message.content === '等待所选材料')) {
+        if (prompt === '等待所选材料') {
           const context = messages.find(message => message.content?.startsWith('{"delivery_context":'))?.content
           const operation_id = context && JSON.parse(context).delivery_context.imports[0]?.operation_id
           if (operation_id) return toolStream(res, 'await_material_import', { operation_id }, '', 'await-test-import')

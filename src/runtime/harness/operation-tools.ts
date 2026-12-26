@@ -6,7 +6,7 @@ import { authorizeTool, effectEvidence, registeredTool } from './tool-contract'
 export function operationStatusTool(kernel: HarnessKernel, run: HarnessRun, work: HarnessWork, tools: () => readonly HarnessTool[]): HarnessTool {
   const name = 'operation_status', pageSize = 2048
   const unavailable = (): never => { throw new ContractError('HARNESS_OPERATION_UNAVAILABLE', 'This original operation is unavailable to this work.') }
-  const status = (input: Readonly<Record<string, unknown>>) => {
+  const authorized = (input: Readonly<Record<string, unknown>>) => {
     const key = String(input.operation_key)
     const original = kernel.operation(run, work, key) ?? unavailable()
     if (original.tool === name) return unavailable()
@@ -15,6 +15,10 @@ export function operationStatusTool(kernel: HarnessKernel, run: HarnessRun, work
     if (original.version !== null && original.version !== contract.version) return unavailable()
     authorizeTool(original.tool, contract, args, 'replay')
     tool.validateReplay?.(args, original.result?.data)
+    return { key, original, tool, contract, args }
+  }
+  const status = (input: Readonly<Record<string, unknown>>) => {
+    const { key, original, tool, contract, args } = authorized(input)
     const observed = !['none', 'confirmed', 'not_applied'].includes(original.evidence?.state ?? '')
       ? tool.inspectOperation?.(key, work.id, args) : undefined
     if (observed !== undefined) tool.validateReplay?.(args, observed)
@@ -33,8 +37,5 @@ export function operationStatusTool(kernel: HarnessKernel, run: HarnessRun, work
   return { definition: { type: 'function', function: { name, description: 'Read the receipt for an original operation in this work. Use result_ref or the operation key from its feedback. Set details to page through the recorded result JSON.',
     parameters: { type: 'object', additionalProperties: false, required: ['operation_key'], properties: { operation_key: { type: 'string', pattern: '^\\d+:\\d+$' }, details: { type: 'boolean' }, offset: { type: 'integer', minimum: 0 } } } } },
   contract: { version: 1, effect: 'read' }, interruptibleRead: true, refreshResult: true,
-  run: input => status(input), validateReplay: (input, previous) => {
-    const current = status(input)
-    if (previous && JSON.stringify(previous) !== JSON.stringify(current)) unavailable()
-  } }
+  run: status, validateReplay: input => { authorized(input) } }
 }

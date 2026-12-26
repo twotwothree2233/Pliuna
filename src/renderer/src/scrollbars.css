@@ -1,0 +1,50 @@
+@property --pliuna-scroll-opacity {
+  syntax: '<number>';
+  inherits: false;
+  initial-value: 0;
+}
+
+@media (forced-colors: none) {
+  :root, body, :host {
+    --scroll-tint: color-mix(in srgb, var(--muted) 78%, var(--accentInk, var(--accent)));
+    --scroll-thumb: color-mix(in srgb, var(--scroll-tint) 46%, transparent);
+    --scroll-hover: color-mix(in srgb, var(--scroll-tint) 78%, transparent);
+    --scroll-active: color-mix(in srgb, var(--accentInk, var(--accent)) 85%, transparent);
+  }
+  [data-pliuna-scrolling] { --pliuna-scroll-opacity: 1 }
+
+  @supports selector(::-webkit-scrollbar) {
+    ::-webkit-scrollbar {
+      width: 10px;
+      height: 7px;
+      background: transparent;
+    }
+    ::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent }
+    ::-webkit-scrollbar-button { display: none }
+    ::-webkit-scrollbar-thumb {
+      --pliuna-scroll-opacity: inherit;
+      --thumb-color: var(--scroll-thumb);
+      min-width: 30px;
+      min-height: 30px;
+      border: 3px solid transparent;
+      border-radius: 999px;
+      background-color: color-mix(in srgb, var(--thumb-color) calc(var(--pliuna-scroll-opacity, 0) * 100%), transparent);
+      background-clip: padding-box;
+    }
+    ::-webkit-scrollbar-thumb:horizontal { border-top-width: 2px; border-bottom-width: 2px }
+    ::-webkit-scrollbar-thumb:hover {
+      border-width: 2px;
+      --thumb-color: var(--scroll-hover);
+    }
+    ::-webkit-scrollbar-thumb:horizontal:hover { border-top-width: 1px; border-bottom-width: 1px }
+    ::-webkit-scrollbar-thumb:active { background-color: var(--scroll-active) }
+  }
+
+  @supports not selector(::-webkit-scrollbar) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: color-mix(in srgb, var(--scroll-thumb) calc(var(--pliuna-scroll-opacity, 0) * 100%), transparent) transparent;
+    }
+    *:hover { scrollbar-color: color-mix(in srgb, var(--scroll-hover) calc(var(--pliuna-scroll-opacity, 0) * 100%), transparent) transparent }
+  }
+}

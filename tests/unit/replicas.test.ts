@@ -209,7 +209,7 @@ it('rejects missing established control without creating replacement or resettin
 })
 it('blocks GC on a file that reappears after fully released group instead of silently accepting it', async () => {
   const file = await obsolete(), q = prepare(file), bytes = fs.readFileSync(join(root, file)); expect(execute(q.p, q.token).phase).toBe('released')
-  fs.writeFileSync(join(root, file), bytes); const t = begin(); expect(() => store.handle({ type: 'maintenance.gc.preview', token: t, inputs_saved: true })).toThrow(); cancel(t); expect(fs.readFileSync(join(root, file))).toEqual(bytes)
+  fs.writeFileSync(join(root, file), bytes); const t = begin(); expect(() => store.handle({ type: 'maintenance.gc.preview', token: t, inputs_saved: true })).toThrow(); cancel(t); expect(fs.readFileSync(join(root, file)).equals(bytes)).toBe(true)
 })
 it('does not retire a readable private fallback with changed sealed content', async () => {
   await point(); await restore(); restart(); const file = control().operations[0].rollback.file, db = new Database(join(root, file)); db.prepare("UPDATE tasks SET title='changed sealed copy'").run(); db.close()

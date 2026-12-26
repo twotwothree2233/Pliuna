@@ -15,14 +15,47 @@ afterEach(async () => { for (const close of cleanups.splice(0)) await close() })
 const config = (url: string): ModelConfiguration => ({ id: 'configured', base_url: url, wire_model_id: 'exact-model-id', context_tokens: 100000, max_output_tokens: 1024, compatibility_profile: 'chat-max-tokens' })
 const tool = [{ type: 'function' as const, function: { name: 'list', description: 'list', parameters: { type: 'object' } } }]
 describe('declared action transport', () => {
-  const verified = { ...config('http://127.0.0.1:3425/v1'), wire_model_id: 'gettokens/glm5.3-flash' }
+  const verified = { ...config('https://example.invalid/v1'), compatibility_profile: 'chat-max-completion-tokens' as const }
   const signal = new AbortController().signal
   const headers = { 'content-type': 'text/event-stream' }
   const done = 'data: [DONE]\n\n'
+  it('keeps opaque routes stable per thread and only drops explicitly unsupported keys', async () => {
+    const bodies: Record<string, unknown>[] = []
+    const adapter = new ChatAdapter(async (_url, options) => {
+      bodies.push(JSON.parse(String(options?.body)))
+      if (bodies.length === 5) return Response.json({error:{param:'prompt_cache_key',message:'unsupported'}},{status:422})
+      return new Response(frame({content:'ok'}) + frame({},'stop') + done,{headers})
+    })
+    const send = (prefixPartition:string, model = verified) => adapter.complete(model,'credential',[{role:'user',content:'question'}],tool,
+      signal,undefined,undefined,undefined,undefined,{prefixPartition})
+    await send('thread-A')
+    await send('thread-A')
+    await send('thread-B')
+    await send('thread-A',{...verified,protocol:'ollama'})
+    await send('thread-A')
+    await send('thread-B')
+    await send('thread-A',{...verified,wire_model_id:'alternate'})
+    const keys = bodies.map(body => body.prompt_cache_key)
+    expect(keys[0]).toMatch(/^[a-f0-9]{64}$/)
+    expect(keys[2]).not.toBe(keys[0])
+    expect(keys).toEqual([keys[0],keys[0],expect.any(String),undefined,keys[0],undefined,undefined,keys[0]])
+    expect(bodies[4]).toEqual({...bodies[5],prompt_cache_key:keys[0]})
+    expect(JSON.stringify(bodies)).not.toContain('thread-')
+  })
+  it('does not retry unrelated provider failures with a different prefix', async () => {
+    let attempts = 0
+    const adapter = new ChatAdapter(async () => {
+      attempts++
+      return Response.json({error:{code:'context_length_exceeded'}},{status:400})
+    })
+    await expect(adapter.complete(verified,'credential',[],undefined,signal,undefined,undefined,undefined,undefined,{prefixPartition:'thread'}))
+      .rejects.toMatchObject({code:'MODEL_CONTEXT_LENGTH_EXCEEDED'})
+    expect(attempts).toBe(1)
+  })
   it.each([32, 33])('assembles %d independent tool calls without allocating sparse indices', async count => {
     const calls = Array.from({ length: count }, (_, index) => ({ index: index * 1_000_000, id: `call-${index}`, type: 'function', function: { name: 'list', arguments: '{}' } }))
     const adapter = new ChatAdapter(async () => new Response(frame({ tool_calls: calls.reverse() }) + frame({}, 'tool_calls') + done, { headers }))
-    const response = await adapter.complete(verified, '', [], tool, signal, undefined, undefined, 'individual-receipts')
+    const response = await adapter.complete(verified, '', [], tool, signal, undefined, 'individual-receipts')
     expect(response.calls.map(call => call.id)).toEqual(Array.from({ length: count }, (_, i) => `call-${i}`))
     expect(response.callIssues).toBeUndefined()
   })
@@ -31,10 +64,10 @@ describe('declared action transport', () => {
     const bad = { index: 9, id: 'bad', type: 'function', function: { name: 'list', arguments: {} } }
     const responses = [[valid, bad], [valid, { ...bad, id: 'valid' }]]
     const adapter = new ChatAdapter(async () => new Response(frame({ tool_calls: responses.shift() }) + frame({}, 'tool_calls') + done, { headers }))
-    await expect(adapter.complete(verified, '', [], tool, signal, undefined, undefined, 'individual-receipts')).resolves.toMatchObject({
+    await expect(adapter.complete(verified, '', [], tool, signal, undefined, 'individual-receipts')).resolves.toMatchObject({
       calls: [{ id: 'bad' }, { id: 'valid' }], callIssues: { 0: { path: '/tool_calls/9/function/arguments' } },
     })
-    await expect(adapter.complete(verified, '', [], tool, signal, undefined, undefined, 'individual-receipts')).rejects.toMatchObject({ code: 'INVALID_TOOL_ID' })
+    await expect(adapter.complete(verified, '', [], tool, signal, undefined, 'individual-receipts')).rejects.toMatchObject({ code: 'INVALID_TOOL_ID' })
   })
   it('accepts an event beyond the former 1 MiB default and distinguishes actual byte protections', async () => {
     const long = '需'.repeat(400_000)
@@ -57,12 +90,14 @@ describe('declared action transport', () => {
       expect(JSON.parse(String(init?.body))).toMatchObject({ tool_choice: 'required', tools: tool })
       return new Response(frame({ content: text }, 'stop') + done, { headers })
     })
-    await expect(adapter.complete(verified, '', [], tool, signal, undefined, undefined, 'individual-receipts', 'required'))
+    await expect(adapter.complete(verified, '', [], tool, signal, undefined, 'individual-receipts', 'required'))
       .resolves.toMatchObject({ text, calls: [], finish: 'stop' })
   })
-  it('does not send a constrained request to an unverified channel', async () => {
+  it('rejects required tool choice without tools or on an unsupported protocol before dispatch', async () => {
     const adapter = new ChatAdapter(async () => { throw Error('transport should not run') })
-    await expect(adapter.complete({ ...verified, base_url: 'https://example.invalid' }, '', [], tool, signal, undefined, undefined, 'individual-receipts', 'required'))
+    await expect(adapter.complete({ ...verified, protocol: 'anthropic' }, '', [], tool, signal, undefined, 'individual-receipts', 'required'))
+      .rejects.toMatchObject({ code: 'HARNESS_OUTCOME_TRANSPORT_UNSUPPORTED' })
+    await expect(adapter.complete(verified, '', [], undefined, signal, undefined, 'individual-receipts', 'required'))
       .rejects.toMatchObject({ code: 'HARNESS_OUTCOME_TRANSPORT_UNSUPPORTED' })
   })
   it('separates a rejected constraint from provider refusal and interrupted actions', async () => {
@@ -72,11 +107,73 @@ describe('declared action transport', () => {
       new Response(partial, { headers }), new Response(partial + frame({}, 'length') + done, { headers })]
     const adapter = new ChatAdapter(async () => responses.shift()!)
     for (const code of ['MODEL_ACTION_CONSTRAINT_REJECTED', 'MODEL_REFUSAL', 'MODEL_STREAM_MISSING_DONE', 'MODEL_OUTPUT_TOKEN_LIMIT']) {
-      await expect(adapter.complete(verified, '', [], tool, signal, undefined, undefined, 'individual-receipts', 'required')).rejects.toMatchObject({ code })
+      await expect(adapter.complete(verified, '', [], tool, signal, undefined, 'individual-receipts', 'required')).rejects.toMatchObject({ code })
     }
   })
 })
 describe('Chat Completions wire adapter via real HTTP', () => {
+  it('uses only the selected model settings for thinking, omitting provider defaults', async () => {
+    const server = await modelServer((_exchange, response) => textStream(response, 'ok'))
+    cleanups.push(server.close)
+    const adapter = new ChatAdapter()
+    const signal = new AbortController().signal
+    const model = config(server.url)
+    const send = async (settings: Partial<ModelConfiguration>) => {
+      await adapter.complete({ ...model, ...settings }, '', [], undefined, signal)
+      return server.exchanges.at(-1)!.body
+    }
+    const defaults = await send({ wire_model_id: 'deepseek-v4.1-flash' })
+    expect(defaults).not.toHaveProperty('thinking')
+    expect(defaults).not.toHaveProperty('reasoning_effort')
+    for (const thinking_mode of ['enabled', 'disabled'] as const) {
+      expect(await send({ thinking_mode })).toMatchObject({ thinking: { type: thinking_mode }, stream: true, max_tokens: model.max_output_tokens })
+      const effort = await send({ thinking_mode, thinking_parameter: 'reasoning_effort' })
+      expect(effort).not.toHaveProperty('thinking')
+      expect(effort.reasoning_effort).toBe(thinking_mode === 'enabled' ? undefined : 'none')
+    }
+    expect(await send({ protocol: 'ollama', thinking_mode: 'disabled' })).toHaveProperty('reasoning_effort', 'none')
+    for (const thinking_mode of ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const) {
+      expect(await send({ thinking_mode })).toMatchObject({ thinking: { type: 'enabled' }, reasoning_effort: thinking_mode })
+      const effort = await send({ thinking_mode, thinking_parameter: 'reasoning_effort' })
+      expect(effort).not.toHaveProperty('thinking')
+      expect(effort.reasoning_effort).toBe(thinking_mode)
+    }
+    expect(await send({ protocol: 'ollama', thinking_mode: 'low' })).toHaveProperty('reasoning_effort', 'low')
+  })
+  it('keeps connection, agent, summary and approval requests bound to the selected configuration', async () => {
+    const server = await modelServer(({body}, response) => {
+      if (!body.stream) { response.end('{}'); return }
+      if (synthetic(body, response)) return
+      textStream(response, 'ok')
+    })
+    const service = new ModelService()
+    cleanups.push(server.close, async () => service.close())
+    const main: ModelConfiguration = { ...config(server.url), thinking_mode:'high', max_output_tokens:9321 }
+    const review: ModelConfiguration = { ...main, id:'reviewer', wire_model_id:'review-wire', thinking_mode:'low', thinking_parameter:'reasoning_effort', max_output_tokens:731, context_tokens:16000 }
+    for (const configuration of [main, review]) service.configure({ type:'model.configure', configuration, api_key:'synthetic', confirm_memory_only:true })
+    await service.testConnection(main.id)
+    await service.test(review.id, 'approval')
+    for (const purpose of ['main','summary','summary_correction','approval'] as const) {
+      const lease = purpose === 'approval' ? service.acquire(review.id, 'approval') : service.acquire(main.id, 'main')
+      try {
+        lease.config.wire_model_id = 'not-the-saved-model'
+        lease.config.max_output_tokens = 1
+        await service.request(lease, 'task', [{ role:'user', content:'sample' }], purpose === 'main' ? tool : undefined, new AbortController().signal, undefined, undefined, purpose)
+        if (purpose === 'approval') {
+          lease.config.context_tokens = main.context_tokens
+          await expect(service.request(lease, 'task', [{ role:'user', content:'a'.repeat(20000) }], undefined, new AbortController().signal, undefined, undefined, purpose))
+            .rejects.toMatchObject({ code:'CONTEXT_BUDGET_EXCEEDED', diagnostic:{ model_id:review.id, context_tokens:review.context_tokens } })
+        }
+      } finally { lease.release() }
+    }
+    expect(server.exchanges.map(({body}) => body.model)).toEqual([main.wire_model_id, review.wire_model_id, main.wire_model_id, main.wire_model_id, main.wire_model_id, review.wire_model_id])
+    for (const {body} of server.exchanges) {
+      const settings = body.model === review.wire_model_id ? review : main
+      expect(body).toMatchObject({ max_tokens:settings.max_output_tokens, reasoning_effort:settings.thinking_mode })
+      expect(body.thinking).toEqual(settings === review ? undefined : {type:'enabled'})
+      for (const key of ['temperature','top_p','max_completion_tokens','tool_choice']) expect(body).not.toHaveProperty(key)
+    }
+  })
   it.each([undefined, '12345'])('only sends an explicit acceptance output override (%s)', async output => {
     const server = await modelServer((_exchange, res) => textStream(res, 'ok')); cleanups.push(server.close)
     const { max_output_tokens: _unused, ...model } = config(server.url)
@@ -86,6 +183,12 @@ describe('Chat Completions wire adapter via real HTTP', () => {
     if (output) expect(body.max_tokens).toBe(Number(output))
     else expect(body).not.toHaveProperty('max_tokens')
     expect(body).not.toHaveProperty('max_completion_tokens')
+  })
+  it.each([0, 10])('reads DeepSeek cache hits without adding them to prompt tokens (%s)', async cached => {
+    const usage = { prompt_tokens: 20, completion_tokens: 4, prompt_cache_hit_tokens: cached }
+    const adapter = new ChatAdapter(async () => new Response(frame({ content: 'ok' }, 'stop') + `data: ${JSON.stringify({ choices: [], usage })}\n\ndata: [DONE]\n\n`, { headers: { 'content-type': 'text/event-stream' } }))
+    const response = await adapter.complete(config('https://example.invalid'), '', [], undefined, new AbortController().signal)
+    expect(response.usage).toEqual({ prompt_tokens: 20, completion_tokens: 4, cached_prompt_tokens: cached })
   })
   it.each([0, 10, undefined, -1, 21, 1.5, '10'])('retains only valid reported cached input (%s)', async cached => {
     const usage = { prompt_tokens: 20, completion_tokens: 4, prompt_tokens_details: { cached_tokens: cached }, cached_tokens: 18 }
@@ -243,7 +346,7 @@ describe('Chat Completions wire adapter via real HTTP', () => {
     for (const known of [true, false]) {
       const payload = delta + (known ? `data: ${JSON.stringify({ choices: [], usage })}\n\n` : '') + 'data: [DONE]\n\n'
       const adapter = new ChatAdapter(async () => new Response(payload, { headers: { 'content-type': 'text/event-stream' } }))
-      await expect(adapter.complete(config('https://example.invalid'), '', [], tool, new AbortController().signal, undefined, undefined, 'individual-receipts'))
+      await expect(adapter.complete(config('https://example.invalid'), '', [], tool, new AbortController().signal, undefined, 'individual-receipts'))
         .rejects.toMatchObject({ code: known ? 'MODEL_STREAM_MISSING_FINISH' : 'MODEL_STREAM_INVALID_FINISH', usage: known ? usage : undefined })
     }
   })
@@ -290,18 +393,18 @@ describe('Chat Completions wire adapter via real HTTP', () => {
     const result = new ChatAdapter().complete(config(server.url), '', [], undefined, controller.signal, () => controller.abort())
     await expect(result).rejects.toMatchObject({ code: 'MODEL_CANCELLED', partial: true })
   })
-  it('keeps connectivity optional for normal use and requires an approval role result', async () => {
+  it('allows main and approval use without any connectivity or role test', async () => {
     const server = await modelServer(({ body }, res) => { if (!synthetic(body, res)) res.end(JSON.stringify({ choices: [] })) }); cleanups.push(server.close)
     const service = new ModelService(); service.configure({ type: 'model.configure', configuration: config(server.url), api_key: 'secret-sentinel', confirm_memory_only: true })
     const lease = service.acquire('configured', 'main')
     expect(() => service.remove('configured')).toThrow('occupied')
     expect(JSON.stringify(service.list())).not.toContain('secret-sentinel')
     service.acquire('configured', 'compaction').release()
-    expect(() => service.acquire('configured', 'approval')).toThrow(expect.objectContaining({ code: 'APPROVAL_MODEL_UNVERIFIED' }))
+    service.acquire('configured', 'approval').release()
     expect(server.exchanges).toHaveLength(0)
     lease.release()
     await service.testConnection('configured')
-    expect(() => service.acquire('configured', 'approval')).toThrow(expect.objectContaining({ code: 'APPROVAL_MODEL_UNVERIFIED' }))
+    service.acquire('configured', 'approval').release()
     await service.test('configured', 'approval')
     service.acquire('configured', 'approval').release()
     service.remove('configured'); service.close()
@@ -387,8 +490,7 @@ describe('real API connection onboarding and cancellable role tests', () => {
       service.configure({ type: 'model.configure', configuration: config(server.url), api_key: '', confirm_memory_only: true })
       await expect(service.test('configured', role)).rejects.toBeDefined()
       expect(service.list()).toMatchObject([{ roles: [] }])
-      if (role === 'approval') expect(() => service.acquire('configured', role)).toThrow(expect.objectContaining({ code: 'APPROVAL_MODEL_UNVERIFIED' }))
-      else service.acquire('configured', role).release()
+      service.acquire('configured', role).release()
       expect(server.exchanges).toHaveLength(2)
     } finally { service.close() }
   })

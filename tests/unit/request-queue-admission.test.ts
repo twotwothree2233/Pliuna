@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3'
+import librarySql from '../../src/shared/contracts/014-library.sql?raw'
 import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { RequestQueue } from '../../src/runtime/request-queue'
@@ -29,6 +30,7 @@ function setup(options: {
   feedback?: boolean
 } = {}) {
   const db = new Database(':memory:'); db.exec(coreSql); db.exec(runnerSql); db.exec(chapterSql); db.exec(workspaceQuerySql); installHarnessSchema(db); new LearningPresentation(db)
+  db.exec(librarySql)
   db.prepare("INSERT INTO tasks(id,title,state,revision) VALUES ('task','Task','active',1)").run()
   let available = true, revision = 1
   const selection = vi.fn((id: string) => ({ id, revision }))

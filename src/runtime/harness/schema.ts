@@ -4,6 +4,22 @@ import type Database from 'better-sqlite3'
 export function installHarnessSchema(db: Database.Database): void {
   db.transaction(() => {
     db.exec(`
+    CREATE TABLE IF NOT EXISTS skill_files (
+      package_id TEXT NOT NULL, path TEXT NOT NULL, body BLOB NOT NULL,
+      PRIMARY KEY(package_id,path)
+    );
+    CREATE TABLE IF NOT EXISTS skill_catalog (
+      id TEXT PRIMARY KEY, name TEXT NOT NULL, revision INTEGER NOT NULL, enabled INTEGER NOT NULL, deleted INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS skill_alias ON skill_catalog(name) WHERE deleted=0;
+    CREATE TABLE IF NOT EXISTS skill_revisions (
+      id TEXT NOT NULL REFERENCES skill_catalog(id), revision INTEGER NOT NULL, name TEXT NOT NULL,
+      description TEXT NOT NULL, instructions TEXT NOT NULL, package_id TEXT, digest TEXT NOT NULL,
+      PRIMARY KEY(id,revision)
+    );
+    CREATE TABLE IF NOT EXISTS skill_operations (
+      operation_id TEXT PRIMARY KEY, digest TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS harness_runs (
       id TEXT PRIMARY KEY,
       task_id TEXT NOT NULL REFERENCES tasks(id),

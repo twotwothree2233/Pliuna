@@ -1,5 +1,5 @@
 import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
-import { openTaskRecords } from '../helpers/workspace-ui'
+import { openTaskRecords, openWorkspaceTab } from '../helpers/workspace-ui'
 import { openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
@@ -38,7 +38,9 @@ test('storage inspection: failed publication, retained files, recheck, damaged f
     await openSettings(page, '存储与恢复')
     let panel = page.getByRole('dialog', { name: '应用设置', exact: true })
     await expect(panel.getByRole('heading', { name: '孤立候选（保留）', exact: true })).toBeVisible()
-    await expect(panel).toContainText('仅开放已登记 staging、已核验副本及已删除任务的正式资源受限回收')
+    await expect(panel.getByRole('region', { name: '受限暂存回收' })).toContainText('已登记 staging')
+    await expect(panel.getByRole('region', { name: '副本退役与回收' })).toContainText('已核验副本')
+    await expect(panel.getByRole('region', { name: '正式资源删除收尾' })).toContainText('共享、历史、staging、恢复点及副本仍保护时保留')
     await panel.getByRole('button', { name: '重新核对此项', exact: true }).click()
     await expect(panel.getByRole('button', { name: '刷新存储登记', exact: true })).toBeEnabled()
     expect((await database('query')).actions).toEqual(failed.actions)
@@ -61,7 +63,7 @@ test('storage inspection: failed publication, retained files, recheck, damaged f
     await review.getByRole('button', { name: '重新核对此项', exact: true }).click()
     await expect(panel.getByRole('heading', { name: '正式提交已核对', exact: true })).toBeVisible()
     await panel.getByRole('button', { name: /^返回工作台/ }).click()
-    await page.getByRole('button', { name: /存储登记验收/ }).click(); await page.getByRole('tab', { name: '内容', exact: true }).click(); await expect(page.getByLabel('你的想法')).toHaveValue('保持保存草稿')
+    await page.locator('.task-row').filter({ hasText: '存储登记验收' }).click(); await openWorkspaceTab(page, '内容'); await expect(page.getByLabel('你的想法')).toHaveValue('保持保存草稿')
     await openTaskRecords(page, '作答记录'); await expect(page.getByText('第 1 次提交')).toBeVisible()
     expect((await database('query')).actions).toEqual(before.actions)
     expect((await database('query')).schema).toEqual(before.schema)

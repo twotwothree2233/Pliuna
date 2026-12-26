@@ -46,6 +46,9 @@ export class LearningGuidance {
         object_id TEXT PRIMARY KEY REFERENCES learning_objects(id) ON DELETE CASCADE, task_id TEXT NOT NULL,
         document_id TEXT NOT NULL, block_id TEXT NOT NULL, block_revision INTEGER NOT NULL, version TEXT NOT NULL,
         UNIQUE(task_id,document_id,block_id,block_revision));
+      CREATE TABLE IF NOT EXISTS learning_passage_help_targets (
+        object_id TEXT PRIMARY KEY REFERENCES learning_objects(id) ON DELETE CASCADE, task_id TEXT NOT NULL,
+        focus_json TEXT NOT NULL, block_revision INTEGER NOT NULL, UNIQUE(task_id,focus_json));
       CREATE TABLE IF NOT EXISTS learning_object_evidence (
         object_id TEXT PRIMARY KEY REFERENCES learning_objects(id) ON DELETE CASCADE, body TEXT NOT NULL);`)
     db.transaction(() => {
@@ -66,20 +69,30 @@ export class LearningGuidance {
   }
 
   materialObject(task: string, focus: LearningMaterialFocus, revision: number, origin: string, create: boolean): string | undefined {
-    const id = this.db.prepare('SELECT object_id FROM learning_material_help_targets WHERE task_id=? AND document_id=? AND block_id=? AND block_revision=?')
-      .pluck().get(task, focus.document_id, focus.block_id, revision) as string | undefined
+    const { document_id, version, block_id, selection } = focus
+    const passage = selection && JSON.stringify({ document_id, version, block_id, selection: {
+      start: { block_id: selection.start.block_id, offset: selection.start.offset },
+      end: { block_id: selection.end.block_id, offset: selection.end.offset }
+    } })
+    const id = (passage ? this.db.prepare('SELECT object_id FROM learning_passage_help_targets WHERE task_id=? AND focus_json=?').pluck().get(task, passage)
+      : this.db.prepare('SELECT object_id FROM learning_material_help_targets WHERE task_id=? AND document_id=? AND block_id=? AND block_revision=?')
+        .pluck().get(task, document_id, block_id, revision)) as string | undefined
     if (id || !create) return id
     const object = randomUUID()
     this.db.prepare(`INSERT INTO learning_objects VALUES (?,?,?,(SELECT COALESCE(max(generation),0)+1 FROM learning_objects WHERE task_id=?), 'explain','',NULL,NULL,'material')`)
       .run(object, task, origin, task)
-    this.db.prepare('INSERT INTO learning_material_help_targets VALUES (?,?,?,?,?,?)').run(object, task, focus.document_id, focus.block_id, revision, focus.version)
+    if (passage) this.db.prepare('INSERT INTO learning_passage_help_targets VALUES (?,?,?,?)').run(object, task, passage, revision)
+    else this.db.prepare('INSERT INTO learning_material_help_targets VALUES (?,?,?,?,?,?)').run(object, task, document_id, block_id, revision, version)
     return object
   }
 
   private materialTarget(row: ObjectRow) {
     const focus = this.db.prepare('SELECT document_id,block_id,version,block_revision FROM learning_material_help_targets WHERE object_id=? AND task_id=?')
       .get(row.id, row.task_id) as (LearningMaterialFocus & { block_revision: number }) | undefined
-    return focus && (this.readMaterial?.(row.task_id, focus, focus.block_revision) ?? unavailable())
+    if (focus) return this.readMaterial?.(row.task_id, focus, focus.block_revision) ?? unavailable()
+    const passage = this.db.prepare('SELECT focus_json,block_revision FROM learning_passage_help_targets WHERE object_id=? AND task_id=?')
+      .get(row.id, row.task_id) as { focus_json: string; block_revision: number } | undefined
+    return passage && (this.readMaterial?.(row.task_id, JSON.parse(passage.focus_json), passage.block_revision) ?? unavailable())
   }
 
   private object(task: string, id?: string): ObjectRow | undefined {
@@ -318,7 +331,7 @@ export class LearningGuidance {
     this.valid(task, this.object(task, object) ?? unavailable(), true)
   }
 
-  view(task: string, id?: string, showCandidateIds = false, selection?: { purpose: CandidatePurpose; id: string }): GuidanceState | null {
+  view(task: string, id?: string, showCandidateIds = false, selection?: { purpose: CandidatePurpose; id: string }, preview?: (id: string) => string | undefined): GuidanceState | null {
     const row = this.object(task, id)
     if (!row) return null
     let validated
@@ -336,7 +349,10 @@ export class LearningGuidance {
         catch { help[purpose] = { state: 'unavailable' }; continue }
         if (saved.provided_at === null) this.db.prepare('UPDATE learning_help SET provided_at=? WHERE id=? AND provided_at IS NULL').run(Date.now(), saved.id)
         help[purpose] = { state, text: data.text, ...(showCandidateIds ? { candidate_id: saved.id } : {}) }
-      } else help[purpose] = { state, ...(showCandidateIds && saved ? { candidate_id: saved.id } : {}) }
+      } else {
+        const text = state === 'preparing' && saved?.opened && purpose === 'representation' ? preview?.(saved.id) : undefined
+        help[purpose] = { state, ...(showCandidateIds && saved ? { candidate_id: saved.id } : {}), ...(text ? { preview: text } : {}) }
+      }
     }
     const source = validated?.source
     const reply = source && this.db.prepare(`SELECT r.id,r.payload_json FROM records r WHERE r.task_id=? AND ${confirmedHarnessAnswerSql('r')}

@@ -13,6 +13,7 @@ const {fork}=require('node:child_process');
 if(process.argv[2]==='leaf')setInterval(()=>{},1000);
 else if(process.argv[2]==='env'){process.stdout.write(JSON.stringify(process.env),()=>process.exit(0))}
 else if(process.argv[2]==='success'){process.stdout.write('complete 中',()=>process.exit(0))}
+else if(process.argv[2]==='delayed-exit'){process.send('result');process.disconnect();setTimeout(()=>process.exit(0),1500)}
 else {
  const leaf=fork(__filename,['leaf'],{env:{},execArgv:[],stdio:'ignore'});
  leaf.once('spawn',()=>process.send({pids:[process.pid,leaf.pid]}));
@@ -92,6 +93,12 @@ it('preserves complete output on ordinary completion', async () => {
   let output = ''; tree.process.stdout!.on('data', chunk => { output += chunk }); tree.process.stderr!.resume()
   await new Promise(resolve => tree.process.once('close', resolve))
   expect((await tree.confirm()).code).toBe(0); expect(output).toBe('complete 中')
+})
+it('allows a disconnected worker to finish a slow result flush', async () => {
+  const tree = startProcessTree({ mode: 'fork', command: entry, args: ['delayed-exit'], env: processEnvironment() }, { runtime: process.execPath })
+  trees.push(tree); tree.process.stdout!.resume(); tree.process.stderr!.resume()
+  await new Promise<void>(resolve => tree.process.once('message', () => resolve()))
+  expect((await tree.confirm()).code).toBe(0)
 })
 it.each(['owner.mjs', 'owner.cjs'])('cleans contained descendants after its %s owner is abruptly killed', async ownerEntry => {
   const owner = fork(join(built, ownerEntry), [], { execArgv: [], env: processEnvironment(), stdio: ['ignore', 'ignore', 'pipe', 'ipc'] })

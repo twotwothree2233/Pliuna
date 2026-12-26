@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Bundle, ChapterManifest, ContentNode, LogicalWork, ModelRequest } from '../../shared/contracts.generated'
 import { ContractError } from '../../shared/validation'
 import { issue } from '../../shared/input-diagnostic'
-import { isMaterialRemoved, materialRemoved } from '../material-removals'
+import { materialUnavailable, materialRemoved } from '../material-removals'
 import type { ContentInput } from './orchestration-plan'
 import { ChapterState } from './chapter-state'
 import { ContentTreeState, type ContentTreeSnapshot } from './content-tree-state'
@@ -109,7 +109,7 @@ export class AssignmentContent {
         AND json_extract(payload_json,'$.resource_id')=?`).get(scope.task, scope.through, input.resource_id)
       if (!inScope) invalid(input, 'outside the original request material scope or unavailable', assignment, 'MATERIAL_OUT_OF_SCOPE', '/resource_id')
       this.material(scope.task, input, assignment)
-      if (isMaterialRemoved(this.db, scope.task, input.resource_id)) invalid(input, 'removed from active materials', assignment, 'MATERIAL_REMOVED', '/resource_id')
+      if (materialUnavailable(this.db, scope.task, input.resource_id)) invalid(input, 'removed from active materials', assignment, 'MATERIAL_REMOVED', '/resource_id')
       return
     }
     if (scope.chapter && (scope.chapter.manifest.view_id !== input.view_id || !scope.chapter.region_ids.includes(input.node_id))) invalid(input, 'outside the original request chapter scope', assignment, 'PUBLISHED_NODE_OUT_OF_SCOPE', scope.chapter.manifest.view_id !== input.view_id ? '/view_id' : '/node_id')

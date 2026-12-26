@@ -382,6 +382,27 @@ export class ContentService {
     return operation
   }
 
+  private authorizeReceipt(authority: ContentAuthority, operationId: string, previous: unknown) {
+    this.authorizeOperation(authority, this.operation(authority.taskId, operationId))
+    const receipt = previous as ContentOutcome | undefined
+    if (receipt?.state !== 'committed') return
+    if (receipt.operationId !== operationId) return denied()
+    const snapshot = this.snapshot(authority, receipt.document.documentId, receipt.document.version)
+    const graph = contentBlocks(snapshot)
+    const check = (id: string) => {
+      const block = graph.byId.get(id)
+      if (!block || !this.canReadPath(authority, snapshot, graph, block)) return denied()
+    }
+    for (const landing of receipt.landings ?? []) check(landing.blockId)
+    const contexts: ContentPositionContext[] = []
+    for (const entry of [...(receipt.insertions ?? []), ...(receipt.moves ?? [])]) {
+      if (entry.state !== 'available') continue
+      for (const node of 'inserted' in entry ? entry.inserted : [entry.moved]) check(node.blockId)
+      contexts.push(entry.context)
+    }
+    this.validatePositionReplay(authority, snapshot, contexts)
+  }
+
   private visibleOutcome(authority: ContentAuthority, input: PositionedSubmission, outcome: ContentOutcome): ContentOutcome {
     if (outcome.state !== 'committed' || !input.edits.some(edit => edit.type === 'insert' || edit.type === 'move')) return outcome
     const resolved = this.resolvePositions(authority, input)
@@ -674,7 +695,10 @@ export class ContentService {
         const normalized = { ...input, readRefs: input.readRefs ?? [], edits: options ? input.edits.map(item => 'body' in item ? { ...item, body: options.encodeBody(item.body) } : item) : input.edits }
         return this.submit(authority, normalized, this.toolExecution(scope, signal), undefined, !!options)
       },
-      validateReplay: (_input, previous) => { if (previous) this.status(authority, (previous as ContentOutcome).operationId); else authority.valid() },
+      validateReplay: (_input, previous) => {
+        if (previous) this.authorizeReceipt(authority, (previous as ContentOutcome).operationId, previous)
+        else authority.valid()
+      },
       refreshReplay: (_input, previous) => this.status(authority, (previous as ContentOutcome).operationId),
       inspectOperation: key => {
         const original = this.byKey(authority, key)
@@ -684,7 +708,7 @@ export class ContentService {
     }, {
       definition: contentTool('content_status', 'Check an existing edit using the operationId returned by the host. Never submit another edit for an unknown outcome.', contentArgs({ operationId: key }, ['operationId'])),
       interruptibleRead: true, refreshResult: true, run: (value, _signal, scope) => { scope.valid(); return this.status(authority, value.operationId as string) },
-      validateReplay: value => { this.status(authority, value.operationId as string) }
+      validateReplay: (value, previous) => this.authorizeReceipt(authority, value.operationId as string, previous)
     }]
   }
 
@@ -744,8 +768,9 @@ export class ContentService {
         const result = previous as ReturnType<ContentService['read']> | ReturnType<ContentService['readPosition']> | undefined
         if (!result) return
         if ('positionRef' in result) {
-          const current = this.readPosition(authority, result.positionRef)
-          if (!isDeepStrictEqual(result, current)) return denied()
+          const saved = this.position(authority,result.positionRef)
+          if (!saved) return denied()
+          this.validatePositionReplay(authority,this.snapshot(authority,saved.document_id,saved.version),[result.context])
         } else {
           const snapshot = this.snapshot(authority, result.source.documentId, result.source.version)
           this.readable(authority, snapshot, result.source.blockId)

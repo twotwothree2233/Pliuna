@@ -1,3 +1,4 @@
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 import { _electron as electron, expect } from '@playwright/test'
 import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
 import { mkdtemp, writeFile, readFile } from 'node:fs/promises'
@@ -75,7 +76,7 @@ test('ordinary app quit drains accepted restore after renderer loss and restarts
   const request=async(r:any)=>{const result=await page.evaluate(r=>window.pliuna.request(r),r);if(!result.ok)throw Error(result.error.code);return result.data as any}
   try{
     const task=(await request({type:'task.create',title:'P2 application lifecycle'})).task.id
-    await page.getByRole('button',{name:/P2 application lifecycle/}).click()
+    await page.locator('.task-row').filter({ hasText: 'P2 application lifecycle' }).click()
     await reflectionModel(page)
     await page.getByLabel('想从哪里开始？').fill('synthetic exercise')
     await page.getByRole('button',{name:/发送消息/}).click()
@@ -115,8 +116,8 @@ test('ordinary app quit drains accepted restore after renderer loss and restarts
     const restoreIndex=messages.findIndex(m=>m.response?.data?.restore?.last?.phase==='completed'),closedIndex=messages.findIndex(m=>m.response?.data?.closed===true)
     expect(restoreIndex).toBeGreaterThanOrEqual(0);expect(closedIndex).toBeGreaterThan(restoreIndex)
     app=await launch();page=await app.firstWindow()
-    await page.getByRole('button',{name:/P2 application lifecycle/}).click()
-    await page.getByRole('tab',{name:'内容',exact:true}).click()
+    await page.locator('.task-row').filter({ hasText: 'P2 application lifecycle' }).click()
+    await openWorkspaceTab(page, '内容')
     await expect(page.getByLabel('你的想法')).toHaveValue('P2_RESTART_PRESERVED')
     const snapshot=await request({type:'task.snapshot',task_id:task})
     expect(snapshot.runs).toHaveLength(1);expect(snapshot.runs[0].state).toBe('completed')

@@ -169,6 +169,14 @@ it('reports the full read still required after a position preview, then accepts 
     const baseline = service.read(owner, { documentId: 'notes', blockId: 'second' }).readRef!
     const direct = await service.submit(owner, { ...input, readRefs: [baseline], edits: [{ ...input.edits[0]!, positionRef: choices.find(choice => choice.side === 'after')!.positionRef }] }, execution('direct'))
     expect(direct).toMatchObject({ state: 'committed', insertions: [{ state: 'available', context: { previous: { node: { blockId: 'second' } }, next: { kind: 'end' } } }] })
+    if (direct.state !== 'committed') throw Error('Missing receipt')
+    for (const hidden of [direct.landings![0]!.blockId, 'second']) {
+      const restricted: ContentAuthority = { ...owner, allows: (action, _, block) => action !== 'read' || block?.id !== hidden }
+      for (const tool of service.writeTools(restricted)) {
+        const args = tool.definition.function.name === 'content_status' ? { operationId:direct.operationId } : input
+        expect(() => tool.validateReplay?.(args,direct)).toThrow('not accessible')
+      }
+    }
     expect(service.read(owner, { documentId: 'notes', blockId: 'root' }).body).toBe('A\nB\nC')
   } finally { db.close() }
 })

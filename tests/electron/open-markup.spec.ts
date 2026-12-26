@@ -1,3 +1,4 @@
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 import { sendTestRequest, type TestHostRequest } from '../helpers/submission-wire'
 import { randomUUID } from 'node:crypto'
 import { _electron as electron, expect, test } from '@playwright/test'
@@ -34,7 +35,7 @@ test('open HTML/CSS remains isolated, interactive, exportable and restart-safe',
     const task = (await call({ type: 'host.tasks' }))[0]
     await call({ type: 'request.submit', task_id: task.id, request_key: randomUUID(), text: 'Publish controls', model_config_id: 'controls', resource_ids: [], import_ids: [] })
     await expect(page.getByText('CONTROLS_READY', { exact: true })).toBeVisible()
-    await page.getByRole('tab', { name: '内容', exact: true }).click()
+    await openWorkspaceTab(page, '内容')
     const count = server.exchanges.length
     const view = page.locator('.managed')
     await expect(view.getByText('OPEN_MARKUP', { exact: true })).toBeVisible()
@@ -90,7 +91,7 @@ test('open HTML/CSS remains isolated, interactive, exportable and restart-safe',
     await expect(view.getByRole('status')).toContainText('提交成功')
     await app.close(); app = await launch(); page = await app.firstWindow()
     await page.getByRole('button', { name: /Declared controls/ }).click()
-    await page.getByRole('tab', { name: '内容', exact: true }).click()
+    await openWorkspaceTab(page, '内容')
     await expect(page.getByLabel('Choice', { exact: true })).toHaveValue('b')
     await expect(page.getByLabel('Multiple', { exact: true })).toHaveValues(['x', 'y'])
     await expect(page.getByLabel('Radio B', { exact: true })).toBeChecked()

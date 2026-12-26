@@ -1,6 +1,9 @@
+import { translate } from './i18n'
 import { useEffect, useRef, useSyncExternalStore } from 'react'
 import type { HostRequest, MaterialActivity, MaterialImportFact, MaterialRegistration } from '../../shared/types'
 import { hostRequest } from './ModelSettings'
+import type { LibraryImport } from '../../shared/library'
+type LibraryStart = LibraryImport extends infer Input ? Input extends LibraryImport ? Omit<Input, 'registration'> & { task_id: string } : never : never
 
 export const materialWrite = { composer: 'request-material-write', library: 'material-library-write', text: 'material-text' } as const
 type Owner = 'composer' | 'library'
@@ -26,7 +29,7 @@ function openScope(generation: string, epoch: string): Scope {
 const definitiveRejection = (error: unknown) => {
   const e = error as { code?: string; requestDispatch?: string }
   return e?.requestDispatch === 'not_dispatched' || ['OFFLINE', 'BUSY', 'SHUTTING_DOWN', 'INPUT_TOO_LARGE', 'WEB_REQUEST_TOO_LARGE', 'WEB_REQUEST_INVALID',
-    'IMPORT_BUSY', 'IMPORT_BATCH_LIMIT', 'IMPORT_BATCH_CLOSED', 'IMPORT_QUEUE_FULL', 'IMPORT_RETRY_INVALID',
+    'IMPORT_LINK', 'IMPORT_UNSAFE_SOURCE', 'IMPORT_BUSY', 'IMPORT_BATCH_LIMIT', 'IMPORT_BATCH_CLOSED', 'IMPORT_QUEUE_FULL', 'IMPORT_RETRY_INVALID',
     'IMPORT_TASK_INACTIVE', 'IMPORT_PROTOCOL_RETIRED', 'INVALID_REQUEST', 'WORKSPACE_CHANGED', 'NOT_FOUND', 'MAINTENANCE_BUSY', 'MAINTENANCE_BLOCKED'].includes(e?.code ?? '')
 }
 
@@ -106,14 +109,14 @@ export function useMaterialWrites(generation?: string, epoch?: string) {
       if (added) change(current)
       for (const key of observed) void reconcile(current, key, current.entries.get(key)!)
     },
-    async start<T extends MaterialImportFact>(owner: Owner, input: Omit<Extract<StartRequest, { type: 'material.pick' }>, 'registration'> | Omit<Extract<StartRequest, { type: 'material.text' }>, 'registration'>) {
+    async start<T extends MaterialImportFact>(owner: Owner, input: LibraryStart | Omit<Extract<StartRequest, { type: 'material.pick' }>, 'registration'> | Omit<Extract<StartRequest, { type: 'material.text' }>, 'registration'>) {
       if (!current || scope.current !== current) throw Error('WORKSPACE_CHANGED')
       const registration = { batch_id: `material-v2:${crypto.randomUUID()}`, expected_epoch: current.epoch, workspace_generation: current.generation }
       const entry: Entry = { task: input.task_id, registration, owner }, key = batchKey(input.task_id, registration)
       current.entries.set(key, entry); change(current)
       try {
         const result = await hostRequest<{ batch_id?: string; cancelled?: boolean; items: T[] }>({ ...input, registration })
-        if (scope.current !== current) throw Error('材料来源已变化，请核对原写入。')
+        if (scope.current !== current) throw Error(translate("材料来源已变化，请核对原写入。"))
         if (result.cancelled) settle(current, key)
         else if (result.batch_id !== registration.batch_id || !result.items?.length || result.items.some(item => item.batch_id !== registration.batch_id)) throw Error('UNKNOWN_RESULT')
         else if (!result.items.some(live)) settle(current, key)
@@ -129,7 +132,7 @@ export function useMaterialWrites(generation?: string, epoch?: string) {
     },
     async assertSettled(dirty: ReadonlySet<string>) {
       const hasLocalWrite = () => Object.values(materialWrite).some(key => dirty.has(key))
-      const error = () => new Error('请先保存材料文本，或等待原材料写入结算。维护尚未开始。')
+      const error = () => new Error(translate("请先保存材料文本，或等待原材料写入结算。维护尚未开始。"))
       if (hasLocalWrite()) throw error()
       const before = scope.current
       const identity = await hostRequest<Partial<WorkspaceIdentity>>({ type: 'maintenance.status' })

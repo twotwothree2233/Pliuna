@@ -255,6 +255,30 @@ type: "read"
 input: IpcRequestRead
 })
 } | {
+type: "host.operation.status"
+workspace_generation: string
+operation_key: string
+} | {
+type: "host.task.edit"
+action: "move"
+workspace_generation: string
+expected_epoch: string
+operation_key: string
+expected_revision: number
+task_id: string
+order_revision: number
+before_task_id: (string | null)
+} | {
+type: "host.task.edit"
+action: ("rename" | "duplicate")
+workspace_generation: string
+expected_epoch: string
+operation_key: string
+expected_revision: number
+task_id: string
+title: string
+include_materials?: boolean
+} | {
 type: "host.task.organize"
 task_id: string
 field: ("pinned" | "archived")
@@ -479,9 +503,53 @@ code: ("IMPORT_SOURCE_UNAVAILABLE" | "IMPORT_SOURCE_CHANGED" | "IMPORT_TOO_LARGE
 } | {
 type: "request.submit"
 expected_epoch: string
+expected_thread?: string
 conversation_reference_id?: string
+reply_intent?: {
+kind: ("edit_resend" | "regenerate" | "continue")
+parent_message_id: string
+base_version_id: string
+}
 learning_workspace?: {
 delivery: ("material" | "sidebar")
+stream_reply?: boolean
+continue_task?: true
+generate_quiz?: true
+generate_flashcards?: true
+/**
+ * @minItems 1
+ */
+skill_refs?: [{
+id: string
+revision: number
+}, ...({
+id: string
+revision: number
+})[]]
+practice?: {
+kind: ("quiz" | "mistake" | "card" | "variant")
+id: string
+question: string
+choices?: string[]
+response?: string
+correct?: string
+feedback?: string
+result?: ("correct" | "incorrect" | "partial" | "unassessed" | "forgotten")
+document_id?: string
+block_id?: string
+question_revision?: number
+}[]
+notes?: {
+id: string
+text: string
+color: ("y" | "g" | "p" | "b")
+passage_index?: number
+}[]
+skill?: {
+name: string
+package_id?: string
+instructions: string
+}
 current_material?: {
 document_id: string
 version: string
@@ -492,6 +560,8 @@ document_id: string
 version: string
 block_id: string
 fragment_id?: string
+selection?: IpcRequestLearningSelectionRange
+additional_selections?: IpcRequestLearningPassage[]
 }
 }
 request_key: string
@@ -623,6 +693,21 @@ export interface IpcRequestMaterialRegistration {
 batch_id: string
 expected_epoch: string
 workspace_generation: string
+}
+export interface IpcRequestLearningSelectionRange {
+start: IpcRequestLearningSelectionPoint
+end: IpcRequestLearningSelectionPoint
+}
+export interface IpcRequestLearningSelectionPoint {
+block_id: string
+offset: number
+}
+export interface IpcRequestLearningPassage {
+document_id: string
+version: string
+block_id: string
+fragment_id?: string
+selection: IpcRequestLearningSelectionRange
 }
 export type ModelRequest = ({
 type: "list"
@@ -945,6 +1030,9 @@ minimum?: number
 maximum?: number
 }
 export interface ModelConfiguration {
+protocol?: ("openai" | "ollama" | "anthropic")
+thinking_mode?: ("enabled" | "disabled" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+thinking_parameter?: ("thinking" | "reasoning_effort")
 id: string
 base_url: string
 wire_model_id: string
@@ -952,12 +1040,6 @@ context_tokens?: number
 max_output_tokens?: number
 compatibility_profile: ("chat-max-tokens" | "chat-max-completion-tokens")
 metadata?: ModelConfigurationModelMetadata
-compaction_model_id?: string
-compaction_target?: {
-id: string
-revision: number
-base_url: string
-}
 limits?: {
 request_timeout_ms?: number
 response_bytes?: number
@@ -992,9 +1074,9 @@ remember_connection?: boolean
 confirm_secure_storage?: true
 confirm_plaintext_storage?: true
 use_saved_credential?: boolean
-confirm_history_processing?: true
 } | {
 type: "model.test"
+capabilities?: true
 model_id: string
 role?: ("main" | "approval" | "compaction")
 confirm_cost: true
@@ -1033,6 +1115,7 @@ confirm: true
 } | {
 type: "model.channel.configure"
 channel: {
+protocol?: ("openai" | "ollama" | "anthropic")
 id: string
 name: string
 base_url: string
@@ -1052,13 +1135,20 @@ channel_id: string
 operation_id: string
 confirm_external_processing: true
 } | {
+type: "model.thinking"
+model_id: string
+expected_revision: number
+thinking_mode: ("enabled" | "disabled" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+} | {
 type: "model.channel.model"
 channel_id: string
 configuration: HostModelRequestModelConfiguration
-confirm_history_processing?: true
 })
 
 export interface HostModelRequestModelConfiguration {
+protocol?: ("openai" | "ollama" | "anthropic")
+thinking_mode?: ("enabled" | "disabled" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+thinking_parameter?: ("thinking" | "reasoning_effort")
 id: string
 base_url: string
 wire_model_id: string
@@ -1066,12 +1156,6 @@ context_tokens?: number
 max_output_tokens?: number
 compatibility_profile: ("chat-max-tokens" | "chat-max-completion-tokens")
 metadata?: HostModelRequestModelMetadata
-compaction_model_id?: string
-compaction_target?: {
-id: string
-revision: number
-base_url: string
-}
 limits?: {
 request_timeout_ms?: number
 response_bytes?: number

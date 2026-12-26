@@ -1091,6 +1091,12 @@ export class HarnessKernel<V extends HarnessVariant = HarnessVariant> {
     }).immediate()
   }
 
+  hasConfirmedDelivery(run: HarnessRun, work: HarnessWork): boolean {
+    this.guard(run, work)
+    return !!this.db.prepare(`SELECT 1 FROM harness_delivery_receipts d JOIN harness_candidates c ON c.id=d.candidate_id
+      WHERE d.run_id=? AND c.work_id=? LIMIT 1`).get(run.id, work.id)
+  }
+
   delivery(run: HarnessRun, slot: string): ConfirmedDelivery | undefined {
     this.run(run.taskId, run.id)
     return this.receipt(run.id, slot)

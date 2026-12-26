@@ -1,3 +1,4 @@
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 import { sendTestRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test } from '@playwright/test'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
@@ -5,7 +6,7 @@ import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { tmpdir } from 'node:os'
-import { toolStream, modelServer, synthetic } from '../helpers/model-server'
+import { currentInput, toolStream, modelServer, synthetic } from '../helpers/model-server'
 const require = createRequire(import.meta.url), electronPath: string = require('electron')
 const repairedPath = process.env.PLIUNA_CANDIDATE_EXECUTABLE || electronPath
 const repairedArgs = process.env.PLIUNA_CANDIDATE_EXECUTABLE ? [] : ['.']
@@ -24,7 +25,7 @@ test('frozen pre-fix candidate reproduces the top-layer escape in an isolated pr
   const app=await electron.launch({executablePath:process.env.PLIUNA_REVIEW_BASELINE_EXECUTABLE!,args:[],env:{...process.env,NODE_OPTIONS:'',ELECTRON_RUN_AS_NODE:'',ELECTRON_RENDERER_URL:'',PLIUNA_TEST_DATA:fixture.root}})
   try{
     const page=await app.firstWindow()
-    await page.getByRole('button',{name:/Review repair synthetic/}).click()
+    await page.locator('.task-row').filter({hasText:'Review repair synthetic'}).click()
     const view=page.locator('.managed').first()
     await view.getByRole('button',{name:'OPEN_COVER',exact:true}).click()
     const evidence=await view.locator('[popover]').evaluate(el=>{
@@ -44,8 +45,8 @@ test('blocks historical top-layer controls while preserving neighboring controls
   const errors:string[]=[]
   try{
     page.on('pageerror',e=>errors.push(e.message))
-    await page.getByRole('button',{name:/Review repair synthetic/}).click()
-    await page.getByRole('tab',{name:'内容',exact:true}).click()
+    await page.locator('.task-row').filter({hasText:'Review repair synthetic'}).click()
+    await openWorkspaceTab(page, '内容')
     await expect(page.getByRole('alert').filter({hasText:'VIEW_TOP_LAYER_DISABLED'})).toBeVisible()
     await expect(page.getByText('OPEN_COVER',{exact:true})).toHaveCount(0)
     const safe=page.locator('.managed').nth(1)
@@ -61,8 +62,8 @@ test('blocks historical top-layer controls while preserving neighboring controls
     expect(await page.evaluate(()=>document.querySelectorAll(':popover-open').length)).toBe(0)
     expect(await readFile(join(fixture.root,'resources',fixture.resource),'utf8')).toBe(fixture.source)
     await app.close();app=await launch();page=await app.firstWindow()
-    await page.getByRole('button',{name:/Review repair synthetic/}).click()
-    await page.getByRole('tab',{name:'内容',exact:true}).click()
+    await page.locator('.task-row').filter({hasText:'Review repair synthetic'}).click()
+    await openWorkspaceTab(page, '内容')
     await expect(page.getByRole('alert').filter({hasText:'VIEW_TOP_LAYER_DISABLED'})).toBeVisible()
     await expect(page.getByLabel('Note',{exact:true})).toHaveValue('REPAIR_PRESERVED_DRAFT')
     expect(await readFile(join(fixture.root,'resources',fixture.resource),'utf8')).toBe(fixture.source)
@@ -79,8 +80,7 @@ for (const ending of ['cancel', 'quit'] as const) test(`ordinary plugin ${ending
     try{
       if(synthetic(body,res))return
       expect(body.max_tokens).toBe(4096)
-      const user=body.messages.findLast((message:any)=>message.role==='user')
-      expect(user.content).toBe('Synthetic cancellation')
+      expect(currentInput(body.messages)).toBe('Synthetic cancellation')
       const last=body.messages.at(-1)
       if(last.role!=='tool'){
         expect(stages).toEqual([])
@@ -117,7 +117,7 @@ for (const ending of ['cancel', 'quit'] as const) test(`ordinary plugin ${ending
   try{
     await call({type:'model.configure',configuration:{id:'review',base_url:server.url,wire_model_id:'synthetic',context_tokens:100000,max_output_tokens:4096,compatibility_profile:'chat-max-tokens'},api_key:'synthetic-only',confirm_memory_only:true})
     await call({type:'model.test',model_id:'review',role:'main',confirm_cost:true})
-    await page.getByRole('button',{name:/Review repair synthetic/}).click()
+    await page.locator('.task-row').filter({hasText:'Review repair synthetic'}).click()
     const submitted=await call({type:'request.submit',task_id:fixture.task,text:'Synthetic cancellation',model_config_id:'review',resource_ids:[],import_ids:[]})
     await expect.poll(async()=>{expect(modelErrors).toEqual([]);return readFile(join(fixture.root,'plugin-executions'),'utf8').catch(()=>'' )}).not.toBe('')
     const pid=Number((await readFile(join(fixture.root,'plugin-starts'),'utf8')).trim())

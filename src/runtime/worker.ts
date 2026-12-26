@@ -1,6 +1,6 @@
 import { backgroundExport } from './export-runner'
 import { RuntimeStore } from './store'
-import { ModelError } from './model/adapter'
+import { ChatAdapter, ModelError } from './model/adapter'
 import { ContractError } from '../shared/validation'
 import { ModelService } from './model/service'
 import type { ModelPersistence } from './model/persistence'
@@ -17,7 +17,10 @@ function vaultRequest(vault: 'load' | 'save', records?: unknown[], channels?: im
   })
 }
 const persistence: ModelPersistence = { load: () => vaultRequest('load'), save: (records, channels) => vaultRequest('save', records, channels) }
-const models = new ModelService(undefined, undefined, persistence)
+const adapter = new ChatAdapter(undefined, undefined, process.env.PLIUNA_PREFIX_DIAGNOSTICS !== '0', (event, metrics) => {
+  process.parentPort!.postMessage({ event, metrics })
+})
+const models = new ModelService(adapter, undefined, persistence)
 const ready = models.restore()
 // Baseline features retain authorization, platform and asset validation.
 let store: RuntimeStore | undefined, startupError: ContractError | undefined

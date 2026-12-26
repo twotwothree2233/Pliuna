@@ -1,3 +1,4 @@
+import { translate, language } from './i18n'
 import { useId, useRef, useState } from 'react'
 import type { ModelCatalogue } from '../../runtime/model/adapter'
 import { DialogFocus } from './Dialog'
@@ -30,20 +31,20 @@ export function ModelCatalogueDialog({ channelName, models, addedIds, busy, stat
         if (!busy) onClose()
       }}>
       <header className="model-catalogue-heading">
-        <div><h2 id={headingId}>服务可用模型</h2><p>{channelName}</p></div>
-        <button type="button" disabled={busy} onClick={onClose}>关闭</button>
+        <div><h2 id={headingId}>{translate("服务可用模型")}</h2><p>{channelName}</p></div>
+        <button type="button" disabled={busy} onClick={onClose}>{translate("关闭")}</button>
       </header>
       {models.length > 0 && <div className="model-catalogue-tools">
         <label className="model-catalogue-search">
           <WorkspaceIcon name="search" />
-          <input type="search" aria-label="搜索模型标识" placeholder="搜索模型标识" value={search} onChange={event => {
+          <input type="search" aria-label={translate("搜索模型标识")} placeholder={translate("搜索模型标识")} value={search} onChange={event => {
             setSearch(event.target.value)
             if (results.current) results.current.scrollTop = 0
           }} />
         </label>
-        <span className="model-catalogue-count" role="status" aria-atomic="true">{query ? `${matches.length} / ${models.length}` : models.length} 个模型</span>
+        <span className="model-catalogue-count" role="status" aria-atomic="true">{query ? `${matches.length} / ${models.length}` : models.length} {translate("个模型")}</span>
       </div>}
-      <section ref={results} className="model-catalogue-results" aria-label="模型列表" tabIndex={matches.length ? 0 : undefined}>
+      <section ref={results} className="model-catalogue-results" aria-label={translate("模型列表")} tabIndex={matches.length ? 0 : undefined}>
         {matches.length ? <ul>{matches.map((model, index) => {
           const modelId = `${headingId}-model-${index}`
           const added = addedIds.has(model.id)
@@ -51,21 +52,21 @@ export function ModelCatalogueDialog({ channelName, models, addedIds, busy, stat
             <div className="model-catalogue-model">
               <code id={modelId}>{model.id}</code>
               {(model.context_tokens !== undefined || model.max_output_tokens !== undefined) && <small>
-                {model.context_tokens !== undefined && <span>上下文 {model.context_tokens.toLocaleString()}</span>}
-                {model.max_output_tokens !== undefined && <span>输出上限 {model.max_output_tokens.toLocaleString()}</span>}
+                {model.context_tokens !== undefined && <span>{translate("上下文")} {model.context_tokens.toLocaleString(language())}</span>}
+                {model.max_output_tokens !== undefined && <span>{translate("输出上限")} {model.max_output_tokens.toLocaleString(language())}</span>}
               </small>}
             </div>
-            {added ? <span className="model-catalogue-added"><WorkspaceIcon name="check" />已添加</span> :
-              <button className="model-catalogue-add" type="button" disabled={busy} aria-label="添加此模型" aria-describedby={modelId} onClick={() => onAdd(model)}>添加</button>}
+            {added ? <span className="model-catalogue-added"><WorkspaceIcon name="check" />{translate("已添加")}</span> :
+              <button className="model-catalogue-add" type="button" disabled={busy} aria-label={translate("添加此模型")} aria-describedby={modelId} onClick={() => onAdd(model)}>{translate("添加")}</button>}
           </li>
         })}</ul> : <div className="model-catalogue-empty">
-          <strong>{models.length ? '未找到匹配模型' : '服务未返回可用模型'}</strong>
-          <p>{models.length ? '试试其他关键词。' : '可返回渠道手动添加。'}</p>
+          <strong>{models.length ? translate("未找到匹配模型") : translate("服务未返回可用模型")}</strong>
+          <p>{models.length ? translate("试试其他关键词。") : translate("可返回渠道手动添加。")}</p>
         </div>}
       </section>
       {(status || busy) && <footer className="model-catalogue-status">
         {status && <p role="status" className="settings-operation-status">{status}</p>}
-        {busy && <button type="button" onClick={onCancel}>取消当前操作</button>}
+        {busy && <button type="button" onClick={onCancel}>{translate("取消当前操作")}</button>}
       </footer>}
     </section>
   </div></DialogFocus>

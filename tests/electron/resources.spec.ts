@@ -1,11 +1,11 @@
-import { openTaskRecords } from '../helpers/workspace-ui'
+import { openWorkspaceTab, openTaskRecords } from '../helpers/workspace-ui'
 import { closeSettings, configureModel, openSettings, testRole } from '../helpers/settings-ui'
 import { _electron as electron, expect, test, type Page } from '@playwright/test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createRequire } from 'node:module'
-import { modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
+import { currentInput, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { enableDesktopDemoPlugin, serveMutation, submitDesktopMutation, type FixtureMutation } from '../helpers/desktop-plugin'
 import { desktopPagePublication, staticPageBundle } from '../helpers/desktop-page-publication'
 const electronPath: string = createRequire(import.meta.url)('electron')
@@ -16,8 +16,11 @@ test('material list opens current page resources and hides retired page resource
     retired: [{ slot: 'lesson', bundle: staticPageBundle('<h1 id="lesson">Retired page resource</h1>') }],
   })
   const { root, task_id, call } = workspace
-  const materials = () => workspace.page.getByRole('region', { name: '全部资源分页浏览' })
-  const openMaterials = () => workspace.page.getByRole('tab', { name: '材料', exact: true }).click()
+  const materials = () => workspace.page.getByRole('region', { name: '全局资料库' })
+  const openMaterials = async () => {
+    await openWorkspaceTab(workspace.page, '材料')
+    await materials().getByRole('button', { name: '当前任务', exact: true }).click()
+  }
   try {
     await workspace.submit('current')
     const current = (await workspace.snapshot()).views[0]!.id
@@ -42,7 +45,11 @@ test('material list opens current page resources and hides retired page resource
     const rows = materials().getByRole('group', { name: 'managed-v1 bundle', exact: true })
     await expect(rows).toHaveCount(1)
     await rows.getByRole('button', { name: /managed-v1 bundle/ }).click()
-    await expect(materials().getByRole('article', { name: '材料详情' })).toContainText('Current page resource')
+    await expect(workspace.page.getByRole('dialog', { name: '资料详情' })).toContainText('Current page resource')
+    await workspace.page.keyboard.press('Escape')
+    await expect(rows.getByText('当前任务', {exact:true})).toBeVisible()
+    await materials().getByRole('button', { name: '全部资料', exact: true }).click()
+    await expect(rows).toHaveCount(0)
     await expect(call({ type: 'task.query', task_id, query: { type: 'read', input: {
       target: { kind: 'resource', id: retiredResource },
     } } })).rejects.toThrow('NOT_FOUND')
@@ -58,7 +65,7 @@ test('immutable resources: HTTP Agent, desktop continuation/reference/approval, 
   const mutations = new Map<string, FixtureMutation>()
   const server = await modelServer(({ body }, res) => {
     if (synthetic(body, res)) return
-    const request = body.messages.findLast((m: { role: string }) => m.role === 'user').content
+    const request = currentInput(body.messages)
     if (request !== '读取资源目录') return serveMutation(body, res, mutations.get(request)!)
     const last = body.messages.at(-1)
     if (last.role !== 'tool') return toolStream(res, 'list_request_materials', {}, '', 'resource-directory')
@@ -80,9 +87,10 @@ test('immutable resources: HTTP Agent, desktop continuation/reference/approval, 
     await page.getByRole('button', { name: /发送消息/ }).click()
   }
   async function fullText(page: Page) {
-    const region = page.getByRole('region', { name: '全部资源分页浏览' })
-    await region.getByRole('button', { name: '刷新全部资源', exact: true }).click()
-    await region.getByRole('button', { name: /长文本材料/ }).click()
+    const library = page.getByRole('region', { name: '全局资料库' })
+    await library.getByRole('button', { name: '当前任务', exact: true }).click()
+    await library.getByRole('button', { name: /长文本材料/ }).click()
+    const region = page.getByRole('dialog', { name: '资料详情' })
     await region.getByRole('button', { name: '来源与记录', exact: true }).click()
     await region.getByText('只读原记录', { exact: true }).click()
     const original = region.locator('.record-raw pre')
@@ -96,6 +104,7 @@ test('immutable resources: HTTP Agent, desktop continuation/reference/approval, 
     await expect(next).toHaveCount(0)
     expect(JSON.parse((await original.textContent())!).content.text).toBe(text)
     expect(await page.evaluate(() => (globalThis as any).RESOURCE_EXECUTED)).toBeUndefined()
+    await page.keyboard.press('Escape')
   }
   try {
     let page = await app.firstWindow(); page.on('pageerror', e => errors.push(e.message))
@@ -123,7 +132,7 @@ test('immutable resources: HTTP Agent, desktop continuation/reference/approval, 
     const importedFile = join(directory, 'agent-source.txt')
     await writeFile(importedFile, '经用户导入的正文')
     await app.evaluate(({ dialog }, file) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [file] }) }, importedFile)
-    await page.getByRole('tab', { name: '材料', exact: true }).click()
+    await openWorkspaceTab(page, '材料')
     await page.getByRole('button', { name: '选择文件导入', exact: true }).click()
     await expect(page.getByRole('group', { name: 'agent-source.txt', exact: true })).toBeVisible()
     await expect.poll(async () => {
@@ -134,14 +143,15 @@ test('immutable resources: HTTP Agent, desktop continuation/reference/approval, 
     }).not.toBe('')
     await send(page, '读取资源目录')
     await expect(page.getByText('资源与引用已保存并读回。', { exact: true })).toBeVisible()
-    await page.getByRole('tab', { name: '材料' }).click()
+    await openWorkspaceTab(page, '材料')
     await fullText(page)
-    const resources = page.getByRole('region', { name: '全部资源分页浏览' })
-    await resources.getByRole('button', { name: /JSON材料/ }).click()
+    await page.getByRole('region', { name: '全局资料库' }).getByRole('button', { name: /JSON材料/ }).click()
+    const resources = page.getByRole('dialog', { name: '资料详情' })
     await resources.getByRole('button', { name: '来源与记录', exact: true }).click()
     await resources.getByText('只读原记录', { exact: true }).click()
     await expect(resources.locator('.record-raw pre')).toContainText('来源JSON')
     expect(JSON.parse((await resources.locator('.record-raw pre').textContent())!).content.value).toEqual({ title: '来源JSON', values: [1, true, null] })
+    await page.keyboard.press('Escape')
     await openTaskRecords(page, '任务数据')
     const data = page.getByRole('region', { name: '全部任务数据分页浏览' })
     await data.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()
@@ -162,7 +172,7 @@ test('immutable resources: HTTP Agent, desktop continuation/reference/approval, 
     const requests = server.exchanges.length
     await app.close(); app = await launch(); page = await app.firstWindow(); page.on('pageerror', e => errors.push(e.message))
     await page.getByRole('button', { name: /资源闭环验收/ }).click()
-    await page.getByRole('tab', { name: '材料' }).click(); await fullText(page)
+    await openWorkspaceTab(page, '材料'); await fullText(page)
     await openTaskRecords(page, '任务数据')
     const restored = page.getByRole('region', { name: '全部任务数据分页浏览' })
     await restored.getByRole('button', { name: '刷新全部任务数据', exact: true }).click()

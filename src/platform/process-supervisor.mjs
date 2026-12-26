@@ -45,7 +45,7 @@ process.on('message', message => {
       // exit to drain; a disconnected but live worker must not run to deadline.
       disconnectTimer = setTimeout(() => {
         if (child.exitCode === null && child.signalCode === null) send({ type: 'tree.error' }, () => process.exit(1))
-      }, 1000)
+      }, 2000)
     })
     // A descendant may hold the backend's pipes open after the backend exits.
     // Do not wait forever for close; the owner will terminate and confirm the tree.

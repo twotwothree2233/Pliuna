@@ -12,7 +12,7 @@ test('paged accounting replaces pages, preserves snapshots and survives isolated
   page.setDefaultTimeout(5000)
   const call = async (request: any): Promise<any> => { const response = await page.evaluate(r => window.pliuna.request(r), request); if (!response.ok) throw Error(response.error.code); return response.data }
   try {
-    await expect(page.getByRole('heading', { name: '尚无任务', exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: '创建第一个任务', exact: true })).toBeVisible()
     const task = (await call({ type: 'task.create', title: 'Paged ledger synthetic' })).task.id
     await app.evaluate(async (_electron, { directory, task }) => {
       const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3'), db = new Database(directory + '/pliuna.sqlite')
@@ -48,17 +48,16 @@ test('paged accounting replaces pages, preserves snapshots and survives isolated
     const summaryDialog = page.getByRole('dialog', { name: '任务模型用量', exact: true })
     await expect(summaryDialog).toContainText('88,161')
     await expect(summaryDialog).toContainText('1 个已派发请求尚无实报用量')
-    await summaryDialog.getByRole('button', { name: '关闭弹窗' }).press('Enter')
-    await menu.click()
-    await page.getByRole('menuitem', { name: '本次请求详情' }).click()
-    await page.getByRole('button', { name: '用量', exact: true }).click()
-    const usage = page.getByRole('region', { name: '单次请求用量' }).first()
-    await test.step('load first ledger page', async () => { await usage.getByRole('button', { name: '查询单次请求用量', exact: true }).click() })
-    await expect(usage.locator('details')).toHaveCount(20); await expect(usage).toContainText('不是整个 Run 的合计')
-    for (let n = 0; n < 3; n++) await test.step('load ledger page ' + (n + 2), async () => { await usage.getByRole('button', { name: '下一页请求用量', exact: true }).click() })
-    await expect(usage.locator('details')).toHaveCount(15); await expect(usage).toContainText('请求 75'); await expect(usage).toContainText('未知用量：1 个请求')
-    await usage.locator('details').last().locator('summary').click(); await usage.getByRole('button', { name: '查看此请求原用量事件', exact: true }).last().click(); await expect(usage.getByLabel('原用量事件')).toContainText('request-74')
+    await summaryDialog.screenshot({ path: test.info().outputPath('usage.png') })
+    await expect(summaryDialog.locator('.usage-cache dd')).toHaveText('70.3%')
+    await expect(summaryDialog.getByText('单次请求用量')).toHaveCount(0)
     const first = await call({ type: 'host.run.accounting', task_id: task, run_id: 'paged-run' })
+    let ledger = first
+    for (const size of [20, 20, 15]) {
+      ledger = await call({ type: 'host.run.accounting', task_id: task, run_id: 'paged-run', cursor: ledger.next_cursor })
+      expect(ledger.requests).toHaveLength(size)
+    }
+    expect(ledger.requests.at(-1)).toMatchObject({ request_id: 'request-74', usage: null })
     await app.close(); app = await launch(); page = await app.firstWindow(); await page.waitForFunction(() => !!window.pliuna)
     const restored = await call({ type: 'host.run.accounting', task_id: task, run_id: 'paged-run' }); expect(restored.requests).toEqual(first.requests)
     expect(await runSummary()).toEqual(totals)

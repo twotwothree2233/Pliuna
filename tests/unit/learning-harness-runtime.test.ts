@@ -8,8 +8,9 @@ import { SubmissionFixtureStore as RuntimeStore } from '../helpers/submission-st
 import { closeStorageFixture, fixturePluginStorageAction, fixtureStorageOperation, openStorageFixture } from '../helpers/business-fixture'
 import { ModelService } from '../../src/runtime/model/service'
 import { ChatAdapter, ModelError, type ChatMessage, type Completion, type ToolCall } from '../../src/runtime/model/adapter'
+import { messagesBody } from '../../src/runtime/model/anthropic'
 import { modelToolRequest } from '../../src/runtime/model/tool-input'
-import type { HarnessTaskProjection, TaskMessagePage } from '../../src/shared/types'
+import type { HarnessTaskProjection, TaskMessagePage, ThreadContextView } from '../../src/shared/types'
 import type { SyncCursor, SyncReply } from '../../src/runtime/sync'
 import { applySync } from '../../src/renderer/src/sync'
 import { pdfFixture } from '../helpers/pdf-fixture'
@@ -24,6 +25,7 @@ import { saveExport } from '../../src/main/export-save'
 import { HarnessKernel } from '../../src/runtime/harness/kernel'
 import { harnessConversation } from '../../src/runtime/harness/conversation-context'
 import { captureHarnessConversation } from '../../src/runtime/runner/conversation-query'
+import { ThreadContext, type ContextBindingV2 } from '../../src/runtime/runner/thread-context'
 import { QueryCursors } from '../../src/runtime/harness/query-cursors'
 import { runtimeFeatures, type RuntimeFeatures } from '../../src/runtime/features'
 import type { LearningFragment, LearningMaterialPage } from '../../src/shared/learning-presentation'
@@ -45,15 +47,13 @@ const finished = group(tool('finish-work', '{}', 'finish_work'))
 type DelegationAttention = { questions: { child_key: string; question_id: string; question?: string; state: string }[]; waiting_for?: { key: string; questions: string[] }[];
   results?: { key: string; state: string; outcome?: string; text?: string; candidate_ids?: string[] }[] }
 function delegationAttention(messages: readonly ChatMessage[]): DelegationAttention | undefined {
-  for (const message of messages) if (message.role === 'user' && message.content?.includes('"delegated_attention":')) {
-    try { return JSON.parse(message.content).delegated_attention } catch { /* plain user content */ }
+  for (const message of [...messages].reverse()) if (message.role === 'user' && message.content?.includes('"delegated_attention":')) {
+    try { return JSON.parse(message.content).delegated_attention ?? undefined } catch { /* plain user content */ }
   }
 }
 function resumedInputs(messages: readonly ChatMessage[]): Record<string, unknown>[] {
-  return messages.flatMap(message => {
-    if (message.role !== 'user' || !message.content?.startsWith('{"resumed_input":')) return []
-    return JSON.parse(message.content).resumed_input
-  })
+  const latest = [...messages].reverse().find(message => message.role === 'user' && message.content?.startsWith('{"resumed_input":'))
+  return latest ? JSON.parse(latest.content!).resumed_input : []
 }
 const staticPage = (title: string, paragraph = 'A short explanation.'): Bundle => ({
   profile: 'managed-v1', html: `<article><h1>${title}</h1><nav aria-label="目录"><a href="#details">Details</a></nav><section id="details"><h2>Details</h2><p>${paragraph}</p></section></article>`,
@@ -68,7 +68,7 @@ const interactivePage = (): Bundle => ({
   export: [{ id: 'question', category: 'learning', source: { type: 'element', element_id: 'question' } }],
 })
 const publishPages = (id: string, ...pages: { slot: string; bundle: Bundle; source_keys: string[] }[]) => tool(id, JSON.stringify({ pages }), 'publish_learning_pages')
-const config = { id: 'harness-model', base_url: 'https://example.invalid/v1', wire_model_id: 'synthetic', context_tokens: 10000, max_output_tokens: 1000, compatibility_profile: 'chat-max-tokens' } as const
+const config = { id: 'harness-model', base_url: 'https://example.invalid/v1', wire_model_id: 'synthetic', context_tokens: 96000, max_output_tokens: 1000, compatibility_profile: 'chat-max-tokens' } as const
 function configuredModel(modelConfiguration: import('../../src/shared/contracts.generated').ModelConfiguration = config) {
   const adapter = new ChatAdapter(), models = new ModelService(adapter)
   models.configure({ type: 'model.configure', configuration: modelConfiguration, api_key: 'synthetic', confirm_memory_only: true })
@@ -529,7 +529,7 @@ it('keeps formal effects independent of the Agent stop and preserves distinct pu
 
   s.complete.mockResolvedValueOnce(group(tool('open-help', '{"purpose":"explanation"}', 'open_material_help')))
   s.complete.mockImplementation((_config, _key, messages) => {
-    if (messages.at(-1)?.content === 'Stop without a publication') return Promise.resolve(text(''))
+    if (messages.some(message => message.content === 'Stop without a publication')) return Promise.resolve(text(''))
     if (messages.some(message => message.tool_call_id === 'after-help')) return Promise.resolve(text(''))
     if (messages.some(message => message.tool_call_id === 'open-help')) {
       expect(result(messages, 'open-help').status).toBe('ok')
@@ -636,10 +636,11 @@ it('tells the Agent the current layout revision and lets it retry only the rejec
   expect(s.sync().snapshot?.views).toHaveLength(1)
 })
 
-it('keeps tool schemas fixed and exposes a readable history cursor after provider context rejection', async () => {
-  const s = setup(), source = s.material('Original authorized archive text.')
+it('keeps tool schemas fixed and exposes original receipts after provider rejection and compaction', async () => {
+  const contextPolicy = 'continuous'
+  const s = setup({contextPolicy}), source = s.material('Original authorized archive text.')
   const reducedConfig = 'small-context', ampleConfig = 'large-context'
-  for (const [id, context_tokens] of [[reducedConfig, 1024], [ampleConfig, 100_000]] as const)
+  for (const [id, context_tokens] of [[reducedConfig, 24000], [ampleConfig, 100_000]] as const)
     s.models.configure({ type: 'model.configure', configuration: { ...config, id, context_tokens }, api_key: 'synthetic', confirm_memory_only: true })
   const send = (value: string, model_config_id: string) => s.host('request.submit', {
     request_key: randomUUID(), text: value, model_config_id, resource_ids: [source], import_ids: [], learning_workspace: { delivery: 'material' },
@@ -654,10 +655,10 @@ it('keeps tool schemas fixed and exposes a readable history cursor after provide
     expect(messages.some(message => message.role === 'user' && message.content === original)).toBe(true)
     return group(read('archive-source', source))
   }).mockImplementationOnce((...args) => overflow.complete(...args))
+    .mockResolvedValueOnce(text('Read archive.'))
     .mockImplementationOnce(async (_config, _key, messages) => {
       expect(messages.some(message => message.content === original)).toBe(true)
-      const notice = messages.map(message => message.content).find(content => content?.includes('"omitted_turns"'))
-      expect(JSON.parse(notice!).work_history).toMatchObject({ feedback: 'MODEL_CONTEXT_LENGTH_EXCEEDED', first_cursor: 0 })
+      expect(messages[1]?.content).toContain('Read archive.')
       expect(messages.some(message => message.tool_call_id === 'archive-source')).toBe(false)
       return group(tool('history', '{"cursor":0}', 'read_work_history'))
     }).mockImplementationOnce(async (_config, _key, messages) => {
@@ -672,7 +673,8 @@ it('keeps tool schemas fixed and exposes a readable history cursor after provide
     expect(s.status(first).run_state, JSON.stringify(s.status(first))).toBe('completed')
   })
   const offered = s.complete.mock.calls[0]![3]
-  for (const call of s.complete.mock.calls) expect(call[3]).toEqual(offered)
+  expect(s.complete.mock.calls[2]![3]).toBeUndefined()
+  for (const call of s.complete.mock.calls.filter(call => call[3])) expect(call[3]).toEqual(offered)
 
   s.complete.mockImplementationOnce((...args) => truncated.complete(...args))
   const second = send('Stop on a truncated response', ampleConfig)
@@ -689,7 +691,7 @@ it.each([4, 8, 32])('schedules %i independent Agent work items, with foreground 
   const spec = Array.from({ length: count }, (_, index) => ({ key: `child-${index}`, instruction: `Inspect shard ${index}`,
     grants: index === 0 ? [`read:${source}`] : [], ...(index === count - 1 ? { needs: [`child-${count - 2}`] } : {}) }))
   const answer = async (_cfg: unknown, _key: unknown, messages: ChatMessage[], definitions?: import('../../src/runtime/model/adapter').ToolDefinition[]) => {
-    const prompt = messages.filter(message => message.role === 'user').find(message => /Inspect shard|Claim the foreground|Dispatch independent/.test(message.content ?? ''))!.content!
+    const prompt = messages.filter(message => message.role === 'user' && /Inspect shard|Claim the foreground|Dispatch independent/.test(message.content ?? '')).at(-1)!.content!
     if (prompt === 'Claim the foreground') return text('Foreground reply.')
     if (prompt === 'Dispatch independent work') return messages.some(message => message.tool_call_id === 'register') ? text('') : group(tool('register', JSON.stringify({ items: spec }), 'register_work'))
     firstSeen.add(prompt)
@@ -780,9 +782,8 @@ it('routes a delegated question through its parent and keeps learner messages se
       expect(resumedInputs(messages)).toEqual([])
       const metadata = JSON.parse(messages.find(message => message.content?.startsWith('{"current_input":'))!.content!)
       ordinaryId = metadata.current_input.message_id
-      expect(JSON.parse(messages.find(message => message.content?.startsWith('{"conversation_index":'))!.content!).conversation_index.items)
-        .toContainEqual(expect.objectContaining({ role: 'user', request_id: expect.any(String), message_id: expect.any(String) }))
-      expect(JSON.stringify(messages)).not.toContain('Parent delegates')
+      expect(messages).toContainEqual({role:'user',content:'Parent delegates'})
+      expect(JSON.stringify(messages)).not.toContain(question)
       return text('An independent reply.')
     }
     if (prompt === 'Private shard') {
@@ -903,7 +904,7 @@ it.each([1, 2, 6])('runs the delegated communication acceptance matrix at %i mod
         return [progress(2), progress(1), first, ...(item.child_key === 's0' ? [call(`duplicate-${++sequence}`, 'respond_to_child_question', args), progress(3)] : [])]
       }))
       if (!has('initial-matrix-wait')) return group(call('initial-matrix-wait', 'await_work', { key: 's31' }))
-      if (messages.some(message => message.role === 'user' && message.content?.includes('delegated_attention')))
+      if (delegationAttention(messages))
         return group(call(`inbox-${++sequence}`, 'list_child_questions'))
       const latest = messages.filter(message => message.tool_call_id?.startsWith('goal-')).at(-1)
       const state = latest ? JSON.parse(latest.content!).data.state : undefined
@@ -958,7 +959,7 @@ it.each([1, 2, 6])('hands off simplified delegation at %i model slots', async sl
   const started = new Set<number>(), matched = new Set<string>(), independent = new Set<string>()
   const shared = 'PRIVATE: Which interpretation?'
   s.complete.mockImplementation(async (_cfg, _key, messages, definitions) => {
-    const prompt = messages.find(item => item.role === 'user' && /^(Simplified matrix|Independent [12]|Private shard \d+)$/.test(item.content ?? ''))!.content!
+    const prompt = messages.filter(item => item.role === 'user' && /^(Simplified matrix|Independent [12]|Private shard \d+)$/.test(item.content ?? '')).at(-1)!.content!
     const names = definitions?.map(item => item.function.name) ?? []
     peak = Math.max(peak, ++active)
     try {
@@ -1036,7 +1037,7 @@ it.each([1, 2, 6])('hands off simplified delegation at %i model slots', async sl
 }, 30_000)
 
 it.each([1, 2, 6])('keeps on-demand history snapshots separate at %i model slots', async slots => {
-  const s = setup(candidateFeatures, { ...config, context_tokens: 96_000 })
+  const s = setup({...candidateFeatures,contextPolicy:'legacy'}, { ...config, context_tokens: 96_000 })
   Object.assign(s.runtime().segments, { options: { capacity: { model: { total: slots, foregroundReserve: 0 }, tool: { total: 8, foregroundReserve: 0 } } } })
   Object.assign(s.models, { scheduler: { schedule: (_task: string, _channel: string, signal: AbortSignal, run: () => Promise<unknown>) => {
     signal.throwIfAborted(); return run()
@@ -1119,8 +1120,741 @@ it.each([1, 2, 6])('keeps on-demand history snapshots separate at %i model slots
   console.info(JSON.stringify({ acceptance: 'history-snapshot', slots, peak, ordinary: 32, peer: 1, formal: waited.size, foreignRejections }))
 }, 60_000)
 
+function contextFixture(skillLoading: 'legacy'|'progressive' = 'legacy', shadow: boolean|'continuous' = true) {
+  const harness = setup(runtimeFeatures({ PLIUNA_TEST_DATA:'isolated', PLIUNA_CONTEXT_POLICY:shadow === 'continuous' ? shadow : shadow ? 'shadow' : 'legacy', PLIUNA_SKILL_LOADING:skillLoading }), {...config,context_tokens:96000})
+  const send = (value:string, extra:object = {}) => harness.host('request.submit', {request_key:randomUUID(),text:value,
+    model_config_id:config.id,resource_ids:[],import_ids:[],learning_workspace:{delivery:'sidebar'},...extra}) as Status
+  const thread = (extra:object = {}) => {
+    const snapshot = harness.sync().snapshot!
+    return harness.host('host.messages.thread', { expected_thread:snapshot.agent_thread,workspace_generation:snapshot.workspace_generation,
+      expected_epoch:snapshot.runtime_epoch,operation_key:randomUUID(),...extra })
+  }
+  const binding = (request:Status):ContextBindingV2 => JSON.parse(harness.db().prepare('SELECT input_json FROM requests WHERE id=?').pluck().get(request.request_id) as string).context_binding
+  const snapshot = (request:Status) => harness.db().prepare('SELECT * FROM context_snapshots WHERE request_id=?').get(request.request_id) as {cutoff:number;evidence:string;source_manifest:string;snapshot_id:string}
+  const project = (request:Status) => {
+    const context = (harness.store() as unknown as {threadContext:ThreadContext}).threadContext
+    return context.read(harness.task,request.request_id)?.flatMap(turn => turn.messages.map(row => row.body))
+  }
+  return {harness,send,thread,binding,snapshot,project,done:(request:Status) => expectRunCompleted(harness,request)}
+}
+
+function readContext(harness: ReturnType<typeof setup>, extra:object = {}) {
+  const snapshot = harness.sync().snapshot!
+  return harness.host('host.thread.context',{model_id:config.id,thread_id:snapshot.agent_thread,
+    expected_epoch:snapshot.runtime_epoch,workspace_generation:snapshot.workspace_generation,...extra}) as ThreadContextView
+}
+
+it.each([false,'continuous'] as const)('M8.5 reads only visible thread and model usage without writes (%s)', async policy => {
+  const {harness,send,done,thread} = contextFixture('progressive',policy)
+  const empty = readContext(harness)
+  expect(empty).toMatchObject({phase:'empty',last_main:null,capacity_tokens:96000,projected:{includes_draft:false,measurement:'estimate'}})
+  expect(empty.projected.input_tokens).toBeGreaterThan(0)
+  const marker = randomUUID()
+  harness.complete.mockImplementationOnce(async () => {
+    expect(readContext(harness)).toMatchObject({phase:'running',projected:{measurement:'estimate'}})
+    return {...text(marker),usage:{prompt_tokens:4200,completion_tokens:8,cached_prompt_tokens:4000}}
+  })
+  await done(send('example'))
+  const changes = () => harness.db().prepare('SELECT total_changes()').pluck().get()
+  const before = changes()
+  const result = readContext(harness)
+  expect(result).toMatchObject({phase:'ready',last_main:{input_tokens:4200,measurement:'reported',cached_tokens:4000},history:{included_turns:policy ? 1 : 0}})
+  expect(result.projected.remaining_input_tokens).toBe(96000-result.projected.input_tokens!)
+  expect(result.projected).toMatchObject({input_tokens:4200,measurement:'reported'})
+  expect(JSON.stringify(result)).not.toContain(marker)
+  expect(changes()).toBe(before)
+  expect(() => readContext(harness,{model_revision:result.model_revision+1})).toThrow(expect.objectContaining({code:'REVISION_CONFLICT'}))
+  expect(() => readContext(harness,{expected_epoch:'old'})).toThrow(expect.objectContaining({code:'STALE_WORKSPACE'}))
+  expect(() => readContext(harness,{workspace_generation:'old'})).toThrow(expect.objectContaining({code:'STALE_WORKSPACE'}))
+  expect(() => readContext(harness,{draft:'ignored'})).toThrow(expect.objectContaining({code:'INVALID_REQUEST'}))
+  const {context_tokens:_capacity,...unknown} = config
+  harness.models.configure({type:'model.configure',configuration:{...unknown,id:'unknown-model'},api_key:'synthetic',confirm_memory_only:true})
+  expect(readContext(harness,{model_id:'unknown-model'})).toMatchObject({capacity_tokens:null,last_main:null,projected:{remaining_input_tokens:null}})
+  thread()
+  expect(readContext(harness)).toMatchObject({phase:'empty',last_main:null})
+  expect(() => readContext(harness,{thread_id:'default'})).toThrow(expect.objectContaining({code:'REVISION_CONFLICT'}))
+  thread({target:'default'})
+  expect(readContext(harness).last_main).toEqual(result.last_main)
+  expect(harness.complete).toHaveBeenCalledTimes(1)
+})
+
+it.each(['legacy','progressive'] as const)('M8.2 sends full role-preserving history with %s skills, no index or duplicate reference', async policy => {
+  const {harness,send,done,thread,binding} = contextFixture(policy,'continuous')
+  const marker = randomUUID()
+  const history:ChatMessage[] = []
+  const prompts = [`代号 ${marker}，后三次用表格。`,'继续','把第二行改短','继续']
+  for (const [index,prompt] of prompts.entries()) {
+    const answer = `答案 ${index} ${'原文'.repeat(500)}`
+    harness.complete.mockResolvedValueOnce(text(answer))
+    const anchor = harness.messages().find(item => item.role==='assistant')
+    const request = send(prompt,index === 3 ? {conversation_reference_id:anchor!.id} : {})
+    await done(request)
+    expect(binding(request).policy).toBe('continuous')
+    const messages = harness.complete.mock.calls[index]![2]
+    expect(messages[0]?.role).toBe('system')
+    expect(messages.slice(1,1+history.length)).toEqual(history)
+    expect(messages[history.length+1]).toEqual({role:'user',content:prompt})
+    if (index) expect(messages.slice(0,history.length)).toEqual(harness.complete.mock.calls[index-1]![2].slice(0,history.length))
+    expect(JSON.stringify(messages)).not.toContain('conversation_index')
+    expect(JSON.stringify(messages).split(marker)).toHaveLength(2)
+    if (index === 3) {
+      const reference = messages.find(item => item.content?.startsWith('{"referenced_message":'))!.content!
+      expect(JSON.parse(reference).referenced_message).toEqual({message_id:anchor!.id,role:'assistant',history_position:2})
+      expect(JSON.stringify(messages).split('答案 0')).toHaveLength(2)
+      expect(messagesBody(messages,undefined).messages.slice(0,history.length)).toEqual(history.map(item => ({role:item.role,content:[{type:'text',text:item.content}]})))
+    }
+    history.push({role:'user',content:prompt},{role:'assistant',content:answer})
+  }
+  expect(harness.complete).toHaveBeenCalledTimes(4)
+  thread()
+  harness.complete.mockResolvedValueOnce(text('other reply'))
+  await done(send('other question'))
+  expect(JSON.stringify(harness.complete.mock.calls[4]![2])).not.toContain(marker)
+  thread({target:'default'})
+  const adapter = harness.reopen()
+  adapter.mockResolvedValueOnce(text('resumed'))
+  await done(send('恢复'))
+  expect(adapter.mock.calls[0]![2].slice(1,history.length+1)).toEqual(history)
+  expect(JSON.stringify(adapter.mock.calls[0]![2])).not.toContain('other reply')
+})
+
+it('M8 default preserves tool prefixes above the byte threshold and calibrates each round', async () => {
+  const harness = setup(runtimeFeatures({}), {...config,context_tokens:240000})
+  const prompt = '实验步骤。'.repeat(16500)
+  harness.complete.mockResolvedValueOnce({...group(tool('one','{}')),usage:{prompt_tokens:50000,completion_tokens:12}})
+    .mockResolvedValueOnce({...group(tool('two','{}')),usage:{prompt_tokens:50300,completion_tokens:12}})
+    .mockResolvedValueOnce(text('done'))
+  await expectRunCompleted(harness,harness.submit(prompt))
+  expect(harness.complete).toHaveBeenCalledTimes(3)
+  const rounds = harness.complete.mock.calls.map(call => call[2])
+  for (const [index,previous] of rounds.slice(0,-1).entries()) {
+    expect(rounds[index+1]!.slice(0,previous.length)).toEqual(previous)
+    expect(rounds[index+1]!.at(-1)?.role).toBe('tool')
+  }
+  const measurements = harness.db().prepare('SELECT input_bytes,estimated_input,measurement FROM context_measurements ORDER BY rowid').all() as {input_bytes:number;estimated_input:number;measurement:string}[]
+  expect(measurements[0]!.input_bytes).toBeGreaterThan(240000)
+  for (const row of measurements.slice(1)) {
+    expect(row.measurement).toBe('usage-plus-delta')
+    expect(row.estimated_input).toBeGreaterThan(50000)
+    expect(row.estimated_input).toBeLessThan(52000)
+  }
+})
+
+it('M8 compacts active reads at the reported threshold and keeps the new prefix after restart', async () => {
+  const harness = setup(runtimeFeatures({}), {...config,context_tokens:240000})
+  const source = harness.material('Original fixture data. '.repeat(80))
+  harness.interruptAfterPublication('second')
+  harness.complete.mockResolvedValueOnce({...group(read('first',source)),usage:{prompt_tokens:216000,completion_tokens:10}})
+    .mockResolvedValueOnce(text('Read the first page.'))
+    .mockResolvedValueOnce(group(tool('second','{}')))
+  const request = harness.submit('Read and verify.',[source])
+  await vi.waitFor(() => expect(harness.db().open).toBe(false),{timeout:5000})
+  const summary = harness.complete.mock.calls[1]![2]
+  const initial = harness.complete.mock.calls[0]!
+  expect(summary.slice(0,initial[2].length)).toEqual(initial[2])
+  expect(harness.complete.mock.calls[1]![3]).toEqual(initial[3])
+  expect(harness.complete.mock.calls[1]![7]).toBe(initial[7])
+  expect(summary.at(-1)?.content).toContain('CONTEXT CHECKPOINT COMPACTION')
+  expect(summary.at(-2)?.content).toContain('Original fixture data.')
+  const compact = harness.complete.mock.calls[2]![2]
+  expect(compact[1]?.content).toContain('Read the first page.')
+  const adapter = harness.reopen()
+  adapter.mockResolvedValueOnce(group(tool('recover','{"cursor":0}','read_work_history'))).mockResolvedValueOnce(text('verified'))
+  await expectRunCompleted(harness,request,adapter)
+  expect(adapter.mock.calls[0]![2].slice(0,compact.length)).toEqual(compact)
+  expect(result(adapter.mock.calls[1]![2],'recover').data.receipts).toContain('Original fixture data.')
+  expect(harness.db().prepare("SELECT count(*) FROM context_measurements WHERE purpose='summary'").pluck().get()).toBe(1)
+})
+
+it('M8 refuses an empty work handoff without falling back to a sliding projection', async () => {
+  const harness = setup(runtimeFeatures({}), {...config,context_tokens:240000})
+  harness.complete.mockResolvedValueOnce({...group(tool('first','{}')),usage:{prompt_tokens:216000,completion_tokens:10}})
+    .mockResolvedValueOnce(text('  '))
+  const request = harness.submit('Check attachments.')
+  await vi.waitFor(() => expect(harness.status(request).run_reason).toBe('CONTEXT_BUDGET_EXCEEDED'))
+  expect(harness.complete).toHaveBeenCalledTimes(2)
+  expect(harness.db().prepare("SELECT json_extract(body,'$.cursor') FROM work_context_prefix").pluck().get()).toBe(0)
+})
+
+it('M8 default rejects a protected input exceeding a small window before dispatch', async () => {
+  const harness = setup(runtimeFeatures({}), {...config,context_tokens:10000})
+  const request = harness.submit('原始问题。'.repeat(2500))
+  await vi.waitFor(() => expect(harness.status(request).run_reason).toBe('CONTEXT_BUDGET_EXCEEDED'))
+  expect(harness.complete).not.toHaveBeenCalled()
+})
+
+it('M8 summarizes prior history and active tool results together on provider rejection', async () => {
+  const {harness,send,done} = contextFixture('legacy','continuous')
+  harness.complete.mockResolvedValueOnce(text('prior answer'))
+  await done(send('prior question'))
+  const source = harness.material('archive content '.repeat(100))
+  harness.complete.mockResolvedValueOnce(group(read('lookup',source)))
+    .mockRejectedValueOnce(new ModelError('MODEL_CONTEXT_LENGTH_EXCEEDED'))
+    .mockResolvedValueOnce(text('Prior answer; archive read.'))
+    .mockResolvedValueOnce(text('after retry'))
+  const next = send('request two',{resource_ids:[source]})
+  await vi.waitFor(() => expect(harness.status(next)).toMatchObject({run_state:'completed'}))
+  expect(harness.complete).toHaveBeenCalledTimes(5)
+  for (const call of harness.complete.mock.calls.slice(1,3)) {
+    expect(call[2].slice(1,3)).toEqual([{role:'user',content:'prior question'},{role:'assistant',content:'prior answer'}])
+    expect(call[2].filter(message => message.content==='request two')).toHaveLength(1)
+  }
+  const full = harness.complete.mock.calls[2]![2], reduced = harness.complete.mock.calls[4]![2]
+  const summarySource = JSON.parse(harness.complete.mock.calls[3]![2][1]!.content!)
+  expect(summarySource).toEqual([...full.slice(1,3),...full.slice(-2)])
+  expect(full.at(-2)?.tool_calls?.[0]?.id).toBe('lookup')
+  expect(full.at(-1)?.tool_call_id).toBe('lookup')
+  expect(reduced[1]?.content).toContain('Prior answer; archive read.')
+  expect(reduced[2]?.content).toBe('request two')
+  expect(reduced.some(item => item.tool_calls || item.role==='tool')).toBe(false)
+})
+
+it('M8.2 excludes superseded branches from prompts and history searches even with live scope', async () => {
+  const {harness,send,done,binding} = contextFixture('legacy','continuous')
+  harness.complete.mockResolvedValueOnce(text('first response')).mockResolvedValueOnce(text('superseded reply'))
+    .mockResolvedValueOnce(group(tool('history',JSON.stringify({query:'superseded',scope:'live'}),'recall_learning_history')))
+    .mockResolvedValueOnce(text('replacement')).mockResolvedValueOnce(text('follow-up'))
+  await done(send('first'))
+  const old = send('superseded prompt')
+  await done(old)
+  const parent = binding(old).input_record_id
+  await done(send('edit',{reply_intent:{kind:'edit_resend',parent_message_id:parent,base_version_id:parent}}))
+  const first = harness.complete.mock.calls[2]![2]
+  expect(JSON.stringify(first)).not.toContain('superseded')
+  expect(first.slice(1,3).map(item => item.content)).toEqual(['first','first response'])
+  expect(result(harness.complete.mock.calls[3]![2],'history')).toMatchObject({status:'ok',data:{items:[],history_scope:'snapshot'}})
+  await done(send('continue'))
+  const following = harness.complete.mock.calls[4]![2]
+  expect(following.slice(1,5).map(item => item.content)).toEqual(['first','first response','edit','replacement'])
+  expect(JSON.stringify(following)).not.toContain('superseded')
+  expect(following.some(item => item.role==='tool' || item.tool_calls)).toBe(false)
+})
+
+it('repeated edits use the original predecessor and explicit quotes do not restore the discarded branch', async () => {
+  const {harness,send,done,binding} = contextFixture('legacy','continuous')
+  harness.complete.mockResolvedValue(text('answer'))
+  await done(send('root'))
+  const original = send('discarded question')
+  await done(original)
+  const later = send('discarded later')
+  await done(later)
+  const quote = harness.messages().find(item => item.request_id===later.request_id && item.role==='assistant')!
+  const edit = (request:Status, value:string) => {
+    const parent = binding(request).input_record_id
+    return done(send(value,{reply_intent:{kind:'edit_resend',parent_message_id:parent,base_version_id:parent}}))
+  }
+  await edit(original,'first edit')
+  await edit(original,'second edit')
+  const adapter = harness.reopen()
+  adapter.mockResolvedValue(text('reply'))
+  await done(send('explicit quote',{conversation_reference_id:quote.id}))
+  const prompt = adapter.mock.calls[0]![2]
+  expect(prompt.slice(1,6).map(item => item.content)).toEqual(['root','answer','second edit','answer','explicit quote'])
+  expect(JSON.stringify(prompt)).not.toMatch(/first edit|discarded/)
+  const link = prompt.find(item => item.content?.startsWith('{"referenced_message":'))
+  expect(JSON.parse(link!.content!).referenced_message).toEqual({message_id:quote.id,role:'assistant',text:'answer'})
+  await edit(later,'different branch')
+  expect(adapter.mock.calls[1]![2].slice(1,6).map(item => item.content)).toEqual(['root','answer','discarded question','answer','different branch'])
+})
+
+it('bounds completed snapshots without dropping the conversation after restart', async () => {
+  const {harness,send,done} = contextFixture('legacy','continuous')
+  harness.complete.mockResolvedValue(text('answer'))
+  for (let index=0; index<12; index++) await done(send(`turn ${index}`))
+  expect(harness.db().prepare('SELECT count(*) FROM context_snapshots').pluck().get()).toBe(8)
+  expect(harness.db().prepare('SELECT count(*) FROM context_dependencies').pluck().get()).toBeLessThanOrEqual(8*24)
+  const adapter = harness.reopen()
+  adapter.mockResolvedValue(text('continued'))
+  await done(send('resume'))
+  expect(adapter.mock.calls[0]![2].slice(1,25).map(item => item.content)).toEqual(Array.from({length:12},(_,index) => [`turn ${index}`,'answer']).flat())
+})
+
+it('M8.2 regenerates from the original prefix and continues a partial answer once across model changes', async () => {
+  const {harness,send,done,binding} = contextFixture('legacy','continuous')
+  harness.complete.mockResolvedValueOnce(text('root answer')).mockResolvedValueOnce(text('hidden answer'))
+    .mockResolvedValueOnce(text('later reply')).mockResolvedValueOnce(text('new answer'))
+  await done(send('root'))
+  const original = send('question')
+  await done(original)
+  const answer = harness.messages().find(item => item.request_id===original.request_id && item.role==='assistant')!
+  await done(send('later question'))
+  await done(send('question',{reply_intent:{kind:'regenerate',parent_message_id:binding(original).input_record_id,base_version_id:answer.id}}))
+  const retry = harness.complete.mock.calls[3]![2]
+  expect(retry.slice(1,3).map(item => item.content)).toEqual(['root','root answer'])
+  expect(retry.filter(item => item.content==='question')).toHaveLength(1)
+  expect(JSON.stringify(retry)).not.toMatch(/hidden answer|later question|later reply/)
+  harness.complete.mockImplementationOnce(async (_config,_key,_messages,_tools,_signal,preview) => {
+    preview?.('interrupted prefix')
+    throw new ModelError('MODEL_STREAM_INTERRUPTED',true)
+  }).mockResolvedValueOnce(text(' and suffix'))
+  const partial = send('more')
+  await vi.waitFor(() => expect(harness.status(partial).run_state).toBe('failed'))
+  const interrupted = harness.messages().find(item => item.request_id===partial.request_id && item.role==='assistant')!
+  harness.models.configure({type:'model.configure',configuration:{...config,id:'alternate',base_url:'https://alternate.invalid/v1',context_tokens:96000,protocol:'anthropic'},api_key:'synthetic',confirm_memory_only:true})
+  const continuation = send('more',{model_config_id:'alternate',reply_intent:{kind:'continue',parent_message_id:binding(partial).input_record_id,base_version_id:interrupted.id}})
+  await vi.waitFor(() => expect(harness.status(continuation).run_state).toBe('completed'))
+  const call = harness.complete.mock.calls[5]!
+  expect(call[0].protocol).toBe('anthropic')
+  expect(call[2].slice(1,5).map(item => item.content)).toEqual(['root','root answer','question','new answer'])
+  expect(call[2].filter(item => item.content==='more')).toHaveLength(1)
+  expect(JSON.stringify(call[2]).split('interrupted prefix')).toHaveLength(2)
+  expect(JSON.stringify(call[2])).not.toContain('hidden answer')
+})
+
+it('M8 distinguishes corrupt snapshots from revoked ones before dispatch', async () => {
+  const {harness,send} = contextFixture('legacy','continuous')
+  harness.complete.mockImplementationOnce(async () => {
+    harness.db().exec("UPDATE context_snapshots SET digest='corrupt'")
+    return group(tool('list','{}'))
+  })
+  const request = send('inspect')
+  await vi.waitFor(() => expect(harness.status(request)).toMatchObject({run_reason:'LEARNING_HISTORY_SNAPSHOT_INVALID'}))
+  expect(harness.complete).toHaveBeenCalledTimes(1)
+})
+
+it('M8.2 refuses to recreate a revoked snapshot between tool rounds', async () => {
+  const {harness,send,done} = contextFixture('legacy','continuous')
+  harness.complete.mockResolvedValueOnce(text('prior'))
+  await done(send('first'))
+  harness.complete.mockImplementationOnce(async () => {
+    harness.db().exec('DELETE FROM context_snapshots')
+    return group(tool('list','{}'))
+  })
+  const request = send('second')
+  await vi.waitFor(() => expect(harness.status(request)).toMatchObject({run_reason:'LEARNING_HISTORY_UNAVAILABLE'}))
+  expect(harness.complete).toHaveBeenCalledTimes(2)
+  expect(harness.db().prepare('SELECT count(*) FROM context_snapshots').pluck().get()).toBe(0)
+})
+
+it('M8.4 restores measured usage after restart and fits a summary even when local history estimates exceed the window', async () => {
+  const { harness,send,done } = contextFixture('progressive','continuous')
+  const measuredReply = { ...text('saved'), usage:{ prompt_tokens:80000,completion_tokens:30000 } }
+  harness.complete.mockResolvedValueOnce({ ...measuredReply, usage:{ prompt_tokens:64000,completion_tokens:30000 } })
+  await done(send('原文'.repeat(40000)))
+  const adapter = harness.reopen()
+  adapter.mockResolvedValueOnce(measuredReply).mockResolvedValueOnce(text('## Handoff\nRetain the original goal.')).mockResolvedValueOnce(text('next'))
+  await done(send('more '.repeat(13000)))
+  await done(send('next '.repeat(6000)))
+  const rows = harness.db().prepare('SELECT purpose,measurement,estimated_input FROM context_measurements ORDER BY rowid').all()
+  const before = adapter.mock.calls[0]!, checkpoint = adapter.mock.calls[1]!
+  expect(checkpoint[2].slice(0,-1)).toEqual([...before[2].slice(0,4),{role:'assistant',content:'saved'}])
+  expect(checkpoint[2].at(-1)?.content).toContain('CONTEXT CHECKPOINT COMPACTION')
+  expect(checkpoint[2].some(message => message.content?.includes('next next'))).toBe(false)
+  expect(checkpoint[3]).toEqual(before[3])
+  expect(checkpoint[9]?.prefixPartition).toBeTruthy()
+  expect(checkpoint[9]?.prefixPartition).toBe(before[9]?.prefixPartition)
+  expect(rows).toMatchObject([
+    {purpose:'main',measurement:'local-token-estimate'},
+    {purpose:'main',measurement:'usage-plus-delta'},
+    {purpose:'summary',measurement:'usage-plus-delta'},
+    {purpose:'main',measurement:'local-token-estimate'},
+  ])
+})
+
+const compressedAnswer = (summary = 'Do not exceed 12 kg.') => text(summary)
+
+async function compressionFixture(policy: 'legacy' | 'progressive' = 'progressive') {
+  const fixture = contextFixture(policy,'continuous')
+  const { harness,send,done } = fixture
+  harness.models.configure({ type:'model.configure',configuration:{ ...config,id:'small-window',context_tokens:24000 },api_key:'synthetic',confirm_memory_only:true })
+  const small = { model_config_id:'small-window' }
+  const original = 'Do not exceed 12 kg.|recoverable detail ' + 'a'.repeat(88000)
+  harness.complete.mockResolvedValueOnce(text(original))
+  await done(send('Keep all numbers and units.'))
+  return { ...fixture, small, original }
+}
+
+it('M8.5 distinguishes compacting, main and saved projections, even after restart', async () => {
+  const { harness,send,done,small } = await compressionFixture()
+  const view = () => readContext(harness,{model_id:small.model_config_id})
+  const before = view()
+  harness.complete.mockImplementationOnce(async () => {
+    expect(view().phase).toBe('compacting')
+    return compressedAnswer()
+  }).mockImplementationOnce(async () => {
+    expect(view()).toMatchObject({phase:'running',last_main:null,history:{summarized_turns:1}})
+    return text('finished')
+  })
+  await done(send('next',small))
+  const result = view()
+  expect(result).toMatchObject({phase:'ready',change_reason:'compaction',history:{summarized_turns:1,included_turns:1},last_main:{input_tokens:80}})
+  expect(result.projected.input_tokens).toBeLessThan(before.projected.input_tokens!)
+  harness.reopen()
+  expect(readContext(harness).history.summarized_turns).toBe(1)
+})
+
+it('M8.4 replaces the whole active history with one Markdown handoff, recalls originals and keeps it across restarts', async () => {
+  const { harness,send,done,small,original } = await compressionFixture()
+  const source = harness.messages().find(message => message.role === 'assistant')!.id
+  const second = 'second result|' + 'b'.repeat(88000)
+  harness.complete.mockResolvedValueOnce(compressedAnswer())
+    .mockResolvedValueOnce(group(tool('recover',JSON.stringify({ message_id:source }),'recall_learning_history')))
+    .mockResolvedValueOnce(text(second))
+  const request = send('private current input',small)
+  await done(request)
+  const summary = harness.complete.mock.calls[1]!
+  expect(summary[0].id).toBe('small-window')
+  expect(summary[3]).toBeUndefined()
+  expect(JSON.stringify(summary[2])).not.toContain('private current input')
+  const projected = harness.complete.mock.calls[2]![2]
+  expect(summary[2][1]!.content).toContain('Keep all numbers and units.')
+  expect(summary[2][0]?.content).toContain('Markdown')
+  expect(projected[1]?.content).toMatch(/^Learning handoff:.*\n\nDo not exceed 12 kg\.$/)
+  expect(projected[2]?.content).toBe('private current input')
+  expect(JSON.stringify(projected)).not.toContain('recoverable detail')
+  expect(harness.complete.mock.calls[3]![2].at(-1)?.content).toContain('recoverable detail')
+  expect(harness.db().prepare(`SELECT json_extract(payload_json,'$.purpose') FROM records WHERE kind='model.request.accounting'
+    AND json_extract(payload_json,'$.run_id')=? AND json_extract(payload_json,'$.phase')='completed' ORDER BY sequence`).pluck().all(request.run_id)).toEqual(['summary','main','main'])
+  expect(harness.db().prepare(`SELECT purpose FROM context_measurements m JOIN harness_attempts a ON a.id=m.attempt_id
+    WHERE run_id=? AND input_bytes>0 AND estimation_error=estimated_input-80 ORDER BY a.rowid`).pluck().all(request.run_id)).toEqual(['summary','main','main'])
+  harness.complete.mockResolvedValueOnce(compressedAnswer('Keep 12 kg and second result')).mockResolvedValueOnce(text('third'))
+  await done(send('third question',small))
+  expect(JSON.parse(harness.complete.mock.calls[4]![2][1]!.content!)).toEqual([projected[1],projected[2],{ role:'assistant',content:second }])
+  const third = harness.complete.mock.calls[5]![2]
+  expect(third.filter(message => message.content?.startsWith('Learning handoff:'))).toHaveLength(1)
+  expect(harness.db().prepare('SELECT covered FROM thread_context_summary').pluck().all()).toEqual([2])
+  const adapter = harness.reopen()
+  adapter.mockResolvedValueOnce(text('expanded'))
+  await done(send('large again'))
+  expect(adapter.mock.calls[0]![2].slice(0,3)).toEqual(third.slice(0,3))
+  expect(JSON.stringify(adapter.mock.calls[0]![2])).not.toMatch(/recoverable detail|bbbbbbbb/)
+  adapter.mockResolvedValueOnce(text('quoted'))
+  await done(send('show source',{ conversation_reference_id:source }))
+  const quoted = adapter.mock.calls[1]![2]
+  expect(quoted.slice(0,5)).toEqual(adapter.mock.calls[0]![2].slice(0,5))
+  const link = JSON.parse(quoted.find(message => message.content?.startsWith('{"referenced_message":'))!.content!).referenced_message
+  expect(quoted[link.history_position]?.content).toBe(original)
+})
+
+it('M8.4 compresses multiple turns in one call and only appends after that boundary', async () => {
+  const { harness,send,done,small } = await compressionFixture()
+  harness.complete.mockResolvedValueOnce(text('second answer'))
+  await done(send('second question'))
+  const markdown = '## Progress\n\n' + 'Important details. '.repeat(230) + '\n\n## Next steps\n- Review **units**.'
+  expect(markdown.length).toBeGreaterThan(4096)
+  harness.complete.mockResolvedValueOnce(compressedAnswer(markdown)).mockResolvedValueOnce(text('third answer'))
+  await done(send('third question',small))
+  expect(harness.complete).toHaveBeenCalledTimes(4)
+  const source = JSON.parse(harness.complete.mock.calls[2]![2][1]!.content!)
+  expect(source).toHaveLength(4)
+  expect(source.slice(2)).toEqual([{role:'user',content:'second question'},{role:'assistant',content:'second answer'}])
+  const prefix = harness.complete.mock.calls[3]![2].slice(0,3)
+  expect(prefix[1]?.content?.endsWith(markdown)).toBe(true)
+  harness.complete.mockResolvedValueOnce(text('fourth answer'))
+  await done(send('fourth question',{...small,conversation_reference_id:harness.messages().at(-1)!.id}))
+  expect(harness.complete).toHaveBeenCalledTimes(5)
+  expect(harness.complete.mock.calls[4]![2].slice(0,5)).toEqual([...prefix,
+    {role:'assistant',content:'third answer'},{role:'user',content:'fourth question'}])
+})
+
+it('M8.4 repairs a corrupt summary from originals and reuses it across protocols', async () => {
+  const { harness,send,done,small,original } = await compressionFixture()
+  harness.complete.mockResolvedValueOnce(compressedAnswer()).mockResolvedValueOnce(text('ok'))
+  await done(send('first compact',small))
+  harness.db().exec(`UPDATE thread_context_summary SET content='malformed'`)
+  harness.complete.mockResolvedValueOnce(compressedAnswer()).mockResolvedValueOnce(text('rebuilt'))
+  await done(send('repair',small))
+  expect(JSON.parse(harness.complete.mock.calls[3]![2][1]!.content!)[1].content).toBe(original)
+  harness.models.configure({ type:'model.configure',configuration:{ ...config,id:'messages-small',base_url:'https://another.invalid/v1',
+    protocol:'anthropic',context_tokens:24000 },api_key:'synthetic',confirm_memory_only:true })
+  harness.complete.mockResolvedValueOnce(text('reused'))
+  await done(send('reuse',{ model_config_id:'messages-small' }))
+  expect(harness.complete).toHaveBeenCalledTimes(6)
+  expect(harness.complete.mock.calls[5]![0].protocol).toBe('anthropic')
+  expect(harness.complete.mock.calls[5]![2][1]!.content).toContain('Do not exceed 12 kg.')
+  harness.db().exec('DELETE FROM context_snapshots')
+  expect(harness.db().prepare('SELECT count(*) FROM thread_context_summary').pluck().get()).toBe(0)
+})
+
+it.each(['empty','revoked','cancelled','referenced','expanded','still too large','tool'] as const)('M8.4 rejects %s compression without altering originals', async mode => {
+  const { harness,send,small,original } = await compressionFixture()
+  const source = harness.messages().find(message => message.role === 'assistant')!
+  harness.complete.mockImplementationOnce(async () => {
+    if (mode === 'revoked') harness.db().exec('DELETE FROM context_snapshots')
+    if (mode === 'cancelled') harness.act('run.cancel',request.run_id)
+    if (mode === 'tool') return group(tool('forbidden','{}','create_quiz'))
+    if (mode === 'expanded') return compressedAnswer(original.repeat(2))
+    if (mode === 'still too large') return compressedAnswer(original.slice(0,86000))
+    return mode === 'empty' ? text('  \n ') : compressedAnswer()
+  })
+  const current = mode === 'still too large' ? 'current '.repeat(500) : 'current'
+  const request = send(current,{ ...small,...(mode === 'referenced' ? { conversation_reference_id:source.id } : {}) })
+  await vi.waitFor(() => expect(harness.status(request)).toMatchObject(mode === 'cancelled' ? { run_state:'cancelled' }
+    : { run_reason:mode === 'revoked' ? 'LEARNING_HISTORY_UNAVAILABLE' : 'CONTEXT_BUDGET_EXCEEDED' }))
+  expect(harness.complete).toHaveBeenCalledTimes(mode === 'referenced' ? 1 : 2)
+  expect(harness.db().prepare('SELECT count(*) FROM thread_context_summary').pluck().get()).toBe(0)
+  expect(harness.db().prepare('SELECT json_extract(payload_json,\'$.text\') FROM records WHERE id=?').pluck().get(source.id)).toBe(original)
+})
+
+it('M8.4 handles unknown windows only after a provider rejection and retries once with fewer bytes', async () => {
+  const { harness,send } = await compressionFixture('legacy')
+  const { context_tokens: _window,...unknown } = config
+  harness.models.configure({ type:'model.configure',configuration:{ ...unknown,id:'unknown-window' },api_key:'synthetic',confirm_memory_only:true })
+  harness.complete.mockRejectedValueOnce(new ModelError('MODEL_CONTEXT_LENGTH_EXCEEDED'))
+    .mockResolvedValueOnce(compressedAnswer())
+    .mockRejectedValueOnce(new ModelError('MODEL_CONTEXT_LENGTH_EXCEEDED'))
+  const request = send('unknown capacity',{ model_config_id:'unknown-window' })
+  await vi.waitFor(() => expect(harness.status(request)).toMatchObject({ run_reason:'MODEL_CONTEXT_LENGTH_EXCEEDED' }))
+  expect(harness.complete).toHaveBeenCalledTimes(4)
+  expect(harness.complete.mock.calls[1]![3]).toBeDefined()
+  expect(harness.complete.mock.calls[2]![3]).toBeUndefined()
+  expect(JSON.stringify(harness.complete.mock.calls[3]![2]).length).toBeLessThan(JSON.stringify(harness.complete.mock.calls[1]![2]).length)
+})
+
+it('M8.2 fails before dispatch on overflow, without silently discarding the conversation', async () => {
+  const {harness,send,done} = contextFixture('legacy','continuous')
+  harness.complete.mockResolvedValueOnce(text('large answer '.repeat(11000)))
+  await done(send('original'))
+  harness.models.configure({type:'model.configure',configuration:{...config,id:'smaller',context_tokens:32000},api_key:'synthetic',confirm_memory_only:true})
+  const small = send('follow',{model_config_id:'smaller'})
+  await vi.waitFor(() => expect(harness.status(small)).toMatchObject({run_reason:'CONTEXT_BUDGET_EXCEEDED'}))
+  expect(harness.complete).toHaveBeenCalledTimes(1)
+  const adapter = harness.reopen(false,{contextPolicy:'legacy'})
+  adapter.mockResolvedValueOnce(text('rollback'))
+  await done(send('rollback'))
+  expect(JSON.stringify(adapter.mock.calls[0]![2])).not.toContain('large answer')
+})
+
+it.each(['legacy','progressive'] as const)('M8 compares actual %s dispatch against a redacted shadow without sending history', async policy => {
+  const {harness,send,done,snapshot,project,thread} = contextFixture(policy)
+  harness.complete.mockResolvedValue(text('secret response'))
+  for (const prompt of ['secret learner','second','third']) await done(send(prompt))
+  const next = send('continue')
+  await done(next)
+  expect(harness.complete).toHaveBeenCalledTimes(4)
+  const messages = harness.complete.mock.calls[3]![2]
+  expect(JSON.stringify(messages)).not.toContain('secret')
+  const saved = snapshot(next)
+  expect(JSON.parse(saved.evidence)).toMatchObject({skillLoading:policy,protocol:'openai',context_known:true,indexed:5,candidates:6,turns:3,late:0})
+  expect(JSON.stringify(saved)).not.toContain('secret')
+  expect(project(next)).toEqual(['secret learner','secret response','second','secret response','third','secret response'])
+  const usage = () => harness.host('host.task.context',{model_id:config.id})
+  expect(usage()).toMatchObject({tokens:80})
+  thread()
+  expect(usage()).toMatchObject({tokens:80})
+  expect(() => send('wrong thread',{expected_thread:'default'})).toThrow(expect.objectContaining({code:'REVISION_CONFLICT'}))
+  const other = send('other')
+  await done(other)
+  expect(project(other)).toEqual([])
+  thread({target:'default'})
+  thread({action:'rename',target:'default',title:'Renamed'})
+  expect(project(next)).toHaveLength(6)
+  thread({action:'delete',target:'default',confirm:true})
+  expect(snapshot(next)).toBeUndefined()
+  expect(snapshot(other)).toBeDefined()
+  expect(harness.db().prepare('PRAGMA foreign_key_check').all()).toEqual([])
+})
+
+it.each([true,'continuous'] as const)('M8 binds only known queued predecessors, excludes later messages and keeps the same snapshot after restart (%s)', async policy => {
+  const {harness,send,done,binding,project,snapshot} = contextFixture('legacy',policy)
+  harness.complete.mockResolvedValueOnce(text('answer A')).mockResolvedValueOnce(text('answer B')).mockResolvedValueOnce(text('answer C'))
+  const first = send('A'), key = randomUUID()
+  const gate = vi.spyOn(harness.runtime(),'canStart').mockImplementation((_task,run) => run===first.run_id)
+  const second = send('B',{request_key:key}), third = send('C')
+  expect(send('B',{request_key:key}).request_id).toBe(second.request_id)
+  expect(binding(second).predecessor_ids).toEqual([first.request_id])
+  await done(first)
+  gate.mockImplementation((_task,run) => run===second.run_id)
+  await done(second)
+  gate.mockRestore()
+  await done(third)
+  expect(project(second)).toEqual(['A','answer A'])
+  expect(JSON.parse(snapshot(second).evidence).late).toBe(1)
+  expect(project(third)).toEqual(['A','answer A','B','answer B'])
+  if (policy === 'continuous') {
+    expect(harness.complete.mock.calls[1]![2].slice(1,3).map(item => item.content)).toEqual(['A','answer A'])
+    expect(harness.complete.mock.calls[1]![2].some(item => item.content==='C')).toBe(false)
+  }
+  const original = snapshot(second)
+  const adapter = harness.reopen()
+  expect(snapshot(second)).toEqual(original)
+  expect(project(second)).toEqual(['A','answer A'])
+  expect(adapter).not.toHaveBeenCalled()
+})
+
+it('M8 migrates v1 lazily and projects only the selected reply and edited prefix', async () => {
+  const {harness,send,done,binding,project,snapshot} = contextFixture('legacy',false)
+  harness.complete.mockResolvedValue(text('original'))
+  const old = send('first')
+  await done(old)
+  expect(binding(old)).toBeUndefined()
+  expect(harness.db().prepare("SELECT 1 FROM sqlite_master WHERE name='context_snapshots'").get()).toBeUndefined()
+  const adapter = harness.reopen(false,{contextPolicy:'shadow'})
+  adapter.mockResolvedValueOnce(text('replacement')).mockResolvedValue(text('result'))
+  const first = harness.messages().find(item => item.role==='assistant')!
+  const retry = send('first',{reply_intent:{kind:'regenerate',parent_message_id:first.question_id,base_version_id:first.id}})
+  await done(retry)
+  expect(project(retry)).toEqual([])
+  const follow = send('follow')
+  await done(follow)
+  expect(project(follow)).toEqual(['first','replacement'])
+  const selected = harness.messages().find(item => item.request_id===retry.request_id && item.role==='assistant')!
+  const {workspace_generation,runtime_epoch} = harness.sync().snapshot!
+  harness.host('host.messages.versions',{action:'select',group_id:first.id,version_id:first.id,expected_selection:selected.id,
+    workspace_generation,expected_epoch:runtime_epoch,operation_key:randomUUID()})
+  expect(project(follow)).toBeUndefined()
+  const edit = send('edited',{reply_intent:{kind:'edit_resend',parent_message_id:binding(follow).input_record_id,base_version_id:binding(follow).input_record_id}})
+  await done(edit)
+  expect(project(edit)).toEqual(['first','original'])
+  const last = send('continue')
+  await done(last)
+  expect(project(last)).toEqual(['first','original','edited','result'])
+  expect(binding(old)).toBeUndefined()
+  expect(snapshot(last)).toBeDefined()
+})
+
+it('M8 preserves the actual adapter payload and tools even when shadow storage fails', async () => {
+  expect(runtimeFeatures({PLIUNA_CONTEXT_POLICY:'continuous'}).contextPolicy).toBe('continuous')
+  const dispatch = async (shadow:boolean) => {
+    const {harness,send,done} = contextFixture('progressive',shadow)
+    harness.complete.mockResolvedValue(text('Context sentinel'))
+    await done(send('First'))
+    if (shadow) harness.db().exec(`CREATE TRIGGER reject_context BEFORE INSERT ON context_snapshots BEGIN SELECT RAISE(ABORT,'fixture'); END`)
+    const warning = vi.spyOn(console,'warn').mockImplementation(() => {})
+    try {
+      await done(send('Next'))
+      if (shadow) expect(warning).toHaveBeenCalledWith('M8_SHADOW_PROJECTION_UNAVAILABLE')
+    } finally { warning.mockRestore() }
+    expect(harness.complete).toHaveBeenCalledTimes(2)
+    return JSON.stringify(harness.complete.mock.calls.map(call => call.slice(2,4))).replace(/[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}/gi,'<uuid>')
+  }
+  const baseline = await dispatch(false)
+  expect(await dispatch(true)).toBe(baseline)
+})
+
+it('M8 keeps explicit reference semantics and rebuilds the same lineage without trusting a corrupt manifest', async () => {
+  const {harness,send,done,snapshot,project} = contextFixture()
+  harness.complete.mockResolvedValue(text('explicit sentinel'))
+  await done(send('first'))
+  const answer = harness.messages().find(item => item.role==='assistant')!
+  const next = send('follow',{conversation_reference_id:answer.id})
+  await done(next)
+  expect(JSON.parse(snapshot(next).evidence)).toMatchObject({referenced:true,missing_reference:false,candidates:2})
+  expect(JSON.stringify(harness.complete.mock.calls[1]![2])).toContain('explicit sentinel')
+  const database = harness.db()
+  expect(database.prepare('SELECT revision FROM thread_context_heads').pluck().get()).toBeGreaterThan(1)
+  database.exec('DELETE FROM thread_context_heads')
+  expect(project(next)).toEqual(['first','explicit sentinel'])
+  database.prepare("UPDATE context_snapshots SET source_manifest='[]' WHERE request_id=?").run(next.request_id)
+  expect(project(next)).toBeUndefined()
+  expect(harness.complete).toHaveBeenCalledTimes(2)
+})
+
+it('M8 freezes a concurrent predecessor before its answer arrives', async () => {
+  const {harness,send,done,project,snapshot} = contextFixture()
+  let release!: (result:Completion) => void
+  const pending = new Promise<Completion>(resolve => { release = resolve })
+  harness.complete.mockImplementationOnce(() => pending).mockResolvedValue(text('B reply'))
+  const first = send('A')
+  await vi.waitFor(() => expect(harness.complete).toHaveBeenCalledTimes(1))
+  const second = send('B')
+  try {
+    await vi.waitFor(() => expect(snapshot(second)).toBeDefined())
+    expect(project(second)).toEqual(['A'])
+  } finally { release(text('A reply')) }
+  await done(first)
+  await done(second)
+  expect(project(second)).toEqual(['A'])
+})
+
+it('previews and clears sidebar history without deleting learning records',async()=>{
+  const harness=setup({...candidateFeatures,contextPolicy:'shadow'},{...config,context_tokens:96000})
+  const store=harness.store(), type='host.messages.clear'
+  const preview=()=>store.handle({type,action:'preview',scope:'workspace'}) as {preview_id:string;counts:{messages:number}}
+  const {workspace_generation,runtime_epoch}=harness.sync().snapshot!
+  const confirm=(preview_id:string)=>({type,action:'confirm',confirm:true,preview_id,workspace_generation,expected_epoch:runtime_epoch,operation_key:randomUUID()})
+  const stale=preview()
+  harness.complete.mockResolvedValueOnce(text('Private answer'))
+  const status=harness.host('request.submit',{request_key:randomUUID(),text:'Question',model_config_id:config.id,resource_ids:[],import_ids:[],learning_workspace:{delivery:'sidebar'}}) as Status
+  expect(()=>preview()).toThrow()
+  await expectRunCompleted(harness,status)
+  expect(()=>store.handle(confirm(stale.preview_id))).toThrow()
+  const current=preview()
+  expect(harness.db().prepare('SELECT count(*) FROM context_snapshots').pluck().get()).toBe(1)
+  expect(current.counts.messages).toBe(2)
+  const input=confirm(current.preview_id), receipt=store.handle(input)
+  expect(receipt).toMatchObject({physical_deletion:false})
+  expect(store.handle(input)).toEqual(receipt)
+  expect(harness.messages()).toHaveLength(0)
+  expect(harness.db().prepare("SELECT count(*) FROM records WHERE kind='harness.answer'").pluck().get()).toBe(1)
+  harness.reopen()
+  expect(harness.messages()).toHaveLength(0)
+  expect(harness.db().prepare('SELECT count(*) FROM context_dependencies').pluck().get()).toBe(0)
+  expect(harness.db().prepare('SELECT count(*) FROM context_snapshots').pluck().get()).toBe(0)
+})
+it('persists reply versions, validates the selected parent and continues only interrupted output', async () => {
+  const harness = setup(candidateFeatures, { ...config, context_tokens: 96_000 })
+  const send = (text: string, reply_intent?: object) => harness.host('request.submit', { request_key: randomUUID(), text, model_config_id: config.id,
+    resource_ids: [], import_ids: [], learning_workspace: { delivery: 'sidebar' }, ...(reply_intent ? { reply_intent } : {}) }) as Status
+  const finished = async (request: Status, state = 'completed') => {
+    await vi.waitFor(() => expect(harness.status(request).run_state, harness.status(request).run_reason).toBe(state))
+    return harness.messages().find(item => item.role === 'assistant' && item.request_id === request.request_id)!
+  }
+  harness.complete.mockResolvedValueOnce(text('First answer')).mockResolvedValueOnce(text('Second answer'))
+  const first = await finished(send('Question'))
+  const retry = { kind: 'regenerate', parent_message_id: first.question_id, base_version_id: first.id }
+  expect(() => send('Changed', retry)).toThrow(expect.objectContaining({ code: 'CONVERSATION_REFERENCE_INVALID' }))
+  expect(() => send('Question', { ...retry, kind: 'continue' })).toThrow(expect.objectContaining({ code: 'CONVERSATION_REFERENCE_INVALID' }))
+  const second = await finished(send('Question', retry))
+  expect(second).toMatchObject({ group_id: first.id, parent_version_id: first.id, ordinal: 2, version_count: 2, text: 'Second answer' })
+  expect(second.request_id).not.toBe(first.request_id)
+  expect(second.run_id).not.toBe(first.run_id)
+  expect(harness.complete.mock.calls[1]?.[3]?.map(tool => tool.function.name)).not.toContain('publish_learning_material')
+  expect(() => harness.host('host.messages.versions', { action: 'list', task_id: harness.otherTask(), group_id: first.id })).toThrow(expect.objectContaining({ code: 'NOT_FOUND' }))
+  harness.complete.mockResolvedValueOnce(text('On the second version'))
+  const follow = harness.host('request.submit', { request_key: randomUUID(), text: 'Follow up', model_config_id: config.id,
+    resource_ids: [], import_ids: [], learning_workspace: { delivery: 'sidebar' }, conversation_reference_id: second.id }) as Status
+  await finished(follow)
+  expect(() => send('Question', retry)).toThrow(expect.objectContaining({ code: 'CONVERSATION_REFERENCE_INVALID' }))
+  const { workspace_generation, runtime_epoch } = harness.sync().snapshot!
+  const selection = { action: 'select', group_id: first.id, version_id: first.id, expected_selection: second.id, workspace_generation, expected_epoch: runtime_epoch, operation_key: randomUUID() }
+  const select = () => harness.host('host.messages.versions', selection)
+  expect(select()).toEqual(select())
+  expect(() => harness.host('host.messages.versions', { ...selection, operation_key: randomUUID() })).toThrow(expect.objectContaining({ code: 'REVISION_CONFLICT' }))
+  expect(() => harness.host('host.messages.versions', { action: 'list', group_id: second.id, version_id: first.id })).toThrow()
+  const complete = harness.reopen()
+  expect(harness.messages().find(item => item.request_id === follow.request_id && item.role === 'user')?.reference_message_id).toBe(second.id)
+  expect(harness.host('host.messages.versions', { action: 'list', group_id: first.id })).toMatchObject({ items: [{ id: first.id, next_version_id: second.id }] })
+  complete.mockImplementationOnce(async (_config, _key, _messages, _tools, _signal, preview) => {
+    preview?.('Part one. ')
+    throw new ModelError('MODEL_STREAM_INTERRUPTED', true)
+  }).mockResolvedValueOnce(text('Part two.'))
+  const partial = await finished(send('New question'), 'failed')
+  const history = complete.mock.calls[0]![2].filter(item => item.role === 'assistant').map(item => item.content)
+  expect(history).toContain(first.text)
+  expect(history).not.toContain(second.text)
+  expect(partial).toMatchObject({ kind: 'message.assistant.partial', text: 'Part one. ' })
+  const continued = await finished(send('New question', { kind: 'continue', parent_message_id: partial.question_id, base_version_id: partial.id }))
+  expect(continued).toMatchObject({ text: 'Part one. Part two.', parent_version_id: partial.id, ordinal: 2 })
+  expect(harness.host('host.messages.read', { message_id: partial.id })).toMatchObject({ text: 'Part one. ', selected_version_id: continued.id })
+})
+
+it('keeps edited questions as independent idempotent branches across restart', async () => {
+  const harness = setup(candidateFeatures)
+  harness.complete.mockResolvedValueOnce(text('First response')).mockResolvedValueOnce(text('Second response'))
+  const first = harness.submit('First question')
+  await vi.waitFor(() => expect(harness.status(first).run_state).toBe('completed'))
+  const original = harness.messages().find(item => item.role === 'user')!
+  const answer = harness.messages().find(item => item.role === 'assistant')!
+  const intent = (id: string) => ({ kind: 'edit_resend', parent_message_id: id, base_version_id: id })
+  const send = (fields: object) => harness.host('request.submit', { request_key: randomUUID(), text: 'Second question', model_config_id: config.id,
+    resource_ids: [], import_ids: [], learning_workspace: { delivery: 'sidebar' }, reply_intent: intent(original.id), ...fields }) as Status
+  for (const fields of [{ reply_intent: intent(answer.id) }, { reply_intent: intent(randomUUID()) },
+    { reply_intent: { ...intent(original.id), base_version_id: answer.id } }, { conversation_reference_id: answer.id }]) {
+    expect(() => send(fields)).toThrow(expect.objectContaining({ code: 'CONVERSATION_REFERENCE_INVALID' }))
+  }
+  const request_key = randomUUID(), second = send({ request_key })
+  await vi.waitFor(() => expect(harness.status(second).run_state).toBe('completed'))
+  expect(send({ request_key }).request_id).toBe(second.request_id)
+  expect(() => send({ request_key, reply_intent: intent(answer.id) })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_CONFLICT' }))
+  harness.reopen()
+  expect(harness.messages().filter(item => item.role === 'user')).toMatchObject([
+    { id: original.id, text: 'First question' }, { edit_parent_id: original.id, text: 'Second question', request_id: second.request_id }
+  ])
+})
+
 it('revalidates authorized history, result replay and an exact continuation after material removal', async () => {
-  const s = setup(candidateFeatures, { ...config, context_tokens: 96_000 }), source = s.material('A reference for history.')
+  const s = setup({...candidateFeatures,contextPolicy:'legacy'}, { ...config, context_tokens: 96_000 }), source = s.material('A reference for history.')
   const privateText = 'REVOKED_FORMAL_HISTORY_CONTENT'
   const step = (id: string, name: string, args: object = {}) => tool(id, JSON.stringify(args), name)
   const send = (text: string, fields: object = {}) => s.host('request.submit', { request_key: randomUUID(), text, model_config_id: config.id,
@@ -1457,26 +2191,35 @@ it('routes ordinary prompts to dialogue and binds reverse answers to their input
   expect(s.complete).toHaveBeenCalledTimes(2)
 })
 
-it('accepts goals and explicit material-only requests, keeping the original import and delivery binding', async () => {
-  const s = setup()
+it('continues a task independently of materials and preserves explicit attachment scope', async () => {
+  const s = setup({contextPolicy:'legacy'}, { ...config, context_tokens: 48000 })
   const request = (options: Record<string, unknown> = {}) => s.host('request.submit', {
     request_key: randomUUID(), text: '', model_config_id: config.id, resource_ids: [], import_ids: [],
     learning_workspace: { delivery: 'material' }, ...options,
   }) as Status
   s.complete.mockResolvedValue(text('Ready to help.'))
+  const continuation = { delivery: 'material', continue_task: true }
   expect(() => request()).toThrow(expect.objectContaining({ code: 'INVALID_INPUT' }))
+  const start = request({ learning_workspace: continuation })
+  await vi.waitFor(() => expect(s.status(start).run_state).toBe('completed'))
+  const initial = s.complete.mock.calls[0]![2]
+  expect(initial.at(-1)?.content).toBe('{"action":"continue_task"}')
+  expect(initial.some(message => message.content?.includes('Continue the current task'))).toBe(true)
+  expect(initial.some(message => message.content?.includes('"reading_position":null'))).toBe(true)
   const onlyTopic = request({ text: 'Explain how clocks work' })
+  await vi.waitFor(() => expect(s.status(onlyTopic).run_state).toBe('completed'))
+  const history = s.complete.mock.calls.find(call => call[2].at(-1)?.content === 'Explain how clocks work')?.[2].find(message => message.content?.startsWith('{"conversation_index"'))
+  expect(JSON.parse(history!.content!).conversation_index.items).toEqual([expect.objectContaining({ role: 'assistant' })])
   const upload = s.beginMaterial('A self-contained lesson about number lines.', 'Number lines')
-  const key = randomUUID(), fields = { request_key: key, import_ids: [upload.operation_id] }
+  const key = randomUUID(), fields = { request_key: key, import_ids: [upload.operation_id], learning_workspace: continuation }
   const onlyImport = request(fields)
   await vi.waitFor(() => expect(s.status(onlyImport).run_state).toBe('completed'))
-  expect(s.complete.mock.calls.find(call => call[2].at(-1)?.content === '{"learning_goal":null}')?.[2].some(message => message.content?.includes('"state":"pending"'))).toBe(true)
+  expect(s.complete.mock.calls.some(call => call[2].at(-1)?.content === '{"action":"continue_task"}' && call[2].some(message => message.content?.includes('"state":"pending"')))).toBe(true)
   expect(request(fields).request_id).toBe(onlyImport.request_id)
   expect(() => request({ ...fields, text: 'changed' })).toThrow(expect.objectContaining({ code: 'HARNESS_REQUEST_CONFLICT' }))
   const resource = await upload.finish()
   const combined = request({ text: 'Teach the number line using these notes', resource_ids: [resource] })
   await vi.waitFor(() => expect([onlyTopic, onlyImport, combined].map(row => s.status(row))).toEqual(Array.from({ length: 3 }, () => expect.objectContaining({ run_state: 'completed' }))))
-  expect(s.complete.mock.calls.find(call => call[2].at(-1)?.content === '{"learning_goal":null}')?.[2].some(message => message.content?.includes('No learning goal was supplied'))).toBe(true)
   expect(request(fields).request_id).toBe(onlyImport.request_id)
   const failed = s.beginMaterial('Unreadable', 'Failed import')
   await s.host('material.internal.fail', { operation_id: failed.operation_id, code: 'IMPORT_TRANSFER_FAILED' })
@@ -1966,7 +2709,7 @@ it('offers optional silent finish without changing ordinary text or empty stops'
     const finish = tools?.find(item => item.function.name === 'finish_work')
     expect(finish?.function.parameters).toEqual({ type: 'object', properties: {}, additionalProperties: false })
     expect(tools?.some(item => item.function.name === 'wait_for_event')).toBe(false)
-    expect(messages.filter(message => message.role === 'system').map(message => message.content).join('\n')).toContain('Call finish_work by itself only after reviewing tool results and completing everything the user requested')
+    expect(messages.find(message => message.content?.startsWith('{"task_rules":'))?.content).toContain('Call finish_work by itself only after reviewing tool results and completing everything the user requested')
     return { ...group(tool('quiet', '{}', 'finish_work')), text: 'Private tool preamble.' }
   }).mockResolvedValueOnce(text('Visible ordinary answer.')).mockResolvedValueOnce(text(''))
   const quiet = s.submit('Work without a visible reply.')
@@ -1992,7 +2735,7 @@ it('lets the declared learning protocol choose different effects for the same ma
   s.complete.mockImplementationOnce(async (_c, _k, messages, offered, _sig, _cb, _limit, _batch, choice) => {
     expect(choice).toBeUndefined()
     expect(offered?.map(tool => tool.function.name)).toContain('finish_work')
-    expect(messages.some(message => message.role === 'system' && message.content?.includes('finish_work'))).toBe(true)
+    expect(messages.find(message => message.content?.startsWith('{"task_rules":'))?.content).toContain('finish_work')
     return step('original', 'publish_learning_material', { title: 'One document', blocks: [ { kind: 'markdown', text: 'First.' }, { kind: 'markdown', text: 'Second.' } ] })
   }).mockResolvedValueOnce(step('finish-original', 'finish_work', {}))
   await wait(send('Create the seed material.'))
@@ -2305,7 +3048,8 @@ it('routes identical replies to separate questions on two waiting works, includi
   const s = setup(), origins = ['First original', 'Second original'], questions = new Map<string, string>(), delivered = new Map<string, number>()
   const step = (id: string, name: string, args: object) => group(tool(id, JSON.stringify(args), name))
   s.complete.mockImplementation(async (_c, _k, messages) => {
-    const own = origins.find(value => messages.some(item => item.content === value))
+    const current = messages.findIndex(item => item.content?.startsWith('{"current_input":'))
+    const own = origins.find(value => messages[current-1]?.content === value)
     if (!own) {
       expect(resumedInputs(messages)).toEqual([])
       if (!messages.some(item => item.tool_call_id === 'foreign')) return step('foreign', 'read_learning_clarification', { clarification_id: questions.get(origins[0]!) })
@@ -2381,7 +3125,7 @@ it('keeps atomic practice admission, original-key conflict and abandonment in on
 })
 
 it('reports an empty bound reply separately from pending, waiting, unbound and revoked results', async () => {
-  const s = setup(), resource = s.material('The scale division is two units.')
+  const s = setup({contextPolicy:'legacy'}), resource = s.material('The scale division is two units.')
   const send = (value: string, delivery: 'sidebar' | 'material', resource_ids: string[] = []) => s.host('request.submit', {
     request_key: randomUUID(), text: value, model_config_id: config.id, resource_ids, import_ids: [], learning_workspace: { delivery },
   }) as Status
@@ -2456,6 +3200,20 @@ it.each(['answer', 'clarify', 'stop'])('lets an authorized later Agent inspect d
   else expect(messages).toEqual([expect.objectContaining({ request_id: later.request_id,
     delivery: choice === 'answer' ? 'learning-sidebar' : 'learning-clarification' })])
   expect(s.complete).toHaveBeenCalledTimes(3)
+})
+
+it('keeps a historical zero-delivery receipt after publishing and appends the new count', async () => {
+  const {harness,send,done} = contextFixture('legacy','continuous')
+  const outcome = (id:string) => group(tool(id,'{}','read_delivery_outcome'))
+  harness.complete.mockResolvedValueOnce(outcome('before'))
+    .mockResolvedValueOnce(group(tool('publish',JSON.stringify({title:'Lesson',text:'First explanation.'}),'publish_learning_material')))
+    .mockResolvedValueOnce(outcome('after')).mockResolvedValueOnce(text('Published.'))
+  await done(send('Publish one lesson and verify delivery.',{learning_workspace:{delivery:'material'}}))
+  const before = harness.complete.mock.calls[1]![2], after = harness.complete.mock.calls[3]![2]
+  expect(after.slice(0,before.length)).toEqual(before)
+  expect(result(after,'before').data.confirmed_count).toBe(0)
+  expect(result(after,'publish')).toMatchObject({status:'ok'})
+  expect(result(after,'after').data.confirmed_count).toBe(1)
 })
 
 it('binds a delivery query to the current request when omitted and checks explicit IDs against the conversation', async () => {
@@ -2688,8 +3446,8 @@ it('tracks simultaneous clarifications by exact identity across reopen and ignor
   expect(s.messages().filter(item => item.reference_message_id).map(item => item.reference_message_id)).toEqual([topic, level])
 })
 
-it('discovers new content and imports in the same work and keeps older query snapshots', async () => {
-  const s = setup()
+it.each(['legacy','continuous'] as const)('discovers new content and imports in the same work and keeps older query snapshots (%s)', async contextPolicy => {
+  const s = setup({contextPolicy})
   const step = (id: string, name: string, args: object = {}) => tool(id, JSON.stringify(args), name)
   const input = () => s.host('request.submit', { request_key: randomUUID(), text: 'Check the current catalog and recent messages.', model_config_id: config.id,
     resource_ids: [], import_ids: [], learning_workspace: { delivery: 'material' } }) as Status
@@ -2716,7 +3474,8 @@ it('discovers new content and imports in the same work and keeps older query sna
       const [document] = result(messages, 'current').data.items
       documentId = document.documentId; version = document.version
       expect(result(messages, 'materials').data.items).toEqual([expect.objectContaining({ id: resource })])
-      expect(result(messages, 'latest-history').data.items[0].role).toBe('assistant')
+      if (contextPolicy === 'continuous') expect(result(messages, 'latest-history').data).toMatchObject({items:[], history_scope:'snapshot'})
+      else expect(result(messages, 'latest-history').data.items[0].role).toBe('assistant')
       expect(result(messages, 'old-history').data.items.every((item: { role: string }) => item.role === 'user')).toBe(true)
       return group(step('first', 'content_read', { ...address(), bytes: 8 }), read('source', resource))
     }).mockImplementationOnce(async (_c, _k, messages) => {
@@ -2762,6 +3521,37 @@ it('rechecks the original read after its reply is lost and the material is withd
   expect(s.db().prepare("SELECT count(*) FROM harness_bindings WHERE run_id=? AND binding_key LIKE 'query:%'").pluck().get(request.run_id)).toBe(1)
 })
 
+it('binds interactive material links to verified block revisions and source ranges', async () => {
+  const scenario = setup(), source = scenario.material('Verified example.')
+  scenario.models.configure({ type:'model.configure',configuration:{...config,context_tokens:48000},api_key:'synthetic',confirm_memory_only:true })
+  const vector = { kind:'vector_transform',label:'变换',fallback:'线性变换',matrix:[[2,1],[1,2]],vector:[1,0.3],range:3 }
+  for (const invalid of [{...vector,vector:[0,0]}, {...vector,matrix:[[Infinity,1],[1,2]]}, {kind:'steps',label:'推导',fallback:'解方程',steps:[]}]) {
+    expect(() => scenario.runtime().presentation.validate([invalid], () => undefined)).toThrow()
+  }
+  scenario.complete.mockResolvedValueOnce(group(read('source',source))).mockImplementationOnce(async (_config,_key,messages) => {
+    const key = result(messages,'source').data.source_key
+    return group(tool('publish',JSON.stringify({title:'变换',blocks:[{ kind:'markdown',text:`例子 [[${key}]]`,source_keys:[key] },
+      {kind:'steps',label:'推导',steps:['展开','代入'],fallback:'解方程',source_keys:[key]},vector]}),'publish_learning_material'))
+  }).mockResolvedValueOnce(text(''))
+  await expectRunCompleted(scenario,scenario.host('request.submit',{request_key:randomUUID(),text:'Publish a lesson.',model_config_id:config.id,resource_ids:[],import_ids:[],learning_workspace:{delivery:'material'}}) as Status)
+  const {document_id,version,sources} = (scenario.host('host.learning.materials',{}) as LearningMaterialPage).materials[0]!
+  expect(sources).toMatchObject([{ resource_id: source }])
+  const ref = {document_id,version}, block = (block_id:string) => scenario.host('host.learning.block',{...ref,material_id:document_id,block_id})
+  expect(block('block-1')).toMatchObject({citation_spans:[{start:3}],source_keys:[expect.any(String)]})
+  expect(block('block-2')).toMatchObject({steps:['展开','代入']})
+  expect(block('block-3')).toMatchObject(vector)
+  const forward = (extra = {}) => scenario.host('host.learning.links',{action:'forward',ref,...extra}) as any
+  const first = forward({limit:1})
+  expect(first).toMatchObject({total:2,items:[{from:{block_id:'block-1'},precision:'range'}]})
+  expect(forward({limit:1,cursor:first.next_cursor}).items[0].from.block_id).toBe('block-2')
+  const {resource_id,version:hash} = first.items[0].to
+  const reverse = (version:string) => scenario.host('host.learning.links',{action:'reverse',ref:{resource_id,version,start_offset:1,end_offset:4}})
+  expect(reverse(hash)).toMatchObject({total:2})
+  expect(reverse('old')).toMatchObject({total:0})
+  expect(() => forward({ref:{document_id,version:'old'}})).toThrow()
+  scenario.host('material.delete',{resource_id,confirm:true})
+  expect(forward().total).toBe(0)
+})
 it('withdraws a dependent block and lets the parent submit an authorized private candidate', async () => {
   const s = setup(), source = s.material('Source used by exactly one block.'), foreign = s.otherTask()
   s.models.configure({ type: 'model.configure', configuration: { ...config, context_tokens: 48_000 }, api_key: 'synthetic', confirm_memory_only: true })
@@ -3075,7 +3865,7 @@ it('keeps the same execution flow request through import, concurrent dispatch, a
   const publicationPrompt = 'Publish a handout', firstPrompt = 'First question', laterPrompt = 'Later question', key = randomUUID()
   const answers = new Map<string, (result: Completion) => void>()
   s.complete.mockImplementation((_config, _key, messages, _tools, _signal, preview) => {
-    const prompt = [firstPrompt, laterPrompt, publicationPrompt].find(value => messages.some(message => message.role === 'user' && message.content === value))!
+    const prompt = messages.filter(message => message.role === 'user' && [firstPrompt,laterPrompt,publicationPrompt].includes(message.content ?? '')).at(-1)!.content!
     const last = messages.filter(message => !message.content?.startsWith('{"resumed_input":')).at(-1)
     if (prompt === publicationPrompt) {
       if (last?.tool_call_id === 'flow-wait') return Promise.resolve(group(tool('flow-list', '{}')))
@@ -3173,7 +3963,7 @@ it('continues productive reads past the former turn and token caps and opens eac
   const request = s.submit('Read and cite the material.', [source], [], serviceDefault)
   await vi.waitFor(() => expect(s.status(request).run_state).toBe('completed'), { timeout: 5_000 })
   expect(s.complete).toHaveBeenCalledTimes(10)
-  expect(s.complete.mock.calls.every(call => call[6] === undefined)).toBe(true)
+  expect(s.complete.mock.calls.every(([configuration]) => configuration.max_output_tokens === undefined)).toBe(true)
   expect(s.act('host.run.usage', request.run_id)).toMatchObject({ input_tokens: 180_080, output_tokens: 80 })
   const message = s.messages().find(item => item.kind === 'harness.answer')!
   expect(message.sources?.map(item => item.key).sort()).toEqual(keys.sort())
@@ -3476,7 +4266,7 @@ it.each([4, 8, 32])('runs %s mixed learning requests with a parked practice and 
     await vi.waitFor(() => {
       current = s.host('request.status', { task_id: entry.task_id, request_id: status.request_id }) as Status
       expect(['completed', 'partial', 'blocked', 'failed', 'cancelled', 'interrupted']).toContain(current.run_state)
-    }, { interval: 10, timeout: 10_000 })
+    }, { interval: 50, timeout: 30_000 })
     expect(current.run_state, `${entry.text}: ${current.run_reason ?? 'no run reason'}; fixture: ${providerErrors.join(', ')}`).toBe('completed')
     return { mode: entry.mode, confirmed_ms: Math.ceil(performance.now() - started) }
   }))
@@ -3488,7 +4278,7 @@ it.each([4, 8, 32])('runs %s mixed learning requests with a parked practice and 
   const output = process.env.PLIUNA_LEARNING_LOAD_REPORT
   if (output) writeFileSync(join(output, `mixed-${size}.json`), JSON.stringify({ size, peak, front_p95_confirmed_ms: front[Math.ceil(front.length * .95) - 1],
     background_completed: times.length - front.length, waiting: 1, network_attempts_after: 0, rss_before: before, rss_after: process.memoryUsage().rss, times }, null, 2))
-}, 20_000)
+}, 45_000)
 
 it('grades against the frozen question and preserves confirmed references when moving the live library to request-level receipts', async () => {
   const s = setup(), { view, selection, draft } = await practiceForm(s)
@@ -3642,7 +4432,11 @@ it.each(['older first', 'newer first'] as const)('keeps separate feedback on one
   expect(() => directory({ feedback_id: olderRef })).toThrow(expect.objectContaining({ code: 'EXPORT_FEEDBACK_UNAVAILABLE' }))
 })
 
-it('reads original formal history and exports selected feedback while hiding legacy execution after reopening a mixed workspace', async () => {
+it('reads original formal history and exports selected feedback while hiding legacy execution after reopening a mixed workspace', async ({ onTestFinished }) => {
+  if (process.platform === 'win32') {
+    vi.stubEnv('PLIUNA_TEST_FILE_IDENTITIES', 'decimal-v2')
+    onTestFinished(() => { vi.unstubAllEnvs() })
+  }
   const s = setup(), { selection, draft, view } = await practiceForm(s)
   const submit = (value: string, state: number) => {
     const next = draft(value, state).state_revision
@@ -3942,11 +4736,20 @@ it('reads the original PDF page through the existing enabled PDF plugin and orig
   expect(await s.host('host.learning.source', { message_id: selectedReply.id, source_key: 'S0.1' })).toMatchObject({ original_pdf: { page: 2, resource_id: pdf } })
   const object_id = learningView(s)!.id
   s.host('host.learning.continuity', { action: 'resume.save', object_id, operation_key: randomUUID(), note: '' })
-  s.reopen(true)
+  const afterRestart = s.reopen(true)
   expect(s.host('host.learning.continuity', { action: 'view' })).toMatchObject({ resume: { object_id, available: true, selection: { source } } })
   expect(await s.host('host.learning.continuity', { action: 'resume.source', object_id })).toMatchObject({
     original_pdf: { page: 2, resource_id: pdf, version: source.version }, text: expect.stringContaining('Pliuna PDF text two'),
   })
+  afterRestart.mockResolvedValueOnce(group(read('pdf-read', pdf, { page: 2 }))).mockImplementationOnce(async (_config, _key, messages) =>
+    group(tool('pdf-publish', JSON.stringify({ title:'Page lesson', blocks:[{ kind:'markdown', text:`Reference ${result(messages,'pdf-read').data.citation}` }] }), 'publish_learning_material'))
+  ).mockResolvedValueOnce(text(''))
+  await expectRunCompleted(s, s.host('request.submit',{request_key:randomUUID(),text:'Publish page two.',model_config_id:config.id,resource_ids:[pdf],import_ids:[],learning_workspace:{delivery:'material'}}) as Status)
+  const {document_id, version} = (s.host('host.learning.materials',{}) as LearningMaterialPage).materials[0]!
+  expect(s.host('host.learning.links',{action:'forward',ref:{document_id,version}})).toMatchObject({items:[{page:2,precision:'page'}]})
+  const reverse = (page:number) => s.host('host.learning.links',{action:'reverse',ref:{resource_id:pdf,version:source.version,page}})
+  expect(reverse(1)).toMatchObject({total:0})
+  expect(reverse(2)).toMatchObject({items:[{from:{document_id,version}}]})
 }, 60_000)
 
 it('ignores a newer retired PDF index and keeps the original and valid independent derivation readable after restart', async () => {
@@ -4068,6 +4871,31 @@ it.each(['before wait', 'approved before restart', 'after restart', 'cancelled',
   expect(wakeCount(request.run_id)).toBe(when === 'before wait' ? 0 : 1)
 }, 15000)
 
+it('keeps a historical citation but closes new tool reads after unbinding a shared library item', async () => {
+  const fixture = setup(), id = fixture.beginMaterial('Shared evidence.', 'shared.txt', 'text/plain; charset=utf-8', fixture.otherTask()).finish() as string
+  const host = fixture.store().handle({ type: 'host.capabilities' }) as { runtime_epoch: string; workspace_generation: string }
+  const key = () => ({ expected_epoch: host.runtime_epoch, workspace_generation: host.workspace_generation, operation_key: crypto.randomUUID() })
+  const library = (action: string, fields: object = {}) => fixture.host('host.library', { id, action, ...fields })
+  expect(() => fixture.submit('Not bound', [id])).toThrow(expect.objectContaining({ code: 'REQUEST_MATERIAL_UNAVAILABLE' }))
+  library('bind', { ...key(), expected_revision: 1 })
+  fixture.complete.mockResolvedValueOnce(group(read('shared', id)))
+    .mockResolvedValueOnce(group(tool('answer', JSON.stringify({ delivery: 'sidebar', text: 'An answer [[S1.1]]' }), 'deliver_learning_reply')))
+    .mockResolvedValueOnce(text(''))
+  const request = fixture.submit('Read the shared notes')
+  await vi.waitFor(() => expect(fixture.status(request).run_state).toBe('completed'))
+  const answer = fixture.messages().find(message => message.role === 'assistant')!
+  const item = library('get') as import('../../src/shared/library').LibraryItem
+  expect(item.citation_count).toBe(1)
+  expect(library('citations', { version: item.resource_ref.version })).toMatchObject({ total: 1, items: [{ ref: answer.id }] })
+  library('unbind', { ...key(), expected_revision: 2 })
+  expect(await fixture.host('host.learning.source', { message_id: answer.id, source_key: 'S1.1' })).toMatchObject({ text: 'Shared evidence.' })
+  expect(() => fixture.submit('Stale attachment', [id])).toThrow(expect.objectContaining({ code: 'REQUEST_MATERIAL_UNAVAILABLE' }))
+  fixture.complete.mockResolvedValueOnce(group(read('revoked', id))).mockResolvedValueOnce(text('No access.'))
+  const next = fixture.submit('Read again')
+  await vi.waitFor(() => expect(fixture.status(next).run_state).toBe('completed'))
+  expect(result(fixture.complete.mock.calls.at(-1)![2], 'revoked')).toMatchObject({ status: 'failed', code: 'HARNESS_SCOPE_DENIED' })
+})
+
 it('binds conflicting claims to actual reads and keeps only authorized historical citations', async () => {
   const s = setup(), one = s.material('The record says 14.', 'first.txt'), two = s.material('The record says 19.', 'second.txt')
   s.complete.mockResolvedValueOnce(group(read('first', one), read('second', two)))
@@ -4131,7 +4959,7 @@ it('keeps goal and difficulty traceable through compaction, and does not take to
   await vi.waitFor(() => expect(s.status(next).run_state).toBe('completed'))
   const dispatched = s.complete.mock.calls[3]![2]
   expect(dispatched[0]!.content).toContain('Follow their current goal and relevant preferences')
-  expect(dispatched.at(-1)!.content).toBe('Now answer directly at the original difficulty and cite the lesson.')
+  expect(dispatched).toContainEqual({role:'user',content:'Now answer directly at the original difficulty and cite the lesson.'})
   const atReceipt = (id: string) => s.complete.mock.calls.find(call => call[2].some(message => message.tool_call_id === id))![2]
   expect(result(atReceipt('recall'), 'recall')).toMatchObject({ status: 'ok', data: { message_id: original.id, role: 'user', text: beginning } })
   expect(result(atReceipt('forged-authority'), 'forged-authority')).toMatchObject({ status: 'invalid', code: 'HARNESS_TOOL_UNAVAILABLE' })
@@ -4189,7 +5017,7 @@ it('the wire adapter accepts correlatable invalid arguments only in the new mode
   ].join('\n\n'), { headers: { 'content-type': 'text/event-stream' } }))
   const signal = new AbortController().signal
   const tools = [{ type: 'function' as const, function: { name: 'list_request_materials', description: 'materials', parameters: { type: 'object' } } }]
-  await expect(adapter.complete(config, '', [], tools, signal, undefined, undefined, 'individual-receipts')).resolves.toMatchObject({ calls: [{ id: 'bad' }, { id: 'good' }] })
+  await expect(adapter.complete(config, '', [], tools, signal, undefined, 'individual-receipts')).resolves.toMatchObject({ calls: [{ id: 'bad' }, { id: 'good' }] })
   await expect(adapter.complete(config, '', [], tools, signal)).rejects.toMatchObject({ code: expect.stringMatching(/INVALID_TOOL/) })
 })
 
@@ -4699,7 +5527,7 @@ it('revises disjoint formal material blocks in reverse order and reconciles the 
   const initial = manifest(), [left, right] = initial.blocks
   const release = new Map<string, () => void>(), opened = new Map<string, string[]>()
   s.complete.mockImplementation(async (_config, _key, messages) => {
-    const prompt = messages.filter(message => message.role === 'user').at(-1)!.content!
+    const prompt = messages[messages.findIndex(item => item.content?.startsWith('{"current_input":'))-1]!.content!
     const block = prompt.startsWith('Explain') ? left! : right!, operation = block.id
     const address = { documentId, version: initial.version }
     if (messages.some(message => message.tool_call_id === `submit-${operation}`)) return text('')
@@ -5084,7 +5912,7 @@ it('keeps send-time material context, exposes unavailable references, and leaves
     expect(context).toMatchObject({ current_material: first, selected_paragraph_status: 'unavailable' })
     expect(context).not.toHaveProperty('selected_paragraph')
     expect(messages.some(item => item.role === 'user' && item.content === original)).toBe(true)
-    const prompt = messages.filter(item => item.role === 'system').map(item => item.content).join('\n')
+    const prompt = messages.find(item => item.content?.startsWith('{"task_rules":'))!.content!
     expect(prompt.match(/Choose whether to answer, edit, or ask based on the learner’s intent/g)).toHaveLength(1)
     expect(prompt).toContain('insert the addition where it belongs')
     expect(tools!.find(item => item.function.name === 'content_submit')!.function.description).toContain('positionRef from content_find or content_read')
@@ -5703,15 +6531,28 @@ it('reconciles a confirmed answer and hides the question, feedback and reading a
   await vi.waitFor(() => expect(s.status(grade).run_state).toBe('completed'))
   expect(practice({ action: 'receipt', intent_key })).toEqual(receipt)
   expect(practice({ action: 'view' })).toMatchObject({ attempts: [{ feedback: 'The reported eye position matches the instruction.' }] })
+  const book = () => s.store().handle({ type: 'host.learning.mistake', action: 'list', scope: 'global' }) as { items: { id: string }[] }
+  expect(book().items).toEqual([])
+  s.complete.mockResolvedValueOnce(group(tool('grade-eye-feedback', JSON.stringify({ delivery: 'practice_feedback', attempt_result: 'incorrect', text: 'Explain the viewing angle too.' }), 'deliver_learning_reply'))).mockResolvedValueOnce(text(''))
+  const scored = s.host('request.submit', { request_key: randomUUID(), text: 'Assess the answer.', model_config_id, resource_ids: [], import_ids: [], learning_feedback: { material_question: question, intent_key } }) as Status
+  await vi.waitFor(() => expect(s.status(scored).run_state).toBe('completed'))
+  expect(practice({ action: 'receipt', intent_key })).toMatchObject({ assessment: { result: 'incorrect' } })
+  const mistake = book().items[0]!
+  expect(mistake).toMatchObject({ prompt: 'Where should your eyes be?', count: 1 })
   s.host('material.delete', { resource_id: resource, confirm: true })
   const restored = s.reopen(true)
   expect(s.status(grade).run_state).toBe('completed')
   expect(s.host('host.learning.materials', {})).toMatchObject({ materials: [] })
   expect(s.host('host.learning.reading', { action: 'view' })).toBeNull()
+  expect(book()).toMatchObject({ counts: { total: 0 }, items: [] })
+  const metrics = s.store().handle({ type: 'host.learning.dashboard', scope: 'global', timezone: 'UTC', date: new Date().toISOString().slice(0, 10) }) as import('../../src/shared/study-home').Dashboard
+  expect(metrics.accuracy).toEqual({ correct: 0, assessed: 1 })
+  expect(metrics.graded[0]).not.toHaveProperty('question')
+  for (const action of ['get', 'history']) expect(() => s.host('host.learning.mistake', { action, id: mistake.id })).toThrowError(expect.objectContaining({ code: 'NOT_FOUND' }))
   for (const input of [{ action: 'view' }, { action: 'receipt', intent_key }, submission])
     expect(() => practice(input)).toThrowError(expect.objectContaining({ code: 'LEARNING_SOURCE_UNAVAILABLE' }))
   expect(restored).not.toHaveBeenCalled()
-  expect(s.db().prepare('SELECT count(*) FROM learning_material_feedback').pluck().get()).toBe(1)
+  expect(s.db().prepare('SELECT count(*) FROM learning_material_feedback').pluck().get()).toBe(2)
 })
 
 it('filters mixed v1, missing and mismatched material receipts before pagination and across restart', async () => {

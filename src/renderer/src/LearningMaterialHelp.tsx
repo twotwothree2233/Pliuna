@@ -1,3 +1,4 @@
+import { translate } from './i18n'
 import { useEffect, useState } from 'react'
 import type { GuidanceState } from '../../shared/learning-guidance'
 import { hostRequest } from './ModelSettings'
@@ -17,7 +18,7 @@ export function LearningMaterialHelp({ taskId, resourceId, revision }: { taskId:
     void refresh()
     return () => { valid = false; clearTimeout(timer) }
   }, [taskId, resourceId, revision])
-  return value ? <section className="learning-medium" aria-label="此材料的解释">
+  return value ? <section className="learning-medium" aria-label={translate("此材料的解释")}>
     <LearningMessageText taskId={taskId} message={{ id: value.message_id, text: value.text, sources: value.sources, role: 'assistant', kind: 'harness.answer', truncated: false,
       delivery: 'learning-text', ...(value.fragment ? { learning_fragment: true } : {}) }} />
   </section> : null

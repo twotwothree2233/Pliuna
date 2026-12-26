@@ -88,7 +88,7 @@ it('does not retain variables and cancels the wrapper and native worker before r
 it('uses published input/resource guards without adding model or hidden Run caps',()=>{
   expect(montyLimits).toMatchObject({memory_bytes:134217728,execution_ms:120000,wall_ms:180000,result_bytes:268435456})
   expect(()=>validateMontyInput({code:'result=1',inputs:{},extra:1})).toThrow()
-  expect(()=>validateMontyInput({code:'x'.repeat(1048576),inputs:{}})).toThrow('limit')
+  expect(()=>validateMontyInput({code:'x'.repeat(1048576),inputs:{}})).toThrow(expect.objectContaining({ code: 'MONTY_INPUT_LIMIT' }))
   expect(()=>montyAssets('/synthetic-missing-worker')).toThrow('fallback')
 })
 it('rejects production print and allocator quota overflow without silently truncating',async()=>{
@@ -97,11 +97,17 @@ it('rejects production print and allocator quota overflow without silently trunc
 it('kills the whole detached group at its external deadline even if no native PID was received',async()=>{
  const root=mkdtempSync(join(tmpdir(),'pliuna-monty-wall-')),runner=join(root,'hung.cjs');writeFileSync(runner,'process.on("message",()=>{});setInterval(()=>{},1000)')
  let start!:()=>void,pid=0;const started=new Promise<void>(resolve=>{start=resolve})
- vi.useFakeTimers({toFake:['setTimeout','clearTimeout']})
+ const timers = vi.spyOn(globalThis, 'setTimeout')
  const execution=nativeMonty({...assets(),runner},{code:'result=1',inputs:{}},new AbortController().signal,process.execPath,value=>{pid=value;start()})
  const checked=expect(execution.result).rejects.toMatchObject({code:'MONTY_TIMEOUT'})
- try {await started;vi.advanceTimersByTime(montyLimits.wall_ms);vi.useRealTimers();await checked;expect(()=>process.kill(-pid,0)).toThrow()}
- finally {vi.useRealTimers();await execution.stop()}
+ try {
+   await started
+   const deadline = timers.mock.calls.find(([, delay]) => delay === montyLimits.wall_ms)
+   expect(deadline).toBeDefined()
+   deadline![0]()
+   await checked
+   expect(()=>process.kill(-pid,0)).toThrow()
+ } finally {timers.mockRestore();await execution.stop()}
 })
 it('destroys wrapper and native worker after its owner is SIGKILLed rather than publishing late output',async()=>{
  const root=mkdtempSync(join(tmpdir(),'pliuna-monty-owner-')),supervisor=join(root,'owner.cjs'),a=assets()

@@ -1,0 +1,16 @@
+CREATE TABLE IF NOT EXISTS study_notes (
+ id TEXT PRIMARY KEY, note TEXT NOT NULL, color TEXT NOT NULL,
+ revision INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS study_note_images (
+ task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+ image_id TEXT NOT NULL, part INTEGER NOT NULL, mime TEXT NOT NULL,
+ data BLOB NOT NULL, final INTEGER NOT NULL, created_at INTEGER NOT NULL,
+ PRIMARY KEY(task_id,image_id,part)
+);
+CREATE TABLE IF NOT EXISTS study_note_links (
+ note_id TEXT PRIMARY KEY REFERENCES study_notes(id) ON DELETE CASCADE,
+ task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+ message_id TEXT REFERENCES records(id) ON DELETE SET NULL,
+ card_id TEXT REFERENCES study_cards(id) ON DELETE SET NULL
+);

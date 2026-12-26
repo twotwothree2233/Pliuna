@@ -17,6 +17,40 @@ const adapter = (run: HarnessTool['run'], allowed = () => true): HarnessTool => 
   run,
 })
 
+it('repairs an empty answer once and never silently completes an undelivered request', async () => {
+  const complete = vi.fn().mockResolvedValue(stop)
+  const host = { optionalSilentFinish: true, canFinishSilently: () => false, complete, guard() {}, settle: vi.fn() }
+  await expect(runModelWork([], [], host, signal, {})).resolves.toEqual({ state: 'blocked', reason: 'HARNESS_REPLY_MISSING' })
+  expect(complete).toHaveBeenCalledTimes(2)
+  complete.mockResolvedValueOnce(stop).mockResolvedValueOnce({ ...stop, text: 'Answer' })
+  await expect(runModelWork([], [], host, signal, {})).resolves.toEqual({ state: 'completed', text: 'Answer' })
+})
+
+it.each([receipt('none'), { ...receipt('confirmed'), warnings: ['review required'] }])('keeps working when automatic completion lacks a clean delivery receipt: %o', async result => {
+  const base = adapter(() => result)
+  const tool = { ...base, contract: { ...base.contract!, delivery: { location: 'Practice quizzes', finishWhenAlone: true as const } } }
+  const complete = vi.fn().mockResolvedValueOnce(group(call('publish', { text: 'exercise' })))
+    .mockResolvedValueOnce(group(call('reviewed', {}, 'finish_work')))
+  const settle = vi.fn()
+  await expect(runModelWork([], [tool], { optionalSilentFinish: true, complete, guard() {}, settle }, signal, {})).resolves.toEqual({ state: 'completed' })
+  expect(settle.mock.calls.map(([row]) => [row.tool, row.status])).toEqual([['file_observation', 'ok'], ['finish_work', 'ok']])
+})
+
+it('rejects changed skill catalogs or registered contracts before dispatching a recovered call', async () => {
+  let checkpoint: ModelCheckpoint | undefined
+  const effect = vi.fn(() => receipt('confirmed'))
+  const tool = adapter(effect)
+  const host = { skillRevision: 'first', guard() {}, settle: vi.fn(), complete: vi.fn().mockResolvedValue(group(call('selected', { text: 'test' }))),
+    acceptModelTurn(state: ModelCheckpoint) { checkpoint = structuredClone(state); throw Error('interrupted') } }
+  await expect(runModelWork([], [tool], host, signal, {})).rejects.toThrow('interrupted')
+  expect(checkpoint?.group?.skillSnapshot?.revision).toBe('first')
+  await expect(runModelWork([], [tool], { ...host, skillRevision: 'second' }, signal, {}, checkpoint)).rejects.toMatchObject({ code: 'SKILL_RESTORE_BLOCKED' })
+  const changed = { ...tool, contract: { ...tool.contract!, version: 2 } }
+  await expect(runModelWork([], [changed], host, signal, {}, checkpoint)).rejects.toMatchObject({ code: 'SKILL_RESTORE_BLOCKED' })
+  expect(effect).not.toHaveBeenCalled()
+  expect(host.complete).toHaveBeenCalledOnce()
+})
+
 it('uses the same declared protocol for independent completion, normal tool work and a confirmed combination', async () => {
   const settle = vi.fn(), effect = vi.fn(() => receipt('confirmed'))
   const complete = vi.fn().mockResolvedValueOnce(group(call('readied', { text: 'first' })))

@@ -1,9 +1,11 @@
 import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
+import { skillPlan, skillPolicyKey } from './skills/registry'
+import { resolveSkills } from './skills/catalog'
 import defaults from '../shared/contracts/development-defaults.json'
 import { ContractError } from '../shared/validation'
-import { isMaterialRemoved, materialRemoved } from './material-removals'
+import { isMaterialRemoved, materialUnavailable } from './material-removals'
 import { explicitPreparationWork, learningWorkspaceWork } from './learning/harness-variant'
 import { currentLearningRunSql, isCurrentLearningRun, workspaceResourceRowSql, workspaceResourceSql } from './learning/harness-identity'
 import type { Admission, HarnessKernel, HarnessRun, VariantIdentity } from './harness/kernel'
@@ -11,10 +13,10 @@ import { assertNewFormPractice, formFeedbackProtocol, formPracticeBinding, regis
 import type { BoundGuidance, Preparation } from './learning/guidance'
 import type { GuidanceSelection } from '../shared/learning-guidance'
 import { clarificationInputKind, clarificationReceipt, initializeClarificationReceipts, learningQuestion, learningQuestionAnswer, matchedReplyFrom, type ClarificationReceipt } from './learning/clarifications'
-import { captureHarnessConversation } from './runner/conversation-query'
+import { activeThread, authorizedHistoryIdentity, captureHarnessConversation, versionBase } from './runner/conversation-query'
 import { requestMaterialScope, selectedRequestMaterials, type RequestMaterialScope } from './learning/request-material-scope'
 type Row=Record<string,any>
-type Ingress = { kernel: HarnessKernel; variant: VariantIdentity; turnProtocol?: Admission['turnProtocol']; preflight(): void; clarificationAvailable?(task: string, question: string): boolean; feedback?(model: string, task: string, feedback: LearningFeedback, text: string): { target: string }; guidance?(task: string, request: string, text: string, selection?: GuidanceSelection, independent?: boolean): BoundGuidance | undefined; start(run: HarnessRun, config: string, attachments: Row[]): string | Promise<string> }
+type Ingress = Pick<import('./features').RuntimeFeatures, 'skillLoading'> & { kernel: HarnessKernel; variant: VariantIdentity; turnProtocol?: Admission['turnProtocol']; preflight(): void; clarificationAvailable?(task: string, question: string): boolean; feedback?(model: string, task: string, feedback: LearningFeedback, text: string): { target: string }; guidance?(task: string, request: string, text: string, selection?: GuidanceSelection, independent?: boolean): BoundGuidance | undefined; start(run: HarnessRun, config: string, attachments: Row[]): string | Promise<string> }
 const pending="state IN ('queued','confirmation_required')"
 export function acceptedLearningRequestSql(alias: string): string {
  return `json_extract(${alias}.input_json,'$.binding_version')=1 AND (EXISTS (SELECT 1 FROM harness_runs h
@@ -69,17 +71,12 @@ export class RequestQueue {
  }
  private action(task:string,id:string):Row{const row=this.db.prepare("SELECT * FROM actions WHERE id=? AND task_id=? AND json_extract(request_json,'$.type')='material.import'").get(id,task) as Row|undefined;if(!row)fail('REQUEST_IMPORT_INVALID');return row!}
  private inputs(row:Row):Row{const input=JSON.parse(row.input_json);if(input.epoch!==this.epoch)fail('REQUEST_SOURCE_INVALID');return input}
- private taskHasMaterials(task: string): boolean {
-  return !!this.db.prepare(`SELECT 1 FROM actions a JOIN task_resources t ON t.task_id=a.task_id AND t.resource_id=json_extract(a.result_json,'$.resource.id')
-    WHERE a.task_id=? AND json_extract(a.request_json,'$.type')='material.import' AND a.state='ended' AND a.result='success'
-    AND NOT ${materialRemoved('t.task_id', 't.resource_id')} LIMIT 1`).get(task)
- }
  private inspect(row:Row):Row{
   const scope=requestMaterialScope(JSON.parse(row.input_json)),items:Row[]=[],ids=new Set<string>();let waiting=false,failed=false
   const add = (resource: Row, operation_id?: string) => {
    if(ids.has(resource.id))return
    ids.add(resource.id)
-   const removed = isMaterialRemoved(this.db,row.task_id,resource.id)
+   const removed = materialUnavailable(this.db,row.task_id,resource.id)
    if(removed)failed=true
    items.push({...resource,...(operation_id?{operation_id}:{}),state:removed?'removed':'success'})
   }
@@ -164,23 +161,34 @@ export class RequestQueue {
   if(r.type==='request.submit'){
    const ingress=this.ingress, key=r.request_key
    const workspace=r.learning_workspace ?? {delivery:'material'}
+   if(workspace.generate_flashcards && (workspace.generate_quiz || workspace.delivery!=='material' || r.learning_feedback || r.reply_intent || r.learning_guidance || workspace.clarification_id))fail('INVALID_INPUT')
+   if(workspace.skill_refs && (workspace.skill || r.learning_feedback || r.reply_intent && r.reply_intent.kind!=='edit_resend' || r.learning_guidance || workspace.clarification_id))fail('INVALID_INPUT')
+   if(workspace.skill && (Buffer.byteLength(workspace.skill.instructions)>defaults.data.object_bytes || r.learning_feedback || r.reply_intent && r.reply_intent.kind!=='edit_resend'))fail('INVALID_INPUT')
+   if(workspace.skill?.package_id && !this.db.prepare("SELECT 1 FROM skill_files WHERE package_id=? AND path='SKILL.md'").get(workspace.skill.package_id))fail('SKILL_PACKAGE_UNAVAILABLE')
+   if(workspace.focus?.additional_selections && !workspace.focus.selection)fail('INVALID_INPUT')
    const original={model_config_id:r.model_config_id,resource_ids:r.resource_ids??[],import_ids:r.import_ids??[]}
-   const submitted={text:r.text,conversation_reference_id:r.conversation_reference_id,client_selection:original,learning_feedback:r.learning_feedback,guidance_selection:r.learning_guidance,learning_workspace:workspace}
+   const submitted={text:r.text,conversation_reference_id:r.conversation_reference_id,reply_intent:r.reply_intent,client_selection:original,learning_feedback:r.learning_feedback,guidance_selection:r.learning_guidance,learning_workspace:workspace}
    const {id,replay}=this.db.transaction(()=>{
     if(this.independent(r.task_id,key))fail('HARNESS_REQUEST_CONFLICT')
     const { owner: prior, id: previous } = this.requestOwner(r.task_id,key)
     if(previous){
      if(prior&&!isCurrentLearningRun(prior))fail('HARNESS_PROTOCOL_RETIRED')
      const input=JSON.parse(this.row(r.task_id,previous).input_json)
+     if(input.expected_thread!==r.expected_thread)fail('HARNESS_REQUEST_CONFLICT')
+     if(!isDeepStrictEqual(input.reply_intent,r.reply_intent))fail('HARNESS_REQUEST_CONFLICT')
      if(input.learning_feedback&&!input.learning_feedback.material_question&&input.form_feedback_protocol!==formFeedbackProtocol)fail('HARNESS_PROTOCOL_RETIRED')
-     if(input.text!==r.text||input.conversation_reference_id!==r.conversation_reference_id||!isDeepStrictEqual(input.client_selection,original)||!isDeepStrictEqual(input.learning_feedback,r.learning_feedback)||!isDeepStrictEqual(input.guidance_selection,r.learning_guidance)||!isDeepStrictEqual(input.learning_workspace,workspace))fail('HARNESS_REQUEST_CONFLICT')
+     if(input.text!==r.text||input.conversation_reference_id!==r.conversation_reference_id||!isDeepStrictEqual(input.client_selection,original)||!isDeepStrictEqual(input.learning_feedback,r.learning_feedback)||!isDeepStrictEqual(input.guidance_selection,r.learning_guidance)||!isDeepStrictEqual(input.client_workspace??input.learning_workspace,workspace))fail('HARNESS_REQUEST_CONFLICT')
      return {id:previous,replay:true}
     }
     if(this.abandoned(r.task_id,key))fail('HARNESS_REQUEST_ABANDONED')
+    if(r.expected_thread!==undefined&&activeThread(this.db,r.task_id)!==r.expected_thread)fail('REVISION_CONFLICT')
     this.task(r.task_id)
     ingress.preflight()
     const hasGoal=!!r.text.trim()
-    if(Buffer.byteLength(r.text)>defaults.data.object_bytes||!hasGoal&&(workspace.delivery!=='material'||r.learning_guidance||r.learning_feedback))fail('INVALID_INPUT')
+    const replayAnswer=r.reply_intent && r.reply_intent.kind!=='edit_resend'
+    if(Buffer.byteLength(r.text)>defaults.data.object_bytes||workspace.continue_task&&hasGoal)fail('INVALID_INPUT')
+    if(!hasGoal&&(!workspace.continue_task||r.learning_guidance||r.learning_feedback||r.conversation_reference_id||workspace.clarification_id||
+      workspace.delivery!==(replayAnswer?'sidebar':'material')))fail('INVALID_INPUT')
     if(workspace.delivery==='sidebar'&&r.learning_feedback)fail('LEARNING_WORKSPACE_UNAVAILABLE')
     const question=workspace?.clarification_id ? learningQuestion(this.db,r.task_id,workspace.clarification_id) : undefined
     const route=question && this.clarificationRoute(question)
@@ -193,7 +201,29 @@ export class RequestQueue {
     const feedback=r.learning_feedback ? ingress.feedback?.(r.model_config_id,r.task_id,r.learning_feedback,r.text) ?? fail('LEARNING_FEEDBACK_UNAVAILABLE') : undefined
     const config=this.selection(r.model_config_id),id=randomUUID()
     if(r.conversation_reference_id!==undefined&&workspace.clarification_id)fail('CONVERSATION_REFERENCE_INVALID')
-    const conversation=captureHarnessConversation(this.db,r.task_id,r.conversation_reference_id??workspace.clarification_id)
+    let conversation=captureHarnessConversation(this.db,r.task_id,r.conversation_reference_id??workspace.clarification_id)
+    let inherited:import('../shared/skill-package').SkillRef[]|undefined
+    if(r.reply_intent){
+     const intent=r.reply_intent
+     if(!hasGoal&&!replayAnswer||conversation.reference||r.learning_feedback||r.learning_guidance||workspace.focus||workspace.current_material)fail('CONVERSATION_REFERENCE_INVALID')
+     const parent=authorizedHistoryIdentity(this.db,r.task_id,conversation.through_sequence,intent.parent_message_id)
+     if(parent?.role!=='user')fail('CONVERSATION_REFERENCE_INVALID')
+     if(intent.kind==='edit_resend'){
+      if(intent.parent_message_id!==intent.base_version_id)fail('CONVERSATION_REFERENCE_INVALID')
+      if(!workspace.skill && !workspace.skill_refs){
+       const refs=this.db.prepare(`SELECT json_extract(payload_json,'$.learning_workspace.skill_refs') FROM records
+        WHERE task_id=? AND id=? AND kind='message.user'`).pluck().get(r.task_id,intent.parent_message_id)
+       if(typeof refs==='string')inherited=JSON.parse(refs)
+      }
+     }else{
+      if(workspace.delivery!=='sidebar'||original.resource_ids.length||original.import_ids.length)fail('CONVERSATION_REFERENCE_INVALID')
+      const base=versionBase(this.db,r.task_id,intent.parent_message_id,intent.base_version_id,intent.kind==='continue',conversation.through_sequence)
+      resolveSkills(this.db,base.workspace.skill_refs)
+      if(base.question!==r.text)fail('CONVERSATION_REFERENCE_INVALID')
+      if(this.db.prepare("SELECT 1 FROM harness_runs WHERE task_id=? AND state IN ('queued','running','waiting')").get(r.task_id))fail('REVISION_CONFLICT')
+      if(base.reference)conversation=captureHarnessConversation(this.db,r.task_id,base.reference)
+     }
+    }
     const originId = question && ingress.kernel.run(r.task_id, question.run_id).requestId
     const origin = originId ? JSON.parse(this.row(r.task_id, originId).input_json) : undefined
     const bound: BoundGuidance | undefined = origin?.learning_guidance
@@ -205,6 +235,13 @@ export class RequestQueue {
     const guidance = selection ? ingress.guidance?.(r.task_id,id,r.text,selection,true) ?? fail('LEARNING_GUIDANCE_UNAVAILABLE') : undefined
     const {resource_ids:resourceIds,import_ids:importIds}=original
     if(resourceIds.length+importIds.length>50||new Set(resourceIds).size!==resourceIds.length||new Set(importIds).size!==importIds.length)fail('REQUEST_MATERIAL_LIMIT')
+    if (resourceIds.length || importIds.length) {
+      const denied = this.db.prepare(`SELECT resource_id FROM library_items item WHERE (item.resource_id IN (SELECT value FROM json_each(@resources))
+        OR item.resource_id IN (SELECT json_extract(result_json,'$.resource.id') FROM actions WHERE task_id=@task AND id IN (SELECT value FROM json_each(@imports))))
+        AND NOT EXISTS (SELECT 1 FROM library_bindings link WHERE link.task_id=@task AND link.resource_id=item.resource_id AND link.active=1)`)
+        .pluck().all({ task: r.task_id, resources: JSON.stringify(resourceIds), imports: JSON.stringify(importIds) }) as string[]
+      if (denied.some(id => !isMaterialRemoved(this.db, r.task_id, id))) fail('REQUEST_MATERIAL_UNAVAILABLE')
+    }
     if(resourceIds.length&&this.db.prepare(`SELECT 1 FROM task_resources t WHERE t.task_id=?
       AND t.resource_id IN (SELECT value FROM json_each(?)) AND NOT ${workspaceResourceSql('t.task_id', 't.resource_id')}`)
       .get(r.task_id,JSON.stringify(resourceIds)))fail('REQUEST_MATERIAL_UNAVAILABLE')
@@ -212,15 +249,18 @@ export class RequestQueue {
     const effective:RequestMaterialScope=origin
      ? requestMaterialScope(origin)
      : resourceIds.length||importIds.length ? selectedRequestMaterials(resourceIds,importIds) : {mode:'task-library'}
-    if(!hasGoal){
-     const valid=effective.mode==='task-library' ? this.taskHasMaterials(r.task_id) : this.inspect({task_id:r.task_id,input_json:JSON.stringify({effective_materials:effective})}).items.some((item:Row)=>item.state==='success'||item.state==='waiting')
-     if(!valid)fail('INVALID_INPUT')
-    }
+    const policy=ingress.skillLoading
+    const selected=resolveSkills(this.db,inherited??workspace.skill_refs,!inherited)
+    if(selected.domains.length && policy!=='progressive')fail('SKILL_UNAVAILABLE')
+    if(workspace.skill?.package_id && this.db.prepare('SELECT 1 FROM skill_revisions WHERE package_id=?').get(workspace.skill.package_id))fail('SKILL_UNAVAILABLE')
+    const skill_name=selected.method?.name ?? selected.domains[0]?.id.slice(8)
     const input={binding_version:1,epoch:this.epoch,...submitted,effective_materials:effective,code:null,
+     ...(r.expected_thread!==undefined?{expected_thread:r.expected_thread}:{}),
+     ...(inherited?{client_workspace:workspace,learning_workspace:{...workspace,skill_refs:inherited}}:{}),
      ...(practiceRequest ? { practice_request_id: practiceRequest } : {}),
      ...(r.learning_feedback&&!('material_question' in r.learning_feedback)?{form_feedback_protocol:formFeedbackProtocol}:{}),
      ...(question?{clarification_event_key:key}:{}),...(guidance?{learning_guidance:guidance}:{}),conversation}
-    const received:Row={...input,...this.receive(r.task_id,id,input)}
+    const received:Row={...input,...this.receive(r.task_id,id,{...input,skill_name})}
     this.db.prepare('INSERT INTO requests VALUES (?,?,?,?,?,?)').run(id,r.task_id,event?'started':'queued',JSON.stringify(config),JSON.stringify(received),new Date().toISOString())
     if(question&&route){
      this.db.prepare('INSERT INTO learning_clarification_receipts VALUES (?,?,?,?,?,?,?)')
@@ -237,6 +277,8 @@ export class RequestQueue {
      if(typeof received.user_record_id!=='string')fail('HARNESS_INPUT_INVALID')
      const run=ingress.kernel.accept({taskId:r.task_id,requestId:id,inputRecordId:received.user_record_id,requestKey:key,
       targetId:id,generation:1,engine:'harness',variant:ingress.variant,turnProtocol:ingress.turnProtocol,entry:learningWorkspaceWork})
+     if(policy && policy!=='legacy' && !r.learning_feedback && (!r.reply_intent || r.reply_intent.kind==='edit_resend' && (inherited || workspace.skill_refs)))
+      ingress.kernel.bind(run,skillPolicyKey,()=>skillPlan(policy,workspace.generate_quiz===true,selected.domains,effective.mode==='selected',workspace))
      if(formPractice){
       const work=ingress.kernel.work(run.taskId,run.id).find(item=>item.key===learningWorkspaceWork) ?? fail('HARNESS_INPUT_INVALID')
       registerFormPractice(this.db,run,work.id,formPractice)
@@ -270,7 +312,6 @@ export class RequestQueue {
      if(inspection.waiting)fail('REQUEST_IMPORT_PENDING')
      if(inspection.items.some((item:Row)=>item.state==='unavailable'))fail('REQUEST_MATERIAL_UNAVAILABLE')
      const resources=inspection.items.filter((item:Row)=>item.state==='success').map((item:Row)=>item.id)
-     if(!input.text.trim()&&!resources.length)fail('REQUEST_MATERIALS_INCOMPLETE')
      effective=selectedRequestMaterials(resources,[])
     }else if(inspection.failed)fail('REQUEST_MATERIALS_INCOMPLETE')
     const selection=this.selection(r.model_config_id)

@@ -67,7 +67,7 @@ for (const scenario of ['confirm', 'cancel', 'input-conflict', 'response-lost', 
       await app.evaluate((_electron, root) => { const Database = process.getBuiltinModule('module').createRequire(process.cwd() + '/package.json')('better-sqlite3'), db = new Database(root + '/pliuna.sqlite'); db.exec('UPDATE views SET state_revision=state_revision+1'); db.close() }, directory)
       await page.getByLabel('你的想法').evaluate(inputElement => { const input = inputElement as HTMLTextAreaElement; input.value = '冲突输入不能丢'; input.dispatchEvent(new Event('input', { bubbles: true })); Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find(b => b.textContent === '核验并退役此副本' && !b.disabled)!.click() })
       await expect(panel.getByRole('alert').last()).toContainText('VERSION_CONFLICT'); expect((await inspect()).journal.retirements).toHaveLength(0); await expect(page.getByLabel('你的想法')).toHaveValue('冲突输入不能丢')
-      await panel.getByRole('button', { name: /^返回工作台/ }).click(); await answerDesktopConfirmation(page, page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }))
+      await panel.getByRole('button', { name: /^返回工作台/ }).click(); await page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }).click()
     } else {
       const message = await answerDesktopConfirmation(page, enabled, scenario !== 'cancel')
       await expect(panel.getByRole('button', { name: /^返回工作台/ })).toBeEnabled(); expect(message).toContain('永远不可再选择或恢复'); expect(message).toContain('不删除正式资源')

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, Menu, dialog, utilityProcess, type UtilityProcess } from 'electron'
+import { app, BrowserWindow, ipcMain, Menu, dialog, shell, utilityProcess, type UtilityProcess } from 'electron'
 import { join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { HostResponse } from '../shared/types'
@@ -8,6 +8,7 @@ import { validateIpc, assertContract } from '../shared/validation'
 import { diagnosticContext, inputDiagnostic, issue, type InputIssue } from '../shared/input-diagnostic'
 import { StorageInspections } from './storage-inspections'
 import { MaterialSources } from './material-sources'
+import { DroppedFiles, importLibrary } from './library-import'
 import { ModelDirectory } from './model-directory'
 import { FileModelStore } from './file-model-store'
 import { applicationDirectory, prepareApplicationDirectory } from './application-data'
@@ -39,6 +40,8 @@ const webOnly = webSetting === '1'
 const webEnabled = webOnly || webSetting === 'desktop'
 let webServer: Awaited<ReturnType<typeof startLocalWebServer>> | undefined
 let webStartupFailed = false
+let english = false
+const localized = (chinese: string, translation: string) => english ? translation : chinese
 const pending = new Map<string, PendingRuntimeRequest>()
 async function runtimeRequest(request: Record<string, unknown>): Promise<any> {
   if (pending.size >= defaults.queues.model_pending_app) throw Error('BUSY')
@@ -53,7 +56,11 @@ function startRuntime(): void {
   const child = utilityProcess.fork(join(__dirname, 'runtime.js'), [app.getPath('userData'), process.execPath], { serviceName: 'Pliuna Runtime', stdio: 'pipe' })
   runtime = child
   const vault = new FileModelStore(app.getPath('userData'))
-  child.on('message', (message: { id: string; response: HostResponse; vault?: 'load' | 'save'; records?: import('../runtime/model/persistence').SavedConnection[]; channels?: import('../runtime/model/channels').SavedChannel[] }) => {
+  child.on('message', (message: { id: string; response: HostResponse; vault?: 'load' | 'save'; records?: import('../runtime/model/persistence').SavedConnection[]; channels?: import('../runtime/model/channels').SavedChannel[]; event?: string; metrics?: object }) => {
+    if (message.event === 'prefix.request' || message.event === 'prefix.usage') {
+      console.info(message.event, JSON.stringify(message.metrics))
+      return
+    }
     if (message.vault) {
       try {
         const data = message.vault === 'load' ? vault.load() : vault.save(message.records!, message.channels)
@@ -73,18 +80,49 @@ function startRuntime(): void {
 }
 app.whenReady().then(() => {
   startRuntime()
-  Menu.setApplicationMenu(Menu.buildFromTemplate([
-    ...(process.platform === 'darwin' ? [{ role: 'appMenu' as const }] : [{ label: '文件', submenu: [{ role: 'quit' as const }] }]),
+  const updateMenu = () => Menu.setApplicationMenu(Menu.buildFromTemplate([
+    ...(process.platform === 'darwin' ? [{ role: 'appMenu' as const }] : [{ label: localized('文件', 'File'), submenu: [{ role: 'quit' as const }] }]),
     { role: 'editMenu' }, { role: 'viewMenu' }, { role: 'windowMenu' }
   ]))
+  updateMenu()
   const window = new BrowserWindow({ title: 'Pliuna', width: 1320, height: 860, minWidth: 390, minHeight: 600, show: false,
-    ...(process.platform === 'darwin' ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 14, y: 16 } } : {}),
     webPreferences: { ...(!webOnly ? { preload: join(__dirname, '../preload/index.cjs') } : {}), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true } })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', event => event.preventDefault())
-  const materials = new MaterialSources(runtimeRequest, async () => { const selected=await dialog.showOpenDialog(window,{title:'添加任务材料',properties:['openFile','multiSelections']});return selected.canceled?[]:selected.filePaths })
+  const materials = new MaterialSources(runtimeRequest, async () => { const selected=await dialog.showOpenDialog(window,{title:localized('添加任务材料', 'Add task materials'),properties:['openFile','multiSelections']});return selected.canceled?[]:selected.filePaths })
   let exportSaving = false
+  const drops = new DroppedFiles()
+  let archiving=false
+  const desktopSettings = async (request:unknown):Promise<HostResponse> => {
+    const input=request as Record<string,unknown>, keys=Object.keys(input).sort().join(',')
+    const invalid:HostResponse={ok:false,error:{code:'INVALID_REQUEST',message:'请使用本机备份选择器'}}
+    if (input.type==='host.application') {
+      if (keys!=='action,type' || input.action!=='reveal_data') return invalid
+      return {ok:true,data:{opened:!(await shell.openPath(dataDirectory))}}
+    }
+    if (archiving || closing) return {ok:false,error:{code:'BUSY',message:'请等待当前维护结束'}}
+    archiving=true
+    try {
+      let file:string|undefined
+      const filters=[{name:'Pliuna ZIP',extensions:['zip']}]
+      if (input.action==='inspect' && keys==='action,type') {
+        const choice=await dialog.showOpenDialog(window,{title:localized('选择可信的 Pliuna 备份', 'Choose a trusted Pliuna backup'),properties:['openFile'],filters})
+        if (choice.canceled || !choice.filePaths[0]) return {ok:true,data:{cancelled:true}}
+        file=choice.filePaths[0]
+      } else if (input.action==='export' && keys==='action,token,type' && typeof input.token==='string') {
+        const choice=await dialog.showSaveDialog(window,{title:localized('另存为新的备份文件', 'Save as a new backup'),defaultPath:`Pliuna-${Date.now()}.zip`,filters})
+        if (choice.canceled || !choice.filePath) return {ok:true,data:{cancelled:true}}
+        file=choice.filePath
+      } else if (input.action!=='restore' || keys!=='action,confirm_replace,preview_id,token,type' || input.confirm_replace!==true || typeof input.token!=='string' || typeof input.preview_id!=='string') return invalid
+      if (file && !file.toLowerCase().endsWith('.zip')) return invalid
+      return await forwardRuntimeRequest(runtime,pending,{...input,type:'host.workspace.archive.internal',file},undefined)
+    } catch { return {ok:false,error:{code:'ARCHIVE_UNAVAILABLE',message:'备份操作未确认，请检查文件及维护状态'}} }
+    finally { archiving=false }
+  }
   const hostRequest = (request: unknown, readSignal?: AbortSignal): Promise<HostResponse> | HostResponse => {
+    const settings=request as {type?:string;action?:string}|null
+    if (settings?.type==='host.application' && settings.action==='check_update' && Object.keys(settings).length===2) return {ok:true,data:{current:app.getVersion(),status:'unavailable'}}
+    if (['host.workspace.archive','host.workspace.archive.internal','host.application'].includes(settings?.type ?? '')) return {ok:false,error:{code:'FORBIDDEN',message:'仅支持本机桌面操作'}}
     if (closing) return { ok: false, error: { code: 'SHUTTING_DOWN', message: 'Host is shutting down' } }
     if (Buffer.byteLength(JSON.stringify(request) ?? '') > defaults.transport.rpc_message_bytes) return { ok: false, error: { code: 'INPUT_TOO_LARGE', message: 'IPC message too large' } }
     if (typeof (request as any)?.type === 'string' && (request as any).type.startsWith('export.')) {
@@ -109,10 +147,9 @@ app.whenReady().then(() => {
           try {
             const status = await runtimeRequest({ type: 'export.status', task_id: r.task_id, operation_id: r.operation_id })
             if (status.phase !== 'preview') throw Error('EXPORT_STATE_CHANGED')
-            const selected = await dialog.showSaveDialog(window, { title: '保存离线学习材料', defaultPath: 'Pliuna-learning.html', filters: [{ name: 'HTML', extensions: ['html'] }], properties: ['showOverwriteConfirmation'] })
+            const selected = await dialog.showSaveDialog(window, { title: localized('保存离线学习材料', 'Save offline study materials'), defaultPath: 'Pliuna-learning.html', filters: [{ name: 'HTML', extensions: ['html'] }], properties: ['showOverwriteConfirmation'] })
             if (selected.canceled || !selected.filePath) return { ok: true, data: { cancelled: true } }
             const expected = await exportTargetIdentity(selected.filePath)
-            if (expected && (await dialog.showMessageBox(window, { type: 'warning', message: '覆盖已存在的 HTML 文件？', detail: '只覆盖你刚选择的文件；失败时不会自动重试。', buttons: ['取消', '确认覆盖'], defaultId: 0, cancelId: 0 })).response !== 1) return { ok: true, data: { cancelled: true } }
             const data = await saveExport(selected.filePath, expected, {
               begin: temporary => runtimeRequest({ type: 'export.internal.begin', task_id: r.task_id, operation_id: r.operation_id, partial: r.partial, target: selected.filePath, temporary }),
               created: identity => runtimeRequest({ type: 'export.internal.created', task_id: r.task_id, operation_id: r.operation_id, identity }),
@@ -149,13 +186,18 @@ app.whenReady().then(() => {
       try {
         assertContract<import('../shared/contracts.generated').HostPluginRequest>('host_plugin_request', request)
         if (request.type === 'plugin.internal.install') return { ok: false, error: { code: 'FORBIDDEN', message: 'Host-only plugin source' } }
-        if (request.type === 'plugin.pick') return dialog.showOpenDialog(window, { title: '导入固定插件包', properties: ['openDirectory'] }).then(async selected => {
+        if (request.type === 'plugin.pick') return dialog.showOpenDialog(window, { title: localized('导入固定插件包', 'Import pinned plugin package'), properties: ['openDirectory'] }).then(async selected => {
           if (selected.canceled || selected.filePaths.length !== 1) return { ok: true as const, data: { cancelled: true } }
           try { return { ok: true as const, data: await runtimeRequest({ type: 'plugin.internal.install', source: selected.filePaths[0] }) } }
           catch { return { ok: false as const, error: { code: 'PLUGIN_IMPORT_FAILED', message: 'Plugin was not enabled; inspect the installed list before importing again' } } }
         })
       } catch { return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid plugin request' } } }
     }
+    if ((request as any)?.type === 'host.library.standalone') return { ok: false, error: { code: 'FORBIDDEN', message: 'Host-only transfer' } }
+    if ((request as any)?.type === 'host.library.import') return importLibrary(request as import('../shared/library').LibraryImport, drops, materials, runtimeRequest)
+      .then(data => ({ ok: true as const, data })).catch(error => ({ ok: false as const, error: {
+        code: /^(IMPORT_[A-Z_]+|WORKSPACE_CHANGED|INVALID_REQUEST)$/.test(error.message) ? error.message : 'IMPORT_UNAVAILABLE',
+        message: error.message === 'IMPORT_LINK' ? '链接不支持、超出 256 KiB 或访问失败，请改为粘贴文本。' : '无法导入，请核对导入记录或重新选择文件。' } }))
     if (typeof (request as any)?.type==='string' && (request as any).type.startsWith('material.')) {
       try {
         const type = (request as { type: string }).type
@@ -173,6 +215,10 @@ app.whenReady().then(() => {
       catch (error) { const code = (error as Error).message; return { ok: false, error: { code: /^INSPECT_[A-Z_]+$/.test(code) ? code : 'INVALID_REQUEST', message: 'Read-only inspection unavailable; data and protections were not changed' } } }
     }
     if (pending.size >= defaults.queues.model_pending_app) return { ok: false, error: { code: 'BUSY', message: 'Too many pending requests' } }
+    if ((request as { type?: unknown })?.type === 'host.capabilities') {
+      return Promise.resolve(forwardRuntimeRequest(runtime, pending, request, defaults.tool.execution_ms)).then(response =>
+        response.ok ? { ok: true, data: { ...response.data as object, app_version: app.getVersion() } } : response)
+    }
     // Model operations own their deadlines.
     const modelOperation = ['model.test', 'model.probe', 'model.discover', 'model.channel.discover'].includes((request as any)?.type)
     const receipt = (request as { type?: string } | null)?.type === 'plugin.operation.status'
@@ -186,8 +232,20 @@ app.whenReady().then(() => {
   window.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => { if (isMainFrame && !isInPlace) resetDesktopReads() })
   window.webContents.on('render-process-gone', resetDesktopReads)
   window.webContents.once('destroyed', resetDesktopReads)
+  window.webContents.on('did-start-navigation', () => drops.clear())
+  ipcMain.on('pliuna:language', (event, value: unknown) => {
+    if (webOnly || !desktopCaller(event) || (value !== 'en' && value !== 'zh-CN')) return
+    english = value === 'en'
+    updateMenu()
+  })
+  ipcMain.handle('pliuna:drop', (event, paths) => {
+    if (webOnly || !desktopCaller(event)) throw Error('FORBIDDEN')
+    return drops.issue(paths)
+  })
   ipcMain.handle('pliuna:request', async (event, request: unknown, caller?: unknown) => {
     if (!desktopCaller(event)) return { ok: false, error: { code: 'FORBIDDEN', message: 'Untrusted frame' } }
+    const settings=request as {type?:string;action?:string}|null
+    if (settings?.type==='host.workspace.archive' || settings?.type==='host.application' && settings.action==='reveal_data') return desktopSettings(request)
     if (caller === undefined) return hostRequest(request, desktopReadLifetime.signal)
     if ((request as { type?: string } | null)?.type !== 'plugin.operation.status' || typeof caller !== 'string' || !/^[a-f0-9-]{36}$/.test(caller) || desktopReceiptCallers.has(caller))
       return { ok: false, error: { code: 'INVALID_REQUEST', message: 'Invalid receipt caller' } }
@@ -227,7 +285,7 @@ app.on('will-quit', event => {
   if (shutdownRequest) { const previous = pending.get(shutdownRequest); if (previous) clearTimeout(previous.timer); pending.delete(shutdownRequest) }
   const id = randomUUID()
   shutdownRequest = id
-  const unresolved = () => { dialog.showErrorBox('清理尚未确认', '应用尚未确认所有受管理进程退出，未强制结束运行时。请保留现场，稍后再次选择退出以重试清理；不会重新执行任务。') }
+  const unresolved = () => { dialog.showErrorBox(localized('清理尚未确认', 'Cleanup not confirmed'), localized('应用尚未确认所有受管理进程退出，未强制结束运行时。请保留现场，稍后再次选择退出以重试清理；不会重新执行任务。', 'Some managed processes may still be running. The runtime has not been forcibly stopped. Leave files in place and quit again later to retry cleanup. Tasks will not run again.')) }
   const timer = setTimeout(unresolved, defaults.cleanup.cancel_grace_ms + 1000)
   pending.set(id, { timer, resolve: response => {
     shutdownRequest = undefined

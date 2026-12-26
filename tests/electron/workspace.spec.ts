@@ -1,4 +1,5 @@
 import { openPublishedContent, test } from '../helpers/desktop-learning-model'
+import { showTaskTools } from '../helpers/workspace-ui'
 import { chooseTheme, openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -32,63 +33,55 @@ test('shared UI keeps task creation errors inside the dialog and preserves the n
 })
 
 test('desktop workspace: exact theme geometry, real navigation, per-task composer and keyboard', async ({ reflectionModel }) => {
+  test.setTimeout(90000)
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-workspace-'))
   const app = await electron.launch({ executablePath: electronPath, args: ['.'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '', PLIUNA_TEST_DATA: directory } })
   try {
     const page = await app.firstWindow(), errors: string[] = []
+    page.setDefaultTimeout(5000)
     page.on('pageerror', e => errors.push(e.message))
     await page.setViewportSize({ width: 1440, height: 900 })
     await expect(page.getByRole('heading', { name: '尚无任务', exact: true })).toBeVisible()
     await expect(page.getByText('让学习，')).toHaveCount(0)
-    await page.emulateMedia({ colorScheme: 'dark' })
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dusk')
-    await page.emulateMedia({ colorScheme: 'light' })
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'graphite')
+    await expect(page.locator('body')).toHaveClass(/p-night/)
     await page.getByRole('button', { name: '创建第一个任务' }).click()
     await expect(page.getByLabel('任务名称')).toBeFocused()
     await page.getByLabel('任务名称').fill('事务与持久化')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
+    await showTaskTools(page)
     await expect(page.getByRole('heading', { name: '事务与持久化', exact: true })).toBeVisible()
-    const themes = [
-      ['graphite', 48, 27, 640, 'light'], ['paper', 48, 31, 618, 'light'],
-      ['midnight', 48, 26, 640, 'dark'], ['dusk', 48, 26, 640, 'dark'],
-      ['moss', 48, 28, 660, 'light'], ['blueprint', 46, 31, 672, 'light']
-    ] as const
-    for (const [theme, title, heading, reading, scheme] of themes) {
+    for (const theme of ['night', 'forest', 'ocean', 'sunset', 'graphite', 'candle', 'paper', 'latte', 'sky', 'sakura', 'mint', 'snow']) {
       await chooseTheme(page, theme)
       const actual = await page.evaluate(() => {
-        const box = (selector: string) => document.querySelector(selector)!.getBoundingClientRect()
-        return { left: box('.sidebar').width, right: box('.agent').width, title: box('.titlebar').height, tabs: box('.workspace-tabs').height, row: box('.task-row').height, heading: getComputedStyle(document.querySelector('.task-heading h1')!).fontSize, reading: getComputedStyle(document.documentElement).getPropertyValue('--reading').trim(), scheme: getComputedStyle(document.documentElement).colorScheme }
+        const size = (selector: string) => document.querySelector(selector)!.getBoundingClientRect()
+        return { left: size('.sidebar').width, right: size('.agent').width, title: size('.shell-tabs').height,
+          center: size('.shell-main').width, scheme: getComputedStyle(document.body).colorScheme }
       })
-      expect(actual).toEqual({ left: 214, right: 278, title, tabs: 42, row: 49, heading: heading + 'px', reading: reading + 'px', scheme })
-      if (theme === 'blueprint') {
-        const rule = await page.locator('.pane-separator[data-side=left]').evaluate(el => ({ token: getComputedStyle(el).getPropertyValue('--rule').trim(), color: getComputedStyle(el, '::before').backgroundColor }))
-        expect(rule.token).toBe('1.5px')
-        expect(rule.color).toBe('rgb(16, 18, 20)')
-        expect(await page.locator('.primary').first().evaluate(el => getComputedStyle(el).borderRadius)).toBe('0px')
-      }
-      if (theme === 'moss') expect(await page.locator('.primary').first().evaluate(el => getComputedStyle(el).borderRadius)).toBe('999px')
+      const dark = ['night', 'forest', 'ocean', 'sunset', 'graphite', 'candle'].includes(theme)
+      expect(actual).toEqual({ left: 232, right: 380, title: 58, center: 798, scheme: dark ? 'dark' : 'light' })
     }
-    await chooseTheme(page, 'graphite')
     await page.emulateMedia({ colorScheme: 'dark' })
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'graphite')
-    await chooseTheme(page, 'system')
-    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dusk')
+    await expect(page.locator('body')).toHaveClass(/p-snow/)
     await chooseTheme(page, 'graphite')
     await page.getByLabel('想从哪里开始？').fill('第一任务尚未发送的目标')
     await page.keyboard.press('ControlOrMeta+n')
     await expect(page.getByRole('dialog', { name: '新建任务' })).toBeVisible()
     await page.getByLabel('任务名称').fill('版本与权限')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
+    await expect(page.locator('.task-row[aria-current=page]')).toContainText('版本与权限')
+    await showTaskTools(page)
     await expect(page.getByRole('heading', { name: '版本与权限', exact: true })).toBeVisible()
     await expect(page.getByLabel('想从哪里开始？')).toHaveValue('')
     await page.getByRole('button', { name: /事务与持久化/ }).click()
     await expect(page.getByLabel('想从哪里开始？')).toHaveValue('第一任务尚未发送的目标')
+    await page.locator('.sidebar-all').click()
     await page.getByLabel('筛选任务').fill('权限')
-    await expect(page.locator('.task-row')).toHaveCount(1)
-    await page.getByLabel('筛选任务').fill('')
+    await expect(page.locator('#pane-left').getByRole('button', { name: '版本与权限' })).toBeVisible()
+    await expect(page.locator('#pane-left').getByRole('button', { name: '事务与持久化' })).toHaveCount(0)
+    await page.keyboard.press('Escape')
+    await expect(page.locator('.task-row')).toHaveCount(2)
     await openSettings(page, '权限与审批')
-    await page.getByRole('button', { name: '外观', exact: true }).focus()
+    await page.getByRole('dialog').getByRole('searchbox', { name: '搜索设置' }).focus()
     await page.keyboard.press('Shift+Tab')
     await expect(page.getByRole('button', { name: /^返回工作台/ })).toBeFocused()
     await page.keyboard.press('Escape')
@@ -105,17 +98,19 @@ test('desktop workspace: exact theme geometry, real navigation, per-task compose
     await chooseTheme(page, 'dusk')
     await page.screenshot({ path: join(tmpdir(), 'pliuna-workspace-dusk.png') })
     await page.setViewportSize({ width: 720, height: 900 })
-    const narrow = page.getByRole('navigation', { name: '工作区视图' })
+    const narrow = page.getByRole('navigation', { name: '主导航' })
     await expect(narrow).toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     await page.setViewportSize({ width: 390, height: 900 })
-    await narrow.getByRole('button', { name: '任务', exact: true }).click()
-    await expect(page.getByLabel('筛选任务')).toBeVisible()
+    await page.getByLabel('切换任务栏').click()
+    await expect(page.locator('.sidebar-all')).toBeVisible()
     await page.getByRole('button', { name: /版本与权限/ }).click()
+    await expect(page.locator('.task-row[aria-current=page]')).toContainText('版本与权限')
+    await showTaskTools(page)
     await expect(page.getByRole('heading', { name: '版本与权限' })).toBeVisible()
-    await narrow.getByRole('button', { name: 'Agent', exact: true }).click()
+    await narrow.getByRole('button', { name: '学习 Agent', exact: true }).click()
     await expect(page.getByLabel('想从哪里开始？')).toBeVisible()
-    await narrow.getByRole('button', { name: '内容', exact: true }).click()
+    await page.keyboard.press('ControlOrMeta+j')
     await expect(page.getByLabel('想从哪里开始？')).not.toBeVisible()
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true)
     expect(errors).toEqual([])

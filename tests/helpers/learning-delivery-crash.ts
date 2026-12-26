@@ -94,7 +94,7 @@ adapter.complete = async (_config, _key, messages, definitions) => {
     if (definitions?.some(tool => tool.function.name === 'answer_child')) throw Error('Legacy mailbox tool was offered to a new model turn')
     const saw = (id: string) => messages.find(item => item.tool_call_id === id)
     const data = (id: string) => JSON.parse(saw(id)!.content!).data
-    const input = messages.filter(item => item.role === 'user' && item.content?.startsWith('{"resumed_input":'))
+    const input = messages.filter(item => item.role === 'user' && item.content?.startsWith('{"resumed_input":')).slice(-1)
       .flatMap(item => JSON.parse(item.content!).resumed_input as { id: string; source: string; answer: string; question_id: string; phase: string; state: string }[])
     sentHandoffs.push(...input.filter(item => item.phase === 'current').map(item => item.id))
     if (messages.some(item => item.role === 'user' && item.content === 'Private crash child.')) {
@@ -124,7 +124,7 @@ adapter.complete = async (_config, _key, messages, definitions) => {
     const attention = messages.flatMap(item => {
       if (item.role !== 'user' || !item.content?.includes('"delegated_attention":')) return []
       return [JSON.parse(item.content).delegated_attention]
-    })[0]
+    }).at(-1)
     if (!directHandoff && !saw('inbox')) return tool('list_child_questions', {}, 'inbox')
     if (directHandoff && !saw('parent-answer') && !saw('parent-ask') && !attention?.questions.some((item: { question?: string }) => item.question === 'Private chapter?'))
       throw Error('Parent did not receive the private question on its processing round')
@@ -236,6 +236,7 @@ adapter.complete = async (_config, _key, messages, definitions) => {
 service.configure({ type: 'model.configure', configuration: { id: model, wire_model_id: model, base_url: 'https://fixture.invalid/v1', context_tokens: 48000,
   max_output_tokens: 1200, compatibility_profile: 'chat-max-tokens' }, api_key: 'fixture', confirm_memory_only: true })
 const store = new RuntimeStore(root!, service, runtimeFeatures({
+  ...(historyCrash ? { PLIUNA_CONTEXT_POLICY: 'legacy' } : {}),
   // Turning off the admission flag before reopening must not downgrade a saved run.
   ...(declared && point !== 'reopen' ? { PLIUNA_AGENT_TURN_OUTCOME: 'declared-v1' } : {}),
 }), undefined, process.execPath)

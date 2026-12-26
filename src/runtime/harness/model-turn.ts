@@ -1,4 +1,5 @@
 import Ajv2020, { type ValidateFunction } from 'ajv/dist/2020.js'
+import { createHash } from 'node:crypto'
 import { invalidWireToolName, ModelError, rejectedToolBatch, ToolBatchError, type ChatMessage, type Completion, type ToolCall, type ToolDefinition } from '../model/adapter'
 import { normalizeToolInputJson } from '../model/json-normalization'
 import { ContractError } from '../../shared/validation'
@@ -63,14 +64,19 @@ export type HarnessTool = Readonly<{
 export type CallReceipt = Readonly<{ callId: string; tool: string; status: 'ok' | 'invalid' | 'reused' | 'blocked' | 'failed'; code?: string; evidence?: ToolEvidence; resultJson?: string }>
 type Reconciliation = { confirmed: true; result: unknown } | { confirmed: false; notDispatched?: true }
 type ModelTurnHost = {
+  skillRevision?: string
   complete(messages: ChatMessage[], tools: ToolDefinition[] | undefined, signal: AbortSignal, refreshTools: () => ToolDefinition[]): Promise<Completion>
   allowedToolNames?(): readonly string[] | undefined
+  projectCatalog?(offered: ToolDefinition[], history: readonly ChatMessage[]): ToolDefinition[]
+  toolOrder?(name: string): number
   unavailableToolCorrection?(): string | undefined
   unofferedToolCorrection?(): string
   acceptText?(text: string): { text: string } | { code: string; correction: string } | { blocked: string }
   stageTerminalText?(text: string, round: number): void
   outcome?: 'declared' | 'bound-reply' | 'internal' | 'delegated'
   optionalSilentFinish?: boolean
+  canFinishSilently?(): boolean
+  missingDelivery?(): { code: string; correction: string } | undefined
   resolveOutcomeWait?(eventId: string): WaitKey
   authorizeInternalOutcome?(): void
   deliveryComplete?(round?: number, needsAttention?: boolean): boolean
@@ -101,6 +107,7 @@ export type ModelCheckpoint = {
   results: [string, { index: number; hits: number }][]
   terminal?: Exclude<ModelWorkOutcome, { state: 'waiting' }>
   group?: { calls: ToolCall[]; callIssues?: Record<number, InputIssue>; toolNames?: string[]; strictOfferSchemas?: string[]; historyQueryVersion?: 2; failures?: string[]; newDiagnostic?: true; blockedCause?: string; next: number; started: boolean; advanced: boolean; reachedLimit: boolean; unknownWrite: boolean; needsAttention?: true;
+    skillSnapshot?: { revision: string; schemaDigest: string; contractDigest: string }
     parallel?: Record<number, { status: 'ok' | 'failed' | 'blocked'; content: string; code?: string }>; parallelStarted?: number[]; followup?: DeliveryFollowup }
 }
 export type ModelWorkOutcome = { state: 'completed'; text?: string } | { state: 'blocked'; reason: string; cause?: string } | { state: 'waiting' }
@@ -190,7 +197,7 @@ function validateToolShape(schema: object): ValidateFunction {
 export async function runModelWork(initial: readonly ChatMessage[], provided: readonly HarnessTool[], host: ModelTurnHost, signal: AbortSignal,
   limits: { repetitions?: number }, checkpoint?: ModelCheckpoint): Promise<ModelWorkOutcome> {
   const controlsOffered = host.outcome && host.outcome !== 'delegated' ? workOutcomeTools(host)
-    : host.optionalSilentFinish ? workOutcomeTools({}) : []
+    : host.optionalSilentFinish ? workOutcomeTools({}).map(tool => ({ ...tool, modelAvailable: host.canFinishSilently })) : []
   const tools = new Map([...provided, ...controlsOffered].map(tool => {
     const name = tool.definition.function.name, contract = registeredTool(tool)
     const argumentSchema = deliverySchema(tool.definition.function.parameters, contract)
@@ -213,6 +220,14 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
   if (tools.size !== provided.length + controlsOffered.length) throw new ContractError('HARNESS_TOOL_INVALID', 'Tool names must be distinct')
   const history = checkpoint?.history ?? [], unsuccessful = new Map(checkpoint?.unsuccessful), results = new Map(checkpoint?.results)
   let group = checkpoint?.group, finishRetryUsed = checkpoint?.finishRetryUsed
+  const digest = (value: unknown) => createHash('sha256').update(canonical(value)).digest('hex')
+  const contractDigest = (names: string[]) => digest(names.map(name => {
+    const tool = tools.get(name)
+    return tool ? [name, tool.contract.version, tool.contract.effect, tool.definition.function.parameters] : null
+  }))
+  if (group && (host.skillRevision || group.skillSnapshot) && (!group.skillSnapshot || !group.toolNames ||
+    host.skillRevision !== group.skillSnapshot.revision || contractDigest(group.toolNames) !== group.skillSnapshot.contractDigest))
+    throw new ContractError('SKILL_RESTORE_BLOCKED', 'The original tool contracts are unavailable.')
   const validator = (tool: HarnessTool & { validate: ValidateFunction; validateOffer?: ValidateFunction }) =>
     group?.strictOfferSchemas?.includes(tool.definition.function.name) && tool.validateOffer ? tool.validateOffer : tool.validate
   const corrections = new Set(checkpoint?.corrections), previousTextRetry = checkpoint?.textRetryUsed
@@ -248,8 +263,13 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
     if (tool.workOutcome) return { ...tool.workOutcome(input), ordinal }
     const { contract } = tool
     const after = deliveryAfter(contract, input)
-    if (!after || after === 'continue' || evidence?.state !== 'confirmed' || !evidence.results?.length) return
-    if (after === 'finish') return { kind: 'finish', ordinal }
+    if (after === 'continue' || evidence?.state !== 'confirmed' || !evidence.results?.length) return
+    if (!after) return
+    if (after === 'respond') return group?.calls.length === 1 ? { kind: 'respond', ordinal } : undefined
+    if (after === 'finish') {
+      if (contract.delivery?.finishOnlyAlone && (group?.calls.length !== 1 || group.needsAttention)) return
+      return { kind: 'finish', ordinal }
+    }
     const target = contract.delivery?.answerEvent?.(evidence)
     if (!target) throw deliveryControlError(name, 'HARNESS_DELIVERY_WAIT_UNAVAILABLE', 'The confirmed delivery did not identify an answer event. Check the receipt before waiting.')
     return { kind: 'wait', ordinal, target }
@@ -260,12 +280,17 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       if (round > 1 && host.park?.(round - 1)) return { state: 'waiting' }
       if (!host.outcome && host.deliveryComplete?.()) return { state: 'completed' }
       const allowed = host.allowedToolNames?.()
-      const catalog = () => [...tools].filter(([name, tool]) => !tool.replayOnly && (!allowed || allowed.includes(name) || !!tool.workOutcome) && available(tool.contract) && tool.modelAvailable?.() !== false)
-        .map(([, tool]) => {
+      const catalog = () => {
+        const entries = [...tools].filter(([name, tool]) => !tool.replayOnly && (!allowed || allowed.includes(name) || !!tool.workOutcome) && available(tool.contract) && tool.modelAvailable?.() !== false)
+        const order = host.toolOrder
+        if (order) entries.sort(([left], [right]) => order(left) - order(right))
+        const definitions = entries.map(([, tool]) => {
           const definition = tool.offerParameters || tool.modelDescription ? { ...tool.definition, function: { ...tool.definition.function,
             parameters: tool.offerParameters ?? tool.definition.function.parameters, description: tool.modelDescription?.() ?? tool.definition.function.description } } : tool.definition
           return offerTool(definition, tool.contract)
         })
+        return host.projectCatalog?.(definitions, history) ?? definitions
+      }
       let offered = catalog()
       let response: Completion
       try {
@@ -288,7 +313,23 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       }
       signal.throwIfAborted(); host.guard()
       if (!response.calls.length && response.finish === 'stop') {
+        const missing = host.missingDelivery?.()
+        if (missing) {
+          if (corrections.has(missing.code)) return { state: 'blocked', reason: missing.code }
+          corrections.add(missing.code)
+          history.push({ role: 'user', content: missing.correction })
+          host.checkpoint?.(state(round + 1))
+          continue
+        }
         const empty = !response.text.trim()
+        if (empty && host.canFinishSilently?.() === false) {
+          const code = 'HARNESS_REPLY_MISSING'
+          if (corrections.has(code)) return { state: 'blocked', reason: code }
+          corrections.add(code)
+          history.push({ role: 'user', content: JSON.stringify({ harness_delivery: 'Nothing has been delivered. Answer with final text or complete the requested action.' }) })
+          host.checkpoint?.(state(round + 1))
+          continue
+        }
         if (host.outcome === 'internal' || host.outcome === 'delegated') {
           const terminal = { state: 'completed' as const, ...(empty ? {} : { text: response.text }) }
           accept({ ...state(round), terminal }, 'stop')
@@ -318,6 +359,13 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       group = { calls: response.calls, callIssues: response.callIssues, toolNames: offered.map(tool => tool.function.name),
         strictOfferSchemas: offered.map(tool => tool.function.name).filter(name => tools.get(name)?.validateOffer),
         next: 0, started: false, advanced: false, reachedLimit: false, unknownWrite: false }
+      if (host.skillRevision) {
+        group.skillSnapshot = { revision: host.skillRevision, contractDigest: contractDigest(group.toolNames!), schemaDigest: digest(offered) }
+        if (group.calls.length > 1 && group.calls.some(call => call.function.name === 'load_skill')) {
+          group.callIssues = Object.fromEntries(group.calls.map((_, index) => [index, issue('SKILL_LOAD_REQUIRES_SINGLE_CALL',
+            `/tool_calls/${index}/function/name`, 'A standalone skill load', 'No calls ran. Load the skill alone, then use the next catalog.')]))
+        }
+      }
       accept(state(round), 'tool_calls')
     }
     const controls = group.calls.flatMap((call, ordinal) => {
@@ -526,7 +574,14 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       } catch (error) {
         history.push({ role: 'user', content: JSON.stringify({ harness_delivery_after: { status: 'failed', ...toolExecutionFeedback(error, operation, false) } }) })
       }
-      if (available && followup.kind === 'finish') return { state: 'completed', ...(followup.internalResult ? { text: followup.internalResult } : {}) }
+      if (available && followup.kind === 'respond') history.push({ role: 'user', content: JSON.stringify({ harness_delivery_after: {
+        action: 'respond', operation, guidance: 'Use the confirmed receipt to answer the learner. Complete any remaining work first.' } }) })
+      const implicitLegacyFinish = tool?.contract.delivery?.allowResponse && parsed.kind === 'parsed' && object(parsed.value) && !parsed.value.after
+      if (available && followup.kind === 'finish' && !implicitLegacyFinish) {
+        const missing = host.missingDelivery?.()
+        if (!missing) return { state: 'completed', ...(followup.internalResult ? { text: followup.internalResult } : {}) }
+        history.push({ role: 'user', content: missing.correction })
+      }
       if (available && followup.kind === 'wait') {
         group = undefined
         host.afterDeliveryWait!(operation, followup.target, state(round + 1))
@@ -550,7 +605,10 @@ export async function runModelWork(initial: readonly ChatMessage[], provided: re
       return { state: 'blocked', reason: 'HARNESS_TOOL_NO_PROGRESS', ...(group.blockedCause ? { cause: group.blockedCause } : {}) }
     // A round with a new result advanced the work. Its mixed failures should
     // not take the next round's correction chance away.
-    if (group.advanced) unsuccessful.clear()
+    if (group.advanced) {
+      unsuccessful.clear()
+      corrections.delete('unavailableTool')
+    }
     group = undefined
     host.checkpoint?.(state(round + 1))
   }

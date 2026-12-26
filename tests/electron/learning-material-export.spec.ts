@@ -1,3 +1,4 @@
+import { showTaskTools, openWorkspaceTab } from '../helpers/workspace-ui'
 import { sendTestRequest, type TestHostRequest as HostRequest } from '../helpers/submission-wire'
 import { _electron as electron, expect, test, type ElectronApplication, type Page } from '@playwright/test'
 import { createRequire } from 'node:module'
@@ -128,6 +129,7 @@ test('exports the fixed, authorized version of a new learning material to standa
 
     const panel = () => page.getByRole('dialog', { name: '导出离线材料' })
     const open = async () => {
+      await showTaskTools(page)
       await page.getByRole('button', { name: '导出内容', exact: true }).click()
       await expect(panel().getByRole('checkbox', { name: title, exact: true })).toBeChecked()
     }
@@ -164,15 +166,15 @@ test('exports the fixed, authorized version of a new learning material to standa
     await materialRequest(page, task_id, revise, [], { document_id, version })
     expect((await directory()).materials[0]!.version).not.toBe(version)
     await writeFile(targetFile, 'PREEXISTING_FILE')
-    await app.evaluate(({ dialog }, path) => {
-      dialog.showSaveDialog = async () => ({ canceled: false, filePath: path })
-      dialog.showMessageBox = async () => ({ response: 0, checkboxChecked: false })
-    }, targetFile)
+    await app.evaluate(({ dialog }) => {
+      dialog.showSaveDialog = async () => ({ canceled: true, filePath: '' })
+      dialog.showMessageBox = async () => { throw Error('Unexpected second confirmation') }
+    })
     await save()
     await expect(panel().getByRole('button', { name: '选择位置并保存 HTML' })).toBeEnabled()
     expect(await readFile(targetFile, 'utf8')).toBe('PREEXISTING_FILE')
     expect((await jobs()).find(job => job.id === original.id)?.phase).toBe('preview')
-    await app.evaluate(({ dialog }) => { dialog.showMessageBox = async () => ({ response: 1, checkboxChecked: false }) })
+    await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, targetFile)
     await save()
     await expect(panel().getByRole('status').filter({ hasText: '导出状态：saved' })).toBeVisible()
     const html = await readFile(targetFile, 'utf8')
@@ -214,7 +216,7 @@ test('exports the fixed, authorized version of a new learning material to standa
     expect(answersHtml).toContain('PRIVATE_CONFIRMED_FEEDBACK')
     expect(answersHtml).not.toMatch(/PRIVATE_UNSUBMITTED_DRAFT|PRIVATE_RUBRIC|PRIVATE_SOLUTION/)
     await panel().getByRole('button', { name: '关闭导出' }).click()
-    await page.getByRole('tab', { name: '学习', exact: true }).click()
+    await openWorkspaceTab(page, '学习')
     await page.getByLabel('历史题面', { exact: true }).selectOption(String(question.question_revision))
     await page.getByRole('button', { name: '导出这份反馈', exact: true }).click()
     await expect(feedbackBox).toBeChecked()
@@ -240,7 +242,7 @@ test('exports the fixed, authorized version of a new learning material to standa
     await prepare()
     await expect(preview().getByRole('heading', { name: 'Revised explanation' })).toBeVisible()
     await expect(preview().getByText('RESTRICTED_BLOCK', { exact: false })).toHaveCount(0)
-    await expect(panel().getByRole('button', { name: '选择位置并保存 HTML' })).toBeDisabled()
+    await expect(panel().getByRole('button', { name: '保存部分 HTML（含遗漏提示）' })).toBeEnabled()
     const interrupted = (await jobs())[0]!
     await app.close(); app = await launchExportApp(root); page = await app.firstWindow()
     await expect.poll(jobs).toEqual(expect.arrayContaining([expect.objectContaining({ id: original.id, phase: 'saved' }), expect.objectContaining({ id: interrupted.id, phase: 'interrupted' })]))
@@ -366,6 +368,7 @@ test('reports oversized and unsupported images and saves their text alternatives
     const live = await call<LearningFragment>({ type: 'host.learning.fragment', task_id, material_id: document_id })
     expect(live.blocks.filter(block => block.kind === 'image' && block.available)).toHaveLength(4)
 
+    await showTaskTools(page)
     await page.getByRole('button', { name: '导出内容', exact: true }).click()
     const panel = page.getByRole('dialog', { name: '导出离线材料' })
     await expect(panel.getByRole('checkbox', { name: 'Material with images' })).toBeChecked()
@@ -377,9 +380,8 @@ test('reports oversized and unsupported images and saves their text alternatives
     const preview = page.frameLocator('iframe[title="固定快照离线预览"]')
     for (const { fallback } of images) await expect(preview.getByText(fallback)).toBeVisible()
     await expect(preview.getByRole('img')).toHaveCount(0)
-    const save = panel.getByRole('button', { name: '选择位置并保存 HTML' })
-    await expect(save).toBeDisabled()
-    await panel.getByRole('checkbox', { name: '我确认部分导出，文件内保留遗漏提示' }).check()
+    const save = panel.getByRole('button', { name: '保存部分 HTML（含遗漏提示）' })
+    await expect(save).toBeEnabled()
     const targetFile = join(root, 'fallbacks.html')
     await app.evaluate(({ dialog }, path) => { dialog.showSaveDialog = async () => ({ canceled: false, filePath: path }) }, targetFile)
     await save.click()

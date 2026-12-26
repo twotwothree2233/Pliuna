@@ -1,0 +1,139 @@
+import { _electron as electron, expect, test } from '@playwright/test'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import type { HostCapabilities, HostRequest, Snapshot } from '../../src/shared/types'
+import type { Plan } from '../../src/shared/study-home'
+import type { FlowSnapshot, FlowRateResult } from '../../src/shared/card-flow'
+import type { Flashcard } from '../../src/shared/cards'
+
+for (const transport of ['desktop', 'web']) test(`study home: ${transport} reconciles concurrent sessions and revisions`, async ({}, info) => {
+  const directory = await mkdtemp(join(tmpdir(), 'pliuna-home-'))
+  const app = await electron.launch({ executablePath: createRequire(import.meta.url)('electron'), args: ['.'], env: {
+    ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: directory,
+    PLIUNA_WEB: transport === 'web' ? '1' : '', PLIUNA_WEB_PORT: '0'
+  } })
+  try {
+    const page = await app.firstWindow()
+    await expect(page.locator('.shell-connection')).toHaveAttribute('title', /v\d+\./)
+    await page.getByRole('button', { name: /查看日历/ }).click()
+    const calendar = page.getByRole('dialog', { name: '学习日历' })
+    await expect(calendar).toBeVisible()
+    const today = await calendar.locator('[aria-current=date]').getAttribute('aria-label')
+    await calendar.getByRole('button', { name: '上个月' }).click()
+    await calendar.locator('.study-month-grid button').first().click()
+    await expect(calendar.locator('footer')).toContainText(/-01/)
+    await calendar.getByRole('button', { name: '回到今天' }).click()
+    await expect(calendar.locator('footer')).toContainText(today!)
+    await expect(calendar.getByRole('button', { name: '下个月' })).toBeDisabled()
+    await expect(calendar.locator('footer dd')).toHaveCount(3)
+    if (transport === 'web') await page.setViewportSize({ width: 360, height: 640 })
+    expect(await calendar.locator('.study-month').evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true)
+    await calendar.screenshot({ path: info.outputPath('calendar.png'), animations: 'disabled' })
+    await page.keyboard.press('Escape')
+    await expect(calendar).toBeHidden()
+    const heat = page.locator('.study-heat button')
+    await expect(heat).toHaveCount(126)
+    const [yesterday, todayCell] = await heat.evaluateAll(cells => cells.slice(-2).map(cell => {
+      const { left, top } = cell.getBoundingClientRect()
+      return { left, top }
+    }))
+    expect(todayCell!.top).toBe(yesterday!.top)
+    expect(todayCell!.left).toBeGreaterThan(yesterday!.left)
+    const request = (input: HostRequest) => page.evaluate(value => window.pliuna.request(value), input)
+    async function read<Result>(input: HostRequest) {
+      const response = await request(input)
+      if (!response.ok) throw Error(JSON.stringify(response.error))
+      return response.data as Result
+    }
+    const host = await read<HostCapabilities>({ type: 'host.capabilities' })
+    const { task } = await read<Snapshot>({ type: 'task.create', title: '学习统计' })
+    const key = () => ({ expected_epoch: host.runtime_epoch, workspace_generation: host.workspace_generation, operation_key: crypto.randomUUID() })
+    const save = { type: 'host.learning.preferences', action: 'save', expected_revision: 0, patch: { daily_minutes: 45, verbosity: 'brief', new_cards_limit: 0, new_cards_policy: 'limit', timezone: 'UTC' }, ...key() } as const
+    expect(await request({ ...save, patch: { daily_minutes: 0 } })).toMatchObject({ ok: false, error: { code: 'INVALID_REQUEST' } })
+    expect(await read(save)).toMatchObject({ revision: 1, ...save.patch })
+    expect(await request({ ...save, ...key() })).toMatchObject({ ok: false, error: { code: 'REVISION_CONFLICT' } })
+    const startSession = () => read<{ session_id: string }>({ type: 'host.learning.session', action: 'start', task_id: task.id, activity: 'reading', ...key() })
+    const [first, second] = await Promise.all([startSession(), startSession()])
+    const start = Date.now()
+    await new Promise(resolve => setTimeout(resolve, 80))
+    const end = Date.now(), date = new Date(start).toISOString().slice(0, 10)
+    const heartbeat = { type: 'host.learning.session', action: 'heartbeat', session_id: first.session_id, sequence: 1, active_interval: { start, end }, ...key() } as const
+    expect(await read(heartbeat)).toMatchObject({ accepted_ms: end - start })
+    expect(await read(heartbeat)).toMatchObject({ accepted_ms: end - start })
+    expect(await request({ ...heartbeat, ...key() })).toMatchObject({ ok: false, error: { code: 'REVISION_CONFLICT' } })
+    expect(await read({ ...heartbeat, ...key(), session_id: second.session_id, action: 'end' })).toMatchObject({ accepted_ms: 0 })
+    const scope = { scope: 'global', timezone: 'UTC' }
+    expect(await read({ type: 'host.learning.activity', ...scope, from_date: date, to_date: date })).toMatchObject({ days: [{ active_ms: end - start, attempts: 0 }] })
+    expect(await read({ type: 'host.learning.dashboard', ...scope, date })).toMatchObject({ goal: 45, streak: 1, accuracy: null, weekly_mastered: 0 })
+    const create = { type: 'host.learning.plan', action: 'create', title: '今日计划', date, timezone: 'UTC', ...key() } as const
+    const { plan } = await read<{ plan: Plan }>(create)
+    await read({ ...create, task_id: task.id, ...key() })
+    const list = { type: 'host.learning.plan', action: 'list', ...scope, date, limit: 1 } as const
+    const pageOne = await read<{ next_cursor: string; items: Plan[] }>(list)
+    expect(pageOne.items).toEqual([plan])
+    expect(await read({ ...list, cursor: pageOne.next_cursor })).toMatchObject({ items: [{ task_id: task.id }], next_cursor: null })
+    const done = { type: 'host.learning.plan', action: 'set_done', id: plan.id, expected_revision: 1, done: true, ...key() } as const
+    expect(await read(done)).toMatchObject({ plan: { revision: 2, done: true } })
+    expect(await request({ ...done, ...key() })).toMatchObject({ ok: false, error: { code: 'REVISION_CONFLICT' } })
+    expect(await read({ ...done, ...key(), expected_revision: 2, done: false })).toMatchObject({ plan: { revision: 3, done: false } })
+    const card = { type: 'host.learning.card', task_id: task.id } as const
+    const queue = { type: 'host.learning.review', action: 'queue', mode: 'due', scope: 'global' } as const
+    const createCard = () => read<{ card: Flashcard }>({ ...card, action: 'create', front: '正面', back: '背面', ...key() })
+    const firstCard = (await createCard()).card
+    await createCard()
+    expect(await read(queue)).toMatchObject({ items: [], counts: { new: 0 } })
+    await read({ ...save, ...key(), expected_revision: 1, patch: { new_cards_limit: 1 } })
+    const type = 'host.learning.card_flow'
+    const open = () => read<FlowSnapshot>({ type, action: 'open', ...key() })
+    const session = await open()
+    expect(session.current?.card_id).toBe(firstCard.id)
+    expect((await open()).current?.item_id).toBe(session.current?.item_id)
+    expect(await read(queue)).toMatchObject({ counts: { new: 1 }, today: 0 })
+    const rate = { type, action: 'rate', task_id: task.id, card_id: firstCard.id, item_id: session.current!.item_id,
+      active_ranges: [], expected_flow_revision: session.flow_revision, expected_revision: 1, elapsed_ms: 0, rating: 2, ...key() } satisfies HostRequest
+    const receipt = await read(rate)
+    expect(receipt).toMatchObject({ formal: { weak: true }, snapshot: { stats: { answers: 1 }, state: 'waiting' } })
+    expect(await read(rate)).toEqual(receipt)
+    expect(await request({ ...rate, ...key() })).toMatchObject({ ok: false, error: { code: 'REVISION_CONFLICT' } })
+    expect(await read(queue)).toMatchObject({ counts: { new: 0, weak: 1 }, today: 1 })
+    expect(await read({ ...queue, as_of: Date.now() + 86400000 })).toMatchObject({ counts: { due: 1, new: 1 }, items: [{ id: firstCard.id }, { state: 'new' }] })
+    expect(await request({ type: 'host.learning.round', action: 'start', mode: 'weak', scope: 'global', limit: 10, ...key() })).toMatchObject({ ok: false, error: { code: 'READ_ONLY' } })
+    await read({ ...card, action: 'remove', id: firstCard.id, expected_revision: 2, ...key() })
+    expect(await read(queue)).toMatchObject({ counts: { weak: 0 } })
+    expect(await read({ type: 'host.learning.review', action: 'history', task_id: task.id, card_id: firstCard.id })).toMatchObject({ items: [{ rating: 2, algorithm: expect.stringContaining('ts-fsrs@5.4.2') }] })
+    await read({ ...card, action: 'restore', id: firstCard.id, expected_revision: 3, ...key() })
+    expect(await read(queue)).toMatchObject({ counts: { weak: 1 } })
+    const forget = async (snapshot: FlowSnapshot) => {
+      const current = snapshot.current!
+      const input = { ...rate, ...key(), rating: 1, expected_flow_revision: snapshot.flow_revision, card_id: current.card_id,
+        item_id: current.item_id, expected_revision: current.revision } as const
+      const result = await read<FlowRateResult>(input)
+      expect(await read(input)).toEqual(result)
+      return result.snapshot
+    }
+    await read({ ...save, ...key(), expected_revision: 2, patch: { new_cards_limit: 2 } })
+    const next = await forget(await open())
+    const book = { type: 'host.learning.mistake', action: 'list', scope: task.id } as const
+    const { items } = await read<{ items: { id: string }[] }>(book)
+    const entry = { type: book.type, task_id: task.id, id: items[0]!.id }
+    await read({ ...entry, action: 'master', expected_revision: 1, ...key() })
+    expect(await read(book)).toMatchObject({ items: [] })
+    const target = await read<{ card_id: string }>({ ...entry, action: 'retry', expected_revision: 2, ...key() })
+    const retry = { type, action: 'open', intent: 'retry', task_id: task.id, card_id: target.card_id, expected_flow_revision: next.flow_revision } as const
+    expect(await request({ ...retry, expected_flow_revision: 0, ...key() })).toMatchObject({ ok: false, error: { code: 'REVISION_CONFLICT' } })
+    await forget(await read<FlowSnapshot>({ ...retry, ...key() }))
+    expect(await read(book)).toMatchObject({ items: [{ id: entry.id, count: 2, revision: 3, state: 'open' }] })
+    expect(await request({ ...entry, action: 'dismiss', expected_revision: 2, ...key() })).toMatchObject({ ok: false, error: { code: 'REVISION_CONFLICT' } })
+    expect((await read<{ items: unknown[] }>({ ...entry, action: 'history' })).items).toHaveLength(2)
+    expect(await read({ type: 'host.learning.activity', ...scope, from_date: date, to_date: date })).toMatchObject({ days: [{ ratings: 3, attempts: 0 }] })
+    const other = await read<Snapshot>({ type: 'task.create', title: '另一任务' })
+    expect(await read({ ...book, scope: other.task.id })).toMatchObject({ items: [] })
+    expect(await read({ ...book, scope: 'global' })).toMatchObject({ items: [{ task_id: task.id, task_title: task.title, count: 2 }] })
+    expect(await request({ ...entry, task_id: other.task.id, action: 'master', expected_revision: 3, ...key() })).toMatchObject({ ok: false, error: { code: 'NOT_FOUND' } })
+  } finally {
+    await app.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})

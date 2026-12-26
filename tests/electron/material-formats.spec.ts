@@ -1,10 +1,11 @@
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 import { _electron as electron, expect, test, type ElectronApplication } from '@playwright/test'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { binaryPreviewChunk, binaryPreviewLimit } from '../../src/shared/material-formats'
+import { binaryPreviewChunk, binaryPreviewLimit, libraryPreviewLimit } from '../../src/shared/material-formats'
 import { pdfFixture } from '../helpers/pdf-fixture'
 
 const executablePath: string = createRequire(import.meta.url)('electron')
@@ -28,6 +29,7 @@ for (const transport of ['desktop', 'web'] as const) test(`${transport} imports 
     await page.getByRole('button', { name: '创建第一个任务' }).click()
     await page.getByLabel('任务名称').fill('格式预览')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
+    await expect(page.getByRole('heading', { name: '还没有讲义' })).toBeVisible()
 
     const png = Buffer.from(await page.evaluate(() => {
       const canvas = document.createElement('canvas'); canvas.width = canvas.height = 360
@@ -48,15 +50,20 @@ for (const transport of ['desktop', 'web'] as const) test(`${transport} imports 
       ['地图.PNG', png], ['报告.pdf', pdfFixture(undefined, { activityUrl: 'https://invalid.example/pdf' })],
       ['大像素扫描.pdf', oversizedScan],
       ['项目.csv', csv], ['记录.tsv', '名称\t值\n记录\t"带\t制表符"'], ['脚本.py', 'def report():\n    return 42\n'],
-      ['错误.gif', Buffer.alloc(binaryPreviewChunk + 1)], ['空图.webp', ''], ['大图.jpg', Buffer.alloc(binaryPreviewLimit + 1)]
+      ['错误.gif', Buffer.alloc(binaryPreviewChunk + 1)], ['空图.webp', ''], ['大图.jpg', Buffer.alloc(libraryPreviewLimit + 1)]
     ]
     await Promise.all(fixtures.map(([name, content]) => writeFile(join(root, name), content)))
     await app.evaluate(({ dialog }, filePaths) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths }) }, fixtures.map(([name]) => join(root, name)))
-    await page.getByRole('tab', { name: '材料', exact: true }).click()
+    await openWorkspaceTab(page, '材料')
     await page.getByRole('button', { name: '选择文件导入', exact: true }).click()
-    const resources = page.getByRole('region', { name: '全部资源分页浏览' })
-    const article = resources.getByRole('article', { name: '材料详情' })
-    const open = (name: string) => resources.getByRole('button', { name: new RegExp(name.replace('.', '\\.')) }).click()
+    const resources = page.getByRole('region', { name: '全局资料库' })
+    await resources.getByRole('button', { name: '当前任务', exact: true }).click()
+    const article = page.getByRole('dialog', { name: '资料详情' })
+    const open = async (name: string) => {
+      if (await article.isVisible()) await page.keyboard.press('Escape')
+      await resources.getByRole('button', { name: new RegExp(name.replace('.', '\\.')) }).click()
+    }
+    await expect(resources.getByRole('group', { name: '大图.jpg', exact: true })).toBeVisible()
     await open('地图.PNG')
     const img = article.getByRole('img', { name: '地图.PNG', exact: true })
     await expect.poll(() => img.evaluate((node: HTMLImageElement) => node.naturalWidth)).toBe(360)
@@ -97,7 +104,8 @@ for (const transport of ['desktop', 'web'] as const) test(`${transport} imports 
     await open('空图.webp')
     await expect(article.getByText('文件为空。')).toBeVisible()
     await open('大图.jpg')
-    await expect(article.getByText('此文件超过 8 MB，已保存原件。')).toBeVisible()
+    await expect(article.getByText('文件超过 16 MiB，无法直接预览。')).toBeVisible()
+    await page.keyboard.press('Escape')
 
     const failures = await page.evaluate(async chunk => {
       const request = window.pliuna.request
@@ -121,8 +129,8 @@ for (const transport of ['desktop', 'web'] as const) test(`${transport} imports 
     expect(failures).toEqual(['IMPORT_NOT_FOUND', 'RESOURCE_RANGE_INVALID', 'UNSUPPORTED_REPRESENTATION'])
     if (transport === 'web') {
       const imageRow = resources.getByRole('group', { name: '地图.PNG', exact: true })
-      await imageRow.getByRole('button', { name: '删除', exact: true }).click()
-      await page.getByRole('dialog', { name: '删除材料' }).getByRole('button', { name: '确认删除', exact: true }).click()
+      await imageRow.getByRole('button', { name: '删除资料', exact: true }).click()
+      await page.getByRole('dialog', { name: '删除资料' }).getByRole('button', { name: '确认删除', exact: true }).click()
       await expect(imageRow).toHaveCount(0)
     }
     expect(network).toEqual([])

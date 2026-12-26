@@ -46,19 +46,10 @@ export function workHistoryTool(read: () => readonly ChatMessage[]): HarnessTool
   }
 }
 
-export function projectWorkHistory(history: readonly ChatMessage[], compose: (tail: ChatMessage[]) => ChatMessage[], fits: (messages: ChatMessage[]) => boolean, minimum = false): ChatMessage[] {
-  const recorded = groups(history)
-  const projection = (start: number) => compose([
-    ...(start ? [{ role: 'user' as const, content: JSON.stringify({ work_history: { first_cursor: 0, latest_omitted_cursor: recorded[start - 1]!.start, omitted_turns: start, tool: 'read_work_history',
-      ...(minimum ? { feedback: 'MODEL_CONTEXT_LENGTH_EXCEEDED' } : {}) } }) }] : []),
-    ...recorded.slice(start).flatMap(group => group.messages),
-  ])
-  if (minimum) return projection(recorded.length)
-  for (let start = 0; start < Math.max(1, recorded.length); start++) {
-    const messages = projection(start)
-    // Keep the latest completed batch intact. Only a real provider rejection
-    // can reduce the request to its minimum, with its original cursor intact.
-    if (fits(messages) || start === recorded.length - 1 || !recorded.length) return messages
+export function completedBoundary(history: readonly ChatMessage[]) {
+  for (const { start, messages } of groups(history)) {
+    const calls = messages[0]?.tool_calls ?? []
+    if (calls.length !== messages.length - 1 || calls.some((call,index) => messages[index+1]?.tool_call_id !== call.id)) return start
   }
-  return projection(0)
+  return history.length
 }

@@ -1,8 +1,27 @@
 import type Database from 'better-sqlite3'
-import type { RunActivity } from '../shared/types'
+import type { RunActivity, RunTimeline } from '../shared/types'
 import { runMessage } from './runner/conversation-query'
 
 type Item = Omit<RunActivity['items'][number], 'blocked_by_error'> & { sequence: number; position: number; created_at: string; blocked_by_error?: string | null }
+
+export function runTimeline(db: Database.Database, task: string, run: string, after: number): RunTimeline {
+  const pageSize = 100
+  const items = db.prepare(`WITH events AS MATERIALIZED (
+    SELECT e.cursor,e.kind,e.created_at,e.run_id,substr(e.ref_id,1,instr(e.ref_id,':')-1) work_id,
+      substr(e.ref_id,instr(e.ref_id,':')+1) position
+    FROM harness_events e JOIN harness_runs h ON h.id=e.run_id
+    WHERE h.task_id=? AND e.run_id=? AND e.cursor>? AND e.kind IN ('work.started','model.requested','approval.requested',
+      'call.settled','wait.opened','wait.resolved','run.paused','run.resumed','delivery.confirmed','run.ended')
+    ORDER BY e.cursor LIMIT ?
+  ) SELECT e.cursor,e.kind,e.created_at,c.tool,c.status FROM events e
+    LEFT JOIN harness_work w ON e.kind='call.settled' AND w.run_id=e.run_id AND w.id=e.work_id
+    LEFT JOIN harness_call_receipts c ON c.work_id=w.id AND c.round=CAST(e.position AS INTEGER)
+      AND c.ordinal=CAST(substr(e.position,instr(e.position,':')+1) AS INTEGER)
+    ORDER BY e.cursor`).all(task, run, after, pageSize + 1) as RunTimeline['items']
+  const more = items.length > pageSize
+  if (more) items.pop()
+  return { items, next: more ? items.at(-1)!.cursor : null }
+}
 
 // Project only status metadata. Tool arguments, results and reply bodies stay in their original records.
 export function runActivity(db: Database.Database, task: string, run: string): RunActivity {

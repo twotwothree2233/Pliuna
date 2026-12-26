@@ -1,6 +1,7 @@
 import { expectLatestLearningRun, openPublishedContent, test } from '../helpers/desktop-learning-model'
 import { answerDesktopConfirmation } from '../helpers/desktop-confirmation'
 import { openSettings } from '../helpers/settings-ui'
+import { openWorkspaceTab } from '../helpers/workspace-ui'
 import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
 import { execFileSync } from 'node:child_process'
@@ -80,8 +81,8 @@ for (const scenario of ['confirm', 'cancel', 'response-lost', 'input-conflict', 
     expect(partial.protection_released).toBe(false)
     await call({ type: 'maintenance.restore', token: await begin(), point_id: active.id, database_sha256: active.database_sha256, inputs_saved: true, confirm_replace_newer_data: true })
     await restart()
-    await page.getByRole('button', { name: /原清理重新授权/ }).click()
-    await page.getByRole('tab', { name: '内容', exact: true }).click()
+    await page.locator('.task-row').filter({ hasText: '原清理重新授权' }).click()
+    await openWorkspaceTab(page, '内容')
     const before = await inspect(), original = before.journal.retirements.find((entry: any) => entry.id === preview.id)
     expect(before.journal.selected).not.toBe(original.selected)
     const status = await call({ type: 'maintenance.replica.status', operation_id: preview.id })
@@ -126,7 +127,7 @@ for (const scenario of ['confirm', 'cancel', 'response-lost', 'input-conflict', 
       await expect(panel.getByRole('alert').last()).toContainText('VERSION_CONFLICT')
       await expect(page.getByLabel('你的想法')).toHaveValue('冲突输入保留')
       await panel.getByRole('button', { name: /^返回工作台/ }).click()
-      await answerDesktopConfirmation(page, page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }))
+      await page.getByRole('button', { name: '放弃本地输入并重新加载', exact: true }).click()
     } else {
       await expect(renew).toBeEnabled()
       const message = await answerDesktopConfirmation(page, renew, scenario !== 'cancel')

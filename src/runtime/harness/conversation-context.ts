@@ -7,6 +7,8 @@ import { QueryCursors } from './query-cursors'
 
 type Position = { version?: 2; through: number; selection: HistorySelection; before?: number; anchor?: string; scope?: 'snapshot' | 'live' }
 export type HistoryReader = {
+  continuous?: ReturnType<import('../runner/thread-context').ThreadContext['continuous']>
+  progressive?: boolean
   work: string
   guard(): void
   pinLive(operation: string, boundary: () => number): number
@@ -39,18 +41,33 @@ export function harnessConversation(db: Database.Database, task: string, binding
     if (!checkpoint && (args.message_id !== undefined && args.query !== undefined || args.offset !== undefined && args.message_id === undefined))
       throw new ContractError('LEARNING_HISTORY_QUERY', 'Choose query or message_id. An offset can only continue a message.')
     const legacy = checkpoint ? checkpoint.version !== 2 : !!reader.legacyOperation?.(execution.operationKey)
-    const scope = checkpoint?.scope ?? (legacy || args.scope === 'live' ? 'live' : 'snapshot')
-    const through = checkpoint?.through ?? (scope === 'live' ? reader.pinLive(execution.operationKey, () => conversationBoundary(db, task)) : binding.through_sequence)
+    const prior = reader.continuous?.()
+    const scope = prior ? 'snapshot' : checkpoint?.scope ?? (legacy || args.scope === 'live' ? 'live' : 'snapshot')
+    const through = prior?.through ?? checkpoint?.through ?? (scope === 'live' ? reader.pinLive(execution.operationKey, () => conversationBoundary(db, task)) : binding.through_sequence)
     const selection: HistorySelection = checkpoint?.selection ?? args
+    if (prior && selection.message_id && !prior.ids.has(selection.message_id)) throw unavailable()
     const save = (selection: HistorySelection, before?: number, anchor?: string) => cursors.save<Position>(legacy
       ? { through, selection, before } : { version: 2, through, scope, selection, before, anchor })
     if (!legacy && selection.message_id) return exact(selection.message_id, through, selection.offset, scope)
     if (!legacy && !selection.query) {
-      const recent = recentConversationTurns(db, task, through, checkpoint?.before)
-      return { items: recent.items.map(id => exact(id, through, 0, scope)), history_scope: scope,
-        next_cursor: recent.next_before == null ? null : save({}, recent.next_before, recent.items[0]) }
+      const eligible = prior?.turns.filter(turn => turn.messages[0]!.sequence < (checkpoint?.before ?? Infinity))
+      const latest = eligible?.at(-1)
+      const recent = eligible ? { items:latest?.messages.filter(row => row.body.trim()).map(row => row.id) ?? [],
+        next_before:eligible.length > 1 ? latest!.messages[0]!.sequence : null } : recentConversationTurns(db, task, through, checkpoint?.before)
+      const items = recent.items.map(id => exact(id, through, 0, scope))
+      const next_cursor = recent.next_before == null ? null : save({}, recent.next_before, recent.items[0])
+      if (!reader.progressive || !items.length) return { items, history_scope: scope, next_cursor }
+      const messages_complete = items.every(item => 'next_cursor' in item && item.next_cursor === null)
+      const turn = checkpoint ? 'older' : 'latest'
+      if (!messages_complete || next_cursor !== null) return { items, history_scope: scope, turn, messages_complete, next_cursor }
+      const complete = items.map(item => {
+        if (!('next_cursor' in item)) return item
+        const { next_cursor: _cursor, ...message } = item
+        return message
+      })
+      return { items: complete, history_scope: scope, turn, messages_complete, older_turns: false }
     }
-    const result = readLearningHistory(db, task, through, selection, { before: checkpoint?.before })
+    const result = readLearningHistory(db, task, through, selection, { before: checkpoint?.before, allowed:prior && [...prior.ids] })
     const { next_offset, ...page } = result
     if ('items' in page) {
       const { next_before, items } = page
@@ -62,7 +79,9 @@ export function harnessConversation(db: Database.Database, task: string, binding
   }
   const tool: HarnessTool = {
     definition: { type: 'function', function: { name: toolName,
-      description: 'Read conversation history when relevant: omit selectors for the latest turn, use query to search, or use message_id to read an exact message. History defaults to this request’s snapshot. Set scope to live for newer messages. Pass next_cursor alone to continue.',
+      description: reader.continuous ? 'Earlier turns are already included. Retrieve source metadata or search this fixed conversation branch with query, message_id or {} for the previous turn. Pass next_cursor alone for more.' : reader.progressive
+        ? 'For the previous question or answer call {} once. Use items by role; do not re-fetch complete messages. Outer next_cursor goes to older turns; item.next_cursor continues that message. For exact reads use message_id, not request_id. Default snapshot; live for newer messages.'
+        : 'Read conversation history when relevant: omit selectors for the latest turn, use query to search, or use message_id to read an exact message. History defaults to this request’s snapshot. Set scope to live for newer messages. Pass next_cursor alone to continue.',
       parameters: { type: 'object', additionalProperties: false, properties: {
         message_id: { type: 'string', minLength: 1, maxLength: 200 }, query: { type: 'string', pattern: '\\S' },
         offset: { type: 'integer', minimum: 0 }, cursor: { type: 'string', minLength: 1, maxLength: 200 }, scope: { enum: ['snapshot', 'live'] },
@@ -73,8 +92,10 @@ export function harnessConversation(db: Database.Database, task: string, binding
       reader.guard()
       const saved = previous as { message_id?: string; sequence?: number; history_scope?: 'snapshot' | 'live'; items?: { message_id: string; sequence?: number }[] } | undefined
       const position = typeof input.cursor === 'string' ? restore(input.cursor) : undefined
-      const through = position?.through ?? (saved?.history_scope === 'snapshot' || input.scope === 'snapshot' ? binding.through_sequence : Number.MAX_SAFE_INTEGER)
+      const prior = reader.continuous?.()
+      const through = prior?.through ?? position?.through ?? (saved?.history_scope === 'snapshot' || input.scope === 'snapshot' ? binding.through_sequence : Number.MAX_SAFE_INTEGER)
       const verify = (id: string, sequence?: number) => {
+        if (prior && !prior.ids.has(id)) throw unavailable()
         const live = authorizedHistoryIdentity(db, task, through, id)
         if (!live || sequence !== undefined && sequence !== live.sequence) throw unavailable()
       }
@@ -82,7 +103,10 @@ export function harnessConversation(db: Database.Database, task: string, binding
       for (const item of saved?.items ?? []) verify(item.message_id, item.sequence)
     },
   }
-  return { tool, index: () => { reader.guard(); return conversationHistoryIndex(db, task, binding.through_sequence) },
+  const parameters = tool.definition.function.parameters as { properties: { cursor: object } }
+  const offered = reader.progressive ? { ...tool, offerParameters: { ...parameters, properties: { ...parameters.properties,
+    cursor: { ...parameters.properties.cursor, description: 'Only pass a returned non-null next_cursor, alone. Never use a message ID.' } } } } : tool
+  return { tool: offered, index: () => { reader.guard(); return conversationHistoryIndex(db, task, binding.through_sequence) },
     reference: () => {
       reader.guard()
       const selected = binding.reference
