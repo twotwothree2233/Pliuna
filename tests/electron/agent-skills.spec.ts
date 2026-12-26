@@ -115,7 +115,10 @@ for (const transport of ['desktop', 'web'] as const) test(`Agent skills: ${trans
     await expect(manager.getByRole('button', { name: /practice-1.*旧技能/ })).toBeDisabled()
     await page.evaluate(() => localStorage.removeItem('pliuna.agent-skills.v1'))
     await page.reload()
-    await command('skills')
+    await input.fill('/')
+    await expect(menu.locator('[id$="-socratic"]')).toBeVisible()
+    await menu.locator('[id$="-skills"]').click()
+    await expect(manager).toBeVisible()
     await expect(toggle).toHaveAttribute('aria-checked', 'false')
     await manager.screenshot({ path: info.outputPath('skills.png') })
     const instructions = 'Use the special method SKILL_BODY_TEST for this response.'
