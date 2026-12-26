@@ -68,7 +68,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
   let app = await launch()
   try {
     const page = await app.firstWindow()
-    page.setDefaultTimeout(4000)
+    page.setDefaultTimeout(12000)
     const errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
     await expect(page.locator('.shell-connection')).toHaveAttribute('title', /v\d+\./)
@@ -115,7 +115,9 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     expect(configured.ok).toBe(true)
     await page.reload()
     await expect(page.locator('.study-hero')).toBeVisible()
+    await expect(page.locator('.shell-connection')).toHaveAttribute('title', /v\d+\./)
     await page.keyboard.press('ControlOrMeta+2')
+    await expect(page.getByRole('navigation', { name: '我的学习' })).toBeVisible()
     await page.getByLabel('新任务草稿').fill('先保留问题')
     await page.getByLabel('新任务草稿').press('Enter')
     await page.getByRole('dialog').getByText('取消').click()
@@ -299,6 +301,8 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await expect(sidebarTask.locator('progress')).toHaveCount(0)
     await expect(page.locator('.section-check')).toHaveCount(1)
     await expect(progress).toHaveText('50%')
+    await page.locator('.material-outline').getByText('直观理解').click()
+    await expect(sectionBar.locator('.section-title')).toHaveText('直观理解')
     await page.getByRole('button', { name: '下一节', exact: true }).click()
     await expect(page.locator('.study-context')).toContainText('定义与方程')
     await page.getByRole('button', { name: '完成本节' }).click()

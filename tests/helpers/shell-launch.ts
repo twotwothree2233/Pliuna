@@ -5,9 +5,9 @@ import { verifyDesktop } from '../../scripts/verify-desktop.mjs'
 const packaged = process.env.PLIUNA_PACKAGED_OUTPUT ? verifyDesktop(process.env.PLIUNA_PACKAGED_OUTPUT) : undefined
 const executablePath: string = packaged?.executable ?? createRequire(import.meta.url)('electron')
 
-export function launchShell(directory: string, transport: 'desktop' | 'web', options: { cardFlowReadOnly?: boolean } = {}) {
+export async function launchShell(directory: string, transport: 'desktop' | 'web', options: { cardFlowReadOnly?: boolean } = {}) {
   const environment = Object.fromEntries(Object.entries(process.env).filter(([name]) => name.toUpperCase() !== 'ELECTRON_RUN_AS_NODE'))
-  return electron.launch({
+  const app = await electron.launch({
     executablePath, args: packaged ? [] : ['.'], cwd: packaged ? directory : process.cwd(),
     env: {
       ...environment, ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: directory,
@@ -16,4 +16,9 @@ export function launchShell(directory: string, transport: 'desktop' | 'web', opt
       ...(process.platform === 'win32' ? { PLIUNA_TEST_FILE_IDENTITIES: 'decimal-v2' } : {})
     }
   })
+  if (transport === 'web') {
+    await app.firstWindow()
+    await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.show())
+  }
+  return app
 }

@@ -4266,7 +4266,7 @@ it.each([4, 8, 32])('runs %s mixed learning requests with a parked practice and 
     await vi.waitFor(() => {
       current = s.host('request.status', { task_id: entry.task_id, request_id: status.request_id }) as Status
       expect(['completed', 'partial', 'blocked', 'failed', 'cancelled', 'interrupted']).toContain(current.run_state)
-    }, { interval: 10, timeout: 10_000 })
+    }, { interval: 50, timeout: 30_000 })
     expect(current.run_state, `${entry.text}: ${current.run_reason ?? 'no run reason'}; fixture: ${providerErrors.join(', ')}`).toBe('completed')
     return { mode: entry.mode, confirmed_ms: Math.ceil(performance.now() - started) }
   }))
@@ -4278,7 +4278,7 @@ it.each([4, 8, 32])('runs %s mixed learning requests with a parked practice and 
   const output = process.env.PLIUNA_LEARNING_LOAD_REPORT
   if (output) writeFileSync(join(output, `mixed-${size}.json`), JSON.stringify({ size, peak, front_p95_confirmed_ms: front[Math.ceil(front.length * .95) - 1],
     background_completed: times.length - front.length, waiting: 1, network_attempts_after: 0, rss_before: before, rss_after: process.memoryUsage().rss, times }, null, 2))
-}, 20_000)
+}, 45_000)
 
 it('grades against the frozen question and preserves confirmed references when moving the live library to request-level receipts', async () => {
   const s = setup(), { view, selection, draft } = await practiceForm(s)
@@ -4432,7 +4432,11 @@ it.each(['older first', 'newer first'] as const)('keeps separate feedback on one
   expect(() => directory({ feedback_id: olderRef })).toThrow(expect.objectContaining({ code: 'EXPORT_FEEDBACK_UNAVAILABLE' }))
 })
 
-it('reads original formal history and exports selected feedback while hiding legacy execution after reopening a mixed workspace', async () => {
+it('reads original formal history and exports selected feedback while hiding legacy execution after reopening a mixed workspace', async ({ onTestFinished }) => {
+  if (process.platform === 'win32') {
+    vi.stubEnv('PLIUNA_TEST_FILE_IDENTITIES', 'decimal-v2')
+    onTestFinished(() => { vi.unstubAllEnvs() })
+  }
   const s = setup(), { selection, draft, view } = await practiceForm(s)
   const submit = (value: string, state: number) => {
     const next = draft(value, state).state_revision

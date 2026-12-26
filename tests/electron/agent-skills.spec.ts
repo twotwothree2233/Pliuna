@@ -3,12 +3,14 @@ import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { launchShell } from '../helpers/shell-launch'
+import { hostMontyTarget } from '../../src/shared/native-targets.mjs'
 import { frame, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 
 for (const transport of ['desktop', 'web'] as const) test(`Agent skills: ${transport} sends only the selected skill with the current question`, async ({}, info) => {
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-skills-'))
   const requests: { role: string; content: string }[][] = []
   const catalogs: string[][] = []
+  const runnable = hostMontyTarget()?.runtimeVerified === true
   let aborted = false
   const server = await modelServer(({ body }, response) => {
     if (synthetic(body, response)) return
@@ -27,6 +29,7 @@ for (const transport of ['desktop', 'web'] as const) test(`Agent skills: ${trans
     }
     if (requests.length === 4) return toolStream(response, 'list_skill_files', {}, '', 'list')
     if (requests.length === 5) return toolStream(response, 'read_skill_file', { path: 'references/demo.md' }, '', 'read')
+    if (requests.length === 6 && !runnable) return toolStream(response, 'read_skill_file', { path: 'scripts/add.py' }, '', 'source')
     if (requests.length === 6) return toolStream(response, 'run_skill_script', { path: 'scripts/add.py', args: { value: 7 }, resources: ['assets/base.txt'] }, '', 'run')
     textStream(response, `学习回复 ${requests.length}`)
   })
@@ -195,14 +198,18 @@ for (const transport of ['desktop', 'web'] as const) test(`Agent skills: ${trans
     await manager.getByRole('button', { name: '保存' }).click()
     await expect(manager.getByText('/addition')).toBeVisible()
     await page.reload()
-    await input.fill('/addition'); await input.press('Enter')
+    await input.fill('/addition')
+    await expect(page.getByRole('option', { selected: true })).toContainText('/addition')
+    await input.press('Enter')
+    await expect(page.getByRole('button', { name: '移除技能 /addition' })).toBeVisible()
     await input.fill('计算'); await input.press('Enter')
     await expect(chat).toContainText('学习回复 7', { timeout: 18000 })
-    expect(catalogs[3]).toContain('run_skill_script')
+    expect(catalogs[3]).toEqual(expect.arrayContaining(['list_skill_files', 'read_skill_file']))
+    expect(catalogs[3]?.includes('run_skill_script')).toBe(runnable)
     expect(JSON.stringify(requests[3])).not.toMatch(/PRIVATE_REFERENCE|65392|package_id/)
     expect(requests[4]?.at(-1)?.content).toContain('assets/raw.bin')
     expect(requests[5]?.at(-1)?.content).toContain('PRIVATE_REFERENCE')
-    expect(requests[6]?.at(-1)?.content).toContain('65399')
+    expect(requests[6]?.at(-1)?.content).toContain(runnable ? '65399' : 'assets/base.txt')
     await input.fill('普通消息'); await input.press('Enter')
     await expect(chat).toContainText('学习回复 8')
     const progressive = (process.env.PLIUNA_SKILL_LOADING ?? process.env.TRELLIS_SKILL_LOADING) === 'progressive'

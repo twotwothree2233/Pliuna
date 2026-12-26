@@ -45,8 +45,13 @@ for (const transport of ['desktop', 'web'] as const) test(`shell language: ${tra
       const nav = page.getByRole('navigation', { name: name === 'Overview' ? 'Main navigation' : 'My studies' })
       await nav.getByRole('button', { name }).click()
       await expect(nav.getByRole('button', { name })).toHaveAttribute('aria-current', 'page')
-      const text = await page.locator('main').innerText()
-      expect(text.replaceAll('外观', '')).not.toMatch(/[一-龥]/)
+      const main = page.locator('main')
+      if (name === 'Overview') {
+        await expect(main.locator('.home-recent button > span[aria-hidden=true]')).toHaveText('外')
+        await expect(main.locator('.home-recent button > b')).toHaveText('外观')
+      }
+      const text = (await main.innerText()).replaceAll('外观', '')
+      expect(name === 'Overview' ? text.replace('外', '') : text).not.toMatch(/[一-龥]/)
     }
     await expect(page.getByLabel('Study calendar')).toBeVisible()
     await page.screenshot({ path: info.outputPath('overview-en.png') })
