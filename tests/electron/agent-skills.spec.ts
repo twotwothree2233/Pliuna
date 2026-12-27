@@ -1,5 +1,4 @@
-import { _electron as electron, expect, test, type Page } from '@playwright/test'
-import { createRequire } from 'node:module'
+import { expect, test, type Page } from '@playwright/test'
 import { createServer } from 'node:net'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -16,9 +15,7 @@ test('desktop and Web manage the same skill without replacing a pinned draft', a
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const port = (server.address() as { port: number }).port
   await new Promise<void>(resolve => server.close(() => resolve()))
-  const app = await electron.launch({ executablePath: createRequire(import.meta.url)('electron'), args: ['.'], env: {
-    ...process.env, ELECTRON_RUN_AS_NODE: '', ELECTRON_RENDERER_URL: '', PLIUNA_TEST_DATA: directory, PLIUNA_WEB: 'desktop', PLIUNA_WEB_PORT: String(port),
-  } })
+  const app = await launchShell(directory, 'desktop', { webPort: port })
   try {
     const desktop = await app.firstWindow()
     await desktop.getByRole('button', { name: '创建第一个任务' }).click()
