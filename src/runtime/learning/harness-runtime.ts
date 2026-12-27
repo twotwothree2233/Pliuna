@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3'
 import { activeThread, versionBase } from '../runner/conversation-query'
 import type { ContextBindingV2, ThreadContext } from '../runner/thread-context'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { FlowDetail,FlowResult } from '../../shared/execution-flow'
 import { parseContentMarkup,structuredTitleKey } from '../../shared/formatted-content'
@@ -31,7 +31,7 @@ import { authorizeTool,delegatedTool,effectFor,registeredTool,type ToolContract,
 import { ToolOutcomeError } from '../harness/tool-feedback'
 import { workHistoryTool } from '../harness/turn-context'
 import { delegatedInput,workCandidateTools,workQuestionTools,workTools } from '../harness/work-tools'
-import { ModelError,type ChatMessage,type ToolCall } from '../model/adapter'
+import { ModelError,requestBody,type ChatMessage,type ToolCall } from '../model/adapter'
 import { capacityPlan,continuousCapacity,rejectedContext,usageAnchor,workSummaryCapacity } from '../model/capacity'
 import { checkpointMessages, compressThread, restoreThread, workPrefix } from '../runner/thread-compression'
 import { normalizeToolInputJson } from '../model/json-normalization'
@@ -1809,6 +1809,7 @@ export class LearningHarnessRuntime {
           }
           const acquire = (estimatedInput: number) => this.segments.acquire(run, work, { resource:'model', leaseMs:modelLeaseMs,
             estimatedInput, maxOutput:lease.config.max_output_tokens }, signal)
+          const rejectedSummaries = new Set<string>()
           let completedSummary: { source: ChatMessage[]; text: string } | undefined
           const summarize = async (standalone: ChatMessage[], source: ChatMessage[], standalonePlan = continuousCapacity(lease.config,standalone,undefined,meter?.anchor,[attempted[0]!,...source]), prefix = [attempted[0]!,...source]) => {
             if (completedSummary && isDeepStrictEqual(completedSummary.source, source)) return completedSummary.text
@@ -1820,12 +1821,15 @@ export class LearningHarnessRuntime {
             }
             for (const { input, plan, reuse } of options) {
               if (!plan.fits || plan.input_bytes >= rejectedBytes) return
+              const definitions = reuse ? tools : undefined
+              const fingerprint = () => createHash('sha256').update(requestBody(lease.config,input,definitions)).digest('hex')
+              if (rejectedSummaries.size && rejectedSummaries.has(fingerprint())) continue
               const attempt = await acquire(plan.estimated_input)
               const live = this.segments.keepAlive(run,work,attempt,modelLeaseMs,signal)
               const finishPreview = meter?.start('compacting')
               let usage
               try {
-                const result = await this.models.request(lease,run.taskId,input,reuse ? tools : undefined,live.signal,undefined,() => {
+                const result = await this.models.request(lease,run.taskId,input,definitions,live.signal,undefined,() => {
                   validate()
                   this.segments.dispatched(run,work,attempt)
                 },'summary',undefined,undefined,undefined,meter ? {prefixPartition:meter.key} : undefined)
@@ -1839,6 +1843,7 @@ export class LearningHarnessRuntime {
                 if (!(error instanceof ModelError)) throw error
                 usage = error.usage
                 if (error.code !== 'MODEL_CONTEXT_LENGTH_EXCEEDED') throw error
+                rejectedSummaries.add(fingerprint())
               } finally {
                 finishPreview?.()
                 live.close()

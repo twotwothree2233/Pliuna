@@ -386,7 +386,7 @@ test('does not bill a second summary when an unseen candidate changes during com
   expect(bodies.at(-1)!.messages[1]?.content).toContain('PAID_HANDOFF')
 })
 
-test('regenerates an in-flight summary if a covered discovery page changes', async () => {
+for (const rejected of [false, true]) test(`regenerates an in-flight summary if a covered discovery page changes (rejected=${rejected})`, async () => {
   const steps: Step[] = [[0, 4].map(offset => ({ name: 'list_user_skills', args: { offset } }))]
   const session = fixture(steps, 'progressive', 48000, true), catalog = manager(session)
   const { learningHarness: { models } } = session.store() as unknown as { learningHarness: { models: ModelService } }
@@ -398,7 +398,7 @@ test('regenerates an in-flight summary if a covered discovery page changes', asy
   const late = catalog.save({ name: 'paged', trigger: 'auto', description: 'REVOKED_PAGE' })
   steps.push(() => {
     catalog.write('delete', { id: late.id, expected_revision: late.revision })
-    return summaryReply('STALE_HANDOFF')
+    return rejected ? contextRejected() : summaryReply('STALE_HANDOFF')
   }, () => summaryReply('FRESH_HANDOFF'))
   const bodies = await session.ask()
   expect(JSON.stringify(bodies[1])).toContain('REVOKED_PAGE')
