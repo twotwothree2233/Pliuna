@@ -1,10 +1,12 @@
-import { FAILSAFE_SCHEMA, load } from 'js-yaml'
-import { useEffect, useState } from 'react'
-import { teachingMethods, type SkillDetail, type SkillItem, type SkillPage, type SkillRef } from '../../shared/skill-package'
+import { parseManifest, validSkillName } from '../../shared/skill-manifest'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { teachingMethods, type SkillDetail, type SkillItem, type SkillPage, type SkillRef, type SkillManifest, type SkillRequest } from '../../shared/skill-package'
 import { translate, useLanguage } from './i18n'
 import { hostRequest } from './host-request'
 
-export type AgentSkill = { name: string; description: string; instructions: string; bundle?: { id: string; files: string[] }; item?: SkillItem }
+export type AgentSkill = { name: string; display_name?: string; trigger?: SkillItem['trigger']; manifest?: SkillManifest; description: string; instructions: string; bundle?: { id: string; files: string[]; directory?: string }; item?: SkillItem }
+export type SkillWrite = Extract<SkillRequest, { operation_id: string }>
+type SkillRetry = { request: SkillWrite; draft?: AgentSkill; original?: AgentSkill; accepted: boolean }
 export const skillsKey = 'pliuna.agent-skills.v1'
 const reserved = new Set(['attach', 'model', 'usage', 'skills'])
 
@@ -14,18 +16,25 @@ export function builtInSkills(): AgentSkill[] {
 
 export function validateSkill(value: unknown): AgentSkill {
   const { name, description, instructions, bundle } = (value ?? {}) as Partial<AgentSkill>
-  if (typeof name !== 'string' || name.length > 64 || !/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) throw Error(translate('技能名请使用小写英文、数字和连字符，最多 64 个字符。'))
+  if (!validSkillName(name)) throw Error(translate('技能名请使用小写英文、数字和连字符，最多 64 个字符。'))
   if (reserved.has(name) || builtInSkills().some(skill => skill.name === name)) throw Error(translate('此名称已由内置命令使用。'))
   if (typeof description !== 'string' || !description.trim() || typeof instructions !== 'string' || !instructions.trim()) throw Error(translate('请填写技能描述和指令。'))
   if (bundle && (!/^[a-f0-9-]{36}$/.test(bundle.id) || !Array.isArray(bundle.files) || !bundle.files.every(path => typeof path === 'string'))) throw Error(translate('技能包无效'))
   return { name, description: description.trim(), instructions: instructions.trim(), ...(bundle && { bundle }) }
 }
 
-export function parseSkillFile(source: string): AgentSkill {
-  const match = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*\n([\s\S]*)$/.exec(source.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n'))
-  if (!match) throw Error(translate('请选择带有 name 和 description 的 SKILL.md。'))
-  const metadata = load(match[1]!, { schema: FAILSAFE_SCHEMA }) as Partial<AgentSkill> | null
-  return validateSkill({ name: metadata?.name, description: metadata?.description, instructions: match[2] })
+export function parseSkillFile(source: string, preview = false): AgentSkill {
+  let parsed: ReturnType<typeof parseManifest>
+  try { parsed = parseManifest(source) }
+  catch (error) {
+    const field = (error as Error).message
+    if (field === 'name') throw Error('name: ' + translate('技能名请使用小写英文、数字和连字符，最多 64 个字符。'))
+    if (field === 'description') throw Error(translate('description 必须为 1–1024 个字符。'))
+    if (field === 'compatibility') throw Error(translate('compatibility 必须为 1–500 个字符。'))
+    if (field === 'metadata') throw Error(translate('metadata 必须为字符串键值映射。'))
+    throw Error(translate('请修正 SKILL.md 中的 {0} 格式。', field))
+  }
+  return preview ? parsed : validateSkill(parsed)
 }
 
 const descriptions: Record<string, string> = {
@@ -83,7 +92,7 @@ export async function skillList() {
     const page: SkillPage = await hostRequest({ type: 'host.skills.list', ...(cursor && { cursor }) })
     for (const item of page.items) {
       const description = item.source === 'user' ? item.description : translate(descriptions[item.name] ?? item.description)
-      skills.push({ name: item.name, description, instructions: '', item })
+      skills.push({ name: item.name, display_name: item.display_name, trigger: item.trigger, description, instructions: '', item })
     }
     cursor = page.next_cursor ?? undefined
   } while (cursor)
@@ -92,32 +101,38 @@ export async function skillList() {
 
 export function useSkills(generation?: string) {
   const language = useLanguage()
+  const [retry, setSkillRetry] = useState<SkillRetry>()
+  const sequence = useRef(0)
+  const [warning, setWarning] = useState('')
   const [state, setState] = useState<{ generation: string; skills: AgentSkill[]; error?: string }>()
+  const reloadSkills = useCallback(async () => {
+    if (!generation) return
+    const current = ++sequence.current
+    try {
+      const skills = await skillList()
+      if (current === sequence.current) setState({ generation, skills })
+    } catch (error) {
+      if (current === sequence.current) setState(previous => ({ generation, skills: previous?.generation === generation ? previous.skills : [], error: String(error) }))
+    }
+  }, [generation, language])
   useEffect(() => {
     if (!generation) return
-    let stopped = false, sequence = 0, warning = ''
-    const reload = async () => {
-      const current = ++sequence
-      try {
-        const skills = await skillList()
-        if (!stopped && current === sequence) setState({ generation, skills, error: warning })
-      } catch (error) {
-        if (!stopped && current === sequence) setState({ generation, skills: [], error: String(error) })
-      }
-    }
+    let stopped = false
+    setWarning('')
     void migrate(generation).then(failed => {
-      if (failed.length) warning = translate('未导入，请检查原技能或重新导入：{0}', failed.join(', '))
-    }).catch(() => { warning = translate('技能包无效') }).then(reload)
-    const storage = (event: StorageEvent) => { if (event.key === changed) void reload() }
+      if (!stopped && failed.length) setWarning(translate('未导入，请检查原技能或重新导入：{0}', failed.join(', ')))
+    }).catch(() => { if (!stopped) setWarning(translate('技能包无效')) }).then(() => { if (!stopped) void reloadSkills() })
+    const storage = (event: StorageEvent) => { if (event.key === changed) void reloadSkills() }
     window.addEventListener('storage', storage)
-    window.addEventListener('focus', reload)
-    return () => { stopped = true; window.removeEventListener('storage', storage); window.removeEventListener('focus', reload) }
-  }, [generation, language])
-  return { skills: state?.generation === generation ? state?.skills ?? [] : [], skillError: state?.generation === generation ? state?.error : undefined,
-    setSkills(skills: AgentSkill[]) {
-      if (!generation) return
-      setState({ generation, skills, error: state?.error })
+    window.addEventListener('focus', reloadSkills)
+    return () => { stopped = true; sequence.current++; window.removeEventListener('storage', storage); window.removeEventListener('focus', reloadSkills) }
+  }, [generation, reloadSkills])
+  const active = state?.generation === generation ? state : undefined
+  return { skills: active?.skills ?? [], skillError: active?.error, skillWarning: warning, skillsLoaded: !!active, reloadSkills,
+    skillRetry: retry?.request.workspace_generation === generation ? retry : undefined, setSkillRetry,
+    skillsChanged() {
       try { localStorage.setItem(changed, crypto.randomUUID()) } catch {}
+      return reloadSkills()
     } }
 }
 

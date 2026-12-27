@@ -15,7 +15,7 @@ function decode(value: string) {
 function pathOf(value: string) {
   if (typeof value !== 'string' || !value || value.length > 320 || /[\\:\x00-\x1f\x7f]/.test(value)) invalid()
   const parts = value.normalize('NFC').split('/')
-  if (parts.length > 24 || parts.some(part => !part || /[. ]$/.test(part))) invalid()
+  if (parts.length > 24 || parts.some(part => !part || part.startsWith('.') || /[. ]$/.test(part))) invalid()
   return parts.join('/')
 }
 
@@ -65,8 +65,6 @@ export async function parsePackage(bytes: Buffer, format: 'folder' | 'zip') {
     remaining -= body.length
     if (remaining < 0 || seen.has(key) || seen.size >= skillCount) invalid()
     seen.add(key)
-    if (/(^|\/)(__MACOSX|\.DS_Store|\._[^/]+)(\/|$)/.test(path)) return
-    if (path.split('/').some(part => part.startsWith('.'))) invalid()
     entries.set(path, body)
   }
   try {
@@ -85,7 +83,7 @@ export async function parsePackage(bytes: Buffer, format: 'folder' | 'zip') {
     }
     const main = files.get('SKILL.md')!
     if (main.length > defaults.data.object_bytes) invalid()
-    return { files, source: new TextDecoder('utf8', { fatal: true }).decode(main) }
+    return { files, directory: prefix.split('/').at(-2), source: new TextDecoder('utf8', { fatal: true }).decode(main) }
   } catch { return invalid() }
 }
 
@@ -131,9 +129,12 @@ export class SkillPackages {
     if (action !== 'preview' || current.chunks.length !== input.count) invalid()
     current.busy = true
     try {
-      const { files, source } = await parsePackage(Buffer.concat(current.chunks), input.format)
+      const { files, source, directory } = await parsePackage(Buffer.concat(current.chunks), input.format)
       current.files = files
-      return { id, source, files: [...files.keys()].sort() }
+      return { id, source, directory, files: [...files.keys()].sort() }
+    } catch (error) {
+      this.release(id)
+      throw error
     } finally { current.chunks = []; current.busy = false }
   }
 }

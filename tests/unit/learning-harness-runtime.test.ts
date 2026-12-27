@@ -1585,6 +1585,22 @@ it.each(['empty','revoked','cancelled','referenced','expanded','still too large'
   expect(harness.db().prepare('SELECT json_extract(payload_json,\'$.text\') FROM records WHERE id=?').pluck().get(source.id)).toBe(original)
 })
 
+it('M8.4 does not resend a rejected proactive summary when the main request also overflows', async () => {
+  const { harness,send } = await compressionFixture()
+  harness.models.configure({ type:'model.configure',configuration:{ ...config,id:'near-limit',context_tokens:27000 },api_key:'synthetic',confirm_memory_only:true })
+  harness.complete.mockClear().mockRejectedValue(new ModelError('MODEL_CONTEXT_LENGTH_EXCEEDED'))
+  const request = send('continue near the limit',{ model_config_id:'near-limit' })
+  await vi.waitFor(() => expect(harness.status(request)).toMatchObject({ run_reason:'CONTEXT_BUDGET_EXCEEDED' }))
+  const calls = harness.complete.mock.calls
+  expect(calls).toHaveLength(3)
+  expect(calls[0]![2].at(-1)?.content).toContain('CONTEXT CHECKPOINT COMPACTION')
+  expect(calls[0]![3]).toBeDefined()
+  expect(calls[1]![2][0]?.content).toContain('CONTEXT CHECKPOINT COMPACTION')
+  expect(calls[1]![3]).toBeUndefined()
+  expect(calls[2]![2]).toContainEqual({ role:'user',content:'continue near the limit' })
+  expect(harness.db().prepare('SELECT count(*) FROM thread_context_summary').pluck().get()).toBe(0)
+})
+
 it('M8.4 handles unknown windows only after a provider rejection and retries once with fewer bytes', async () => {
   const { harness,send } = await compressionFixture('legacy')
   const { context_tokens: _window,...unknown } = config

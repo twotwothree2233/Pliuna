@@ -670,14 +670,35 @@ body.next-shell.calm *,body.next-shell.calm *::before,body.next-shell.calm *::af
 .agent-skill-chip b { white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
 .agent-skill-chip svg,.agent-skills svg { width:15px; height:15px; flex:none }
 .shell .agent-message .agent-skill-chip { margin-bottom:6px }
-.agent-skills { font-size:calc(13px * var(--text-scale)); padding-bottom:6px }
+.agent-skills { font-size:calc(13px * var(--text-scale)); padding-bottom:6px; overflow-wrap:anywhere }
+.agent-skills .settings-page-heading,.agent-skills .skill-actions,.agent-skills .skill-tabs { display:flex; flex-wrap:wrap; align-items:center; gap:8px }
+.agent-skills .settings-page-heading h1 { margin:0 }
+@media (min-width:521px) { .agent-skills .settings-page-heading { padding-right:32px } }
+.agent-skills .skill-actions select { width:fit-content; max-width:min(100%,10em) }
+.agent-skills select { background:var(--soft); border:1px solid var(--line); border-radius:10px; min-height:36px; color:var(--fg) }
+.agent-skills select option { background:var(--panel); color:var(--fg) }
+.agent-skills .skill-tabs { border-bottom:1px solid var(--line); margin-bottom:16px }
+.agent-skills .skill-tabs button,.agent-skills .skill-back { background:transparent; border:0; border-radius:0; color:var(--muted) }
+.agent-skills .skill-tabs button[aria-pressed=true] { color:var(--fg); box-shadow:inset 0 -2px var(--accent); font-weight:600 }
+.agent-skills .skill-back { margin:0 0 14px; padding-left:0 }
+.agent-skills fieldset { min-width:0; border:0; margin:0; padding:0 }
+.agent-skills .skill-fields { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,215px),1fr)); gap:0 16px }
+.agent-skills .skill-fields label,.agent-skills .skill-row strong,.agent-skills .skill-row small { min-width:0; max-width:100% }
+.agent-skills .skill-fields label { margin-bottom:0 }
+.agent-skills .skill-fields select { display:block; width:100%; padding:9px 12px; font:inherit; line-height:1.55 }
+.agent-skills .skill-select strong { color:var(--fg) }
+.agent-skills .checkbox-line { display:flex; align-items:flex-start; gap:8px; margin-top:12px }
+.agent-skills .skill-files dl div { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,3fr); gap:10px; margin:6px 0 }
+.agent-skills .skill-files dd { margin:0 }
+.agent-skills .skill-files dt { color:var(--muted) }
+.agent-skills [role=alert] { color:var(--warn) }
 .agent-skills :is(.skill-toolbar,.skill-row,button) { display:flex; align-items:center; gap:8px }
 .agent-skills .skill-toolbar { flex-wrap:wrap; margin-bottom:12px }
 .agent-skills .skill-toolbar input[type=search] { flex:1 1 160px; min-width:0 }
-.agent-skills :is(input:not([hidden]),textarea) { display:block; width:100%; min-width:0; padding:9px 12px; background:var(--soft); border:1px solid var(--line); border-radius:10px; color:var(--fg); font:inherit; line-height:1.55 }
+.agent-skills :is(input:not([hidden],[type=checkbox]),textarea) { display:block; width:100%; min-width:0; padding:9px 12px; background:var(--soft); border:1px solid var(--line); border-radius:10px; color:var(--fg); font:inherit; line-height:1.55 }
 .agent-skills :is(input,textarea):focus { outline:0; border-color:var(--accent) }
 .agent-skills label { font-size:inherit; color:var(--muted) }
-.agent-skills textarea { resize:vertical; min-height:100px }
+.agent-skills textarea { resize:vertical; min-height:64px }
 .agent-skills button { font-size:inherit; padding:9px 11px; border-radius:10px }
 .agent-skills .skill-row { border-top:1px solid var(--line); padding:6px 0 }
 .agent-skills .skill-row button { border:0; background:transparent; text-align:left; color:var(--muted) }
@@ -686,7 +707,7 @@ body.next-shell.calm *,body.next-shell.calm *::before,body.next-shell.calm *::af
 .agent-skills .skill-select b { color:var(--fg); font:600 13px ui-monospace,monospace; overflow-wrap:anywhere; max-width:100% }
 .agent-skills .skill-select small { font-size:12px; line-height:1.5; display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; overflow:hidden }
 .agent-skills .skill-remove { margin-right:auto; color:var(--warn) }
-.agent-skills h4 { font-size:12px; color:var(--muted); margin:16px 10px 6px }
+.agent-skills h2 { color:var(--muted); margin:16px 10px 6px }
 .agent-skills .skill-row > small { color:var(--muted); font-size:11px }
 .agent-skills .skill-row button[role=switch] { background:var(--line); width:32px; height:19px; min-height:0; padding:3px; flex:none; border-radius:20px }
 .agent-skills .skill-row button[role=switch][aria-checked=true] { background:var(--accent) }

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,6 +8,7 @@ import { ModelService } from '../../src/runtime/model/service'
 import { continuousCapacity } from '../../src/runtime/model/capacity'
 import { skillPlan, skillPolicyKey, type SkillPolicy } from '../../src/runtime/skills/registry'
 import type { HarnessKernel } from '../../src/runtime/harness/kernel'
+import type { SegmentLedger } from '../../src/runtime/harness/segments'
 import type Database from 'better-sqlite3'
 import { runtimeFeatures } from '../../src/runtime/features'
 import { SubmissionFixtureStore } from '../helpers/submission-store'
@@ -54,7 +56,7 @@ function fixture(actions: Step[] = [], skillLoading: SkillPolicy = 'legacy', con
   const submit = (owner: string, text: string, workspace: object = {}, resource_ids: string[] = []) => store.handle({ type: 'request.submit', task_id: owner, text, model_config_id: 'pilot', resource_ids, import_ids: [],
     learning_workspace: { delivery: 'material', ...workspace } }) as { request_id: string; run_id: string }
   const status = (owner: string, request_id: string) => store.handle({ type: 'request.status', task_id: owner, request_id }) as { run_state: string }
-  async function ask(workspace: object = {}, restart: boolean | 'create_quiz' | 'create_flashcard' | 'create_study_plan' | 'publish_learning_pages' = false, text = '解释特征值', resourceIds: string[] = []) {
+  async function ask(workspace: object = {}, restart: boolean | 'activate_skill' | 'create_quiz' | 'create_flashcard' | 'create_study_plan' | 'publish_learning_pages' = false, text = '解释特征值', resourceIds: string[] = []) {
     const internals = store as unknown as { db: Database.Database; learningHarness: { kernel: HarnessKernel } }
     if (restart) {
       const kernel = internals.learningHarness.kernel, settle = kernel.settleCall.bind(kernel)
@@ -127,6 +129,398 @@ function manager(session: ReturnType<typeof fixture>) {
   const save = (fields: object = {}) => write('save', { name: 'deep-read', description: '精读', instructions: 'PRIVATE_METHOD', ...fields })
   return { call, write, save, list: (fields: object = {}) => call('list', fields) as SkillPage }
 }
+
+const activate = { name: 'activate_skill', args: { name: 'deep-read' } }
+
+test('automatic invocation is opt-in, separate from enablement and enforced at admission', async () => {
+  const session = fixture(), catalog = manager(session)
+  const ref = catalog.save()
+  expect(catalog.call('get', ref)).toMatchObject({ trigger: 'manual' })
+  expect(() => catalog.save({ name: 'other', trigger: 'bad' })).toThrow()
+  expect(() => catalog.save({ name: 'other', migrate: true, trigger: 'auto' })).toThrow()
+  await session.ask()
+  expect(names(session.bodies[0]!)).not.toContain('activate_skill')
+  const auto = catalog.save({ id: ref.id, expected_revision: ref.revision, trigger: 'auto' })
+  await expect(session.ask({ skill_refs: [auto] })).rejects.toMatchObject({ code: 'SKILL_UNAVAILABLE' })
+  const off = catalog.write('set_enabled', { id: ref.id, expected_revision: auto.revision, enabled: false })
+  await session.ask()
+  expect(JSON.stringify(session.bodies.at(-1))).not.toMatch(/deep-read|activate_skill/)
+  const on = catalog.write('set_enabled', { id: ref.id, expected_revision: off.revision, enabled: true })
+  expect(catalog.list({ source: 'user' }).items).toMatchObject([{ trigger: 'auto', enabled: true }])
+  const both = catalog.save({ id: ref.id, expected_revision: on.revision, trigger: 'both' })
+  await session.ask({ skill_refs: [both] })
+  expect(names(session.bodies.at(-1)!)).not.toContain('activate_skill')
+  await session.ask({ skill_refs: [{ id: 'builtin:socratic', revision: 1 }] })
+  expect(JSON.stringify(session.bodies.at(-1))).not.toMatch(/deep-read|activate_skill|PRIVATE_METHOD/)
+})
+
+for (const policy of ['legacy', 'progressive'] as const) test(`auto activation discloses only approved metadata then one method (${policy})`, async () => {
+  const session = fixture([[activate]], policy, 48000, policy === 'progressive'), catalog = manager(session)
+  catalog.save({ trigger: 'auto', manifest: { name: 'original', 'allowed-tools': 'NO_PERMISSION' } })
+  catalog.save({ name: 'private', description: 'HIDDEN_DESCRIPTION', instructions: 'OTHER_METHOD' })
+  const bodies = await session.ask({ delivery: 'sidebar' }, policy === 'progressive' ? 'activate_skill' : false, '精读这段话')
+  expect(names(bodies[0]!)).toContain('activate_skill')
+  expect(JSON.stringify(bodies[0])).toContain('精读')
+  expect(JSON.stringify(bodies[0])).toContain('deep-read')
+  expect(JSON.stringify(bodies[0])).not.toContain('PRIVATE_METHOD')
+  expect(JSON.stringify(bodies)).not.toMatch(/HIDDEN_DESCRIPTION|OTHER_METHOD|NO_PERMISSION/)
+  expect(names(bodies[1]!)).not.toContain('activate_skill')
+  expect(bodies[1]!.messages.filter(message => message.content?.includes('PRIVATE_METHOD')).map(message => message.role)).toEqual(['user'])
+  const messages = bodies[1]!.messages
+  const anchors = messages.filter(message => message.content?.startsWith('{"current_input":'))
+  expect(anchors).toHaveLength(1)
+  expect(messages[messages.indexOf(anchors[0]!) + (policy === 'progressive' ? -1 : 1)]).toMatchObject({ role: 'user', content: '精读这段话' })
+  const history = session.store().handle({ type: 'host.messages.page', task_id: session.task })
+  expect(history).toMatchObject({ items: expect.arrayContaining([expect.objectContaining({ role: 'assistant', automatic_skill: { name: 'deep-read', files: 0 } })]) })
+  expect(JSON.stringify(history)).not.toContain('PRIVATE_METHOD')
+  await session.ask()
+  expect(JSON.stringify(bodies.at(-1))).not.toContain('PRIVATE_METHOD')
+  expect(session.bindings('auto-skill:v1')).toHaveLength(1)
+})
+
+test('automatic discovery pages the directory without exposing instructions or other skills', async () => {
+  const session = fixture([[{ name: 'list_user_skills', args: { offset: 4 } }], [activate]]), catalog = manager(session)
+  for (let index = 0; index < 4; index++) catalog.save({ name: `another-${index}`, trigger: 'both', instructions: 'OTHER_BODY' })
+  catalog.save({ trigger: 'both', description: '精读'.repeat(300) + 'END_OF_DESCRIPTION' })
+  const bodies = await session.ask()
+  expect(JSON.stringify(bodies[0])).not.toContain('deep-read')
+  expect(lastResult(bodies[1]!)).toMatchObject({ data: { items: [{ name: 'deep-read', description: expect.stringContaining('END_OF_DESCRIPTION') }], next_offset: null } })
+  expect(JSON.stringify(bodies[1])).not.toContain('PRIVATE_METHOD')
+  expect(JSON.stringify(bodies[2])).toContain('PRIVATE_METHOD')
+  expect(JSON.stringify(bodies)).not.toContain('OTHER_BODY')
+})
+
+test('automatic activation rejects mixed batches, unapproved names and changed candidates', async () => {
+  const actions: Step[] = [], session = fixture(actions), catalog = manager(session)
+  const ref = catalog.save({ trigger: 'both' })
+  catalog.save({ name: 'private' })
+  actions.push([activate, publishLesson], [{ name: 'activate_skill', args: { name: 'private' } }], () => {
+    catalog.save({ id: ref.id, expected_revision: ref.revision, trigger: 'both', instructions: 'REPLACED' })
+    return [activate]
+  })
+  await session.ask()
+  expect(session.bindings('auto-skill:v1')).toEqual([])
+  expect(JSON.stringify(session.bodies)).not.toMatch(/PRIVATE_METHOD|REPLACED/)
+  expect(session.store().handle({ type: 'host.learning.materials', task_id: session.task })).toMatchObject({ materials: [] })
+})
+
+test('a repeated activation cannot smuggle a publication into the same batch', async () => {
+  const session = fixture([[activate], [activate, publishLesson]])
+  manager(session).save({ trigger: 'auto' })
+  const bodies = await session.ask()
+  expect(names(bodies[1]!)).not.toContain('activate_skill')
+  expect(names(bodies[1]!)).toContain(publishLesson.name)
+  expect(lastResult(bodies[2]!)).toMatchObject({ status: 'invalid', code: 'HARNESS_TOOL_CALL_INVALID' })
+  expect(session.store().handle({ type: 'host.learning.materials', task_id: session.task })).toMatchObject({ materials: [] })
+})
+
+for (const continuous of [false, true]) test(`revoked skill descriptions disappear from discovery and replay (continuous=${continuous})`, async () => {
+  const actions: Step[] = [], session = fixture(actions, 'legacy', 48000, continuous), catalog = manager(session)
+  const first = catalog.save({ trigger: 'auto', description: 'FIRST_PRIVATE_DESCRIPTION' })
+  for (let index = 0; index < 3; index++) catalog.save({ name: `other-${index}`, trigger: 'both' })
+  const late = catalog.save({ name: 'paged', trigger: 'both', description: 'PAGED_PRIVATE_DESCRIPTION' })
+  actions.push([{ name: 'list_user_skills', args: { offset: 4 } }], () => {
+    catalog.save({ id: first.id, expected_revision: first.revision, trigger: 'manual' })
+    return [{ name: 'list_user_skills', args: {} }]
+  }, () => {
+    catalog.write('delete', { id: late.id, expected_revision: late.revision })
+    return [{ name: 'list_user_skills', args: {} }]
+  })
+  const bodies = await session.ask()
+  expect(JSON.stringify(bodies[1])).toContain('FIRST_PRIVATE_DESCRIPTION')
+  expect(JSON.stringify(bodies[1])).toContain('PAGED_PRIVATE_DESCRIPTION')
+  expect(JSON.stringify(bodies[2])).not.toContain('FIRST_PRIVATE_DESCRIPTION')
+  expect(JSON.stringify(bodies[3])).not.toMatch(/FIRST_PRIVATE_DESCRIPTION|PAGED_PRIVATE_DESCRIPTION/)
+  expect(JSON.stringify(bodies[3])).toContain('other-0')
+})
+
+for (const activated of [false, true]) test(`refreshes discovery when another skill is revoked in the model queue (activated=${activated})`, async () => {
+  const session = fixture(activated ? [[activate]] : [], 'legacy', 48000, true), catalog = manager(session)
+  catalog.save({ trigger: 'auto' })
+  const other = catalog.save({ name: 'other', trigger: 'auto', description: 'REVOKED_DESCRIPTION' })
+  const { learningHarness: { segments } } = session.store() as unknown as { learningHarness: { segments: SegmentLedger } }
+  const acquire = segments.acquire.bind(segments)
+  let revoked = false
+  vi.spyOn(segments, 'acquire').mockImplementation(async (...args) => {
+    const attempt = await acquire(...args)
+    if (!revoked && args[2].resource === 'model' && session.bodies.length === Number(activated)) {
+      catalog.write('set_enabled', { id: other.id, expected_revision: other.revision, enabled: false })
+      revoked = true
+    }
+    return attempt
+  })
+  const bodies = await session.ask()
+  expect(revoked).toBe(true)
+  expect(bodies).toHaveLength(activated ? 2 : 1)
+  const last = bodies.at(-1)!
+  expect(JSON.stringify(last)).not.toContain('REVOKED_DESCRIPTION')
+  expect(JSON.stringify(last)).toContain(activated ? 'PRIVATE_METHOD' : 'deep-read')
+  expect(names(last).includes('activate_skill')).toBe(!activated)
+})
+
+test('refreshes tools and withholds earlier discovery receipts if the last candidate changes just before dispatch', async () => {
+  const session = fixture([[{ name: 'list_user_skills', args: {} }]], 'legacy', 48000, true)
+  const catalog = manager(session), other = catalog.save({ trigger: 'auto', description: 'REVOKED_DESCRIPTION' })
+  const { learningHarness: { models } } = session.store() as unknown as { learningHarness: { models: ModelService } }
+  const request = models.request.bind(models)
+  vi.spyOn(models, 'request').mockImplementationOnce(request).mockImplementationOnce((...args) => {
+    catalog.write('delete', { id: other.id, expected_revision: other.revision })
+    return request(...args)
+  })
+  const bodies = await session.ask()
+  expect(bodies).toHaveLength(2)
+  expect(JSON.stringify(bodies[1])).not.toContain('REVOKED_DESCRIPTION')
+  expect(names(bodies[1]!)).not.toContain('activate_skill')
+  expect(lastResult(bodies[1]!)).toMatchObject({ code: 'LEARNING_SOURCE_UNAVAILABLE' })
+})
+
+for (const paged of [false, true]) test(`keeps a compacted work handoff when an unrelated candidate changes (paged=${paged})`, async () => {
+  const steps: Step[] = [[combined], [reference]]
+  const session = fixture(steps, 'progressive', 48000, true), catalog = manager(session)
+  const { learningHarness: { models } } = session.store() as unknown as { learningHarness: { models: ModelService } }
+  const request = models.request.bind(models)
+  vi.spyOn(models, 'request').mockImplementationOnce(request).mockImplementationOnce(async (...args) => ({
+    ...await request(...args), usage: { prompt_tokens: 43200, completion_tokens: 10 },
+  }))
+  if (paged) for (let index = 0; index < 4; index++) catalog.save({ name: `first-${index}`, trigger: 'auto' })
+  const other = catalog.save({ name: 'other', trigger: 'auto', description: 'REVOKED_DESCRIPTION' })
+  steps.push(() => new Response(frame({ content: 'SAVED_HANDOFF' }) + frame({}, 'stop') + 'data: [DONE]\n\n',
+    { headers: { 'content-type': 'text/event-stream' } }), () => {
+    catalog.write('delete', { id: other.id, expected_revision: other.revision })
+    return [query]
+  })
+  const bodies = await session.ask()
+  expect(bodies).toHaveLength(5)
+  expect(JSON.stringify(bodies[2])).not.toContain('REVOKED_DESCRIPTION')
+  expect(bodies[3]!.messages[1]?.content).toContain('SAVED_HANDOFF')
+  expect(bodies[4]!.messages[1]?.content).toContain('SAVED_HANDOFF')
+  expect(JSON.stringify(bodies[4])).not.toContain('REVOKED_DESCRIPTION')
+  expect(bodies[4]!.messages.filter(message => message.role === 'tool').map(message => message.tool_call_id)).toEqual(['call-2-0', 'call-4-0'])
+  expect(lastResult(bodies[4]!).status).toBe('ok')
+})
+
+test('discards a handoff that covered a revoked discovery receipt', async () => {
+  const steps: Step[] = [[{ name: 'list_user_skills', args: {} }], () => Response.json({ error: { code: 'context_length_exceeded' } }, { status: 400 })]
+  const session = fixture(steps, 'legacy', 48000, true), catalog = manager(session)
+  const other = catalog.save({ trigger: 'auto', description: 'REVOKED_DESCRIPTION'.repeat(50) })
+  steps.push(() => new Response(frame({ content: 'REVOKED_HANDOFF' }) + frame({}, 'stop') + 'data: [DONE]\n\n',
+    { headers: { 'content-type': 'text/event-stream' } }), () => {
+    catalog.write('delete', { id: other.id, expected_revision: other.revision })
+    return [query]
+  })
+  const bodies = await session.ask()
+  expect(bodies[3]!.messages[1]?.content).toContain('REVOKED_HANDOFF')
+  expect(JSON.stringify(bodies[4])).not.toMatch(/REVOKED_DESCRIPTION|REVOKED_HANDOFF/)
+})
+
+function legacyWorkPrefix(session: ReturnType<typeof fixture>, authorization: string, mismatch = false) {
+  const { db } = session.store() as unknown as { db: Database.Database }
+  const row = db.prepare('SELECT snapshot_id,body FROM work_context_prefix').get() as { snapshot_id: string; body: string }
+  const { cursor, summary, sent, identity, transcript, frames, latest } = JSON.parse(row.body)
+  const body = JSON.stringify({ authorization, cursor, summary, sent, identity, transcript: mismatch ? '0'.repeat(64) : transcript, frames, latest })
+  const checksum = createHash('sha256').update(JSON.stringify([row.snapshot_id, body])).digest('hex')
+  db.prepare('UPDATE work_context_prefix SET body=?,checksum=? WHERE snapshot_id=?').run(body, checksum, row.snapshot_id)
+}
+
+const summaryReply = (content: string) => new Response(frame({ content }) + frame({}, 'stop') + 'data: [DONE]\n\n',
+  { headers: { 'content-type': 'text/event-stream' } })
+const contextRejected = () => Response.json({ error: { code: 'context_length_exceeded' } }, { status: 400 })
+
+test('compacts quote-heavy discovery pages without double-encoding tool receipts or sending the skill preview', async () => {
+  const pages = Array.from({ length: 7 }, (_, index) => ({ name: 'list_user_skills', args: { offset: index * 4 } }))
+  const session = fixture([pages, () => summaryReply('PAGES_HANDOFF')], 'progressive', 24000, true)
+  const catalog = manager(session)
+  for (let index = 0; index < 28; index++) catalog.save({ name: `json-${index}`, trigger: 'auto',
+    description: 'Use for JSON examples like ' + '["a","b"],'.repeat(99) })
+  const { learningHarness: { models } } = session.store() as unknown as { learningHarness: { models: ModelService } }
+  const request = models.request.bind(models)
+  vi.spyOn(models, 'request').mockImplementationOnce(async (...args) => ({
+    ...await request(...args), usage: { prompt_tokens: 5500, completion_tokens: 100 },
+  }))
+  const bodies = await session.ask()
+  expect(bodies).toHaveLength(3)
+  expect(bodies[1]!.messages.filter(message => message.role === 'tool')).toHaveLength(pages.length)
+  expect(bodies[1]!.messages.some(message => message.content?.startsWith('{"available_skills":'))).toBe(false)
+  expect(bodies[2]!.messages[1]?.content).toContain('PAGES_HANDOFF')
+})
+
+for (const rejected of [false, true]) test(`retries an oversized structured skill checkpoint once without tools (fallback rejected=${rejected})`, async () => {
+  const session = fixture([[combined], [reference], contextRejected, rejected ? contextRejected : () => summaryReply('FALLBACK_HANDOFF')],
+    'progressive', 48000, true)
+  manager(session).save({ trigger: 'auto', description: 'PREVIEW_ONLY' })
+  const { learningHarness: { models } } = session.store() as unknown as { learningHarness: { models: ModelService } }
+  const request = models.request.bind(models)
+  vi.spyOn(models, 'request').mockImplementationOnce(request).mockImplementationOnce(async (...args) => ({
+    ...await request(...args), usage: { prompt_tokens: 43200, completion_tokens: 10 },
+  }))
+  if (rejected) {
+    const pending = session.submit(session.task, '解释特征值')
+    await vi.waitFor(() => expect(session.status(session.task, pending.request_id)).toMatchObject({ run_reason: 'CONTEXT_BUDGET_EXCEEDED' }))
+  } else {
+    const bodies = await session.ask()
+    expect(bodies[4]!.messages[1]?.content).toContain('FALLBACK_HANDOFF')
+  }
+  expect(session.bodies).toHaveLength(rejected ? 4 : 5)
+  const structured = session.bodies[2]!, fallback = session.bodies[3]!
+  expect(structured.tools.length).toBeGreaterThan(0)
+  expect(structured.messages.at(-1)?.content).toContain('CONTEXT CHECKPOINT COMPACTION')
+  expect(fallback.tools).toBeUndefined()
+  expect(fallback.messages).toEqual([
+    { role: 'system', content: structured.messages.at(-1)!.content },
+    { role: 'user', content: JSON.stringify(structured.messages.slice(1, -1)) },
+  ])
+  expect(JSON.stringify(fallback)).not.toContain('PREVIEW_ONLY')
+})
+
+test('does not bill a second summary when an unseen candidate changes during compaction', async () => {
+  const steps: Step[] = [[combined], [reference], contextRejected]
+  const session = fixture(steps, 'progressive', 48000, true), catalog = manager(session)
+  for (let index = 0; index < 4; index++) catalog.save({ name: `first-${index}`, trigger: 'auto' })
+  const late = catalog.save({ name: 'paged', trigger: 'auto' })
+  steps.push(() => {
+    catalog.write('delete', { id: late.id, expected_revision: late.revision })
+    return summaryReply('PAID_HANDOFF')
+  })
+  const bodies = await session.ask()
+  expect(bodies.filter(body => body.messages.some(message => message.content?.includes('CONTEXT CHECKPOINT COMPACTION')))).toHaveLength(1)
+  expect(bodies.at(-1)!.messages[1]?.content).toContain('PAID_HANDOFF')
+})
+
+for (const rejected of [false, true]) test(`regenerates an in-flight summary if a covered discovery page changes (rejected=${rejected})`, async () => {
+  const steps: Step[] = [[0, 4].map(offset => ({ name: 'list_user_skills', args: { offset } }))]
+  const session = fixture(steps, 'progressive', 48000, true), catalog = manager(session)
+  const { learningHarness: { models } } = session.store() as unknown as { learningHarness: { models: ModelService } }
+  const request = models.request.bind(models)
+  vi.spyOn(models, 'request').mockImplementationOnce(async (...args) => ({
+    ...await request(...args), usage: { prompt_tokens: 43200, completion_tokens: 100 },
+  }))
+  for (let index = 0; index < 4; index++) catalog.save({ name: `first-${index}`, trigger: 'auto', description: 'x'.repeat(500) })
+  const late = catalog.save({ name: 'paged', trigger: 'auto', description: 'REVOKED_PAGE' })
+  steps.push(() => {
+    catalog.write('delete', { id: late.id, expected_revision: late.revision })
+    return rejected ? contextRejected() : summaryReply('STALE_HANDOFF')
+  }, () => summaryReply('FRESH_HANDOFF'))
+  const bodies = await session.ask()
+  expect(JSON.stringify(bodies[1])).toContain('REVOKED_PAGE')
+  expect(JSON.stringify(bodies.slice(2))).not.toMatch(/REVOKED_PAGE|STALE_HANDOFF/)
+  expect(bodies[3]!.messages[1]?.content).toContain('FRESH_HANDOFF')
+})
+
+for (const mismatch of [false, true]) test(`checks a legacy redacted prefix after a second discovery page is revoked (mismatch=${mismatch})`, async () => {
+  const steps: Step[] = [[0, 4].map(offset => ({ name: 'list_user_skills', args: { offset } }))]
+  const session = fixture(steps, 'legacy', 48000, true), catalog = manager(session)
+  const first = catalog.save({ trigger: 'auto', description: 'FIRST_REVOKED' })
+  for (let index = 0; index < 3; index++) catalog.save({ name: `other-${index}`, trigger: 'auto' })
+  const late = catalog.save({ name: 'paged', trigger: 'auto', description: 'LATE_REVOKED' })
+  steps.push(() => {
+    catalog.write('delete', { id: first.id, expected_revision: first.revision })
+    return [query]
+  }, () => {
+    legacyWorkPrefix(session, '01111', mismatch)
+    catalog.write('delete', { id: late.id, expected_revision: late.revision })
+    return [list]
+  })
+  if (mismatch) {
+    const request = session.submit(session.task, '解释特征值')
+    await vi.waitFor(() => expect(session.status(session.task, request.request_id)).toMatchObject({ run_reason: 'LEARNING_HISTORY_PREFIX_CHANGED' }))
+    expect(session.bodies).toHaveLength(3)
+    return
+  }
+  const bodies = await session.ask()
+  expect(JSON.stringify(bodies[2])).not.toContain('FIRST_REVOKED')
+  expect(JSON.stringify(bodies[2])).toContain('LATE_REVOKED')
+  expect(JSON.stringify(bodies[3])).not.toMatch(/FIRST_REVOKED|LATE_REVOKED/)
+})
+
+test('does not promote a legacy summary to a verified handoff by compacting it again', async () => {
+  const steps: Step[] = [[combined], [reference], contextRejected, () => summaryReply('LEGACY_DESCRIPTION')]
+  const session = fixture(steps, 'progressive', 48000, true), catalog = manager(session)
+  const other = catalog.save({ trigger: 'auto', description: 'LEGACY_DESCRIPTION' })
+  steps.push(() => {
+    legacyWorkPrefix(session, '1')
+    return [reference]
+  }, contextRejected, () => summaryReply('INHERITED_DESCRIPTION'), () => {
+    catalog.write('delete', { id: other.id, expected_revision: other.revision })
+    return [query]
+  })
+  const bodies = await session.ask()
+  expect(JSON.stringify(bodies[6])).toContain('LEGACY_DESCRIPTION')
+  expect(bodies[7]!.messages[1]?.content).toContain('INHERITED_DESCRIPTION')
+  expect(JSON.stringify(bodies[8])).not.toMatch(/LEGACY_DESCRIPTION|INHERITED_DESCRIPTION/)
+})
+
+test('only messages delivered after activation carry the automatic skill badge', async () => {
+  const progress = { name: 'deliver_learning_reply', args: { delivery: 'sidebar', message_role: 'progress', text: '正在阅读' } }
+  const session = fixture([[progress], [activate]])
+  const catalog = manager(session), ref = catalog.save({ trigger: 'auto' })
+  await session.ask()
+  catalog.write('delete', { id: ref.id, expected_revision: ref.revision })
+  session.reopen('legacy')
+  const page = session.store().handle({ type: 'host.messages.page', task_id: session.task }) as import('../../src/shared/types').TaskMessagePage
+  const before = page.items.find(item => item.text === '正在阅读')
+  expect(before).toBeDefined()
+  expect(before).not.toHaveProperty('automatic_skill')
+  expect(page.items.find(item => item.text === '完成')?.automatic_skill).toEqual({ name: 'deep-read', files: 0 })
+})
+
+for (const phase of ['acquire', 'dispatch'] as const) test(`revocation during tool ${phase} prevents material publication`, async () => {
+  const session = fixture([[activate], [publishLesson]]), catalog = manager(session)
+  const ref = catalog.save({ trigger: 'auto' })
+  const { learningHarness: { segments, kernel } } = session.store() as unknown as { learningHarness: { segments: SegmentLedger; kernel: HarnessKernel } }
+  const revoke = vi.fn(() => catalog.write('set_enabled', { id: ref.id, expected_revision: ref.revision, enabled: false }))
+  if (phase === 'acquire') {
+    const acquire = segments.acquire.bind(segments)
+    vi.spyOn(segments, 'acquire').mockImplementation(async (...args) => {
+      const attempt = await acquire(...args)
+      if (args[2].resource === 'tool' && session.bodies.length === 2) revoke()
+      return attempt
+    })
+  } else {
+    const dispatch = kernel.dispatchOperation.bind(kernel)
+    vi.spyOn(kernel, 'dispatchOperation').mockImplementation((...args) => {
+      dispatch(...args)
+      if (session.bodies.length === 2) revoke()
+    })
+  }
+  const request = session.submit(session.task, '创建讲义')
+  await vi.waitFor(() => expect(session.status(session.task, request.request_id).run_state).toMatch(/blocked|failed|cancelled/), { timeout: 4000 })
+  expect(revoke).toHaveBeenCalledTimes(1)
+  expect(session.store().handle({ type: 'host.learning.materials', task_id: session.task })).toMatchObject({ materials: [] })
+})
+
+test('revoking automatic access before the answer prevents publication', async () => {
+  const actions: Step[] = [], session = fixture(actions), catalog = manager(session)
+  const ref = catalog.save({ trigger: 'both' })
+  actions.push([activate], () => {
+    catalog.save({ id: ref.id, expected_revision: ref.revision, trigger: 'manual' })
+    return [publishLesson]
+  })
+  const request = session.submit(session.task, '创建讲义')
+  await vi.waitFor(() => expect(session.status(session.task, request.request_id).run_state).toMatch(/blocked|failed|cancelled/), { timeout: 4000 })
+  expect(session.bodies).toHaveLength(2)
+  expect(session.store().handle({ type: 'host.learning.materials', task_id: session.task })).toMatchObject({ materials: [] })
+})
+
+test('skill details follow revisions, survive legacy edits and never authorize tools', async () => {
+  const session = fixture([], 'progressive'), catalog = manager(session)
+  const manifest = { name: 'original', license: 'MIT', metadata: { author: 'Ada' }, compatibility: 'Linux', 'allowed-tools': 'private-tool' }
+  const input = { operation_id: crypto.randomUUID(), display_name: '精读课', manifest }
+  const first = catalog.save(input)
+  expect(catalog.save(input)).toEqual(first)
+  expect(catalog.list({ query: '精读课' }).items).toMatchObject([{ ...first, name: 'deep-read', display_name: '精读课' }])
+  expect(catalog.list({ query: '/deep' }).items[0]).not.toHaveProperty('manifest')
+  const next = catalog.save({ id: first.id, expected_revision: first.revision })
+  const off = catalog.write('set_enabled', { id: first.id, expected_revision: next.revision, enabled: false })
+  expect(catalog.call('get', off)).toMatchObject({ manifest, display_name: '精读课', enabled: false })
+  const on = catalog.write('set_enabled', { id: first.id, expected_revision: off.revision, enabled: true })
+  const edited = catalog.save({ id: first.id, expected_revision: on.revision, display_name: '' })
+  expect(catalog.call('get', edited)).not.toHaveProperty('display_name')
+  expect(catalog.call('get', first)).toMatchObject({ manifest, display_name: '精读课' })
+  expect(() => catalog.save({ name: 'invalid', manifest: { name: 'other', metadata: { key: [] } } })).toThrow()
+  expect(JSON.stringify((await session.ask({ skill_refs: [edited] }))[0])).not.toContain('private-tool')
+  catalog.write('delete', { id: edited.id, expected_revision: edited.revision })
+  expect(() => catalog.call('get', first)).toThrow()
+})
 
 test('M5 binds one selected method with domain refs, rejects stale edits and revokes disabled methods', async () => {
   const session = fixture([], 'progressive'), catalog = manager(session)
@@ -206,7 +600,14 @@ test('M5 interleaved packages stay isolated, support paged Unicode and withhold 
   const instructions = '📝'.repeat(8192) + '正文'
   const first = catalog.save({ package_id: ids[0], instructions })
   expect(() => catalog.save({ package_id: ids[1] })).toThrow()
-  const second = catalog.save({ package_id: ids[1], name: 'another' })
+  const manifest = { name: 'original', 'allowed-tools': 'run_skill_script' }
+  const imported = catalog.save({ package_id: ids[1], name: 'another', manifest })
+  const second = catalog.save({ id: imported.id, expected_revision: imported.revision, name: 'another', display_name: '展示' })
+  expect(catalog.call('get', second)).toMatchObject({ package_id: ids[1], manifest, display_name: '展示' })
+  const pending = crypto.randomUUID()
+  await transfer(pending, { action: 'chunk', index: 0, body: 'YQ==' })
+  await transfer(pending, { action: 'discard' })
+  await expect(transfer(pending, { action: 'preview', count: 1, format: 'folder' })).rejects.toThrow()
   expect(catalog.call('get', first)).toMatchObject({ files: ['SKILL.md', `scripts/${ids[0]}.py`], next_offset: 8192 })
   expect(catalog.call('get', { ...first, offset: 8192 })).toMatchObject({ instructions: '正文', next_offset: null })
   expect(catalog.call('get', second)).toMatchObject({ files: ['SKILL.md', `scripts/${ids[1]}.py`] })

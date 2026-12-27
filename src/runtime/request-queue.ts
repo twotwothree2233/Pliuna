@@ -2,7 +2,7 @@ import type Database from 'better-sqlite3'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { skillPlan, skillPolicyKey } from './skills/registry'
-import { resolveSkills } from './skills/catalog'
+import { automaticCandidates, resolveSkills } from './skills/catalog'
 import defaults from '../shared/contracts/development-defaults.json'
 import { ContractError } from '../shared/validation'
 import { isMaterialRemoved, materialUnavailable } from './materials/removals'
@@ -279,6 +279,10 @@ export class RequestQueue {
       targetId:id,generation:1,engine:'harness',variant:ingress.variant,turnProtocol:ingress.turnProtocol,entry:learningWorkspaceWork})
      if(policy && policy!=='legacy' && !r.learning_feedback && (!r.reply_intent || r.reply_intent.kind==='edit_resend' && (inherited || workspace.skill_refs)))
       ingress.kernel.bind(run,skillPolicyKey,()=>skillPlan(policy,workspace.generate_quiz===true,selected.domains,effective.mode==='selected',workspace))
+     if(!workspace.skill && !workspace.skill_refs && !inherited && !r.learning_feedback && !guidance && !question && !r.reply_intent && r.text.trim()) {
+      const candidates=automaticCandidates(this.db)
+      if(candidates.length) ingress.kernel.bind(run,'auto-candidates:v1',()=>candidates)
+     }
      if(formPractice){
       const work=ingress.kernel.work(run.taskId,run.id).find(item=>item.key===learningWorkspaceWork) ?? fail('HARNESS_INPUT_INVALID')
       registerFormPractice(this.db,run,work.id,formPractice)

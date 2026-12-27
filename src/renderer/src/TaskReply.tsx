@@ -334,6 +334,9 @@ export function TaskReply({ snapshot, scroll, visible, locate, execution, tutori
       }}>
           {composer && parent && message.role === 'user' && <button type="button" className="conversation-reference" onClick={() => composer.locate(parent)}>{message.edit_parent_id ? translate("编辑自") : translate("引用")}：{byId.get(parent)?.text.slice(0, 42) || translate("查看原消息")}</button>}
           {message.skill_name && <span className="agent-skill-chip"><WorkspaceIcon name="sparkle" />/{message.skill_name}</span>}
+          {message.automatic_skill && <span className="agent-skill-chip" title={translate('我的技能')}><WorkspaceIcon name="sparkle" />
+            {translate('自动调用 /{0}', message.automatic_skill.name)}{message.automatic_skill.files > 0 && ` · ${translate('技能包 · {0} 个文件', message.automatic_skill.files)}`}
+          </span>}
           {(passages.length > 0 || !!message.practice_previews?.length || !!message.material_reference_names?.length || !!message.note_previews?.length) && <PassageList>
           {message.practice_previews?.map((text, index) => <div key={`practice-${index}`} className="passage-reference" aria-label={translate('练习引用')}>
             <span className="passage-chip" title={text}><WorkspaceIcon name="help" /><span>{text}</span></span>
