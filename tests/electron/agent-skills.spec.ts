@@ -8,6 +8,16 @@ import { closeSettings, openSettings } from '../helpers/settings-ui'
 import { hostMontyTarget } from '../../src/shared/native-targets.mjs'
 import { frame, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 
+async function respondToConfirm(page: Page, decision: 'accept' | 'dismiss', trigger: () => Promise<void>) {
+  await Promise.all([
+    page.waitForEvent('dialog', { timeout: 7000 }).then(async dialog => {
+      await dialog[decision]()
+      expect(dialog.type()).toBe('confirm')
+    }),
+    trigger(),
+  ])
+}
+
 test('desktop and Web manage the same skill without replacing a pinned draft', async () => {
   test.setTimeout(75000)
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-skill-sync-'))
@@ -60,8 +70,7 @@ test('desktop and Web manage the same skill without replacing a pinned draft', a
     await panel(web).getByRole('button', { name: '保存', exact: true }).click()
     await expect(panel(web).getByRole('alert')).toContainText('技能已更改')
     await expect(panel(web).getByLabel('技能指令')).toHaveValue('网页草稿')
-    web.once('dialog', dialog => dialog.accept())
-    await panel(web).getByRole('button', { name: '取消', exact: true }).click()
+    await respondToConfirm(web, 'accept', () => panel(web).getByRole('button', { name: '取消', exact: true }).click())
     const input = desktop.locator('#message')
     const pick = async () => {
       await input.fill(`问题/${name}`)
@@ -88,11 +97,9 @@ test('desktop and Web manage the same skill without replacing a pinned draft', a
     await refresh(desktop)
     await expect(stale).toBeVisible()
     const remove = panel(web).getByRole('button', { name: '删除', exact: true })
-    web.once('dialog', dialog => dialog.dismiss())
-    await remove.click()
+    await respondToConfirm(web, 'dismiss', () => remove.click())
     await expect(remove).toBeVisible()
-    web.once('dialog', dialog => dialog.accept())
-    await remove.click()
+    await respondToConfirm(web, 'accept', () => remove.click())
     await expect(panel(web).getByText(/还没有自定义技能/)).toBeVisible()
     let failList = true, writes = 0
     await web.route('**/_pliuna/request', route => {
@@ -155,18 +162,15 @@ test('Web can leave a skill save with a lost response and retry the original ope
     const unknown = settings.getByRole('alert').filter({ hasText: '保存结果未知' })
     await expect(unknown).toBeVisible()
     expect(committed).toBe(true)
-    page.once('dialog', dialog => dialog.dismiss())
-    await page.keyboard.press('Escape')
+    await expect(settings.getByRole('button', { name: '返回工作台' })).toBeEnabled()
+    await respondToConfirm(page, 'dismiss', () => page.keyboard.press('Escape'))
     await expect(instructions).toHaveValue('保留我的草稿')
-    page.once('dialog', dialog => dialog.accept())
-    await settings.getByRole('button', { name: '返回技能列表' }).click()
+    await respondToConfirm(page, 'accept', () => settings.getByRole('button', { name: '返回技能列表' }).click())
     await expect(instructions).toHaveCount(0)
-    page.once('dialog', dialog => dialog.accept())
-    await settings.getByRole('button', { name: '通用', exact: true }).click()
+    await respondToConfirm(page, 'accept', () => settings.getByRole('button', { name: '通用', exact: true }).click())
     await skills.click()
     await expect(unknown).toBeVisible()
-    page.once('dialog', dialog => dialog.accept())
-    await closeSettings(page)
+    await respondToConfirm(page, 'accept', () => closeSettings(page))
     await page.keyboard.press('ControlOrMeta+,')
     await expect(instructions).toHaveValue('保留我的草稿')
     expect(writes).toHaveLength(1)
@@ -227,6 +231,12 @@ for (const transport of ['desktop', 'web'] as const) test(`Agent skills: ${trans
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
     const input = page.locator('#message')
     const menu = page.getByRole('listbox', { name: '命令' })
+    async function reloadTask() {
+      await page.reload()
+      await expect(page.locator('.shell-crumb')).toContainText('技能测试')
+      await expect(page.locator('.shell-connection')).toHaveAttribute('title', /v\d+\./)
+      await expect(input).toBeEditable()
+    }
     async function command(name: string, value = `/${name}`) {
       await input.fill(value)
       await expect(menu.getByRole('option', { selected: true }).locator('b')).toHaveText(`/${name}`)
@@ -277,7 +287,7 @@ for (const transport of ['desktop', 'web'] as const) test(`Agent skills: ${trans
       { name: 'practice', description: '旧技能', instructions: 'PRIVATE_MIGRATED' },
       { name: 'broken', description: '损坏记录' },
     ])))
-    await page.reload()
+    await reloadTask()
     await command('skills')
     const manager = page.getByRole('dialog', { name: '应用设置' })
     await expect(manager.getByText('/practice-1', { exact: true })).toBeVisible()
@@ -294,7 +304,7 @@ for (const transport of ['desktop', 'web'] as const) test(`Agent skills: ${trans
     await manager.getByRole('button', { name: '清空筛选' }).click()
     await expect(toggle).toBeVisible()
     await page.evaluate(() => localStorage.removeItem('pliuna.agent-skills.v1'))
-    await page.reload()
+    await reloadTask()
     await input.fill('/')
     await expect(menu.locator('[id$="-socratic"]')).toBeVisible()
     await menu.locator('[id$="-skills"]').click()
@@ -311,8 +321,7 @@ for (const transport of ['desktop', 'web'] as const) test(`Agent skills: ${trans
     await (await chooser).setFiles(manifest)
     await expect(manager.getByText('MIT')).toBeVisible()
     await expect(manager.getByLabel('调用方式')).toHaveValue('manual')
-    page.once('dialog', dialog => dialog.accept())
-    await manager.getByRole('button', { name: '取消', exact: true }).click()
+    await respondToConfirm(page, 'accept', () => manager.getByRole('button', { name: '取消', exact: true }).click())
     await expect(manager.getByText('/deep-read')).toHaveCount(0)
     await manager.locator('input[accept]').setInputFiles({ ...manifest, buffer: Buffer.from('---\nname: practice-1\ndescription: 深度精读\nlicense: MIT\n---\n') })
     await expect(manager.getByText(/Pliuna 需要指令正文/)).toBeVisible()
@@ -331,13 +340,11 @@ for (const transport of ['desktop', 'web'] as const) test(`Agent skills: ${trans
     await manager.getByLabel('技能指令').fill('Should not overwrite')
     await manager.getByRole('button', { name: '保存' }).click()
     await expect(manager.getByRole('alert')).toContainText('已有同名技能')
-    page.once('dialog', dialog => dialog.dismiss())
-    await manager.getByRole('button', { name: '通用', exact: true }).click()
+    await respondToConfirm(page, 'dismiss', () => manager.getByRole('button', { name: '通用', exact: true }).click())
     await expect(manager.getByLabel('技能指令')).toHaveValue('Should not overwrite')
-    page.once('dialog', dialog => dialog.accept())
-    await page.keyboard.press('Escape')
+    await respondToConfirm(page, 'accept', () => page.keyboard.press('Escape'))
     await expect(manager).toHaveCount(0)
-    await page.reload()
+    await reloadTask()
     const question = '介绍条件概率'
     await command('deep-read', question + '/精读')
     const chip = page.getByRole('button', { name: '移除技能 /deep-read' })
@@ -439,7 +446,7 @@ for (const transport of ['desktop', 'web'] as const) test(`Agent skills: ${trans
     await manager.getByRole('button', { name: '确认导入' }).click()
     await expect(manager.getByText('/addition')).toBeVisible()
     expect(requests).toHaveLength(3)
-    await page.reload()
+    await reloadTask()
     await command('skills')
     await manager.getByRole('button', { name: '查看技能 /addition' }).click()
     await expect(manager.getByText('scripts/add.py', { exact: true })).toBeVisible()

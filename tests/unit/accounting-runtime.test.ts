@@ -137,7 +137,13 @@ it('validates malformed stage chains even beyond the former inline window',()=>{
  expect(()=>page(result.next_cursor)).toThrow('inconsistent')
 })
 it('keeps a 1000-request ledger page and the Run summary bounded',()=>{
- const l=lease();db.transaction(()=>{for(let n=0;n<1000;n++){const emit=requestAccounting(l,[],undefined,1024,'main');emit('reserved');emit('dispatched');emit('completed',{prompt_tokens:1,completion_tokens:1})}})()
+ const ledgerLease = lease()
+ store['db'].transaction(() => {
+  for (let index = 0; index < 1000; index++) {
+   const emit = requestAccounting(ledgerLease, [], undefined, 1024, 'main')
+   emit('reserved'); emit('dispatched'); emit('completed', { prompt_tokens: 1, completion_tokens: 1 })
+  }
+ })()
  const start=realPerformance.now(),result=page(),elapsed=realPerformance.now()-start
  expect(result.requests).toHaveLength(20);expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThan(32768)
  expect(summary()).toMatchObject({dispatched_requests:1000,reported_requests:1000,input_tokens:1000,output_tokens:1000})

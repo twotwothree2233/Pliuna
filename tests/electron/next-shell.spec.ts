@@ -143,6 +143,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     }
     await command('存储与恢复')
     await expect(page.getByRole('button', { name: '存储与恢复', exact: true })).toHaveAttribute('aria-current', 'page')
+    await expect(page.locator('.storage-settings-content').getByRole('status').filter({ hasText: '已知占用' })).toBeVisible()
     await page.getByRole('button', { name: /返回工作台/ }).click()
     await expect(page.getByRole('dialog', { name: '应用设置' })).toBeHidden()
     await expect(page.locator('#tab-flow')).toHaveCount(0)
