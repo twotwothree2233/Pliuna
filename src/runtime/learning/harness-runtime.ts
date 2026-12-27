@@ -2,6 +2,7 @@ import type Database from 'better-sqlite3'
 import { activeThread, versionBase } from '../runner/conversation-query'
 import type { ContextBindingV2, ThreadContext } from '../runner/thread-context'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import type { FlowDetail,FlowResult } from '../../shared/execution-flow'
 import { parseContentMarkup,structuredTitleKey } from '../../shared/formatted-content'
 import { diagnosticContext,issue,type InputDiagnostic } from '../../shared/input-diagnostic'
@@ -1755,6 +1756,12 @@ export class LearningHarnessRuntime {
           const catalogChanged = new Error('Refresh skill discovery before dispatch.')
           let authorization = automatic?.authorization()
           let history = authorizedTranscript(messages, replayTools, false, accessChecks)
+          const legacyTranscript = (previous: string) => {
+            const validateReplay = authorization?.legacyPage(previous)
+            if (!validateReplay) return
+            return authorizedTranscript(messages, replayTools.map(tool => tool.definition.function.name === 'list_user_skills'
+              ? { ...tool, validateReplay } : tool))
+          }
           const refreshDiscovery = () => {
             const current = automatic?.authorization()
             if (current?.catalog === authorization?.catalog) return
@@ -1777,7 +1784,7 @@ export class LearningHarnessRuntime {
             }) } : undefined
             const handoffs = replies.filter(reply => reply.acceptedRound === null && (reply.kind !== 'learning.clarification' || reply.state === 'answered')).map(reply => reply.id)
             const data = prefix ? { role: 'user' as const, content: JSON.stringify({ ...JSON.parse(inputContext?.content ?? '{}'), interrupted_answer: prefix }) } : inputContext
-            const frame = prior && workPrefix(this.db,prior,history,reset,messages,authorization?.preview)
+            const frame = prior && workPrefix(this.db,prior,history,reset,messages,authorization?.preview,legacyTranscript)
             const render = (bound: ChatMessage | undefined) => {
               const view = (projection:typeof prior, tail:ChatMessage[]) => context.messages(tail,tools,bound,minimum,resumedInput,execution.skills,projection)
               return frame ? frame.build(view,summary,boundary) : { messages:view(prior,history), count:0, save:undefined }
@@ -1802,7 +1809,9 @@ export class LearningHarnessRuntime {
           }
           const acquire = (estimatedInput: number) => this.segments.acquire(run, work, { resource:'model', leaseMs:modelLeaseMs,
             estimatedInput, maxOutput:lease.config.max_output_tokens }, signal)
+          let completedSummary: { source: ChatMessage[]; text: string } | undefined
           const summarize = async (input: ChatMessage[], source: ChatMessage[], plan = continuousCapacity(lease.config,input,undefined,meter?.anchor,[attempted[0]!,...source]), prefix = [attempted[0]!,...source]) => {
+            if (completedSummary && isDeepStrictEqual(completedSummary.source, source)) return completedSummary.text
             let reuse = false
             if ((lease.config.protocol ?? 'openai') === 'openai' && rejectedBytes === Infinity && prefix.length) {
               const checkpoint = checkpointMessages(prefix)
@@ -1826,7 +1835,10 @@ export class LearningHarnessRuntime {
               usage = result.usage
               this.segments.qualify(run,work,attempt)
               live.signal.throwIfAborted()
-              if (result.finish === 'stop' && !result.calls.length) return result.text
+              if (result.finish === 'stop' && !result.calls.length) {
+                if (automatic && result.text.trim()) completedSummary = { source, text: result.text }
+                return result.text
+              }
             } catch (error) {
               if (!(error instanceof ModelError)) throw error
               usage = error.usage
@@ -1875,8 +1887,9 @@ export class LearningHarnessRuntime {
                     const batch = earlier && earlier.end < pending.end && !planFor(compose(minimum,prior,earlier.handoff(''),earlier.end).messages).needsCompaction
                       ? earlier : pending
                     const summaryPlan = workSummaryCapacity(lease.config,batch.input,composed.messages,anchor)
-                    const end = composed.messages.lastIndexOf(batch.source.at(-1)!)
-                    const raw = await summarize(batch.input,batch.source,summaryPlan,automatic ? [] : composed.messages.slice(0,end+1))
+                    const prefix = automatic ? [composed.messages[0]!, ...batch.source]
+                      : composed.messages.slice(0,composed.messages.lastIndexOf(batch.source.at(-1)!)+1)
+                    const raw = await summarize(batch.input,batch.source,summaryPlan,prefix)
                     validate()
                     if (!raw?.trim()) throw rejectedContext(lease.config,batch.input,undefined,'summary-install')
                     const compact = compose(minimum,prior,batch.handoff(raw),batch.end)

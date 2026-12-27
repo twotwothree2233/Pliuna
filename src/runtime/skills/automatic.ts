@@ -22,7 +22,18 @@ export function automaticSkills(db: Database.Database, kernel: HarnessKernel, ru
   const current = (ref: SkillRef) => !!allowed.get(ref.id, ref.revision)
   function authorization() {
     const catalog = candidates.map(ref => current(ref) ? '1' : '0').join('')
-    return { catalog, preview: catalog.slice(0, pageSize) }
+    function legacyPage(previous: string): HarnessTool['validateReplay'] {
+      if (previous.length !== catalog.length || previous === catalog || !previous.includes('0') ||
+        candidates.some((_, index) => previous[index] === '0' && catalog[index] === '1')) return
+      return (input, receipt) => {
+        const offset = Number(input.offset ?? 0)
+        const names = candidates.slice(offset, offset + pageSize)
+          .filter((_, index) => previous[offset + index] === '1').map(item => item.name)
+        const page = receipt as { items?: { name: string }[] } | undefined
+        if (!isDeepStrictEqual(names, page?.items?.map(item => item.name))) unavailable()
+      }
+    }
+    return { catalog, preview: catalog.slice(0, pageSize), legacyPage }
   }
   function check() {
     if (selected && !current(selected)) unavailable()

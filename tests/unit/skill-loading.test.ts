@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -310,6 +311,114 @@ test('discards a handoff that covered a revoked discovery receipt', async () => 
   const bodies = await session.ask()
   expect(bodies[3]!.messages[1]?.content).toContain('REVOKED_HANDOFF')
   expect(JSON.stringify(bodies[4])).not.toMatch(/REVOKED_DESCRIPTION|REVOKED_HANDOFF/)
+})
+
+function legacyWorkPrefix(session: ReturnType<typeof fixture>, authorization: string, mismatch = false) {
+  const { db } = session.store() as unknown as { db: Database.Database }
+  const row = db.prepare('SELECT snapshot_id,body FROM work_context_prefix').get() as { snapshot_id: string; body: string }
+  const { cursor, summary, sent, identity, transcript, frames, latest } = JSON.parse(row.body)
+  const body = JSON.stringify({ authorization, cursor, summary, sent, identity, transcript: mismatch ? '0'.repeat(64) : transcript, frames, latest })
+  const checksum = createHash('sha256').update(JSON.stringify([row.snapshot_id, body])).digest('hex')
+  db.prepare('UPDATE work_context_prefix SET body=?,checksum=? WHERE snapshot_id=?').run(body, checksum, row.snapshot_id)
+}
+
+const summaryReply = (content: string) => new Response(frame({ content }) + frame({}, 'stop') + 'data: [DONE]\n\n',
+  { headers: { 'content-type': 'text/event-stream' } })
+const contextRejected = () => Response.json({ error: { code: 'context_length_exceeded' } }, { status: 400 })
+
+test('compacts quote-heavy discovery pages without double-encoding tool receipts or sending the skill preview', async () => {
+  const pages = Array.from({ length: 7 }, (_, index) => ({ name: 'list_user_skills', args: { offset: index * 4 } }))
+  const session = fixture([pages, () => summaryReply('PAGES_HANDOFF')], 'progressive', 24000, true)
+  const catalog = manager(session)
+  for (let index = 0; index < 28; index++) catalog.save({ name: `json-${index}`, trigger: 'auto',
+    description: 'Use for JSON examples like ' + '["a","b"],'.repeat(99) })
+  const { learningHarness: { models } } = session.store() as unknown as { learningHarness: { models: ModelService } }
+  const request = models.request.bind(models)
+  vi.spyOn(models, 'request').mockImplementationOnce(async (...args) => ({
+    ...await request(...args), usage: { prompt_tokens: 5500, completion_tokens: 100 },
+  }))
+  const bodies = await session.ask()
+  expect(bodies).toHaveLength(3)
+  expect(bodies[1]!.messages.filter(message => message.role === 'tool')).toHaveLength(pages.length)
+  expect(bodies[1]!.messages.some(message => message.content?.startsWith('{"available_skills":'))).toBe(false)
+  expect(bodies[2]!.messages[1]?.content).toContain('PAGES_HANDOFF')
+})
+
+test('does not bill a second summary when an unseen candidate changes during compaction', async () => {
+  const steps: Step[] = [[combined], [reference], contextRejected]
+  const session = fixture(steps, 'progressive', 48000, true), catalog = manager(session)
+  for (let index = 0; index < 4; index++) catalog.save({ name: `first-${index}`, trigger: 'auto' })
+  const late = catalog.save({ name: 'paged', trigger: 'auto' })
+  steps.push(() => {
+    catalog.write('delete', { id: late.id, expected_revision: late.revision })
+    return summaryReply('PAID_HANDOFF')
+  })
+  const bodies = await session.ask()
+  expect(bodies.filter(body => body.messages.some(message => message.content?.includes('CONTEXT CHECKPOINT COMPACTION')))).toHaveLength(1)
+  expect(bodies.at(-1)!.messages[1]?.content).toContain('PAID_HANDOFF')
+})
+
+test('regenerates an in-flight summary if a covered discovery page changes', async () => {
+  const steps: Step[] = [[0, 4].map(offset => ({ name: 'list_user_skills', args: { offset } }))]
+  const session = fixture(steps, 'progressive', 48000, true), catalog = manager(session)
+  const { learningHarness: { models } } = session.store() as unknown as { learningHarness: { models: ModelService } }
+  const request = models.request.bind(models)
+  vi.spyOn(models, 'request').mockImplementationOnce(async (...args) => ({
+    ...await request(...args), usage: { prompt_tokens: 43200, completion_tokens: 100 },
+  }))
+  for (let index = 0; index < 4; index++) catalog.save({ name: `first-${index}`, trigger: 'auto', description: 'x'.repeat(500) })
+  const late = catalog.save({ name: 'paged', trigger: 'auto', description: 'REVOKED_PAGE' })
+  steps.push(() => {
+    catalog.write('delete', { id: late.id, expected_revision: late.revision })
+    return summaryReply('STALE_HANDOFF')
+  }, () => summaryReply('FRESH_HANDOFF'))
+  const bodies = await session.ask()
+  expect(JSON.stringify(bodies[1])).toContain('REVOKED_PAGE')
+  expect(JSON.stringify(bodies.slice(2))).not.toMatch(/REVOKED_PAGE|STALE_HANDOFF/)
+  expect(bodies[3]!.messages[1]?.content).toContain('FRESH_HANDOFF')
+})
+
+for (const mismatch of [false, true]) test(`checks a legacy redacted prefix after a second discovery page is revoked (mismatch=${mismatch})`, async () => {
+  const steps: Step[] = [[0, 4].map(offset => ({ name: 'list_user_skills', args: { offset } }))]
+  const session = fixture(steps, 'legacy', 48000, true), catalog = manager(session)
+  const first = catalog.save({ trigger: 'auto', description: 'FIRST_REVOKED' })
+  for (let index = 0; index < 3; index++) catalog.save({ name: `other-${index}`, trigger: 'auto' })
+  const late = catalog.save({ name: 'paged', trigger: 'auto', description: 'LATE_REVOKED' })
+  steps.push(() => {
+    catalog.write('delete', { id: first.id, expected_revision: first.revision })
+    return [query]
+  }, () => {
+    legacyWorkPrefix(session, '01111', mismatch)
+    catalog.write('delete', { id: late.id, expected_revision: late.revision })
+    return [list]
+  })
+  if (mismatch) {
+    const request = session.submit(session.task, '解释特征值')
+    await vi.waitFor(() => expect(session.status(session.task, request.request_id)).toMatchObject({ run_reason: 'LEARNING_HISTORY_PREFIX_CHANGED' }))
+    expect(session.bodies).toHaveLength(3)
+    return
+  }
+  const bodies = await session.ask()
+  expect(JSON.stringify(bodies[2])).not.toContain('FIRST_REVOKED')
+  expect(JSON.stringify(bodies[2])).toContain('LATE_REVOKED')
+  expect(JSON.stringify(bodies[3])).not.toMatch(/FIRST_REVOKED|LATE_REVOKED/)
+})
+
+test('does not promote a legacy summary to a verified handoff by compacting it again', async () => {
+  const steps: Step[] = [[combined], [reference], contextRejected, () => summaryReply('LEGACY_DESCRIPTION')]
+  const session = fixture(steps, 'progressive', 48000, true), catalog = manager(session)
+  const other = catalog.save({ trigger: 'auto', description: 'LEGACY_DESCRIPTION' })
+  steps.push(() => {
+    legacyWorkPrefix(session, '1')
+    return [reference]
+  }, contextRejected, () => summaryReply('INHERITED_DESCRIPTION'), () => {
+    catalog.write('delete', { id: other.id, expected_revision: other.revision })
+    return [query]
+  })
+  const bodies = await session.ask()
+  expect(JSON.stringify(bodies[6])).toContain('LEGACY_DESCRIPTION')
+  expect(bodies[7]!.messages[1]?.content).toContain('INHERITED_DESCRIPTION')
+  expect(JSON.stringify(bodies[8])).not.toMatch(/LEGACY_DESCRIPTION|INHERITED_DESCRIPTION/)
 })
 
 test('only messages delivered after activation carry the automatic skill badge', async () => {

@@ -51,7 +51,7 @@ function project(history: History, covered: number, content: string): History {
 
 type WorkPrefix = {
   authorization?: string
-  coveredTranscript?: string
+  verifiedSummaryTranscript?: string
   originalTranscript?: string
   cursor: number; summary?: string; sent: number; identity: string; transcript: string
   frames: { at: number; messages: ChatMessage[] }[]
@@ -62,7 +62,8 @@ function invalidPrefix(): never {
   throw new ContractError('LEARNING_HISTORY_PREFIX_CHANGED', '原始工作记录与已发送的上下文前缀不一致。')
 }
 
-export function workPrefix(db: Database.Database, prior: History, history: ChatMessage[], reset = false, original: readonly ChatMessage[] = history, authorization?: string) {
+export function workPrefix(db: Database.Database, prior: History, history: ChatMessage[], reset = false, original: readonly ChatMessage[] = history,
+  authorization?: string, legacyTranscript?: (previous: string) => ChatMessage[] | undefined) {
   const snapshot = prior.snapshot
   const row = snapshot ? db.prepare('SELECT body,checksum FROM work_context_prefix WHERE snapshot_id=?').get(snapshot) as {body:string;checksum:string} | undefined : undefined
   if (row && row.checksum !== digest([snapshot,row.body])) throw new ContractError('LEARNING_HISTORY_SNAPSHOT_INVALID','工作上下文快照校验失败。')
@@ -71,10 +72,13 @@ export function workPrefix(db: Database.Database, prior: History, history: ChatM
   if (saved && history.length < saved.sent) invalidPrefix()
   if (saved) {
     const changed = saved.transcript !== digest(history.slice(0,saved.sent))
-    if (changed && (saved.originalTranscript ?? saved.transcript) !== digest(original.slice(0,saved.sent))) invalidPrefix()
     const previousPreview = saved.authorization?.slice(0,authorization?.length)
-    if (changed || previousPreview !== authorization) {
-      if (saved.summary && saved.coveredTranscript === digest(history.slice(0,saved.cursor))) refreshFrames = true
+    if (changed && (saved.originalTranscript ?? saved.transcript) !== digest(original.slice(0,saved.sent))) {
+      const legacy = !saved.originalTranscript && saved.authorization && legacyTranscript?.(saved.authorization)
+      if (!legacy || digest(legacy.slice(0,saved.sent)) !== saved.transcript) invalidPrefix()
+      saved = undefined
+    } else if (changed || previousPreview !== authorization) {
+      if (saved.summary && saved.verifiedSummaryTranscript === digest(history.slice(0,saved.cursor))) refreshFrames = true
       else saved = undefined
     }
   }
@@ -103,7 +107,8 @@ export function workPrefix(db: Database.Database, prior: History, history: ChatM
     }
     messages.push(...history.slice(offset))
     const state: WorkPrefix = { authorization, cursor:boundary, summary:summary ?? previous?.summary, sent:history.length,
-      coveredTranscript: summary && authorization ? digest(history.slice(0,boundary)) : previous?.coveredTranscript,
+      verifiedSummaryTranscript: summary && authorization && (!saved?.summary || saved.verifiedSummaryTranscript)
+        ? digest(history.slice(0,boundary)) : previous?.verifiedSummaryTranscript,
       identity, transcript:digest(history), frames, latest }
     return { messages, count, save() {
       if (!snapshot) invalidPrefix()
