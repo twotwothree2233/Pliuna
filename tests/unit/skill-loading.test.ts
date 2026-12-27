@@ -344,6 +344,34 @@ test('compacts quote-heavy discovery pages without double-encoding tool receipts
   expect(bodies[2]!.messages[1]?.content).toContain('PAGES_HANDOFF')
 })
 
+for (const rejected of [false, true]) test(`retries an oversized structured skill checkpoint once without tools (fallback rejected=${rejected})`, async () => {
+  const session = fixture([[combined], [reference], contextRejected, rejected ? contextRejected : () => summaryReply('FALLBACK_HANDOFF')],
+    'progressive', 48000, true)
+  manager(session).save({ trigger: 'auto', description: 'PREVIEW_ONLY' })
+  const { learningHarness: { models } } = session.store() as unknown as { learningHarness: { models: ModelService } }
+  const request = models.request.bind(models)
+  vi.spyOn(models, 'request').mockImplementationOnce(request).mockImplementationOnce(async (...args) => ({
+    ...await request(...args), usage: { prompt_tokens: 43200, completion_tokens: 10 },
+  }))
+  if (rejected) {
+    const pending = session.submit(session.task, '解释特征值')
+    await vi.waitFor(() => expect(session.status(session.task, pending.request_id)).toMatchObject({ run_reason: 'CONTEXT_BUDGET_EXCEEDED' }))
+  } else {
+    const bodies = await session.ask()
+    expect(bodies[4]!.messages[1]?.content).toContain('FALLBACK_HANDOFF')
+  }
+  expect(session.bodies).toHaveLength(rejected ? 4 : 5)
+  const structured = session.bodies[2]!, fallback = session.bodies[3]!
+  expect(structured.tools.length).toBeGreaterThan(0)
+  expect(structured.messages.at(-1)?.content).toContain('CONTEXT CHECKPOINT COMPACTION')
+  expect(fallback.tools).toBeUndefined()
+  expect(fallback.messages).toEqual([
+    { role: 'system', content: structured.messages.at(-1)!.content },
+    { role: 'user', content: JSON.stringify(structured.messages.slice(1, -1)) },
+  ])
+  expect(JSON.stringify(fallback)).not.toContain('PREVIEW_ONLY')
+})
+
 test('does not bill a second summary when an unseen candidate changes during compaction', async () => {
   const steps: Step[] = [[combined], [reference], contextRejected]
   const session = fixture(steps, 'progressive', 48000, true), catalog = manager(session)

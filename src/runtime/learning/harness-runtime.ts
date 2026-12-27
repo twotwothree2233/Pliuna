@@ -1810,44 +1810,41 @@ export class LearningHarnessRuntime {
           const acquire = (estimatedInput: number) => this.segments.acquire(run, work, { resource:'model', leaseMs:modelLeaseMs,
             estimatedInput, maxOutput:lease.config.max_output_tokens }, signal)
           let completedSummary: { source: ChatMessage[]; text: string } | undefined
-          const summarize = async (input: ChatMessage[], source: ChatMessage[], plan = continuousCapacity(lease.config,input,undefined,meter?.anchor,[attempted[0]!,...source]), prefix = [attempted[0]!,...source]) => {
+          const summarize = async (standalone: ChatMessage[], source: ChatMessage[], standalonePlan = continuousCapacity(lease.config,standalone,undefined,meter?.anchor,[attempted[0]!,...source]), prefix = [attempted[0]!,...source]) => {
             if (completedSummary && isDeepStrictEqual(completedSummary.source, source)) return completedSummary.text
-            let reuse = false
+            const options = [{ input:standalone, plan:standalonePlan, reuse:false }]
             if ((lease.config.protocol ?? 'openai') === 'openai' && rejectedBytes === Infinity && prefix.length) {
               const checkpoint = checkpointMessages(prefix)
               const projected = planFor(checkpoint)
-              if (projected.fits) {
-                input = checkpoint
-                plan = projected
-                reuse = true
-              }
+              if (projected.fits) options.unshift({ input:checkpoint, plan:projected, reuse:true })
             }
-            if (!plan.fits || plan.input_bytes >= rejectedBytes) return
-            const attempt = await acquire(plan.estimated_input)
-            const live = this.segments.keepAlive(run,work,attempt,modelLeaseMs,signal)
-            const finishPreview = meter?.start('compacting')
-            let usage
-            try {
-              const result = await this.models.request(lease,run.taskId,input,reuse ? tools : undefined,live.signal,undefined,() => {
-                validate()
-                this.segments.dispatched(run,work,attempt)
-              },'summary',undefined,undefined,undefined,meter ? {prefixPartition:meter.key} : undefined)
-              usage = result.usage
-              this.segments.qualify(run,work,attempt)
-              live.signal.throwIfAborted()
-              if (result.finish === 'stop' && !result.calls.length) {
+            for (const { input, plan, reuse } of options) {
+              if (!plan.fits || plan.input_bytes >= rejectedBytes) return
+              const attempt = await acquire(plan.estimated_input)
+              const live = this.segments.keepAlive(run,work,attempt,modelLeaseMs,signal)
+              const finishPreview = meter?.start('compacting')
+              let usage
+              try {
+                const result = await this.models.request(lease,run.taskId,input,reuse ? tools : undefined,live.signal,undefined,() => {
+                  validate()
+                  this.segments.dispatched(run,work,attempt)
+                },'summary',undefined,undefined,undefined,meter ? {prefixPartition:meter.key} : undefined)
+                usage = result.usage
+                this.segments.qualify(run,work,attempt)
+                live.signal.throwIfAborted()
+                if (result.finish !== 'stop' || result.calls.length) return
                 if (automatic && result.text.trim()) completedSummary = { source, text: result.text }
                 return result.text
+              } catch (error) {
+                if (!(error instanceof ModelError)) throw error
+                usage = error.usage
+                if (error.code !== 'MODEL_CONTEXT_LENGTH_EXCEEDED') throw error
+              } finally {
+                finishPreview?.()
+                live.close()
+                if (this.db.open) this.segments.settle(attempt,usage && { input:usage.prompt_tokens, output:usage.completion_tokens })
+                this.threadContext?.measure(attempt.id,'summary',plan,usage?.prompt_tokens)
               }
-            } catch (error) {
-              if (!(error instanceof ModelError)) throw error
-              usage = error.usage
-              if (error.code !== 'MODEL_CONTEXT_LENGTH_EXCEEDED') throw error
-            } finally {
-              finishPreview?.()
-              live.close()
-              if (this.db.open) this.segments.settle(attempt,usage && { input:usage.prompt_tokens, output:usage.completion_tokens })
-              this.threadContext?.measure(attempt.id,'summary',plan,usage?.prompt_tokens)
             }
           }
           const send = async (minimum: boolean, estimated: ChatMessage[]) => {
