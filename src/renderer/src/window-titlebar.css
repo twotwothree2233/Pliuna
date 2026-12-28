@@ -1,7 +1,10 @@
 @media not (display-mode: fullscreen) {
-  .shell[data-mac-titlebar] {
+  body:has(.shell[data-mac-titlebar]) {
     --window-inset: env(titlebar-area-x, 92px);
     --window-height: max(52px, env(titlebar-area-height, 52px));
+  }
+
+  .shell[data-mac-titlebar] {
     --brand-height: 40px;
     --window-region: drag;
   }
@@ -78,6 +81,7 @@
   }
 
   @media (width < 900px) {
+    body:has(.shell[data-mac-titlebar]) .settings-navigation { margin-inline-start: var(--window-inset) }
     .shell[data-mac-titlebar] .shell-tabs { padding-inline-start: var(--window-inset) }
     .shell[data-mac-titlebar] .overview-title { padding-inline: 4px }
     .shell[data-mac-titlebar] .agent[data-expanded="true"] .shell-handle { height: var(--window-height) }

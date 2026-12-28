@@ -61,6 +61,22 @@ test('library keeps unknown progress, cancellation and retry on the matching row
     await expect(target).toContainText('已解析')
     await expect(ready).toContainText('已解析')
     expect(actions).toMatchObject([{ action: 'cancel', job_id: jobId }, { action: 'start', id: resourceId }, { action: 'retry_ocr', id: resourceId }])
+    state = 'running'
+    const navigation = page.getByRole('navigation', { name: '主导航' })
+    await navigation.getByRole('button', { name: '概览' }).click()
+    await page.getByRole('button', { name: '创建第一个任务' }).click()
+    await page.getByLabel('任务名称').fill('批量绑定')
+    await page.getByRole('button', { name: '创建任务', exact: true }).click()
+    await expect(page.getByRole('heading', { name: '还没有讲义' })).toBeVisible()
+    await navigation.getByRole('button', { name: '资料' }).click()
+    await expect(target).toContainText('处理中 · 提取文字')
+    await page.getByRole('button', { name: '批量管理' }).click()
+    await page.getByRole('button', { name: '本页全选' }).click()
+    await expect(page.getByRole('button', { name: '绑定 (1)', exact: true })).toBeEnabled()
+    state = 'done'
+    await expect(target).toContainText('已解析')
+    await page.getByRole('button', { name: '绑定 (2)', exact: true }).click()
+    for (const row of [ready, target]) await expect(row.getByRole('switch')).toBeChecked()
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
@@ -98,6 +114,11 @@ test('standalone import keeps a draft and blocks resubmission until checked afte
     await expect(text).toHaveValue('保留草稿并核对原件')
     await expect(save).toBeDisabled()
     await expect(page.getByRole('button', { name: /保留草稿并核对原件/ })).toHaveCount(1)
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '概览' }).click()
+    await page.getByRole('button', { name: '先导入资料' }).click()
+    await expect(text).toHaveValue('保留草稿并核对原件')
+    await expect(save).toBeDisabled()
+    await expect(page.getByRole('button', { name: '选择文件导入' })).toBeDisabled()
     await page.getByRole('button', { name: '已核对原结果，解除暂停' }).click()
     await expect(save).toBeEnabled()
   } finally {
@@ -264,6 +285,19 @@ test('library opens originals without a task or binding', async ({}, info) => {
     expect(inputs.at(-1)).toContain('末段要点')
     await open('其他.bin')
     await expect(reader).toContainText('暂不支持此格式的预览。')
+    await reader.getByRole('button', { name: '关闭' }).click()
+    const navigation = page.getByRole('navigation', { name: '主导航' })
+    await navigation.getByRole('button', { name: '概览' }).click()
+    await button('创建第一个任务').click()
+    await page.getByLabel('任务名称').fill('摘要失败后使用原件')
+    await button('创建任务').click()
+    await expect(page.getByRole('heading', { name: '还没有讲义' })).toBeVisible()
+    await navigation.getByRole('button', { name: '资料' }).click()
+    const parsed = page.getByRole('group', { name: '摘要测试.txt', exact: true })
+    await expect(parsed).toContainText('已解析')
+    await expect(parsed.getByRole('button', { name: '绑定并引用' })).toBeEnabled()
+    await parsed.getByRole('switch').click()
+    await expect(parsed.getByRole('switch')).toBeChecked()
   } finally { await upstream.close(); await app.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
@@ -300,6 +334,35 @@ test('library keeps selections across pages but not across filters', async () =>
     await expect(button('批量删除')).toBeDisabled()
     await page.keyboard.press('Escape')
     await expect(batch).toHaveCount(0)
+    const navigation = page.getByRole('navigation', { name: '主导航' })
+    await navigation.getByRole('button', { name: '概览' }).click()
+    await button('创建第一个任务').click()
+    await page.getByLabel('任务名称').fill('跨页绑定')
+    await button('创建任务').click()
+    await expect(page.getByRole('heading', { name: '还没有讲义' })).toBeVisible()
+    await app.evaluate(({ ipcMain }) => {
+      const handlers = (ipcMain as any)._invokeHandlers
+      const request = handlers.get('pliuna:request')
+      handlers.set('pliuna:request', async (event: unknown, input: { type: string; action: string }) => {
+        const result = await request(event, input)
+        if (input.type !== 'host.library' || !result.ok) return result
+        if (input.action === 'list') {
+          const first = result.data.items[0]
+          first.processing = 'running'
+          first.job = { ...first.job, state: 'running', completed: 1 }
+        }
+        if (input.action === 'get') await new Promise(resolve => setTimeout(resolve, 650))
+        return result
+      })
+    })
+    await navigation.getByRole('button', { name: '资料' }).click()
+    await expect(page.locator('.material-list-row')).toHaveCount(24)
+    await button('批量管理').click()
+    await page.locator('.material-list-row').first().getByRole('checkbox').click()
+    await expect(button('绑定 (0)')).toBeDisabled()
+    await button('下一页').click()
+    await expect(page.locator('.material-list-row')).toHaveCount(2)
+    await expect(button('绑定 (1)')).toBeEnabled()
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
 })
 

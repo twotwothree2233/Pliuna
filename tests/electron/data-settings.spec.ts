@@ -35,6 +35,18 @@ for (const transport of ['desktop','web']) test(`data settings on ${transport}`,
     expect(await page.locator('.settings-content').evaluate(node=>node.scrollWidth<=node.clientWidth+1)).toBe(true)
     await page.screenshot({path:info.outputPath('compact.png')})
     await page.setViewportSize({width:1320,height:820})
+    if (transport === 'web') {
+      const failures = new Set(['preview', 'confirm'])
+      await page.route('**/_pliuna/request', async route => {
+        const input = route.request().postDataJSON()
+        if (input.type !== 'host.messages.clear' || !failures.delete(input.action)) return route.continue()
+        await route.fulfill({ json: { ok: false, error: { code: 'UNKNOWN_RESULT', requestDispatch: 'unknown', message: 'lost reply' } } })
+      })
+      await button('预览清理').click()
+      await expect(page.locator('.data-result')).toContainText('UNKNOWN_RESULT')
+      await expect(button('已核对原结果，解除暂停')).toHaveCount(0)
+      await expect(button('预览清理')).toBeEnabled()
+    }
     await button('预览清理').click()
     await expect(button('确认清空对话')).toBeDisabled()
     await button('取消清理').click()
@@ -134,6 +146,13 @@ for (const transport of ['desktop','web']) test(`data settings on ${transport}`,
     await expect(page.getByRole('region',{name:'闪卡'}).locator('.flash-face')).toBeEnabled()
     await page.getByRole('navigation', { name: '主导航' }).getByText('学习',{exact:true}).click()
     await open();await button('预览清理').click();await button('确认清空对话').click()
+    if (transport === 'web') {
+      await expect(button('已核对原结果，解除暂停')).toBeVisible()
+      await expect(button('预览清理')).toBeDisabled()
+      await button('已核对原结果，解除暂停').click()
+      await button('预览清理').click()
+      await button('确认清空对话').click()
+    }
     await expect(page.getByText(/已清理独立对话/)).toBeVisible()
     await page.keyboard.press('Escape')
     await expect(page.locator('.agent')).not.toContainText(answer)

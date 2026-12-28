@@ -10,6 +10,10 @@ test('library links require an active task and a ready original; unbinding does 
   expect(bindingRestriction(item, 'task', true)).toBeUndefined()
   for (const processing of ['running', 'queued', 'failed', 'cancelled'] as const) {
     expect(bindingRestriction({ ...item, processing }, 'task', true)).toBeTruthy()
+    const job = { ...item.job!, state: processing, summary_model: 'model' }
+    expect(bindingRestriction({ ...item, processing, job }, 'task', true)).toBeUndefined()
+    expect(bindingRestriction({ ...item, processing, job: { ...job, completed: 3 } }, 'task', true)).toBeTruthy()
+    expect(bindingRestriction({ ...item, processing, job, accessible: false }, 'task', true)).toBe('原件不可访问')
   }
   expect(bindingRestriction({ ...item, job: undefined }, 'task', true)).toBe('未处理')
   expect(bindingRestriction({ ...item, accessible: false }, 'task', true)).toBe('原件不可访问')

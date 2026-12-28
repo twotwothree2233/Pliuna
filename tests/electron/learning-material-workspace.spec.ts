@@ -197,7 +197,7 @@ test('keeps published learning material in the center across desktop and two Web
     if (lastTurnMessage?.tool_call_id === 'read-withdrawal') {
       const { source_key } = JSON.parse(input).data
       return toolStream(response, 'publish_learning_material', { title: 'Withdrawable lesson', blocks: [
-        { kind: 'markdown', text: '## Restricted chapter\n\nThis should disappear on withdrawal.', source_keys: [source_key] },
+        { kind: 'markdown', text: 'Opening paragraph before the first heading.\n\n'.repeat(36) + '## Restricted chapter\n\nThis should disappear on withdrawal.', source_keys: [source_key] },
       ] }, '', 'publish-withdrawal')
     }
     if (input === 'Publish directory pagination examples') {
@@ -931,8 +931,18 @@ test('keeps published learning material in the center across desktop and two Web
     await lastDirectory.getByRole('button', { name: 'Restricted chapter', exact: true }).click()
     await expect(lastMain.getByRole('heading', { name: 'Restricted chapter' })).toBeFocused()
     await expect.poll(async () => callWeb({ type: 'host.learning.reading', task_id, action: 'view' })).toMatchObject({ block_id: 'block-1', section_key: expect.stringContaining('Restricted chapter') })
+    await lastMain.locator('.learning-scroll:visible').evaluate(area => {
+      area.dispatchEvent(new WheelEvent('wheel', { bubbles: true }))
+      area.scrollTop = 100
+    })
+    await expect(lastMain.getByRole('heading', { name: 'Restricted chapter' })).not.toBeInViewport()
+    await expect.poll(async () => {
+      const anchor = await callWeb<{ block_id?: string; section_key?: string }>({ type: 'host.learning.reading', task_id, action: 'view' })
+      return [anchor.block_id, anchor.section_key ?? null]
+    }).toEqual(['block-1', null])
     await lastDesktop.reload(); await openTask(lastDesktop)
     await expect(lastMain.getByRole('heading', { name: 'Restricted chapter' })).toBeVisible()
+    await expect(lastMain.getByText('Opening paragraph before the first heading.', { exact: true }).first()).toBeInViewport()
     const deliveries = async (id: string) => (await callWeb<FlowDetail>({ type: 'host.execution.flow', task_id, mode: 'locate', target: { kind: 'request', id } })).delivery.items
     const materials = async (id: string) => (await deliveries(id)).filter(item => item.result?.kind === 'material')
     expect(await materials(publishedForWithdrawal.request_id)).toHaveLength(1)

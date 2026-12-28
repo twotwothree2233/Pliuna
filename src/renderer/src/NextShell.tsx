@@ -15,6 +15,7 @@ import { OperationStatus } from './OperationStatus'
 import { ToastProvider } from './Toast'
 import { StudyHome } from './StudyHome'
 import { useStudySession } from './study-session'
+import { setDraftWorkspace } from './use-window-draft'
 import { StudyContext, type AgentCommand, type StudyDocument } from './StudyWorkspace'
 import { useSkills } from './agent-skills'
 import { TaskUsageAction } from './RequestUsage'
@@ -135,7 +136,10 @@ function useCapabilities(navigation: Navigation) {
     let current = true
     setCapabilities(previous => connected && (!snapshot || previous?.runtime_epoch === snapshot.runtime_epoch && previous.workspace_generation === snapshot.workspace_generation) ? previous : undefined)
     if (connected) void hostRequest<HostCapabilities>({ type: 'host.capabilities' }).then(result => {
-      if (current) setCapabilities(result.contract_version === 1 && (!snapshot || (snapshot.runtime_epoch === result.runtime_epoch && snapshot.workspace_generation === result.workspace_generation)) ? result : null)
+      if (!current) return
+      const valid = result.contract_version === 1 && (!snapshot || (snapshot.runtime_epoch === result.runtime_epoch && snapshot.workspace_generation === result.workspace_generation))
+      if (valid) setDraftWorkspace(result.workspace_generation)
+      setCapabilities(valid ? result : null)
     }).catch(() => { if (current) setCapabilities(null) })
     return () => { current = false }
   }, [connected, snapshot?.runtime_epoch, snapshot?.workspace_generation, navigation.settingsOpen])

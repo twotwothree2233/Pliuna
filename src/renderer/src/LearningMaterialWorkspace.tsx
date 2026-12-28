@@ -182,7 +182,11 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, quiz, writab
       const headings = sections.map(node => document.getElementById(learningSectionAnchor(taskId, documentId, node.blockId, node.key)))
         .filter((node): node is HTMLElement => !!node && area.contains(node) && !!node.getClientRects().length)
       const atEnd = area.scrollTop > 0 && area.scrollTop + area.clientHeight >= area.scrollHeight - 1
-      const heading = atEnd ? headings.at(-1) : headings.filter(node => node.getBoundingClientRect().top <= top + 12).at(-1) ?? headings[0]
+      let heading = atEnd ? headings.at(-1) : headings.filter(node => node.getBoundingClientRect().top <= top + 12).at(-1)
+      if (!heading && headings.length) {
+        const opening = area.querySelector('[data-learning-block]')?.firstElementChild
+        if (opening === headings[0] || opening?.firstElementChild === headings[0]) heading = headings[0]
+      }
       const block = heading?.closest<HTMLElement>('[data-learning-block]') ?? [...area.querySelectorAll<HTMLElement>('[data-learning-block]')].find(node => node.getBoundingClientRect().bottom > top)
       const next = { documentId, blockId: block?.dataset.learningBlock, sectionKey: heading?.dataset.learningSection }
       showPosition(next)

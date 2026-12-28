@@ -246,9 +246,10 @@ function Citations({ taskId, item }: { taskId: string; item: LibraryItem }) {
   </section>
 }
 
-type LibraryTarget = Pick<LibraryItem, 'id' | 'revision' | 'title' | 'bound' | 'accessible'> & { restricted?: boolean }
+type LibraryTarget = Pick<LibraryItem, 'id' | 'revision' | 'title'>
+type SelectedItem = LibraryTarget & { bound: boolean; restriction: ReturnType<typeof bindingRestriction> }
 type LibraryChange = 'bind' | 'unbind' | 'remove' | 'restore'
-type BatchRemoval = { item: LibraryTarget; preview: RemovalPreview }[]
+type BatchRemoval = { item: SelectedItem; preview: RemovalPreview }[]
 
 export function Library({ taskId, active, version, onGuide, onAsk, children, history, showingHistory, onBrowse, importActions }: Props & { children: ReactNode; importActions?: ReactNode }) {
   const workspace = useSubmissionWorkspace()
@@ -273,7 +274,7 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
   }
   const [summaryRun, setSummaryRun] = useState<{ id: string; previous: string; previousJobId?: string }>()
   const [removal, setRemoval] = useState<{ item: LibraryItem; preview: RemovalPreview }>()
-  const [selection, setSelection] = useState<Map<string, LibraryTarget>>()
+  const [selection, setSelection] = useState<Map<string, SelectedItem>>()
   const [batchRemoval, setBatchRemoval] = useState<BatchRemoval>()
   const [progress, setProgress] = useState<string>()
   const busy = singleBusy || progress !== undefined
@@ -282,8 +283,8 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
   const selectable = (item: LibraryItem) => !item.task_only && (!item.removed || item.accessible)
   const visible = page?.items.filter(selectable) ?? []
   const pageSelected = visible.length > 0 && visible.every(item => selection?.has(item.id))
-  const bindable = selected.filter(item => !item.bound && !item.restricted)
-  const bound = selected.filter(item => item.bound && !item.restricted)
+  const bindable = selected.filter(item => !item.bound && !item.restriction)
+  const bound = selected.filter(item => item.bound && !item.restriction)
   const batchSession = useRef(0)
   useEffect(() => {
     setSelection(undefined); setBatchRemoval(undefined); setProgress(undefined)
@@ -319,6 +320,34 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
     const timer = setTimeout(() => refresh(value => value + 1), 450)
     return () => clearTimeout(timer)
   }, [page, showingHistory])
+  const waitingIds = page && !busy ? selected.filter(item =>
+    item.restriction === '处理中' && !page.items.some(row => row.id === item.id)).map(item => item.id) : []
+  useEffect(() => {
+    if (!taskId || !waitingIds.length) return
+    let current = true
+    async function poll() {
+      const updates = new Map<string, SelectedItem>()
+      for (const id of waitingIds) {
+        if (!current) return
+        try {
+          const entry = selectionEntry(await getItem(id))
+          if (entry.restriction !== '处理中') updates.set(id, entry)
+        } catch (reason) {
+          if (current) setError(String(reason))
+        }
+      }
+      if (!current) return
+      if (updates.size) setSelection(previous => {
+        if (!previous) return previous
+        const next = new Map(previous)
+        for (const [id, entry] of updates) if (next.get(id)?.restriction === '处理中') next.set(id, entry)
+        return next
+      })
+      timer = setTimeout(poll, 450)
+    }
+    let timer = setTimeout(poll, 450)
+    return () => { current = false; clearTimeout(timer) }
+  }, [JSON.stringify(waitingIds), taskId, writable, generation, epoch])
   async function process(item: LibraryItem, action: 'cancel' | 'start' | 'retry_ocr' | 'summarize') {
     if (!writable || busy || processing.includes(item.id)) return
     setProcessing(previous => [...previous, item.id]); setError(''); setNotice('')
@@ -348,6 +377,14 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
         if (!current) return
         loadedKey.current = listKey
         setPage(result)
+        setSelection(previous => {
+          if (!previous) return previous
+          const next = new Map(previous)
+          for (const item of result.items) {
+            if (next.has(item.id)) next.set(item.id, selectionEntry(item))
+          }
+          return next
+        })
       }).catch(reason => {
         if (!current) return
         if (cursor && reason.code === 'INVALID_CURSOR') setCursor(undefined)
@@ -395,11 +432,17 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
     }
     finally { setBusy(false) }
   }
+  function getItem(id: string) {
+    return hostRequest<LibraryItem>({ ...base, task_id: taskId, action: 'get', id })
+  }
+  function selectionEntry(item: LibraryItem): SelectedItem {
+    const { id, title, revision, bound } = item
+    return { id, title, revision, bound, restriction: bindingRestriction(item, taskId, writable) }
+  }
   function selectItems(items: LibraryItem[], remove = false, next = new Map(selection)) {
     for (const item of items.filter(selectable)) {
-      const { id, title, revision, bound, accessible } = item
-      if (remove) next.delete(id)
-      else next.set(id,{ id, title, revision, bound, accessible, restricted: !!bindingRestriction(item, taskId, writable) })
+      if (remove) next.delete(item.id)
+      else next.set(item.id, selectionEntry(item))
     }
     return next
   }
@@ -409,7 +452,7 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
     setProgress('…'); setError(''); setNotice('')
     try {
       if (action === 'select') {
-        const all = new Map<string,LibraryTarget>()
+        const all = new Map<string,SelectedItem>()
         let next: string | undefined
         do {
           const result = await list(next,100)
@@ -421,10 +464,10 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
         setSelection(all)
         return
       }
-      const targets: { item: LibraryTarget; preview?: RemovalPreview }[] = action === 'remove' ? batchRemoval! :
+      const targets: { item: SelectedItem; preview?: RemovalPreview }[] = action === 'remove' ? batchRemoval! :
         (action === 'bind' ? bindable : action === 'unbind' ? bound : selected).map(item => ({ item }))
       const previews: BatchRemoval = []
-      const failures = new Map<string,LibraryTarget>()
+      const failures = new Map<string,SelectedItem>()
       let firstError = ''
       for (const [index,target] of targets.entries()) {
         const { item } = target
@@ -436,9 +479,18 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
           previews.push({item,preview})
           continue
         }
-        try { await writeItem(item,action,target.preview) }
-        catch (reason) {
-          failures.set(item.id,item)
+        let latest = item
+        try {
+          if (action === 'bind' || action === 'unbind') {
+            const updated = await getItem(item.id)
+            if (session !== batchSession.current) return
+            latest = selectionEntry(updated)
+            if (latest.restriction) throw new Error(translate(latest.restriction))
+            if (latest.bound !== item.bound || latest.revision !== item.revision) throw new Error(translate('资料状态已变化，请刷新后重试'))
+          }
+          await writeItem(item,action,target.preview)
+        } catch (reason) {
+          failures.set(item.id,latest)
           firstError ||= `${item.title}：${String(reason)}`
         }
       }

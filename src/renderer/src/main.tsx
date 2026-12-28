@@ -33,7 +33,7 @@ import { bindManagedBehaviors } from './managed-behaviors'
 import { ExportPanel } from './ExportPanel'
 import type { WorkspaceHandle } from './WorkspaceLayout'
 import { ApplicationSettings, type SettingsPage } from './ApplicationSettings'
-import { DataSettings } from './DataSettings'
+import { DataSettings, type DataWrite } from './DataSettings'
 import { ArchiveSettings } from './ArchiveSettings'
 import { readTaskPage } from './task-directory'
 import { WorkspaceIcon } from './WorkspaceIcon'
@@ -555,7 +555,7 @@ function App() {
       throw new Error(String(error) + (submitted ? translate("；只查询原恢复结果，不重新执行。") : translate("；本地输入保留。")))
     }
   }
-  async function workspaceArchive(preview_id?:string) {
+  async function workspaceArchive(preview_id: string | undefined, write: DataWrite) {
     const expected_workspace=await materialWrites.assertSettled(dirty.current)
     if (maintenance.current || replacing.current || submissions.current.size || busy) throw new Error(translate("正在提交或维护，请稍后重试"))
     maintenance.current={token:null,releases:[],restore:!!preview_id,epoch:snapshot?.runtime_epoch}; setBusy(true)
@@ -566,7 +566,7 @@ function App() {
       const token=state.reservation.token; maintenance.current.token=token
       for (const [,editor] of entries) await editor.save(token)
       if (dirty.current.size) throw new Error(translate("请先保存或处理冲突输入"))
-      const result=await request<{cancelled?:boolean;bytes:number}>(preview_id ? {type:'host.workspace.archive',action:'restore',preview_id,token,confirm_replace:true} : {type:'host.workspace.archive',action:'export',token})
+      const result=await write(request<{cancelled?:boolean;bytes:number}>(preview_id ? {type:'host.workspace.archive',action:'restore',preview_id,token,confirm_replace:true} : {type:'host.workspace.archive',action:'export',token}))
       if (result.cancelled) await request({type:'maintenance.cancel',token})
       else if (preview_id) await synchronizeRestoredWorkspace()
       releaseMaintenance(); return result

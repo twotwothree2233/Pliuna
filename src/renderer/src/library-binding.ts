@@ -11,6 +11,7 @@ export function bindingRestriction(item: LibraryItem, taskId: string, writable: 
   if (item.task_only || item.removed) return '不可绑定'
   if (item.bound) return undefined
   if (!item.accessible) return '原件不可访问'
+  if (item.job?.summary_model && item.job.completed >= 4) return undefined
   if (item.processing === 'queued' || item.processing === 'running') return '处理中'
   if (item.processing === 'failed') return '处理失败'
   if (item.processing === 'cancelled') return '已取消'
