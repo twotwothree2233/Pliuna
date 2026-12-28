@@ -192,7 +192,7 @@ export function AnnotationPanel({ article, highlight, fragment, title, task, hos
     } : null
     return () => { highlight.current = null }
   })
-  const announce = useUndoNotice<AnnotationChange>(JSON.stringify([task, document_id, version, writable, host.workspace_generation, host.runtime_epoch]),
+  const announce = useUndoNotice<AnnotationChange>(JSON.stringify([task, document_id, version, writable, host.workspace_generation, host.runtime_epoch]), pending,
     async action => !!await change(action, false, true))
   useEffect(() => {
     if (!undo?.undo_until) return

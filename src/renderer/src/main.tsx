@@ -529,11 +529,19 @@ function App() {
     releaseMaintenance()
   }
   async function synchronizeRestoredWorkspace() {
+    resetRestoredWorkspace()
+    await refreshRestoredWorkspace()
+  }
+  function resetRestoredWorkspace() {
     const unsent = [...composerDrafts.current.values(), text, title].filter(value => value.trim())
     setDetachedDrafts(old => [...new Set([...old, ...unsent])])
     composerDrafts.current.clear(); setComposerLinks(new Map()); selected.current = null; generation.current++; taskQueryGeneration.current++; resetViewPage(0)
     flushSync(() => { installSnapshot(null); setTaskQueue(null); setText(''); setTitle(''); setTab('surface'); setFlowRecord(null); setFlowContent(null); setFlowPractice(null); setFlowAnswer(null) })
-    dirty.current.clear(); submissions.current.clear(); await refresh(); await reloadModels()
+    dirty.current.clear(); submissions.current.clear()
+  }
+  async function refreshRestoredWorkspace() {
+    await refresh()
+    await reloadModels()
   }
   async function restoreRecovery(point: { id: string; created_at: string; database_sha256: string; task_ids: string[]; schema_version: number; app_version: string }) {
     const expected_workspace = await materialWrites.assertSettled(dirty.current)
@@ -568,7 +576,7 @@ function App() {
       if (dirty.current.size) throw new Error(translate("请先保存或处理冲突输入"))
       const result=await write(request<{cancelled?:boolean;bytes:number}>(preview_id ? {type:'host.workspace.archive',action:'restore',preview_id,token,confirm_replace:true} : {type:'host.workspace.archive',action:'export',token}))
       if (result.cancelled) await request({type:'maintenance.cancel',token})
-      else if (preview_id) await synchronizeRestoredWorkspace()
+      else if (preview_id) resetRestoredWorkspace()
       releaseMaintenance(); return result
     } catch (error) {
       try { await queryMaintenance() } catch { setMaintenanceUnknown(true); setBusy(false) }
@@ -1419,7 +1427,7 @@ function App() {
         </select>
         {!snapshot && <button disabled={busy} onClick={newTask}>{translate("新建任务")}</button>}
       </>} />}
-      data={<DataSettings archive={workspaceArchive} busy={setSettingsBusy} refresh={refresh} maintenance={()=>setSettingsPage('storage')}/>}
+      data={<DataSettings archive={workspaceArchive} busy={setSettingsBusy} refresh={refresh} refreshRestored={refreshRestoredWorkspace} maintenance={()=>setSettingsPage('storage')}/>}
       archive={<ArchiveSettings locked={settingsBusy || busy || Boolean(maintenance.current)} onBusy={setSettingsBusy} onRestored={() => { setOrganizationFeedback(null); void refreshTasks().catch(error => setError(String(error))) }} />}
       storage={<StorageStatus embedded onBusy={setSettingsBusy} createRecovery={createRecovery} restoreRecovery={restoreRecovery} collectStaging={collectStaging} retireReplica={retireReplica} collectResource={collectResource} close={() => { if (!maintenance.current) setSettingsOpen(false) }} />}
     />}

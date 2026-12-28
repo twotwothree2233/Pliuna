@@ -54,3 +54,26 @@ test('expired and dismissed actions do not run or survive a context change', asy
   expect(action.run).not.toHaveBeenCalled()
   expect(vi.getTimerCount()).toBe(0)
 })
+
+test('modal time does not consume the undo window or extend a server deadline', async () => {
+  const queue = createToastQueue()
+  const action = { label: 'Undo', run: vi.fn() }
+  queue.notify({ message: 'before', action })
+  const id = queue.snapshot()[0]!.id
+  vi.advanceTimersByTime(1200)
+  queue.pauseActions(true)
+  queue.notify({ message: 'during', action })
+  queue.notify({ message: 'deadline', action: { ...action, until: Date.now() + 1000 } })
+  vi.advanceTimersByTime(6000)
+  expect(queue.snapshot().map(item => item.message)).toEqual(['before', 'during'])
+  await queue.perform(id)
+  expect(action.run).not.toHaveBeenCalled()
+  queue.pauseActions(false)
+  vi.advanceTimersByTime(3799)
+  expect(queue.snapshot()).toHaveLength(2)
+  vi.advanceTimersByTime(1)
+  expect(queue.snapshot().map(item => item.message)).toEqual(['during'])
+  await queue.perform(queue.snapshot()[0]!.id)
+  expect(action.run).toHaveBeenCalledTimes(1)
+  expect(vi.getTimerCount()).toBe(0)
+})

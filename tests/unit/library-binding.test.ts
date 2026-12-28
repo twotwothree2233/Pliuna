@@ -1,10 +1,18 @@
 import { expect, test } from 'vitest'
-import type { LibraryItem } from '../../src/shared/library'
-import { bindingRestriction } from '../../src/renderer/src/library-binding'
+import { unsupportedTextExtraction, type LibraryItem } from '../../src/shared/library'
+import { bindingRestriction, playableMaterial } from '../../src/renderer/src/library-binding'
 
 test.each(['recording.wav', 'lecture.mp4'])('playable original %s does not require text extraction', title => {
-  const item = { title, media_type: 'application/octet-stream', accessible: true, processing: 'failed', job: { completed: 1 } } as LibraryItem
+  const item = { title, media_type: 'application/octet-stream', accessible: true, processing: 'failed', job: { completed: 1, error: unsupportedTextExtraction } } as LibraryItem
   expect(bindingRestriction(item, 'task', true)).toBeUndefined()
+  expect(bindingRestriction({ ...item, title: 'notes.bin' }, 'task', true)).toBe('处理失败')
+  expect(bindingRestriction({ ...item, job: { ...item.job!, completed: 0 } }, 'task', true)).toBe('处理失败')
+  for (const completed of [0, 1]) {
+    const corrupted = { ...item, job: { ...item.job!, completed, error: '原件不可读或校验失败，请重新导入' } }
+    expect(playableMaterial(corrupted)).toBe(false)
+    expect(bindingRestriction(corrupted, 'task', true)).toBe('处理失败')
+    expect(bindingRestriction({ ...corrupted, bound: true }, 'task', true)).toBeUndefined()
+  }
   expect(bindingRestriction(item, '', true)).toBe('未选择任务')
   expect(bindingRestriction(item, 'task', false)).toBe('任务只读')
   expect(bindingRestriction({ ...item, accessible: false }, 'task', true)).toBe('原件不可访问')
@@ -12,6 +20,9 @@ test.each(['recording.wav', 'lecture.mp4'])('playable original %s does not requi
   expect(bindingRestriction({ ...item, task_only: true }, 'task', true)).toBe('不可绑定')
   expect(bindingRestriction({ ...item, processing: 'running' }, 'task', true)).toBe('处理中')
   expect(bindingRestriction({ ...item, processing: 'cancelled' }, 'task', true)).toBe('已取消')
+  for (const state of ['queued', 'running', 'cancelled'] as const) {
+    expect(playableMaterial({ ...item, processing: state, job: { ...item.job!, state, completed: 0, error: null } })).toBe(false)
+  }
 })
 
 test('library links require an active task and a ready original; unbinding does not require a usable original', () => {

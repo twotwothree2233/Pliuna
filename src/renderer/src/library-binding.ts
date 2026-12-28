@@ -1,7 +1,9 @@
-import type { LibraryItem } from '../../shared/library'
+import { unsupportedTextExtraction, type LibraryItem } from '../../shared/library'
 import { libraryPreviewType } from '../../shared/material-formats'
 
 export function playableMaterial(item: LibraryItem) {
+  if (item.processing === 'queued' || item.processing === 'running' || item.processing === 'cancelled') return false
+  if (item.processing === 'failed' && (item.job?.completed !== 1 || item.job.error !== unsupportedTextExtraction)) return false
   return /^(audio|video)\//.test(libraryPreviewType(item.title, item.media_type) ?? '')
 }
 

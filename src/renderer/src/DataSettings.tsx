@@ -13,7 +13,7 @@ type Inspection = {id:string;phase:string;result?:Measurement}
 type Backup = {cancelled:true} | {cancelled?:false;preview_id:string;requires_disconnect:boolean}
 type History = {preview_id:string;counts:{tasks:number;messages:number};retained_dependencies:number;expires_at:string}
 export type DataWrite = <Result>(operation: Promise<Result>) => Promise<Result>
-type Props = {archive(preview:string | undefined, write:DataWrite):Promise<{cancelled?:boolean;bytes:number}>;busy(value:boolean):void;refresh():Promise<void>;maintenance():void}
+type Props = {archive(preview:string | undefined, write:DataWrite):Promise<{cancelled?:boolean;bytes:number}>;busy(value:boolean):void;refresh():Promise<void>;refreshRestored():Promise<void>;maintenance():void}
 
 function size(bytes?:number) {
   if (bytes===undefined) return translate("未知")
@@ -50,27 +50,30 @@ function DiskUsage() {
   </section>
 }
 
-export function DataSettings({archive,busy,refresh,maintenance}:Props) {
+export function DataSettings({archive,busy,refresh,refreshRestored,maintenance}:Props) {
   const host=useContext(StudyContext)?.capabilities, web=window.pliuna.transport==='web'
   const [history,setHistory]=useState<History>()
   const [status,setStatus]=useState(''), [pending,setPending]=useState(false), [revision,reload]=useState(0)
   const [failed, setFailed] = useState(false)
   const [unconfirmed, setUnconfirmed] = useWorkspaceDraft(host?.workspace_generation ?? '', 'data-unconfirmed', '')
-  const [refreshError, setRefreshError] = useState('')
+  const [refreshError, setRefreshError] = useState<{ operation: 'clear' | 'restore'; message: string }>()
   const phase = useBusyPhase(pending)
   const notify = useToast()
   function completed(message: string) {
     notify({ message: translate('数据操作已完成'), target: 'data-settings' })
     return message
   }
-  async function refreshAfterClear() {
-    try { await refresh() }
-    catch (error) { setRefreshError(translate('清理已完成，但刷新失败：{0}', String(error))) }
-    return translate("已清理独立对话历史，学习数据和执行记录已保留。")
+  async function refreshAfter(operation: 'clear' | 'restore') {
+    const restored = operation === 'restore'
+    try { await (restored ? refreshRestored() : refresh()) }
+    catch (error) {
+      setRefreshError({ operation, message: translate(restored ? '恢复已完成，但刷新失败：{0}' : '清理已完成，但刷新失败：{0}', String(error)) })
+    }
+    return restored ? translate('已恢复备份，原数据可从存储与恢复中回退。') : translate("已清理独立对话历史，学习数据和执行记录已保留。")
   }
   async function run(work:(write: DataWrite)=>Promise<string>) {
     if (pending || unconfirmed) return
-    setRefreshError('')
+    setRefreshError(undefined)
     busy(true);setPending(true);setStatus('');setFailed(false);setHistory(undefined)
     let uncertain = false
     const write: DataWrite = async operation => {
@@ -108,19 +111,19 @@ export function DataSettings({archive,busy,refresh,maintenance}:Props) {
           const result = await archive(backup.preview_id, write)
           if (result.cancelled) return translate('已取消选择。')
           reload(revision+1)
-          return completed(translate('已恢复备份，原数据可从存储与恢复中回退。'))
+          return completed(await refreshAfter('restore'))
         })}>{translate('选择 ZIP 并恢复')}</button></div>
       <div><div><b>{translate("清空对话历史")}</b><small>{translate("仅移除独立侧栏对话及其上下文。保留任务、讲义、作答、卡片、来源与执行记录，不是物理擦除。")}</small></div>
         <button className="danger" disabled={!host?.features.some(item=>item.id==='host.messages.clear' && item.available)} onClick={()=>void run(async()=>{setHistory(await hostRequest<History>({type:'host.messages.clear',action:'preview',scope:'workspace'}));return ''})}>{translate("预览清理")}</button></div>
       {history && host && <section><p>{translate("涉及")} {history.counts.tasks} {translate("个任务，移除")} {history.counts.messages} {translate("条消息，保留")} {history.retained_dependencies} {translate("条关联消息。预览有效至")} {new Date(history.expires_at).toLocaleTimeString()}{translate("。如需回退，请先创建恢复点。")}</p>
         <button disabled={!history.counts.messages} className="danger" onClick={()=>void run(async write=>{
           await write(hostRequest({type:'host.messages.clear',action:'confirm',preview_id:history.preview_id,confirm:true,...studyKey(host)}))
-          return completed(await refreshAfterClear())
+          return completed(await refreshAfter('clear'))
         })}>{translate("确认清空对话")}</button><button onClick={()=>setHistory(undefined)}>{translate("取消清理")}</button></section>}
       {!unconfirmed && <div><div><b>{translate("高级维护")}</b><small>{translate("管理本机恢复点、检查资源和清理缓存。")}</small></div><button onClick={maintenance}>{translate("前往存储与恢复")}</button></div>}
     </fieldset>{(phase || status || unconfirmed) && <p className="data-result" role={failed || unconfirmed || refreshError ? 'alert' : 'status'} data-phase={phase}>
       {phase ? translate(phase === 'long' ? '正在等待数据操作结果…' : '正在处理…') : status}
-      {refreshError && <><br />{refreshError} <button disabled={pending} onClick={() => void run(refreshAfterClear)}>{translate('重试刷新')}</button></>}
+      {refreshError && <><br />{refreshError.message} <button disabled={pending} onClick={() => void run(() => refreshAfter(refreshError.operation))}>{translate('重试刷新')}</button></>}
       {unconfirmed && <>
         {translate("操作未确认，请核对维护状态。{0}", unconfirmed)}
         <button onClick={maintenance}>{translate('前往存储与恢复')}</button>

@@ -87,8 +87,31 @@ for (const transport of ['desktop','web']) test(`data settings on ${transport}`,
       expect((await readFile(path)).toString('ascii',0,2)).toBe('PK')
       await call({type:'task.create',title:'导出后新增'})
       expect(await call({type:'host.tasks'})).toHaveLength(2)
+      const archiveCalls = await app.evaluateHandle(({ ipcMain }) => {
+        const handlers = (ipcMain as any)._invokeHandlers
+        const request = handlers.get('pliuna:request')
+        const counts = { restores: 0, failRefresh: true }
+        handlers.set('pliuna:request', async (event: unknown, input: { type: string; action?: string }) => {
+          if (input.type === 'model.list' && counts.restores && counts.failRefresh) {
+            return { ok: false, error: { code: 'BUSY', message: 'model list unavailable' } }
+          }
+          const result = await request(event, input)
+          if (input.type === 'host.workspace.archive' && input.action === 'restore' && result.ok) counts.restores++
+          return result
+        })
+        return counts
+      })
       await button('选择 ZIP 并恢复').click()
-      await expect(page.getByText(/已恢复备份/)).toBeVisible()
+      await expect(page.locator('.data-result[role=alert]')).toContainText('恢复已完成，但刷新失败')
+      await expect(page.locator('.data-result')).toContainText('已恢复备份')
+      await expect(page.locator('.pl-toast [role=alert]')).toHaveCount(0)
+      await button('重试刷新').click()
+      await expect(page.locator('.data-result[role=alert]')).toContainText('model list unavailable')
+      await archiveCalls.evaluate(counts => { counts.failRefresh = false })
+      await button('重试刷新').click()
+      await expect(page.locator('.data-result[role=status]')).toContainText('已恢复备份')
+      await expect(button('重试刷新')).toHaveCount(0)
+      expect((await archiveCalls.jsonValue()).restores).toBe(1)
       expect(await call({type:'host.tasks'})).toHaveLength(1)
     } else {
       await expect(button('导出 ZIP')).toBeDisabled()

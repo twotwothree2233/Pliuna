@@ -323,10 +323,15 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
   const waitingIds = page && !busy ? selected.filter(item =>
     item.restriction === '处理中' && !page.items.some(row => row.id === item.id)).map(item => item.id) : []
   const pollRetries = useRef(new Map<string, { delay: number; after: number }>())
+  const [pollErrors, setPollErrors] = useState(new Map<string, string>())
   useEffect(() => {
     const retries = pollRetries.current
     const waiting = new Set(waitingIds)
     for (const id of retries.keys()) if (!waiting.has(id)) retries.delete(id)
+    setPollErrors(previous => {
+      const remaining = new Map([...previous].filter(([id]) => waiting.has(id)))
+      return remaining.size === previous.size ? previous : remaining
+    })
     if (!taskId || !waitingIds.length) return
     let current = true
     async function poll() {
@@ -338,15 +343,21 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
         try {
           const entry = selectionEntry(await getItem(id))
           if (!current) return
-          retries.delete(id)
+          if (retries.delete(id)) setPollErrors(previous => {
+            const next = new Map(previous)
+            next.delete(id)
+            return next
+          })
           if (entry.restriction !== '处理中') updates.set(id, entry)
         } catch (reason) {
           if (!current) return
-          setError(`${selection?.get(id)?.title ?? id}：${String(reason)}`)
+          const message = `${selection?.get(id)?.title ?? id}：${String(reason)}`
           const code = (reason as { code?: string })?.code
           if (code === 'NOT_FOUND' || code === 'FORBIDDEN' || code === 'INVALID_REQUEST') {
+            setError(message)
             updates.set(id, null)
           } else {
+            setPollErrors(previous => new Map(previous).set(id, message))
             const delay = Math.min((retry?.delay ?? 450) * 2, 10000)
             retries.set(id, { delay, after: Date.now() + delay })
           }
@@ -581,6 +592,7 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
       </div>
     </div>}
     {singleBusy && <OperationStatus stage={translate('正在处理资料…')} />}
+    {[...pollErrors].map(([id, message]) => <p key={id} role="alert" className="error">{message}</p>)}
     {error && <p role="alert" className="error">{error}</p>}{notice && <p role="status">{translate(notice)}</p>}
     {page && !page.total && <p className="material-empty">{query || kind || inUse !== undefined ? translate("没有匹配的资料") : scope === 'task' ? translate("尚未绑定资料，请从「全部资料」选择。") : scope === 'removed' ? translate("没有已删除的资料") : translate("暂无资料，选择文件或粘贴文本开始。")}</p>}
     <div ref={rows} className="object-list record-rows">{page?.items.map(item => {

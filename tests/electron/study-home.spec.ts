@@ -94,6 +94,37 @@ test('plan notifications target individual revisions and never undo into another
     await page.reload()
     await expect(checkbox('丁')).not.toBeChecked()
     await expect(checkbox('甲')).toBeChecked()
+    await checkbox('甲').click()
+    await expect(checkbox('甲')).not.toBeChecked()
+    await checkbox('乙').click()
+    await expect(checkbox('乙')).not.toBeChecked()
+    const undos = await app.evaluateHandle(({ ipcMain, app }) => {
+      const handlers = (ipcMain as any)._invokeHandlers
+      const request = handlers.get('pliuna:request')
+      const writes: string[] = []
+      handlers.set('pliuna:request', async (event: unknown, input: { type: string; action?: string; id: string }) => {
+        if (input.type === 'host.learning.plan' && input.action === 'set_done') {
+          writes.push(input.id)
+          if (writes.length === 1) await new Promise<void>(resolve => (app as NodeJS.EventEmitter).once('release-undo', resolve))
+          else handlers.set('pliuna:request', request)
+        }
+        return request(event, input)
+      })
+      return writes
+    })
+    await undo('甲').click()
+    try {
+      await expect.poll(async () => (await undos.jsonValue()).length).toBe(1)
+      await undo('乙').click()
+      await expect(notices.getByRole('button', { name: '正在处理…' })).toHaveCount(2)
+      expect(await undos.jsonValue()).toHaveLength(1)
+    } finally {
+      await app.evaluate(({ app }) => app.emit('release-undo'))
+    }
+    await expect(checkbox('甲')).toBeChecked()
+    await expect(checkbox('乙')).toBeChecked()
+    expect(new Set(await undos.jsonValue()).size).toBe(2)
+    await expect(notices.locator('[role=alert]')).toHaveCount(0)
     await checkbox('丁').click()
     await expect(undo('丁')).toBeVisible()
     const updated = await page.evaluate(async () => {

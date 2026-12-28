@@ -65,7 +65,7 @@ function Plans({ host, tasks, open, ask, date, timezone, today, planRevision }: 
     setEditing(plan); setTitle(plan?.title ?? ''); setTask(plan?.task_id ?? ''); setRef(plan?.ref ?? null); setMinutes(plan?.minutes?.toString() ?? '')
     field.current?.focus()
   }
-  const announce = useUndoNotice<PlanChange>(JSON.stringify([date, timezone, host.workspace_generation, host.runtime_epoch]),
+  const announce = useUndoNotice<PlanChange>(JSON.stringify([date, timezone, host.workspace_generation, host.runtime_epoch]), pending,
     action => change(action, true))
   async function change(action: PlanChange, reversing = false): Promise<boolean> {
     if (pending) return false
