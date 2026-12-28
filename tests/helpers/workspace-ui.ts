@@ -1,5 +1,17 @@
 import { expect, type Page } from '@playwright/test'
 
+export async function expectedTitlebarHeight(page: Page) {
+  return page.evaluate(() => {
+    if (window.pliuna.platform !== 'darwin' || window.pliuna.transport === 'web' || matchMedia('(display-mode: fullscreen)').matches) return 52
+    const probe = document.createElement('div')
+    probe.style.cssText = 'position: fixed; visibility: hidden; height: env(titlebar-area-height, 0px)'
+    document.body.append(probe)
+    const height = probe.getBoundingClientRect().height
+    probe.remove()
+    return Math.max(52, height)
+  })
+}
+
 export async function showTaskTools(page: Page) {
   const main = page.getByRole('main')
   const tools = main.getByRole('button', { name: '任务工具' })

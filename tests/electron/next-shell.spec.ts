@@ -6,6 +6,7 @@ import { launchShell } from '../helpers/shell-launch'
 import { frame, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { enableDesktopDemoPlugin, serveMutation, submitDesktopMutation } from '../helpers/desktop-plugin'
 import { closeSettings, configureModel } from '../helpers/settings-ui'
+import { expectedTitlebarHeight } from '../helpers/workspace-ui'
 import type { HostCapabilities, HostRequest } from '../../src/shared/types'
 import type { CardProposal } from '../../src/shared/card-drafts'
 import type { Annotation } from '../../src/shared/annotations'
@@ -416,12 +417,13 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
       await expect.poll(() => page.evaluate(() => innerWidth)).toBe(width)
       await expect(nav.getByRole('button')).toHaveCount(width < 900 ? 6 : 7)
       await expect(page.locator('.shell-rail')).toHaveCount(0)
+      const titleHeight = await expectedTitlebarHeight(page)
       const demo = width < 900 ? [0, width, 0, 738] : width < 980 ? [56, width - 56, 0, 800] : width < 1180 ? [56, width - 436, 380, 800] : [232, width - 612, 380, 800]
       await expect.poll(() => page.evaluate(() => {
         const sizes = ['.sidebar', '.shell-main', '.agent'].map(selector => document.querySelector<HTMLElement>(selector)?.offsetWidth ?? 0)
         const header = document.querySelector<HTMLElement>('.shell-tabs')!
-        return [...sizes, document.querySelector<HTMLElement>('.shell-main')!.offsetHeight, header.offsetHeight, header.scrollWidth - header.clientWidth]
-      })).toEqual([...demo, 52, 0])
+        return [...sizes, document.querySelector<HTMLElement>('.shell-main')!.offsetHeight, header.getBoundingClientRect().height, header.scrollWidth - header.clientWidth]
+      })).toEqual([...demo, titleHeight, 0])
       await expect(line).toBeVisible()
       if (width === 320) {
         await nav.getByRole('button', { name: '概览' }).click()

@@ -1,5 +1,5 @@
 import { openPublishedContent, test } from '../helpers/desktop-learning-model'
-import { showTaskTools } from '../helpers/workspace-ui'
+import { expectedTitlebarHeight, showTaskTools } from '../helpers/workspace-ui'
 import { chooseTheme, openSettings } from '../helpers/settings-ui'
 import { _electron as electron, expect } from '@playwright/test'
 import { mkdtemp, rm } from 'node:fs/promises'
@@ -50,6 +50,7 @@ test('desktop workspace: exact theme geometry, real navigation, per-task compose
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
     await showTaskTools(page)
     await expect(page.getByRole('heading', { name: '事务与持久化', exact: true })).toBeVisible()
+    const titleHeight = await expectedTitlebarHeight(page)
     for (const [theme, scheme, accent] of [
       ['night', 'dark', '#9ca4ff'], ['forest', 'dark', '#50cbb6'], ['sunset', 'dark', '#fa8da0'], ['candle', 'dark', '#f0b44c'],
       ['paper', 'light', '#985e06'], ['sakura', 'light', '#be344e'], ['mint', 'light', '#0e7867'], ['snow', 'light', '#525ad6']
@@ -61,7 +62,7 @@ test('desktop workspace: exact theme geometry, real navigation, per-task compose
         return { left: size('.sidebar').width, right: size('.agent').width, title: size('.shell-tabs').height,
           center: size('.shell-main').width, scheme: style.colorScheme, accent: style.getPropertyValue('--accent').trim().toLowerCase() }
       })
-      expect(actual).toEqual({ left: 232, right: 380, title: 52, center: 828, scheme, accent })
+      expect(actual).toEqual({ left: 232, right: 380, title: titleHeight, center: 828, scheme, accent })
     }
     await page.emulateMedia({ colorScheme: 'dark' })
     await expect(page.locator('body')).toHaveAttribute('data-theme', 'light')
