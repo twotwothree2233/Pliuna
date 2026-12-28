@@ -13,8 +13,9 @@ export function bindingRestriction(item: LibraryItem, taskId: string, writable: 
   if (!item.accessible) return '原件不可访问'
   if (item.job?.summary_model && item.job.completed >= 4) return undefined
   if (item.processing === 'queued' || item.processing === 'running') return '处理中'
-  if (item.processing === 'failed') return '处理失败'
   if (item.processing === 'cancelled') return '已取消'
-  if (!playableMaterial(item) && (!item.job || item.job.completed < 4)) return '未处理'
+  if (playableMaterial(item)) return undefined
+  if (item.processing === 'failed') return '处理失败'
+  if (!item.job || item.job.completed < 4) return '未处理'
   return undefined
 }

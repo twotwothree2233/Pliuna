@@ -90,7 +90,11 @@ test('standalone import keeps a draft and blocks resubmission until checked afte
     await app.evaluate(({ ipcMain }) => {
       const handlers = (ipcMain as any)._invokeHandlers
       const request = handlers.get('pliuna:request')
+      const rejections = ['IMPORT_TOO_LARGE', 'IMPORT_SOURCE_CHANGED']
       handlers.set('pliuna:request', async (event: unknown, input: { type: string }) => {
+        if (input.type === 'host.library.import' && rejections.length) {
+          return { ok: false, error: { code: rejections.shift(), message: 'file rejected' } }
+        }
         const result = await request(event, input)
         if (input.type !== 'host.library.import' || !result.ok) return result
         await new Promise(resolve => setTimeout(resolve, 1600))
@@ -100,6 +104,14 @@ test('standalone import keeps a draft and blocks resubmission until checked afte
     const text = page.getByLabel('独立资料文本')
     await text.fill('保留草稿并核对原件')
     const save = page.getByRole('button', { name: '保存到资料库' })
+    for (const code of ['IMPORT_TOO_LARGE', 'IMPORT_SOURCE_CHANGED']) {
+      await page.getByRole('button', { name: '选择文件导入' }).click()
+      await expect(page.locator('.library-intake [role=alert]')).toContainText(code)
+      await expect(page.getByRole('button', { name: '已核对原结果，解除暂停' })).toHaveCount(0)
+      await expect(text).toHaveValue('保留草稿并核对原件')
+      await expect(save).toBeEnabled()
+      await page.getByRole('button', { name: '关闭通知' }).click()
+    }
     await save.click()
     await expect(save).toBeDisabled()
     await expect(save).toHaveAttribute('aria-busy', 'true')
@@ -298,6 +310,10 @@ test('library opens originals without a task or binding', async ({}, info) => {
     await expect(parsed.getByRole('button', { name: '绑定并引用' })).toBeEnabled()
     await parsed.getByRole('switch').click()
     await expect(parsed.getByRole('switch')).toBeChecked()
+    const audio = page.getByRole('group', { name: '听力.wav', exact: true })
+    await expect(audio.getByRole('button', { name: '绑定并引用' })).toBeEnabled()
+    await audio.getByRole('switch').click()
+    await expect(audio.getByRole('switch')).toBeChecked()
   } finally { await upstream.close(); await app.close(); await rm(directory, { recursive: true, force: true }) }
 })
 
@@ -340,29 +356,49 @@ test('library keeps selections across pages but not across filters', async () =>
     await page.getByLabel('任务名称').fill('跨页绑定')
     await button('创建任务').click()
     await expect(page.getByRole('heading', { name: '还没有讲义' })).toBeVisible()
-    await app.evaluate(({ ipcMain }) => {
+    const polls = await app.evaluateHandle(({ ipcMain }) => {
       const handlers = (ipcMain as any)._invokeHandlers
       const request = handlers.get('pliuna:request')
-      handlers.set('pliuna:request', async (event: unknown, input: { type: string; action: string }) => {
+      const stats = { missing: 0, retries: [] as number[] }
+      let missingId = ''
+      handlers.set('pliuna:request', async (event: unknown, input: { type: string; action: string; id: string }) => {
         const result = await request(event, input)
         if (input.type !== 'host.library' || !result.ok) return result
-        if (input.action === 'list') {
-          const first = result.data.items[0]
-          first.processing = 'running'
-          first.job = { ...first.job, state: 'running', completed: 1 }
+        if (input.action === 'list' && result.data.offset === 0) {
+          missingId = result.data.items[1].id
+          for (const item of result.data.items.slice(0, 2)) {
+            item.processing = 'running'
+            item.job = { ...item.job, state: 'running', completed: 1 }
+          }
         }
-        if (input.action === 'get') await new Promise(resolve => setTimeout(resolve, 650))
+        if (input.action === 'get') {
+          if (input.id === missingId) {
+            stats.missing++
+            return { ok: false, error: { code: 'NOT_FOUND', message: 'missing' } }
+          }
+          stats.retries.push(Date.now())
+          if (stats.retries.length === 1) return { ok: false, error: { code: 'BUSY', message: 'busy' } }
+          await new Promise(resolve => setTimeout(resolve, 650))
+        }
         return result
       })
+      return stats
     })
     await navigation.getByRole('button', { name: '资料' }).click()
     await expect(page.locator('.material-list-row')).toHaveCount(24)
     await button('批量管理').click()
     await page.locator('.material-list-row').first().getByRole('checkbox').click()
+    await page.locator('.material-list-row').nth(1).getByRole('checkbox').click()
+    await expect(batch).toContainText('已选 2 份材料')
     await expect(button('绑定 (0)')).toBeDisabled()
     await button('下一页').click()
     await expect(page.locator('.material-list-row')).toHaveCount(2)
+    await expect(batch).toContainText('已选 1 份材料')
     await expect(button('绑定 (1)')).toBeEnabled()
+    const stats = await polls.jsonValue()
+    expect(stats.missing).toBe(1)
+    expect(stats.retries).toHaveLength(2)
+    expect(stats.retries[1]! - stats.retries[0]!).toBeGreaterThanOrEqual(850)
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
 })
 

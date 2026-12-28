@@ -782,6 +782,8 @@
   "条关联消息。预览有效至": "linked messages. Preview expires",
   "。如需回退，请先创建恢复点。": ". Create a restore point first if you may need to roll back.",
   "已清理独立对话历史，学习数据和执行记录已保留。": "Standalone chats cleared. Study data and run history retained.",
+  "清理已完成，但刷新失败：{0}": "Cleanup completed, but the view failed to refresh: {0}",
+  "重试刷新": "Retry refresh",
   "确认清空对话": "Confirm clearing chats",
   "取消清理": "Cancel cleanup",
   "高级维护": "Advanced maintenance",

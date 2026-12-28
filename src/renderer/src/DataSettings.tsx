@@ -6,6 +6,7 @@ import { studyKey } from './study-session'
 import { useBusyPhase } from './OperationStatus'
 import { useToast } from './Toast'
 import { submissionFailure } from './use-learning-submission'
+import { useWorkspaceDraft } from './use-window-draft'
 
 type Measurement = { categories:{label:string;bytes:number;coverage:string}[]; measured_at:string;free_bytes?:number;coverage:{missing_resources:number} }
 type Inspection = {id:string;phase:string;result?:Measurement}
@@ -54,15 +55,22 @@ export function DataSettings({archive,busy,refresh,maintenance}:Props) {
   const [history,setHistory]=useState<History>()
   const [status,setStatus]=useState(''), [pending,setPending]=useState(false), [revision,reload]=useState(0)
   const [failed, setFailed] = useState(false)
-  const [unconfirmed, setUnconfirmed] = useState(false)
+  const [unconfirmed, setUnconfirmed] = useWorkspaceDraft(host?.workspace_generation ?? '', 'data-unconfirmed', '')
+  const [refreshError, setRefreshError] = useState('')
   const phase = useBusyPhase(pending)
   const notify = useToast()
   function completed(message: string) {
     notify({ message: translate('数据操作已完成'), target: 'data-settings' })
     return message
   }
+  async function refreshAfterClear() {
+    try { await refresh() }
+    catch (error) { setRefreshError(translate('清理已完成，但刷新失败：{0}', String(error))) }
+    return translate("已清理独立对话历史，学习数据和执行记录已保留。")
+  }
   async function run(work:(write: DataWrite)=>Promise<string>) {
     if (pending || unconfirmed) return
+    setRefreshError('')
     busy(true);setPending(true);setStatus('');setFailed(false);setHistory(undefined)
     let uncertain = false
     const write: DataWrite = async operation => {
@@ -80,12 +88,12 @@ export function DataSettings({archive,busy,refresh,maintenance}:Props) {
       setFailed(true)
       notify({ message: translate(uncertain ? '请核对数据操作结果' : '数据操作失败'), tone: 'danger', target: 'data-settings' })
       const reason = reasons[(error as {code?:string})?.code ?? '']
-      setUnconfirmed(uncertain)
-      setStatus(uncertain ? translate("操作未确认，请核对维护状态。{0}", String(error)) : reason ?? String(error))
+      if (uncertain) setUnconfirmed(String(error))
+      else setStatus(reason ?? String(error))
     } finally { busy(false);setPending(false) }
   }
   return <><h1>{translate("数据与隐私")}</h1><DiskUsage key={revision}/>
-    <fieldset className="data-controls" disabled={pending || unconfirmed} aria-busy={!!phase}>
+    <fieldset className="data-controls" disabled={pending || !!unconfirmed} aria-busy={!!phase}>
       <div><div><b>{translate("数据位置")}</b><small>{web?translate("Web 使用宿主工作区，打开目录和 ZIP 迁移请使用桌面端。"):translate("本机 Pliuna 应用数据目录")}</small></div>
         {!web && <button onClick={()=>void run(async()=> (await hostRequest<{opened:boolean}>({type:'host.application',action:'reveal_data'})).opened?translate("已打开数据目录。"):translate("无法打开数据目录。"))}>{translate("打开数据目录")}</button>}</div>
       <div className="setting-row"><div><b>{translate('匿名使用统计')}</b><small>{translate('未接入统计服务，不采集使用数据。')}</small></div><input type="checkbox" aria-label={translate('匿名使用统计')} title={translate('未启用')} disabled checked={false} /></div>
@@ -107,14 +115,16 @@ export function DataSettings({archive,busy,refresh,maintenance}:Props) {
       {history && host && <section><p>{translate("涉及")} {history.counts.tasks} {translate("个任务，移除")} {history.counts.messages} {translate("条消息，保留")} {history.retained_dependencies} {translate("条关联消息。预览有效至")} {new Date(history.expires_at).toLocaleTimeString()}{translate("。如需回退，请先创建恢复点。")}</p>
         <button disabled={!history.counts.messages} className="danger" onClick={()=>void run(async write=>{
           await write(hostRequest({type:'host.messages.clear',action:'confirm',preview_id:history.preview_id,confirm:true,...studyKey(host)}))
-          await refresh(); return completed(translate("已清理独立对话历史，学习数据和执行记录已保留。"))
+          return completed(await refreshAfterClear())
         })}>{translate("确认清空对话")}</button><button onClick={()=>setHistory(undefined)}>{translate("取消清理")}</button></section>}
-      <div><div><b>{translate("高级维护")}</b><small>{translate("管理本机恢复点、检查资源和清理缓存。")}</small></div><button onClick={maintenance}>{translate("前往存储与恢复")}</button></div>
-    </fieldset>{(phase || status) && <p className="data-result" role={failed ? 'alert' : 'status'} data-phase={phase}>
+      {!unconfirmed && <div><div><b>{translate("高级维护")}</b><small>{translate("管理本机恢复点、检查资源和清理缓存。")}</small></div><button onClick={maintenance}>{translate("前往存储与恢复")}</button></div>}
+    </fieldset>{(phase || status || unconfirmed) && <p className="data-result" role={failed || unconfirmed || refreshError ? 'alert' : 'status'} data-phase={phase}>
       {phase ? translate(phase === 'long' ? '正在等待数据操作结果…' : '正在处理…') : status}
+      {refreshError && <><br />{refreshError} <button disabled={pending} onClick={() => void run(refreshAfterClear)}>{translate('重试刷新')}</button></>}
       {unconfirmed && <>
+        {translate("操作未确认，请核对维护状态。{0}", unconfirmed)}
         <button onClick={maintenance}>{translate('前往存储与恢复')}</button>
-        <button onClick={() => { setUnconfirmed(false); setFailed(false); setStatus('') }}>{translate('已核对原结果，解除暂停')}</button>
+        <button onClick={() => { setUnconfirmed(''); setFailed(false) }}>{translate('已核对原结果，解除暂停')}</button>
       </>}
     </p>}</>
 }

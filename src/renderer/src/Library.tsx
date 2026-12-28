@@ -322,25 +322,45 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
   }, [page, showingHistory])
   const waitingIds = page && !busy ? selected.filter(item =>
     item.restriction === '处理中' && !page.items.some(row => row.id === item.id)).map(item => item.id) : []
+  const pollRetries = useRef(new Map<string, { delay: number; after: number }>())
   useEffect(() => {
+    const retries = pollRetries.current
+    const waiting = new Set(waitingIds)
+    for (const id of retries.keys()) if (!waiting.has(id)) retries.delete(id)
     if (!taskId || !waitingIds.length) return
     let current = true
     async function poll() {
-      const updates = new Map<string, SelectedItem>()
+      const updates = new Map<string, SelectedItem | null>()
       for (const id of waitingIds) {
         if (!current) return
+        const retry = retries.get(id)
+        if (retry && retry.after > Date.now()) continue
         try {
           const entry = selectionEntry(await getItem(id))
+          if (!current) return
+          retries.delete(id)
           if (entry.restriction !== '处理中') updates.set(id, entry)
         } catch (reason) {
-          if (current) setError(String(reason))
+          if (!current) return
+          setError(`${selection?.get(id)?.title ?? id}：${String(reason)}`)
+          const code = (reason as { code?: string })?.code
+          if (code === 'NOT_FOUND' || code === 'FORBIDDEN' || code === 'INVALID_REQUEST') {
+            updates.set(id, null)
+          } else {
+            const delay = Math.min((retry?.delay ?? 450) * 2, 10000)
+            retries.set(id, { delay, after: Date.now() + delay })
+          }
         }
       }
       if (!current) return
       if (updates.size) setSelection(previous => {
         if (!previous) return previous
         const next = new Map(previous)
-        for (const [id, entry] of updates) if (next.get(id)?.restriction === '处理中') next.set(id, entry)
+        for (const [id, entry] of updates) {
+          if (next.get(id)?.restriction !== '处理中') continue
+          if (entry) next.set(id, entry)
+          else next.delete(id)
+        }
         return next
       })
       timer = setTimeout(poll, 450)

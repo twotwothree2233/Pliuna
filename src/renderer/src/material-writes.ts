@@ -28,8 +28,9 @@ function openScope(generation: string, epoch: string): Scope {
 }
 export const definitiveRejection = (error: unknown) => {
   const e = error as { code?: string; requestDispatch?: string }
+  if (e?.requestDispatch === 'unknown') return false
   return e?.requestDispatch === 'not_dispatched' || ['OFFLINE', 'BUSY', 'SHUTTING_DOWN', 'INPUT_TOO_LARGE', 'WEB_REQUEST_TOO_LARGE', 'WEB_REQUEST_INVALID',
-    'IMPORT_LINK', 'IMPORT_UNSAFE_SOURCE', 'IMPORT_BUSY', 'IMPORT_BATCH_LIMIT', 'IMPORT_BATCH_CLOSED', 'IMPORT_QUEUE_FULL', 'IMPORT_RETRY_INVALID',
+    'IMPORT_LINK', 'IMPORT_UNSAFE_SOURCE', 'IMPORT_TOO_LARGE', 'IMPORT_SOURCE_CHANGED', 'IMPORT_BUSY', 'IMPORT_BATCH_LIMIT', 'IMPORT_BATCH_CLOSED', 'IMPORT_QUEUE_FULL', 'IMPORT_RETRY_INVALID',
     'IMPORT_TASK_INACTIVE', 'IMPORT_PROTOCOL_RETIRED', 'INVALID_REQUEST', 'WORKSPACE_CHANGED', 'NOT_FOUND', 'MAINTENANCE_BUSY', 'MAINTENANCE_BLOCKED'].includes(e?.code ?? '')
 }
 

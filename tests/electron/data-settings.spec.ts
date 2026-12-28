@@ -35,12 +35,23 @@ for (const transport of ['desktop','web']) test(`data settings on ${transport}`,
     expect(await page.locator('.settings-content').evaluate(node=>node.scrollWidth<=node.clientWidth+1)).toBe(true)
     await page.screenshot({path:info.outputPath('compact.png')})
     await page.setViewportSize({width:1320,height:820})
+    let failRefresh = false, confirmations = 0
     if (transport === 'web') {
       const failures = new Set(['preview', 'confirm'])
       await page.route('**/_pliuna/request', async route => {
         const input = route.request().postDataJSON()
-        if (input.type !== 'host.messages.clear' || !failures.delete(input.action)) return route.continue()
-        await route.fulfill({ json: { ok: false, error: { code: 'UNKNOWN_RESULT', requestDispatch: 'unknown', message: 'lost reply' } } })
+        if (failRefresh && input.type === 'host.tasks.page') {
+          return route.fulfill({ json: { ok: false, error: { code: 'BUSY', message: 'refresh unavailable' } } })
+        }
+        if (input.type !== 'host.messages.clear') return route.continue()
+        if (input.action === 'confirm') confirmations++
+        if (failures.delete(input.action)) {
+          return route.fulfill({ json: { ok: false, error: { code: 'UNKNOWN_RESULT', requestDispatch: 'unknown', message: 'lost reply' } } })
+        }
+        if (input.action !== 'confirm') return route.continue()
+        const response = await route.fetch()
+        failRefresh = true
+        await route.fulfill({ response })
       })
       await button('预览清理').click()
       await expect(page.locator('.data-result')).toContainText('UNKNOWN_RESULT')
@@ -149,9 +160,28 @@ for (const transport of ['desktop','web']) test(`data settings on ${transport}`,
     if (transport === 'web') {
       await expect(button('已核对原结果，解除暂停')).toBeVisible()
       await expect(button('预览清理')).toBeDisabled()
+      await button('前往存储与恢复').click()
+      await expect(page.getByRole('heading', { name: '应用缓存' })).toBeVisible()
+      await button('数据与隐私').click()
+      await expect(page.locator('.data-result[role=alert]')).toContainText('UNKNOWN_RESULT')
+      await expect(button('预览清理')).toBeDisabled()
+      await page.keyboard.press('Escape')
+      await expect(page.locator('.application-settings')).toHaveCount(0)
+      await open()
+      await expect(page.locator('.data-result[role=alert]')).toContainText('UNKNOWN_RESULT')
+      await expect(button('预览清理')).toBeDisabled()
       await button('已核对原结果，解除暂停').click()
       await button('预览清理').click()
       await button('确认清空对话').click()
+      await expect(page.locator('.data-result')).toContainText('已清理独立对话')
+      await expect(page.locator('.data-result')).toContainText('刷新失败')
+      await expect(button('已核对原结果，解除暂停')).toHaveCount(0)
+      await expect(page.locator('.pl-toast [role=status]')).toHaveText('数据操作已完成')
+      failRefresh = false
+      await button('重试刷新').click()
+      await expect(page.locator('.data-result[role=status]')).toContainText('已清理独立对话')
+      await expect(button('重试刷新')).toHaveCount(0)
+      expect(confirmations).toBe(2)
     }
     await expect(page.getByText(/已清理独立对话/)).toBeVisible()
     await page.keyboard.press('Escape')
