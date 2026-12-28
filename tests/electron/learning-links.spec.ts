@@ -8,6 +8,7 @@ import { frame, modelServer, synthetic, textStream, toolStream } from '../helper
 
 const executablePath: string = createRequire(import.meta.url)('electron')
 for (const transport of ['desktop', 'web']) test(`interactive references: ${transport}`, async ({}, info) => {
+  test.setTimeout(60000)
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-links-'))
   const paragraph = '非零特征向量经过变换后仍在原来的直线上。'
   const markdown = transport === 'web'
@@ -267,7 +268,7 @@ for (const transport of ['desktop', 'web']) test(`interactive references: ${tran
       const rect = range.getBoundingClientRect()
       return { left: rect.left + 5, top: rect.top + rect.height / 2 }
     })
-    await expect(page.getByRole('group', { name: '划词工具栏' })).toHaveCount(0)
+    await expect(page.getByRole('group', { name: '划词工具栏' })).toBeVisible()
     await page.mouse.click(selected.left, selected.top, { button: 'right' })
     await expect(page.getByRole('menuitem', { name: '引用', exact: true })).toBeVisible()
     expect(await page.getByRole('menuitem').allTextContents()).toEqual(blockActions)
@@ -560,18 +561,38 @@ for (const transport of ['desktop', 'web']) test(`interactive references: ${tran
     expect(await page.evaluate(() => Array.from(CSS.highlights.get('study-g') ?? [], range => range.toString()).join(''))).toBe(selectedPassage.slice(0, 4))
     expect(await page.evaluate(() => Array.from(CSS.highlights.get('study-g') ?? []).some(range => range.startContainer.parentElement?.closest('math')))).toBe(false)
     await page.locator('.learning-scroll').screenshot({ path: info.outputPath('math-ink.png'), animations: 'disabled' })
-    await paragraphs.first().scrollIntoViewIfNeeded()
-    await paragraphs.evaluateAll(nodes => {
+    const selectPassage = () => paragraphs.evaluateAll(nodes => {
+      nodes[0]!.parentElement!.scrollIntoView({ block: 'center' })
       const range = document.createRange()
       range.setStartBefore(nodes[0]!)
       range.setEndAfter(nodes[1]!)
       document.getSelection()!.removeAllRanges()
       document.getSelection()!.addRange(range)
     })
-    await expect(page.getByRole('group', { name: '划词工具栏' })).toHaveCount(0)
+    await selectPassage()
+    await page.getByRole('group', { name: '划词工具栏' }).getByRole('button', { name: '制卡' }).click()
+    await expect.poll(() => cardInput).toBe(selectedPassage)
+    const selectionDraft = page.getByRole('dialog', { name: '模型制卡审批' })
+    await expect(selectionDraft.getByRole('checkbox')).toHaveCount(3)
+    await selectionDraft.getByLabel('关闭弹窗').click()
+    await expect(selectionDraft).toHaveCount(0)
+    await selectPassage()
+    await expect(page.getByRole('group', { name: '划词工具栏' })).toBeVisible()
     await paragraphs.first().click({ button: 'right' })
     await page.getByRole('menuitem', { name: '在资料库中搜索' }).click()
     await expect(page.getByLabel('搜索资料', { exact: true })).toHaveValue(selectedPassage.replaceAll('\n', ''))
+    await expect(page.getByRole('group', { name: '划词工具栏' })).toHaveCount(0)
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '学习', exact: true }).click()
+    await expect(paragraphs).toHaveCount(2)
+    await selectPassage()
+    await expect(page.getByRole('group', { name: '划词工具栏' })).toBeVisible()
+    await button('新建学习任务').click()
+    await page.getByLabel('任务名称').fill('独立选区')
+    await button('创建任务').click()
+    await expect(page.getByRole('heading', { name: '还没有讲义' })).toBeVisible()
+    await expect(page.getByRole('group', { name: '划词工具栏' })).toHaveCount(0)
+    await page.keyboard.press('h')
+    await expect(page.getByRole('dialog', { name: '标注', exact: true })).toHaveCount(0)
     expect(errors).toEqual([])
   } finally {
     await app.close()

@@ -411,6 +411,11 @@ test('chat tutoring restores its review and exact form feedback after lost recei
     })
     try {
       await page.getByLabel('你的想法').fill('尚未保存的输入')
+      const navigation = page.getByRole('navigation', { name: '主导航' })
+      await navigation.getByRole('button', { name: '概览', exact: true }).click()
+      await expect(page.getByRole('alert').filter({ hasText: '存在未保存或冲突输入' })).toBeVisible()
+      await expect(navigation.getByRole('button', { name: '学习', exact: true })).toHaveAttribute('aria-current', 'page')
+      await expect(page.getByLabel('你的想法')).toHaveValue('尚未保存的输入')
       await openPanel()
       const dropped = await dropAfterCommit(input => input.type === 'host.learning.continuity' && input.action === 'resume.open')
       await panel().getByRole('button', { name: '回到续学点' }).click()

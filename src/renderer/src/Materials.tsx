@@ -1,6 +1,7 @@
 import { translate } from './i18n'
 import type { MaterialPosition } from '../../shared/learning-guidance'
 import { ImportReader, Library } from './Library'
+import { OperationStatus } from './OperationStatus'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { usePageMotion } from './page-motion'
 import { DialogFocus } from './Dialog'
@@ -115,6 +116,7 @@ export function Materials({ taskId, active, onDirty, materialWrites, onGuide, on
   }
 
   async function start(type: 'material.pick' | 'material.text' | 'link') {
+    if (importDisabled) return
     onDirty(materialWrite.library, true)
     setBusy(true)
     setError('')
@@ -168,13 +170,14 @@ export function Materials({ taskId, active, onDirty, materialWrites, onGuide, on
       </div>
   )
   const intake = <>
+    {busy && !unknown && <OperationStatus stage={translate('正在等待导入结果…')} />}
     {addingLink && <div className="material-text-entry">
       <label>{translate("公开链接")}<input type="url" maxLength={2048} value={link} disabled={busy} onChange={event => setLink(event.target.value)} /></label>
       <p>{translate("支持中英文维基百科条目和 raw.githubusercontent.com 的 TXT、Markdown、SRT、VTT。将向对应站点请求此链接，仅保存提取的文本，不转录视频。")}</p>
       <button disabled={importDisabled || !link.trim() || !!retry} onClick={() => void start('link')}>{translate("允许访问并导入")}</button>
     </div>}
     {view === 'materials' && latest.filter(inProgress).map(item => <div key={item.operation_id} className="material-notice">
-      <span>{item.display_name} · {labels()[item.state]} · {formatBytes(item.received_bytes)}</span><button onClick={() => void checkOperation('material.cancel',item)}>{translate("取消导入")}</button>
+      <span role="status">{item.display_name} · {labels()[item.state]} · {formatBytes(item.received_bytes)}</span><button onClick={() => void checkOperation('material.cancel',item)}>{translate("取消导入")}</button>
     </div>)}
     {view === 'materials' && reuseNotice && reuseNotice.batch === latest[0]?.batch_id && <p role="status">{translate('已复用 {0} 份已有资料。', reuseNotice.count)}</p>}
     {view === 'materials' && listError && <p role="alert">{listError}</p>}

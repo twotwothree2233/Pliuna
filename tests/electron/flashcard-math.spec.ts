@@ -12,7 +12,7 @@ for (const transport of ['web','desktop'] as const) test(`flashcard equations fi
     await page.getByRole('button',{name:'创建第一个任务'}).click()
     await page.getByLabel('任务名称').fill('公式复习')
     await page.getByRole('button',{name:'创建任务',exact:true}).click()
-    await page.locator('.shell-tabs').getByText('练习',{exact:true}).click()
+    await page.getByRole('navigation', { name: '主导航' }).getByText('练习',{exact:true}).click()
     await page.getByLabel('练习方式').getByText('闪卡').click()
     const cards = page.getByRole('region',{name:'闪卡'})
     await cards.getByRole('button', { name: '卡片库', exact: true }).click()

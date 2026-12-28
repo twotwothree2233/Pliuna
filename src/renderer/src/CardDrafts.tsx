@@ -7,6 +7,7 @@ import type { HostCapabilities } from '../../shared/types'
 import { AgentDialog } from './Dialog'
 import { hostRequest } from './host-request'
 import { studyKey, studyWrite } from './study-session'
+import { useToast } from './Toast'
 
 const Drafts = createContext<{ generate(source: CardSource, model: string, automatic?: boolean): void; list(): void } | null>(null)
 export const useCardDrafts = () => useContext(Drafts)
@@ -14,12 +15,20 @@ export function DraftProvider({ host, task, children, changed }: { host?: HostCa
   const [open, setOpen] = useState(false), [draft, setDraft] = useState<CardProposal>(), [items, setItems] = useState<CardProposal[]>([])
   const [error, setError] = useState(''), [pending, setPending] = useState(false), [selected, setSelected] = useState<string[]>([])
   const generation = useRef(0)
+  const notify = useToast()
   const base = { type: 'host.learning.card', task_id: task! } as const
   const enabled = task && host?.features.some(feature => feature.id === 'host.learning.card.draft' && feature.available)
   function close() { generation.current++; setOpen(false); setDraft(undefined); setItems([]); setError(''); setPending(false) }
   useEffect(() => { close() }, [task, host?.workspace_generation, host?.runtime_epoch])
   function show(value: CardProposal) {
     setDraft(value); setSelected(value.state === 'manual' ? value.selected : value.items.map(item => item.id))
+    const target = `card-draft:${value.draft_id}`
+    if (draft?.draft_id !== value.draft_id || draft.state !== value.state) {
+      if (value.state === 'committed' && value.card_ids.length) notify({ target, message: translate('已保存 {0} 张闪卡', value.card_ids.length) })
+      else if (value.state === 'ready' || value.state === 'manual') notify({ target, tone: 'info', message: translate('制卡草稿待审批') })
+      else if (value.state === 'denied' || value.state === 'discarded') notify({ target, tone: 'info', message: translate('未添加闪卡') })
+      else if (value.state === 'failed') notify({ target, tone: 'danger', message: translate('请核对制卡结果') })
+    }
     if (value.state === 'committed') changed()
   }
   async function run(work: () => Promise<CardProposal | CardProposal[]>) {
@@ -29,7 +38,12 @@ export function DraftProvider({ host, task, children, changed }: { host?: HostCa
       const result = await work()
       if (token !== generation.current) return
       if (Array.isArray(result)) { setItems(result); setDraft(undefined) } else show(result)
-    } catch (reason) { if (token === generation.current) setError(String(reason)) }
+    } catch (reason) {
+      if (token === generation.current) {
+        setError(String(reason))
+        notify({ message: translate('请核对制卡结果'), tone: 'danger' })
+      }
+    }
     finally { if (token === generation.current) setPending(false) }
   }
   const read = (draft_id: string) => hostRequest<CardProposal>({ ...base, action: 'draft_get', draft_id })

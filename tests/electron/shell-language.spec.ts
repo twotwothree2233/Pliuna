@@ -42,7 +42,7 @@ for (const transport of ['desktop', 'web'] as const) test(`shell language: ${tra
     await expect(draft).toHaveValue('/model')
     await draft.press('Escape')
     for (const name of ['Library', 'Practice', 'Overview']) {
-      const nav = page.getByRole('navigation', { name: name === 'Overview' ? 'Main navigation' : 'My studies' })
+      const nav = page.getByRole('navigation', { name: 'Main navigation' })
       await nav.getByRole('button', { name }).click()
       await expect(nav.getByRole('button', { name })).toHaveAttribute('aria-current', 'page')
       const main = page.locator('main')

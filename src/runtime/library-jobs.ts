@@ -5,7 +5,7 @@ import { existsSync } from 'node:fs'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { setImmediate } from 'node:timers/promises'
 import type Database from 'better-sqlite3'
-import { libraryKinds, type JobRequest, type ProcessRequest, type LibraryJob } from '../shared/library'
+import { libraryKinds, unsupportedTextExtraction, type JobRequest, type ProcessRequest, type LibraryJob } from '../shared/library'
 import type { StudyWrite } from '../shared/study-home'
 import { ContractError } from '../shared/validation'
 import { binaryPreviewType, isOfficeMaterial, materialExtension } from '../shared/material-formats'
@@ -97,7 +97,7 @@ async function extract(asset: Resource, body: Buffer, ocr: number, signal: Abort
   if (isOfficeMaterial(asset.display_name)) return officeText(body, materialExtension(asset.display_name), signal)
   const format = binaryPreviewType(asset.display_name, asset.media_type) ?? asset.media_type
   const pdf = format === 'application/pdf'
-  if (!pdf && !format.startsWith('image/')) throw Error('此格式暂不支持解析，可改为粘贴文本')
+  if (!pdf && !format.startsWith('image/')) throw Error(unsupportedTextExtraction)
   if (!native) throw Error('本机没有可用的 PDF 或图片处理器，请粘贴文本')
   return new Promise((resolve, reject) => {
     const child = execFile(helper, [pdf ? ocr ? 'ocr' : 'pdf' : 'image'], { signal, timeout: 120000, maxBuffer: 12 * 1024 * 1024, env: {} }, (error, output) => {

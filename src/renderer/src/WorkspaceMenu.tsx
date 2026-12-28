@@ -11,7 +11,7 @@ export type MenuAction = {
 }
 type Menu = { title?: string; icon?: WorkspaceGlyph; quick?: MenuAction[]; items?: MenuAction[]; anchor?: Element | null; blocks?: HTMLElement[]; readerSelection?: boolean }
 type Trigger = Pick<MouseEvent, 'clientX' | 'clientY' | 'target' | 'currentTarget' | 'preventDefault' | 'stopPropagation'>
-type Popup = Menu & { left: number; top: number; target?: Element; parent?: DOMRect }
+type Popup = Menu & { left: number; top: number; target?: Element; parent?: DOMRect; layer?: Element | null }
 type MenuHost = { open(event: Trigger, menu: Menu): void; focus: MenuAction; search(text: string): void; query?: string; consumed(): void }
 export const MenuContext = createContext<MenuHost | null>(null)
 export const useWorkspaceMenu = () => useContext(MenuContext)
@@ -27,7 +27,7 @@ export function usePopup(resetKey: string, clearPreview: () => void) {
     clearPreview(); serial.current++
     const rect = event.currentTarget instanceof Element ? event.currentTarget.getBoundingClientRect() : undefined
     const keyboard = !event.clientX && !event.clientY && rect
-    setPopup({ ...menu, left: keyboard ? keyboard.left : event.clientX + 2, top: keyboard ? keyboard.bottom : event.clientY + 2,
+    setPopup({ ...menu, layer: event.target.closest('.overlay'), left: keyboard ? keyboard.left : event.clientX + 2, top: keyboard ? keyboard.bottom : event.clientY + 2,
       target: menu.anchor !== undefined ? menu.anchor ?? undefined : menu.title && event.currentTarget instanceof Element ? event.currentTarget : undefined })
   }
   useEffect(() => { if (popup) close() }, [resetKey])
@@ -42,7 +42,7 @@ export function usePopup(resetKey: string, clearPreview: () => void) {
     window.addEventListener('keydown', keyboard)
     return () => window.removeEventListener('keydown', keyboard)
   }, [])
-  return { open, menu: popup && createPortal(<MenuPanel key={serial.current} popup={popup} close={close} clearPreview={clearPreview} />, document.body) }
+  return { open, menu: popup && createPortal(<MenuPanel key={serial.current} popup={popup} close={close} clearPreview={clearPreview} />, popup.layer ?? document.body) }
 }
 
 function MenuPanel({ popup, close, clearPreview, back }: { popup: Popup; close(): void; clearPreview(): void; back?(): void }) {

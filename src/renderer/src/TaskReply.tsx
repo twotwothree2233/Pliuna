@@ -4,7 +4,7 @@ import { MessageActions, MessageComposer } from './MessageActions'
 import { PassageList } from './PassageList'
 import { StudyContext } from './StudyWorkspace'
 import { useWorkspaceMenu } from './WorkspaceMenu'
-import { CitationContent, CitationPreview } from './CitationPreview'
+import { citationLabel, CitationContent, CitationPreview, CitationReader } from './CitationPreview'
 import { useLearningSubmission } from './use-learning-submission'
 import { SubmissionRecovery } from './SubmissionRecovery'
 import { studyWrite } from './study-session'
@@ -367,7 +367,9 @@ export function TaskReply({ snapshot, scroll, visible, locate, execution, tutori
             visible={visible} onContinue={() => tutoring.continueWith(objectId)} />}
           {stream && <div className="reply-stream" aria-busy={stream.active}>{stream.text}</div>}
           {message.role === 'user' ? <>{!continuation && !message.retry_of && <MessageActions message={message} />}{execution.underMessage(message, byId)}</>
-            : revision ? <small>{translate("正在生成…")}</small> : <MessageActions message={message} controls={controls}>{execution.underMessage(message, byId)}</MessageActions>}
+            : revision ? revision.active && <small>{translate("正在生成…")}</small> : <MessageActions message={message} controls={controls}
+              saveNote={study && !snapshot.task_archived && snapshot.task.state === 'active' ? () => study.saveReply({ id: message.id, text: message.text }) : undefined}>
+              {execution.underMessage(message, byId)}</MessageActions>}
       </Entry>
       {message.role === 'user' && run && !answered.has(run.id) && !['queued', 'running'].includes(run.state) && execution.history(run)}
       </Fragment>
@@ -377,15 +379,38 @@ export function TaskReply({ snapshot, scroll, visible, locate, execution, tutori
   </section>
 }
 
-export function LearningMessageText({ taskId, message }: { taskId: string; message: Pick<TaskMessage, 'id' | 'kind' | 'text' | 'role' | 'truncated' | 'sources' | 'delivery' | 'learning_fragment'> }) {
+type MessageTextProps = { taskId: string; message: Pick<TaskMessage, 'id' | 'kind' | 'text' | 'role' | 'truncated' | 'sources' | 'delivery' | 'learning_fragment'> }
+
+export function LearningMessageText(props: MessageTextProps) {
+  return <MessageTextBody key={JSON.stringify([props.taskId, props.message.id])} {...props} />
+}
+
+function MessageTextBody({ taskId, message }: MessageTextProps) {
   const [result, setResult] = useState<TaskMessageText | null>(null)
   const [loading, setLoading] = useState(false), [error, setError] = useState(false)
   const [source, setSource] = useState<{ key: string; value?: LearningSource; error?: true } | null>(null)
   const owner = { message_id: message.id }, fragment = useLearningFragment(taskId, owner, message.delivery === 'learning-text' && message.learning_fragment === true)
-  function openSource(key: string) {
-    setSource({ key })
+  const trigger = useRef<{ root: Element; index: number; key: string } | null>(null)
+  const closeButton = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => {
+    if (source && !source.value && !source.error) closeButton.current?.focus()
+    if (!source && trigger.current) {
+      const { root, index, key } = trigger.current
+      trigger.current = null
+      const button = root.querySelectorAll<HTMLElement>('button[data-learning-source]')[index]
+      if (button?.dataset.learningSource === key) button.focus()
+    }
+  }, [source])
+  function closeSource() {
+    setSource(null)
+  }
+  function openSource(key: string, button: HTMLElement) {
+    const root = button.closest('article') ?? button.closest('.formatted-content')
+    trigger.current = root ? { root, index: Array.from(root.querySelectorAll('button[data-learning-source]')).indexOf(button), key } : null
+    const pending = { key }
+    setSource(pending)
     void hostRequest<LearningSource>({ type: 'host.learning.source', task_id: taskId, message_id: message.id, source_key: key })
-      .then(value => setSource(current => current?.key === key ? { key, value } : current), () => setSource(current => current?.key === key ? { key, error: true } : current))
+      .then(value => setSource(current => current === pending ? { key, value } : current), () => setSource(current => current === pending ? { key, error: true } : current))
   }
   async function read() {
     setLoading(true); setError(false)
@@ -407,13 +432,16 @@ export function LearningMessageText({ taskId, message }: { taskId: string; messa
       dangerouslySetInnerHTML={{ __html: markup }} onClick={event => {
         const target = event.target
         if (!(target instanceof Element)) return
-        const key = target.closest('button[data-learning-source]')?.getAttribute('data-learning-source')
-        if (key) openSource(key)
+        const button = target.closest<HTMLElement>('button[data-learning-source]')
+        if (button?.dataset.learningSource) openSource(button.dataset.learningSource, button)
       }} />}
-    {source && <section className="notice" aria-label={translate("引用原文")}>
-      <button type="button" onClick={() => setSource(null)}>{translate("关闭原文")}</button>
+    {source && <section className="notice reply-source" aria-label={translate("引用原文")} onKeyDown={event => {
+      if (event.key === 'Escape') { event.stopPropagation(); closeSource() }
+    }}>
+      <button ref={closeButton} type="button" onClick={closeSource}>{translate("关闭原文")}</button>
       {source.error ? <p role="status">{translate("来源已失效或无法读取。")}</p> : source.value ? <>
-        <blockquote className="task-reply-text"><CitationContent source={source.value}/></blockquote>
+        <strong>{citationLabel({ ...source.value, page: source.value.original_pdf?.page })}</strong>
+        {source.value.original_pdf ? <CitationContent source={source.value}/> : <div className="reply-source-scroll" tabIndex={0}><CitationReader task={taskId} source={source.value}/></div>}
         {source.value.original_pdf && <MaterialBinaryPreview key={source.key} taskId={taskId} resourceId={source.value.original_pdf.resource_id} expectedVersion={source.value.original_pdf.version} name={source.value.label} mime="application/pdf" byteLength={source.value.original_pdf.byte_length} initialPage={source.value.original_pdf.page} />}
       </> : <p role="status">{translate("正在读取引用…")}</p>}
     </section>}

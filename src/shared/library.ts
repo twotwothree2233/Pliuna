@@ -45,6 +45,7 @@ export type JobRequest = { type: 'host.job' } & (
   | { action: 'status'; job_id: string }
   | (StudyWrite & { action: 'retry' | 'cancel'; job_id: string })
 )
+export const unsupportedTextExtraction = '此格式暂不支持解析，可改为粘贴文本'
 export type LibraryJob = {
   job_id: string; state: 'queued' | 'running' | 'failed' | 'cancelled' | 'done'; completed: number
   processor: string; error: string | null; summary: string | null; summary_model: string | null; ocr: number; can_ocr: boolean; pages: number

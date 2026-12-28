@@ -11,7 +11,7 @@ import { chooseTheme } from '../helpers/settings-ui'
 import type { Bundle } from '../../src/shared/contracts.generated'
 const electronPath: string = createRequire(import.meta.url)('electron')
 
-test('managed presentation follows all themes without changing drafts or SVG series', async () => {
+test('managed presentation follows all themes without changing drafts or SVG series', async ({}, info) => {
   let completed = false
   const bundle: Bundle = {
     profile: 'managed-v1',
@@ -86,6 +86,9 @@ test('managed presentation follows all themes without changing drafts or SVG ser
       expect(colors.series).toEqual(['rgb(208, 32, 32)', 'rgb(33, 125, 150)'])
       await expect(page.getByLabel('Unsaved draft', { exact: true })).toHaveValue('retain this input')
       await expect(page.getByLabel('Unsaved draft', { exact: true })).toHaveAttribute('data-theme-identity', 'original')
+      if (theme === 'graphite' || theme === 'paper') {
+        await page.locator('.managed').screenshot({ path: info.outputPath(`managed-${theme}.png`), animations: 'disabled' })
+      }
     }
     expect(server.exchanges).toHaveLength(exchanges)
   } finally {

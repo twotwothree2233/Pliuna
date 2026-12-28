@@ -7,6 +7,9 @@ import type { MaterialPosition } from '../../shared/learning-guidance'
 import { isOfficeMaterial, libraryPreviewType, materialExtension } from '../../shared/material-formats'
 import { renderExplanationMarkup } from '../../shared/formatted-content'
 import { GenerationPreview } from './GenerationPreview'
+import { OperationStatus } from './OperationStatus'
+import { bindingRestriction, playableMaterial } from './library-binding'
+import { useToast } from './Toast'
 import { DialogFocus } from './Dialog'
 import { hostRequest } from './host-request'
 import { studyWrite } from './study-session'
@@ -152,7 +155,7 @@ export function ImportReader({ taskId, id, close }: { taskId: string; id: string
     return () => { current = false }
   }, [taskId, id])
   if (error) return <p role="alert">{error}</p>
-  return item ? <LibraryReader item={item} taskId={taskId} close={close} actions={null} query="" regenerate={null} generating={false} /> : <p role="status">{translate('正在读取…')}</p>
+  return item ? <LibraryReader item={item} taskId={taskId} close={close} actions={null} query="" regenerate={null} generating={false} /> : <OperationStatus stage={translate('正在读取资料…')} skeleton />
 }
 
 function ResourceRecord({ taskId, id, kind = 'resource', raw = false }: { taskId: string; id: string; kind?: 'resource' | 'call'; raw?: boolean }) {
@@ -172,7 +175,7 @@ function ResourceRecord({ taskId, id, kind = 'resource', raw = false }: { taskId
     return () => { current = false }
   }, [taskId, id, kind, cursor])
   if (error) return <p role="alert">{error}</p>
-  if (!result) return <p role="status">{translate('正在读取…')}</p>
+  if (!result) return <OperationStatus stage={translate('正在读取资料…')} skeleton />
   const content = result.data.content
   return <section className={raw ? 'record-raw' : undefined}>
     {raw ? <pre>{result.representation ? result.data.text : JSON.stringify(result.data, null, 2)}</pre>
@@ -243,9 +246,10 @@ function Citations({ taskId, item }: { taskId: string; item: LibraryItem }) {
   </section>
 }
 
-type LibraryTarget = Pick<LibraryItem, 'id' | 'revision' | 'title' | 'bound' | 'accessible'>
+type LibraryTarget = Pick<LibraryItem, 'id' | 'revision' | 'title'>
+type SelectedItem = LibraryTarget & { bound: boolean; restriction: ReturnType<typeof bindingRestriction> }
 type LibraryChange = 'bind' | 'unbind' | 'remove' | 'restore'
-type BatchRemoval = { item: LibraryTarget; preview: RemovalPreview }[]
+type BatchRemoval = { item: SelectedItem; preview: RemovalPreview }[]
 
 export function Library({ taskId, active, version, onGuide, onAsk, children, history, showingHistory, onBrowse, importActions }: Props & { children: ReactNode; importActions?: ReactNode }) {
   const workspace = useSubmissionWorkspace()
@@ -263,9 +267,14 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
   const rows = useRef<HTMLDivElement>(null)
   usePageMotion(rows, showingHistory ? '' : JSON.stringify([scope, inUse, kind, sort]))
   const [singleBusy, setBusy] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('')
+  const [processing, setProcessing] = useState<string[]>([])
+  const notify = useToast()
+  function reportRemoval(action: 'remove' | 'restore', count: number) {
+    notify({ message: translate(action === 'remove' ? '已删除 {0} 份资料' : '已恢复 {0} 份资料，需重新绑定任务', count) })
+  }
   const [summaryRun, setSummaryRun] = useState<{ id: string; previous: string; previousJobId?: string }>()
   const [removal, setRemoval] = useState<{ item: LibraryItem; preview: RemovalPreview }>()
-  const [selection, setSelection] = useState<Map<string, LibraryTarget>>()
+  const [selection, setSelection] = useState<Map<string, SelectedItem>>()
   const [batchRemoval, setBatchRemoval] = useState<BatchRemoval>()
   const [progress, setProgress] = useState<string>()
   const busy = singleBusy || progress !== undefined
@@ -274,8 +283,8 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
   const selectable = (item: LibraryItem) => !item.task_only && (!item.removed || item.accessible)
   const visible = page?.items.filter(selectable) ?? []
   const pageSelected = visible.length > 0 && visible.every(item => selection?.has(item.id))
-  const bindable = selected.filter(item => !item.bound && item.accessible)
-  const bound = selected.filter(item => item.bound)
+  const bindable = selected.filter(item => !item.bound && !item.restriction)
+  const bound = selected.filter(item => item.bound && !item.restriction)
   const batchSession = useRef(0)
   useEffect(() => {
     setSelection(undefined); setBatchRemoval(undefined); setProgress(undefined)
@@ -311,16 +320,76 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
     const timer = setTimeout(() => refresh(value => value + 1), 450)
     return () => clearTimeout(timer)
   }, [page, showingHistory])
+  const waitingIds = page && !busy ? selected.filter(item =>
+    item.restriction === '处理中' && !page.items.some(row => row.id === item.id)).map(item => item.id) : []
+  const pollRetries = useRef(new Map<string, { delay: number; after: number }>())
+  const [pollErrors, setPollErrors] = useState(new Map<string, string>())
+  useEffect(() => {
+    const retries = pollRetries.current
+    const waiting = new Set(waitingIds)
+    for (const id of retries.keys()) if (!waiting.has(id)) retries.delete(id)
+    setPollErrors(previous => {
+      const remaining = new Map([...previous].filter(([id]) => waiting.has(id)))
+      return remaining.size === previous.size ? previous : remaining
+    })
+    if (!taskId || !waitingIds.length) return
+    let current = true
+    async function poll() {
+      const updates = new Map<string, SelectedItem | null>()
+      for (const id of waitingIds) {
+        if (!current) return
+        const retry = retries.get(id)
+        if (retry && retry.after > Date.now()) continue
+        try {
+          const entry = selectionEntry(await getItem(id))
+          if (!current) return
+          if (retries.delete(id)) setPollErrors(previous => {
+            const next = new Map(previous)
+            next.delete(id)
+            return next
+          })
+          if (entry.restriction !== '处理中') updates.set(id, entry)
+        } catch (reason) {
+          if (!current) return
+          const message = `${selection?.get(id)?.title ?? id}：${String(reason)}`
+          const code = (reason as { code?: string })?.code
+          if (code === 'NOT_FOUND' || code === 'FORBIDDEN' || code === 'INVALID_REQUEST') {
+            setError(message)
+            updates.set(id, null)
+          } else {
+            setPollErrors(previous => new Map(previous).set(id, message))
+            const delay = Math.min((retry?.delay ?? 450) * 2, 10000)
+            retries.set(id, { delay, after: Date.now() + delay })
+          }
+        }
+      }
+      if (!current) return
+      if (updates.size) setSelection(previous => {
+        if (!previous) return previous
+        const next = new Map(previous)
+        for (const [id, entry] of updates) {
+          if (next.get(id)?.restriction !== '处理中') continue
+          if (entry) next.set(id, entry)
+          else next.delete(id)
+        }
+        return next
+      })
+      timer = setTimeout(poll, 450)
+    }
+    let timer = setTimeout(poll, 450)
+    return () => { current = false; clearTimeout(timer) }
+  }, [JSON.stringify(waitingIds), taskId, writable, generation, epoch])
   async function process(item: LibraryItem, action: 'cancel' | 'start' | 'retry_ocr' | 'summarize') {
-    setBusy(true); setError(''); setNotice('')
+    if (!writable || busy || processing.includes(item.id)) return
+    setProcessing(previous => [...previous, item.id]); setError(''); setNotice('')
     if (action === 'summarize') setSummaryRun({ id: item.id, previous: item.job?.summary ?? '', previousJobId: item.job?.job_id })
     const key = { type: 'host.library.process', workspace_generation: generation, expected_epoch: epoch, operation_key: crypto.randomUUID() } as const
     try {
       await studyWrite(action === 'cancel' ? { ...key, action, job_id: item.job!.job_id }
         : action === 'summarize' ? { ...key, action, ...item.resource_ref, model_config_id: workspace.modelId! }
         : { ...key, action, ...item.resource_ref })
-    } catch (reason) { setError(String(reason)) }
-    finally { setBusy(false); refresh(value => value + 1) }
+    } catch (reason) { setError(`${item.title}：${String(reason)}`) }
+    finally { setProcessing(previous => previous.filter(id => id !== item.id)); refresh(value => value + 1) }
   }
   function list(cursor?: string, size = limit) {
     const options = { query, sort, limit:size, ...(cursor ? { cursor } : {}), ...(kind ? { kind } : {}), ...(inUse === undefined ? {} : { in_use: inUse }) }
@@ -339,6 +408,14 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
         if (!current) return
         loadedKey.current = listKey
         setPage(result)
+        setSelection(previous => {
+          if (!previous) return previous
+          const next = new Map(previous)
+          for (const item of result.items) {
+            if (next.has(item.id)) next.set(item.id, selectionEntry(item))
+          }
+          return next
+        })
       }).catch(reason => {
         if (!current) return
         if (cursor && reason.code === 'INVALID_CURSOR') setCursor(undefined)
@@ -363,6 +440,9 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
     if (taskId && (action === 'unbind' || action === 'remove')) setAttachments(previous => previous.filter(entry => !matchesResource(entry, item.id)))
   }
   async function change(item: LibraryItem, action: LibraryChange | 'remove_preview') {
+    if (busy || !writable || processing.includes(item.id)) return
+    if ((action === 'bind' || action === 'unbind') && bindingRestriction(item, taskId, writable)) return
+    if (action === 'remove' && !removal?.preview.can_remove) return
     setBusy(true); setError(''); setNotice('')
     try {
       if (action === 'remove_preview') {
@@ -370,17 +450,30 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
         setRemoval({ item, preview }); return
       }
       await writeItem(item,action,removal?.preview)
-      if (action === 'remove' || action === 'restore') setDetail('')
+      if (action === 'remove' || action === 'restore') {
+        setDetail('')
+        reportRemoval(action, 1)
+      }
       setNotice({ bind: "已绑定到当前任务", unbind: "已取消绑定，原件和历史引用已保留", remove: "资料已删除", restore: "已恢复，请按需重新绑定" }[action])
       setRemoval(undefined); refresh(value => value + 1)
       return true
-    } catch (reason) { setRemoval(undefined); setError(String(reason)); refresh(value => value + 1) }
+    } catch (reason) {
+      setRemoval(undefined); setError(String(reason)); refresh(value => value + 1)
+      notify({ message: translate('请核对资料操作结果'), tone: 'danger' })
+    }
     finally { setBusy(false) }
   }
+  function getItem(id: string) {
+    return hostRequest<LibraryItem>({ ...base, task_id: taskId, action: 'get', id })
+  }
+  function selectionEntry(item: LibraryItem): SelectedItem {
+    const { id, title, revision, bound } = item
+    return { id, title, revision, bound, restriction: bindingRestriction(item, taskId, writable) }
+  }
   function selectItems(items: LibraryItem[], remove = false, next = new Map(selection)) {
-    for (const { id, title, revision, bound, accessible } of items.filter(selectable)) {
-      if (remove) next.delete(id)
-      else next.set(id,{ id, title, revision, bound, accessible })
+    for (const item of items.filter(selectable)) {
+      if (remove) next.delete(item.id)
+      else next.set(item.id, selectionEntry(item))
     }
     return next
   }
@@ -390,7 +483,7 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
     setProgress('…'); setError(''); setNotice('')
     try {
       if (action === 'select') {
-        const all = new Map<string,LibraryTarget>()
+        const all = new Map<string,SelectedItem>()
         let next: string | undefined
         do {
           const result = await list(next,100)
@@ -402,10 +495,10 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
         setSelection(all)
         return
       }
-      const targets: { item: LibraryTarget; preview?: RemovalPreview }[] = action === 'remove' ? batchRemoval! :
+      const targets: { item: SelectedItem; preview?: RemovalPreview }[] = action === 'remove' ? batchRemoval! :
         (action === 'bind' ? bindable : action === 'unbind' ? bound : selected).map(item => ({ item }))
       const previews: BatchRemoval = []
-      const failures = new Map<string,LibraryTarget>()
+      const failures = new Map<string,SelectedItem>()
       let firstError = ''
       for (const [index,target] of targets.entries()) {
         const { item } = target
@@ -417,9 +510,18 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
           previews.push({item,preview})
           continue
         }
-        try { await writeItem(item,action,target.preview) }
-        catch (reason) {
-          failures.set(item.id,item)
+        let latest = item
+        try {
+          if (action === 'bind' || action === 'unbind') {
+            const updated = await getItem(item.id)
+            if (session !== batchSession.current) return
+            latest = selectionEntry(updated)
+            if (latest.restriction) throw new Error(translate(latest.restriction))
+            if (latest.bound !== item.bound || latest.revision !== item.revision) throw new Error(translate('资料状态已变化，请刷新后重试'))
+          }
+          await writeItem(item,action,target.preview)
+        } catch (reason) {
+          failures.set(item.id,latest)
           firstError ||= `${item.title}：${String(reason)}`
         }
       }
@@ -427,6 +529,8 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
       if (action === 'preview') { setBatchRemoval(previews); return }
       setBatchRemoval(undefined); setSelection(failures.size ? failures : undefined)
       setNotice(translate('已完成 {0} 项操作',targets.length-failures.size))
+      if ((action === 'remove' || action === 'restore') && targets.length > failures.size) reportRemoval(action, targets.length - failures.size)
+      if (failures.size) notify({ message: translate('请核对资料操作结果'), tone: 'danger' })
       if (failures.size) setError(translate('{0} 项未完成。{1}',failures.size,firstError))
       setCursor(undefined); refresh(value => value + 1)
     } catch (reason) { if (session === batchSession.current) setError(String(reason)) }
@@ -440,6 +544,7 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
     }
   }
   async function askFromMenu(item: LibraryItem, question: string) {
+    if (!taskId || !writable || !item.accessible || item.removed || busy || processing.includes(item.id)) return
     if (item.bound || item.task_only || await change(item, 'bind')) ask(item, question)
   }
   return <section className="record-browser material-list global-library" aria-label={translate("全局资料库")}>
@@ -464,7 +569,7 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
       <button aria-pressed={!showingHistory && scope === 'removed'} onClick={() => browse('removed')}>{translate('已删除')}</button>
       {history}
       {!showingHistory && <div className="library-controls">
-        <button aria-expanded={managing} disabled={busy || !writable || (!managing && !visible.length && !page?.next_cursor && !cursor)} onClick={() => {
+        <button aria-expanded={managing} disabled={busy || !!processing.length || !writable || (!managing && !visible.length && !page?.next_cursor && !cursor)} onClick={() => {
           setError(''); setNotice(''); setSelection(managing ? undefined : new Map())
         }}>{translate(managing ? '完成' : '批量管理')}</button>
         <button className="library-refresh" disabled={busy} aria-label={translate('刷新列表')} title={translate('刷新列表')} onClick={() => { reset(); refresh(value => value + 1) }}><WorkspaceIcon name="refresh" /></button>
@@ -486,19 +591,30 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
         </>}
       </div>
     </div>}
+    {singleBusy && <OperationStatus stage={translate('正在处理资料…')} />}
+    {[...pollErrors].map(([id, message]) => <p key={id} role="alert" className="error">{message}</p>)}
     {error && <p role="alert" className="error">{error}</p>}{notice && <p role="status">{translate(notice)}</p>}
     {page && !page.total && <p className="material-empty">{query || kind || inUse !== undefined ? translate("没有匹配的资料") : scope === 'task' ? translate("尚未绑定资料，请从「全部资料」选择。") : scope === 'removed' ? translate("没有已删除的资料") : translate("暂无资料，选择文件或粘贴文本开始。")}</p>}
     <div ref={rows} className="object-list record-rows">{page?.items.map(item => {
       const expanded = detail === item.id, job = item.job
+      const pending = processing.includes(item.id)
       const running = job?.state === 'queued' || job?.state === 'running'
       const run = summaryRun?.id === item.id ? summaryRun : undefined
       const generating = running || (!!run && !error && run.previousJobId === job?.job_id)
       const summaryError = !generating && ((run && error) || (job?.state === 'failed' && job.error) || (job?.state === 'cancelled' && '已取消'))
-      const playable = /^(audio|video)\//.test(libraryPreviewType(item.title, item.media_type) ?? '')
+      const playable = playableMaterial(item)
+      const restriction = bindingRestriction(item, taskId, writable)
+      const bindingDisabled = busy || pending || !!restriction
+      const binding = !item.removed && !item.task_only && !managing && <label className="study-bind" title={restriction ? translate(restriction) : translate('绑定到当前任务')}>
+        <span>{translate(!taskId || !writable ? restriction! : item.bound ? '取消绑定' : '绑定')}</span>
+        <button className="pl-switch" role="switch" aria-checked={item.bound} disabled={bindingDisabled}
+          aria-label={translate('绑定到当前任务：{0}', item.title)} aria-description={restriction && translate(restriction)}
+          onClick={() => void change(item, item.bound ? 'unbind' : 'bind')} />
+      </label>
       const needsProcessing = !item.task_only && item.accessible && !item.removed && !playable && (!job || job.completed < 4)
       const processingStatus = !needsProcessing ? '' : !job ? translate('未处理')
         : job.state === 'queued' ? translate('排队中…')
-        : running ? `${translate(job.completed === 1 && job.ocr ? 'OCR 识别' : stages[job.completed] ?? '')} ${job.completed + 1}/4`
+        : running ? `${translate('处理中')} · ${translate(job.completed === 1 && job.ocr ? 'OCR 识别' : stages[job.completed] ?? '处理中')}`
         : job.state === 'failed' ? job.error === 'PDF_NO_TEXT'
           ? translate('没有文字层。{0}', job.can_ocr ? translate('可用本地 OCR 识别。') : translate('本机 OCR 不可用，请粘贴文本。'))
           : translate(job.error || '处理失败')
@@ -509,19 +625,19 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
       const cited = attachments.some(entry => matchesResource(entry, item.id))
       const citeLabel = cited ? translate('已引用') : item.bound || item.task_only ? translate('引用到 Agent') : translate('绑定并引用')
       const canCite = taskId && active && item.accessible && !item.removed && onAsk
-      const citeDisabled = busy || !writable || cited || attachments.length >= 50
+      const citeDisabled = busy || pending || !writable || cited || attachments.length >= 50 || (!item.task_only && !!restriction)
       const cite = () => askFromMenu(item, '')
       const usage = item.bound || item.task_only ? 'current' : item.bindings.length ? 'used' : 'unused'
       const processLabel = running ? translate('取消处理') : job?.can_ocr ? translate('用 OCR 重试') : job ? translate('重新处理') : translate('开始处理')
       return <Fragment key={item.id}>
-        <div className="material-list-row" role="group" aria-label={item.title} data-selected={selection?.has(item.id)}
+        <div className="material-list-row" role="group" aria-label={item.title} data-selected={selection?.has(item.id)} aria-busy={pending}
           onClick={managing && !busy && selectable(item) ? () => setSelection(selectItems([item], selection.has(item.id))) : undefined}
           onContextMenu={event => {
           if (managing) { event.preventDefault(); return }
-          const disabled = busy || !writable || !item.accessible || !taskId || !!item.task_only || item.removed
+          const disabled = bindingDisabled || !item.accessible
           menu?.open(event, { title: item.title, icon: 'cards', quick: [
             { label: translate('预览'), icon: 'doc', disabled: item.removed, run: () => setDetail(item.id) },
-            { label: item.bound ? translate('取消绑定') : translate('绑定到当前任务'), short: item.bound ? translate('解绑') : translate('绑定'), icon: 'link', disabled: disabled && !item.bound || busy || !writable, run: () => change(item, item.bound ? 'unbind' : 'bind') },
+            { label: item.bound ? translate('取消绑定') : translate('绑定到当前任务'), short: item.bound ? translate('解绑') : translate('绑定'), icon: 'link', disabled: bindingDisabled, run: () => change(item, item.bound ? 'unbind' : 'bind') },
             { label: translate('让 Agent 总结'), short: translate('总结'), icon: 'sparkle', disabled: disabled || !onAsk, run: () => askFromMenu(item, translate('总结《{0}》的要点', item.title)) },
             { label: translate('复制名称'), short: translate('复制'), icon: 'copy', run: () => navigator.clipboard.writeText(item.title).catch(() => setError(translate('复制失败'))) }
           ], items: [
@@ -542,11 +658,13 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
               <small title={processingStatus || undefined}>
                 {item.accessible ? formatBytes(item.size) : translate('原件不可访问')}
                 {processingStatus && <span className="library-ready" data-state={job?.state} aria-live="polite">{processingStatus}</span>}
-                {job && job.completed >= 4 && <><span className="library-ready">{running ? translate('正在生成摘要…') : translate('已解析')}</span>{job.ocr || item.kind === '图片' ? translate(' · OCR 识别') : ''}{item.kind === 'PDF' ? translate(' · {0} 页', job.pages) : ''}</>}
+                {job && job.completed >= 4 && <><span className="library-ready" data-state={running ? job.state : 'done'}>{running ? translate('正在生成摘要…') : translate('已解析')}</span>{job.ocr || item.kind === '图片' ? translate(' · OCR 识别') : ''}{item.kind === 'PDF' ? translate(' · {0} 页', job.pages) : ''}</>}
+                {!processingStatus && !job && item.accessible && !item.removed && <span className="library-ready" data-state="imported">{translate('已入库')}</span>}
                 {item.citation_count > 0 && <span className="library-ready">{translate('引用 {0} 次', item.citation_count)}</span>}
               </small>
             </span>
           </button>
+          {(pending || running) && <span className="library-progress" role="progressbar" aria-label={translate('正在处理：{0}', item.title)} />}
           {managing ? <span className="library-check" aria-hidden="true">{selection.has(item.id) && <WorkspaceIcon name="check" />}</span> : !item.removed && deletion(false)}
           <footer className="library-card-footer">
           {!item.removed && <span className="library-usage" data-usage={usage} title={translate('已绑定 {0} 个任务', item.task_only ? 1 : item.bindings.length)}>
@@ -554,13 +672,14 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
             {item.bindings.length > 1 && <b>×{item.bindings.length}</b>}
           </span>}
           {!managing && (taskId || item.removed || (needsProcessing && active)) && <div className="library-card-actions">
-            {needsProcessing && active && <button className="library-process" title={processLabel} aria-label={processLabel} disabled={busy} onClick={() => void process(item, running ? 'cancel' : job?.can_ocr ? 'retry_ocr' : 'start')}>
+            {needsProcessing && active && <button className="library-process" title={processLabel} aria-label={processLabel} aria-busy={pending} disabled={busy || pending || !writable} onClick={() => void process(item, running ? 'cancel' : job?.can_ocr ? 'retry_ocr' : 'start')}>
               <WorkspaceIcon name={running ? 'stop' : job ? 'refresh' : 'play'} />
             </button>}
             {canCite && <button className="library-cite" aria-label={citeLabel} title={citeLabel} disabled={citeDisabled} onClick={cite}><WorkspaceIcon name={cited ? 'check' : 'chat'} /></button>}
-            {!item.task_only && taskId && !item.removed && <button className="study-bind" disabled={busy || !writable || (!item.accessible && !item.bound)} aria-pressed={item.bound} onClick={() => void change(item,item.bound ? 'unbind' : 'bind')}>{item.bound ? translate('取消绑定') : translate('绑定')}</button>}
+            {!!taskId && binding}
             {item.removed && deletion(false)}
           </div>}
+          {!taskId && binding}
           </footer>
         </div>
         {expanded && !removal && <LibraryReader item={item} taskId={taskId} onGuide={onGuide} close={() => { setDetail(''); setSummaryRun(undefined) }} query={query.trim()}
@@ -569,7 +688,7 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
             {writable && workspace.modelId && <button aria-busy={generating} aria-disabled={busy || generating} onClick={() => {
               if (!busy && !generating) void process(item, 'summarize')
             }}><WorkspaceIcon name="refresh" />{generating ? translate('正在生成摘要…') : job?.summary ? translate('重新生成摘要') : translate('生成摘要')}</button>}
-            {writable && running && <button disabled={busy} onClick={() => void process(item, 'cancel')}>{translate('取消处理')}</button>}
+            {writable && running && <button disabled={busy || pending} onClick={() => void process(item, 'cancel')}>{translate('取消处理')}</button>}
             {summaryError ? <span role="alert">{modelErrorMessage(translate(summaryError))}</span> : run && !generating && job?.state === 'done' && <span role="status">{translate(run.previous === job.summary ? '已重新生成，摘要内容未变化。' : '摘要已更新')}</span>}
           </>} actions={<>
           {deletion(true)}
@@ -578,7 +697,7 @@ export function Library({ taskId, active, version, onGuide, onAsk, children, his
             <button className="reader-ask" onClick={() => ask(item,translate('请根据《{0}》回答：', item.title))}>{translate('针对资料提问')}</button>
             <button onClick={() => ask(item,translate('请根据《{0}》出两道练习题。', item.title))}>{translate('用这份资料出题')}</button>
           </>}
-          {taskId && !item.task_only && !item.removed && <button className={item.bound ? '' : 'primary'} disabled={busy || !writable || (!item.accessible && !item.bound)} onClick={() => void change(item, item.bound ? 'unbind' : 'bind')}>{item.bound ? translate('取消绑定') : translate('绑定')}</button>}
+          {binding}
         </>} />}
       </Fragment>
     })}</div>

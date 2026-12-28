@@ -33,7 +33,7 @@ for (const transport of ['web', 'desktop'] as const) test(`button feedback: ${tr
     await expect(submit).toHaveCSS('cursor','not-allowed')
     await page.getByLabel('任务名称').fill('交互测试')
     await submit.click()
-    const selected = page.locator('.shell-tabs nav button[aria-current=page]')
+    const selected = page.locator('#pane-left nav button[aria-current=page]')
     await expect(selected).toBeVisible()
     await selected.evaluate(async button => { await Promise.all(button.getAnimations().map(animation => animation.finished)) })
     const activeColor = await selected.evaluate(button => getComputedStyle(button).backgroundColor)

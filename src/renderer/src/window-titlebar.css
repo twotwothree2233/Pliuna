@@ -1,0 +1,94 @@
+@media not (display-mode: fullscreen) {
+  body:has(.shell[data-mac-titlebar]) {
+    --window-inset: env(titlebar-area-x, 92px);
+    --window-height: max(52px, env(titlebar-area-height, 52px));
+  }
+
+  .shell[data-mac-titlebar] {
+    --brand-height: 40px;
+    --window-region: drag;
+  }
+
+  body:has(.overlay, [popover]:popover-open, [role="menu"]) .shell[data-mac-titlebar] { --window-region: no-drag }
+
+  .shell[data-mac-titlebar] .shell-tabs {
+    height: var(--window-height);
+    -webkit-app-region: var(--window-region);
+  }
+
+  .shell[data-mac-titlebar] .shell-tabs > .shell-crumb {
+    flex: 0 1 auto;
+    margin-inline-end: auto;
+    max-width: 70%;
+  }
+
+  .shell[data-mac-titlebar] #pane-left > header {
+    height: var(--brand-height);
+    -webkit-app-region: var(--window-region);
+  }
+
+  .shell[data-mac-titlebar] #pane-left:not([data-compact]) {
+    scroll-padding-top: calc(var(--window-height) + var(--brand-height));
+  }
+
+  .shell[data-mac-titlebar] #pane-left:not([data-compact]) > header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: var(--window-height) var(--brand-height);
+    height: auto;
+    position: sticky;
+    top: 0;
+    z-index: var(--z-sticky);
+    background: var(--side-panel);
+    padding-inline-start: 5px;
+  }
+
+  .shell[data-mac-titlebar] #toggle-left {
+    grid-row: 1;
+    justify-self: end;
+  }
+
+  .shell[data-mac-titlebar] #pane-left .sidebar-brand {
+    grid-row: 2;
+    justify-self: start;
+  }
+
+  @media (width >= 900px) {
+    .shell[data-mac-titlebar] .agent-heading {
+      min-height: var(--window-height);
+      -webkit-app-region: var(--window-region);
+    }
+
+    .shell[data-mac-titlebar] #pane-left[data-compact] {
+      margin-top: var(--window-height);
+    }
+
+    .shell[data-mac-titlebar][data-left="false"] .shell-grid::before {
+      content: "";
+      position: absolute;
+      inset: 0 auto auto 0;
+      width: 56px;
+      height: var(--window-height);
+      box-sizing: border-box;
+      background: var(--panel);
+      border-bottom: 1px solid var(--line);
+      -webkit-app-region: var(--window-region);
+    }
+
+    .shell[data-mac-titlebar][data-left="false"] .shell-tabs {
+      padding-inline-start: max(8px, calc(var(--window-inset) - 56px));
+    }
+  }
+
+  @media (width < 900px) {
+    body:has(.shell[data-mac-titlebar]) .settings-navigation { margin-inline-start: var(--window-inset) }
+    .shell[data-mac-titlebar] .shell-tabs { padding-inline-start: var(--window-inset) }
+    .shell[data-mac-titlebar] .overview-title { padding-inline: 4px }
+    .shell[data-mac-titlebar] .agent[data-expanded="true"] .shell-handle { height: var(--window-height) }
+  }
+
+  .shell[data-mac-titlebar] :is(#pane-left > header, .shell-tabs, .agent-heading) :is(button, input, [popover], [role="menu"]),
+  .shell[data-mac-titlebar] .shell-main[inert] .shell-tabs {
+    -webkit-app-region: no-drag;
+  }
+}

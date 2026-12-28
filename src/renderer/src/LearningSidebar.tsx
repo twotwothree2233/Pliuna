@@ -2,7 +2,10 @@ import type { ReactNode } from 'react'
 import type { Navigation } from './NextShell'
 import { useCards } from './Flashcards'
 import { translate } from './i18n'
+import { shortcutLabel } from './desktop-platform'
+import { useTabIndicator } from './page-motion'
 import { useWorkspaceMenu } from './WorkspaceMenu'
+import { WorkspaceIcon, type WorkspaceGlyph } from './WorkspaceIcon'
 
 const paths = {
   profile: 'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4 21a8 6 0 0 1 16 0',
@@ -17,33 +20,40 @@ function SidebarIcon({ name }: { name: keyof typeof paths }) {
   return <svg className="workspace-glyph" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>
 }
 
-export function LearningSidebar({ navigation, narrow, expanded, toggle, current, go, modifier, search, help, children }: {
+export function LearningSidebar({ navigation, narrow, expanded, toggle, current, practice, destinations, modifier, search, help, version, children }: {
   navigation: Navigation; narrow: boolean; expanded: boolean; toggle(): void; current: string
-  go(view: 'home' | 'resources'): void; modifier: string; search(): void; help(): void; children: ReactNode
+  practice?: 'cards' | 'book' | 'quiz' | 'records'
+  destinations: { id: string; label: string; glyph: WorkspaceGlyph; run(): void }[]
+  modifier: string; search(): void; help(): void; version?: string; children: ReactNode
 }) {
   const menu = useWorkspaceMenu()
+  const indicator = useTabIndicator(current)
   const cards = useCards()
-  const count = cards?.status?.learnable ?? 0
-  const links = [
-    ['home', '概览', 'home', () => go('home')],
-    ['resources', '资料库', 'folder', () => go('resources')],
-    ['cards', '闪卡', 'cards', () => cards?.open('cards')],
-    ['book', '错题本', 'book', () => cards?.open('book')]
-  ] as const
+  const count = cards?.status?.learnable
   const brand = expanded ? 'Pliuna' : translate('展开左栏')
   return <aside id="pane-left" className="sidebar" aria-label={translate('任务导航')} hidden={narrow && !expanded} inert={narrow && !expanded} data-compact={!narrow && !expanded || undefined}>
-    <header><button className="sidebar-brand" title={brand} aria-label={brand} onClick={expanded ? () => go('home') : toggle}><b>P</b><span>Pliuna</span></button>
+    <header><button className="sidebar-brand" title={brand} aria-label={brand} onClick={expanded ? destinations.find(item => item.id === 'home')?.run : toggle}><b>P</b><span>Pliuna</span></button>
       {expanded && <button id="toggle-left" aria-label={translate('收起任务栏')} title={`${translate('收起任务栏')} ${modifier}B`} aria-controls="pane-left" aria-expanded onClick={toggle}><SidebarIcon name="panel" /></button>}
     </header>
     <div className="sidebar-tools">
       <button title={translate('新建学习任务')} aria-label={translate('新建学习任务')} onClick={navigation.create}><SidebarIcon name="plus" /><span>{translate('新建学习任务')}</span></button>
-      <button className="command-trigger" title={translate('搜索')} aria-label={translate('搜索')} onClick={search}><SidebarIcon name="search" /><span>{translate('搜索')}</span><kbd>{modifier} K</kbd></button>
+      <button className="command-trigger" title={translate('搜索')} aria-label={translate('搜索')} onClick={search}><SidebarIcon name="search" /><span>{translate('搜索')}</span><kbd>{shortcutLabel('K')}</kbd></button>
     </div>
-    <nav aria-label={narrow ? translate('任务导航') : translate('主导航')}>
-      {links.map(([key, label, icon, run]) => <button key={key} title={translate(label)} aria-label={translate(label)}
-        disabled={!cards && (key === 'cards' || key === 'book')} aria-current={key === current ? 'page' : undefined} onClick={run}>
-        <SidebarIcon name={icon} /><span>{translate(label)}</span>{key === 'cards' && count > 0 && <small>{count}</small>}
-      </button>)}
+    <nav ref={indicator} aria-label={narrow ? translate('任务导航') : translate('主导航')}>
+      {destinations.map(({ id, label, glyph, run }) => {
+        const name = id === 'resources' ? translate('资料库') : label
+        return <button key={id} data-view={id} title={name} aria-label={name}
+          aria-current={id === current ? 'page' : undefined} onClick={run}>
+          <WorkspaceIcon name={glyph} /><span>{name}</span>
+        </button>
+      })}
+      {(['cards', 'book'] as const).map(key => {
+        const name = translate(key === 'cards' ? '闪卡' : '错题本')
+        return <button key={key} className="sidebar-practice" title={name} aria-label={name}
+          disabled={!cards} aria-pressed={key === practice} onClick={() => { if (navigation.canLeave()) cards?.open(key) }}>
+          <SidebarIcon name={key} /><span>{name}</span>{key === 'cards' && count !== undefined && count > 0 && <small>{count}</small>}
+        </button>
+      })}
     </nav>
     <div className="sidebar-directory" hidden={!narrow && !expanded} inert={!expanded}>{children}</div>
     {!narrow && !expanded && <button title={translate('我的学习')} aria-label={translate('我的学习')} onClick={event => {
@@ -56,6 +66,7 @@ export function LearningSidebar({ navigation, narrow, expanded, toggle, current,
       { label: translate('已归档任务'), icon: 'archive', run: () => navigation.settings('archive') },
       { label: translate('快捷键与帮助'), icon: 'help', run: help }
     ] })}><i className="sidebar-avatar"><SidebarIcon name="profile" /></i></button>
+      <span className="shell-connection" data-online={navigation.connected} title={version ? `v${version}` : navigation.connected ? translate('基础模式') : translate('等待连接')}>{navigation.connected ? translate('本地 · 已连接') : translate('离线')}</span>
       <button className="sidebar-settings" title={translate('应用设置')} aria-label={translate('应用设置')} onClick={() => navigation.settings()}><SidebarIcon name="settings" /></button>
     </footer>
   </aside>

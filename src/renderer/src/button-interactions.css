@@ -1,8 +1,8 @@
 .next-shell {
-  --button-ease:cubic-bezier(.2,.8,.2,1);
+  --button-ease:var(--ease-out);
   --button-hover:color-mix(in srgb,var(--soft) 100%,var(--fg) 8%);
-  --button-motion:background-color .25s,color .2s,border-color .25s,box-shadow .25s,opacity .3s,
-    filter .18s var(--button-ease),scale .18s var(--button-ease),transform .18s var(--button-ease);
+  --button-motion:background-color var(--dur-fast),color var(--dur-fast),border-color var(--dur-fast),box-shadow var(--dur-fast),opacity var(--dur-base),
+    filter var(--dur-fast) var(--button-ease),scale var(--dur-fast) var(--button-ease),transform var(--dur-fast) var(--button-ease);
 }
 
 .next-shell button:not(.flash-face,.shell-scrim,.shell-handle,.md-image-grip) {
@@ -10,38 +10,43 @@
   -webkit-tap-highlight-color:transparent;
   user-select:none;
 }
-.next-shell button:is(:disabled,[aria-disabled=true]) { cursor:not-allowed }
-.next-shell button[aria-busy=true] { cursor:progress }
+.next-shell button:is(:disabled,[aria-disabled="true"]) { cursor:not-allowed }
+.next-shell button[aria-busy="true"] { cursor:progress }
 .next-shell button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
-.next-shell .agent-icon { border-radius:9px }
+.next-shell .agent-icon { border-radius:var(--r-md) }
 
 @media (hover:hover) and (pointer:fine) {
   .next-shell :is(.settings-navigation,.setting-segment,.model-choice,.study-practice-tabs,.study-library-filter,
-    .reader-switch,.shell-tabs nav,.study-sections,.study-starters,.inline-actions,.agent-actions,.md-toolbar,.agent-dialog-heading)
-    > button:enabled:hover:not(.primary,[aria-disabled=true],[aria-busy=true],[aria-current],[aria-pressed=true],[aria-selected=true],[data-group=true],[aria-expanded=true],.danger,.thread-new) {
+    .reader-switch,.study-sections,.study-starters,.inline-actions,.agent-actions,.md-toolbar,.agent-dialog-heading)
+    > button:enabled:hover:not(.primary,[aria-disabled="true"],[aria-busy="true"],[aria-current],[aria-pressed="true"],[aria-selected="true"],[data-group="true"],[aria-expanded="true"],.danger,.thread-new) {
     background-color:var(--button-hover);
     color:var(--fg);
   }
-  .next-shell :is(.primary,.reader-ask,.study-review button,.material-add-actions > button:first-of-type,.library-intake section > button:first-of-type):enabled:hover:not(:active,[aria-disabled=true],[aria-busy=true]) {
+
+  .next-shell :is(.primary,.reader-ask,.study-review button,.material-add-actions > button:first-of-type,.library-intake section > button:first-of-type):enabled:hover:not(:active,[aria-disabled="true"],[aria-busy="true"]) {
     filter:brightness(1.08);
   }
-  .next-shell button:is(.danger,.note-delete,.library-delete,.material-delete,.material-delete-button,.model-remove,.skill-remove):enabled:hover:not([aria-disabled=true]) {
-    color:color-mix(in srgb,#ee4444 82%,var(--fg));
-    background-color:color-mix(in srgb,#ee4444 12%,transparent);
+
+  .next-shell button:is(.danger,.note-delete,.library-delete,.material-delete,.material-delete-button,.model-remove,.skill-remove):enabled:hover:not([aria-disabled="true"]) {
+    color:color-mix(in srgb,var(--danger) 82%,var(--fg));
+    background-color:color-mix(in srgb,var(--danger) 12%,transparent);
   }
 }
 
-.next-shell button:enabled:active:not([aria-disabled=true],[aria-busy=true],.shell-scrim,.shell-handle,.flash-face,.md-image-grip,.task-row,.thinking-scale button,.study-heat button) {
+.next-shell button:enabled:active:not([aria-disabled="true"],[aria-busy="true"],.shell-scrim,.shell-handle,.flash-face,.md-image-grip,.task-row,.thinking-scale button,.study-heat button) {
   filter:brightness(.94);
-  transition-duration:.09s;
+  transition-duration:var(--dur-fast);
   scale:var(--button-press,none);
 }
+
 @media (prefers-reduced-motion:no-preference) {
   .next-shell:not(.calm) { --button-press:.96 }
+
   .next-shell:not(.calm) :is(.sidebar,.thread-row,.shell-commands,.agent-menu,.cmenu,.home-metrics,.home-recent,.material-directory,.settings-navigation,.agent-commands,.study-starters) {
     --button-press:.985;
   }
 }
+
 @media (prefers-reduced-motion:reduce) {
   .next-shell button { transition:none !important }
 }

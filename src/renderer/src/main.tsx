@@ -12,7 +12,8 @@ import { availableModels, type ModelState } from './ModelSettings'
 import { hostRequest } from './host-request'
 import { NextShell } from './NextShell'
 import { TaskEntry } from './TaskEntry'
-import { useTaskOrder } from './TaskOrder'
+import { useTaskOrder, validProgress } from './TaskOrder'
+import { ProgressRing } from './ProgressRing'
 import { applySync } from './sync'
 import { AgentPanel } from './AgentPanel'
 import type { RequestAction, ApprovalLocation } from './RequestLinks'
@@ -32,7 +33,7 @@ import { bindManagedBehaviors } from './managed-behaviors'
 import { ExportPanel } from './ExportPanel'
 import type { WorkspaceHandle } from './WorkspaceLayout'
 import { ApplicationSettings, type SettingsPage } from './ApplicationSettings'
-import { DataSettings } from './DataSettings'
+import { DataSettings, type DataWrite } from './DataSettings'
 import { ArchiveSettings } from './ArchiveSettings'
 import { readTaskPage } from './task-directory'
 import { WorkspaceIcon } from './WorkspaceIcon'
@@ -51,11 +52,15 @@ import { setSubmissionWorkspace, useLearningSubmission, useOpenManagedForms, typ
 import { clearThreadDraft, setDraftWorkspace } from './use-window-draft'
 import { SubmissionRecovery } from './SubmissionRecovery'
 import { useMaterialWrites } from './material-writes'
+import './tokens.css'
+import './legacy-aliases.css'
 import './style.css'
 import './shell.css'
 import './learning-sidebar.css'
 import './sidebar-motion.css'
+import './window-titlebar.css'
 import './button-interactions.css'
+import './components.css'
 import './scrollbars.css'
 import scrollbarStyles from './scrollbars.css?inline'
 import { autoHideScrollbars } from './scrollbars'
@@ -232,7 +237,7 @@ function ManagedView({ view, taskId, viewOffset, enabled, refresh, onDirty, onSu
     const shadow = root.current!.shadowRoot ?? root.current!.attachShadow({ mode: 'open' })
     if (checked.error) { shadow.replaceChildren(); register(view.id, null); return }
     const style = document.createElement('style')
-    style.textContent = 'button,input,textarea,select{font-size:calc(13.3333px * var(--text-scale,1))}\n' + managedTextStyles(checked.css) + '\n' + managedThemeStyles(checked.css) + '\n' + scrollbarStyles
+    style.textContent = 'button,input,textarea,select{font-size:var(--fs-sm)}\n' + managedTextStyles(checked.css) + '\n' + managedThemeStyles(checked.css) + '\n' + scrollbarStyles
     const host = document.createElement('div')
     host.dataset.view = 'v-' + view.id
     host.inert = held.current
@@ -524,11 +529,19 @@ function App() {
     releaseMaintenance()
   }
   async function synchronizeRestoredWorkspace() {
+    resetRestoredWorkspace()
+    await refreshRestoredWorkspace()
+  }
+  function resetRestoredWorkspace() {
     const unsent = [...composerDrafts.current.values(), text, title].filter(value => value.trim())
     setDetachedDrafts(old => [...new Set([...old, ...unsent])])
     composerDrafts.current.clear(); setComposerLinks(new Map()); selected.current = null; generation.current++; taskQueryGeneration.current++; resetViewPage(0)
     flushSync(() => { installSnapshot(null); setTaskQueue(null); setText(''); setTitle(''); setTab('surface'); setFlowRecord(null); setFlowContent(null); setFlowPractice(null); setFlowAnswer(null) })
-    dirty.current.clear(); submissions.current.clear(); await refresh(); await reloadModels()
+    dirty.current.clear(); submissions.current.clear()
+  }
+  async function refreshRestoredWorkspace() {
+    await refresh()
+    await reloadModels()
   }
   async function restoreRecovery(point: { id: string; created_at: string; database_sha256: string; task_ids: string[]; schema_version: number; app_version: string }) {
     const expected_workspace = await materialWrites.assertSettled(dirty.current)
@@ -550,7 +563,7 @@ function App() {
       throw new Error(String(error) + (submitted ? translate("；只查询原恢复结果，不重新执行。") : translate("；本地输入保留。")))
     }
   }
-  async function workspaceArchive(preview_id?:string) {
+  async function workspaceArchive(preview_id: string | undefined, write: DataWrite) {
     const expected_workspace=await materialWrites.assertSettled(dirty.current)
     if (maintenance.current || replacing.current || submissions.current.size || busy) throw new Error(translate("正在提交或维护，请稍后重试"))
     maintenance.current={token:null,releases:[],restore:!!preview_id,epoch:snapshot?.runtime_epoch}; setBusy(true)
@@ -561,9 +574,9 @@ function App() {
       const token=state.reservation.token; maintenance.current.token=token
       for (const [,editor] of entries) await editor.save(token)
       if (dirty.current.size) throw new Error(translate("请先保存或处理冲突输入"))
-      const result=await request<{cancelled?:boolean;bytes:number}>(preview_id ? {type:'host.workspace.archive',action:'restore',preview_id,token,confirm_replace:true} : {type:'host.workspace.archive',action:'export',token})
+      const result=await write(request<{cancelled?:boolean;bytes:number}>(preview_id ? {type:'host.workspace.archive',action:'restore',preview_id,token,confirm_replace:true} : {type:'host.workspace.archive',action:'export',token}))
       if (result.cancelled) await request({type:'maintenance.cancel',token})
-      else if (preview_id) await synchronizeRestoredWorkspace()
+      else if (preview_id) resetRestoredWorkspace()
       releaseMaintenance(); return result
     } catch (error) {
       try { await queryMaintenance() } catch { setMaintenanceUnknown(true); setBusy(false) }
@@ -1271,13 +1284,13 @@ function App() {
             {group === 'pinned' && <div className="sidebar-pinned"><WorkspaceIcon name="pin" />{translate('已置顶')}</div>}
             {items.map(task => {
               const current = active && task.id === snapshot?.task.id
-              const progress = task.state === 'active' && task.phase === 'ready' && task.progress?.total ? task.progress : undefined
+              const progress = task.state === 'active' && task.phase === 'ready' && validProgress(task.progress) ? task.progress : undefined
               const description = progress ? translate('已完成 {0} / {1} 节', progress.completed, progress.total) : directoryStatus(task)
               return <TaskEntry key={task.id} task={task} orderEntry={orderEntry} selected={current} refresh={refresh}
                 open={destination => void select(task.id, destination)} organize={(field, button) => void organizeTask(task, field, button)}
                 feedback={(text, error = false) => setOrganizationFeedback({ text, error })} row={
                   <button className="task-row" aria-label={task.title} aria-description={description} aria-current={current ? 'page' : undefined} title={`${task.title} · ${description}`} onClick={() => { if (filterOpen) closeTaskFilter(); void select(task.id) }}>
-                    <WorkspaceIcon name="book" />
+                    {progress ? <ProgressRing value={progress.completed / progress.total} size={18} /> : <WorkspaceIcon name="book" />}
                     <span className="task-name">{task.title}</span>
                     <span className="sidebar-task-meta" aria-hidden="true">
                       {progress ? `${progress.completed}/${progress.total}` : task.state !== 'active' ? directoryStatus(task) : task.phase !== 'ready' && <i data-phase={task.phase} />}
@@ -1414,7 +1427,7 @@ function App() {
         </select>
         {!snapshot && <button disabled={busy} onClick={newTask}>{translate("新建任务")}</button>}
       </>} />}
-      data={<DataSettings archive={workspaceArchive} busy={setSettingsBusy} refresh={refresh} maintenance={()=>setSettingsPage('storage')}/>}
+      data={<DataSettings archive={workspaceArchive} busy={setSettingsBusy} refresh={refresh} refreshRestored={refreshRestoredWorkspace} maintenance={()=>setSettingsPage('storage')}/>}
       archive={<ArchiveSettings locked={settingsBusy || busy || Boolean(maintenance.current)} onBusy={setSettingsBusy} onRestored={() => { setOrganizationFeedback(null); void refreshTasks().catch(error => setError(String(error))) }} />}
       storage={<StorageStatus embedded onBusy={setSettingsBusy} createRecovery={createRecovery} restoreRecovery={restoreRecovery} collectStaging={collectStaging} retireReplica={retireReplica} collectResource={collectResource} close={() => { if (!maintenance.current) setSettingsOpen(false) }} />}
     />}

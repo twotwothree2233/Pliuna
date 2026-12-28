@@ -57,6 +57,8 @@ test('archiving the open task closes its workspace and preserves its draft and p
     await expect(page.locator('.sidebar-all')).toBeFocused()
     await expect(page.locator('.task-row[aria-current=page]')).toHaveCount(0)
     await expect(draft).toHaveCount(0)
+    await expect(page.locator('#pane-left nav [data-view=notes]')).toHaveCount(0)
+    await expect(page.locator('.shell-tabs')).not.toContainText('原始任务')
 
     const restore = async () => {
       await page.keyboard.press('ControlOrMeta+,')

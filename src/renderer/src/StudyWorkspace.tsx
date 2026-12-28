@@ -14,6 +14,7 @@ export interface StudyDocument {
   taskId: string
   title: string
   section?: string
+  progress?: { completed: number; total: number }
   fragment: LearningFragment
   historical: boolean
 }

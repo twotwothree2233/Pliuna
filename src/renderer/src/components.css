@@ -1,0 +1,306 @@
+.next-shell {
+  --control-height: var(--sp-8);
+  --compact-height: 28px;
+}
+
+.next-shell :is(.btn, button.primary, button.secondary, button.ghost) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--sp-2);
+  min-block-size: var(--control-height);
+  min-inline-size: var(--control-height);
+  padding: var(--sp-1) var(--sp-3);
+  border: 1px solid transparent;
+  border-radius: var(--r-md);
+  font: var(--fw-medium) var(--fs-sm)/var(--lh-tight) var(--font-ui);
+  text-transform: none;
+}
+
+.next-shell :is(.btn-primary, button.primary) {
+  background: var(--accent);
+  color: var(--fg-on-accent);
+  box-shadow: var(--shadow-1);
+}
+
+.next-shell :is(.btn-secondary, button.secondary) {
+  background: var(--bg-surface);
+  border-color: var(--border-default);
+  color: var(--fg-strong);
+}
+
+.next-shell :is(.btn-ghost, button.ghost) {
+  background: transparent;
+  color: var(--fg-muted);
+}
+
+.next-shell :is(.btn-danger, button.danger) {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .next-shell :is(.btn-primary, button.primary):enabled:hover:not([aria-disabled="true"], [aria-busy="true"]) {
+    background: var(--accent-hover);
+  }
+
+  .next-shell :is(.btn-secondary, .btn-ghost, button.secondary, button.ghost):enabled:hover {
+    background: var(--bg-hover);
+    color: var(--fg-strong);
+  }
+}
+
+.next-shell .btn-lg {
+  --control-height: var(--sp-10);
+
+  font-size: var(--fs-md);
+  padding-inline: var(--sp-5);
+}
+
+.next-shell .btn-sm {
+  --control-height: var(--compact-height);
+
+  padding-inline: var(--sp-2);
+  border-radius: var(--r-sm);
+  font-size: var(--fs-xs);
+}
+
+.next-shell button.btn-icon {
+  inline-size: var(--control-height);
+  padding: 0;
+}
+
+.next-shell :where(button, summary, a, [tabindex]):focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.next-shell .tag {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  min-height: 22px;
+  padding-inline: var(--sp-2);
+  border-radius: var(--r-full);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+  background: var(--bg-muted);
+  color: var(--fg-muted);
+}
+
+.next-shell .tag[data-tone="success"] { background: var(--success-bg); color: var(--success); }
+.next-shell .tag[data-tone="warning"] { background: var(--warning-bg); color: var(--warning); }
+.next-shell .tag[data-tone="danger"] { background: var(--danger-bg); color: var(--danger); }
+.next-shell .tag[data-tone="accent"] { background: var(--accent-soft); color: var(--accent-fg); }
+
+.next-shell button.pl-switch[role="switch"] {
+  position: relative;
+  flex: none;
+  width: 36px;
+  min-height: var(--control-height);
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+
+.pl-switch::before,
+.pl-switch::after {
+  content: "";
+  position: absolute;
+  border-radius: var(--r-full);
+}
+
+.pl-switch::before {
+  inset: calc(50% - 10px) 0;
+  background: var(--border-strong);
+}
+
+.pl-switch::after {
+  top: calc(50% - 8px);
+  left: 2px;
+  width: var(--sp-4);
+  height: var(--sp-4);
+  background: var(--gray-0);
+  box-shadow: var(--shadow-1);
+}
+
+.pl-switch[aria-checked="true"]::before { background: var(--accent); }
+.pl-switch[aria-checked="true"]::after { transform: translateX(var(--sp-4)); background: var(--fg-on-accent); }
+
+.next-shell :is(.seg, .setting-segment) {
+  display: flex;
+  gap: 2px;
+  padding: 3px;
+  background: var(--bg-muted);
+  border-radius: var(--r-md);
+}
+
+.next-shell :is(.seg, .setting-segment) > button {
+  min-block-size: var(--compact-height);
+  min-inline-size: var(--compact-height);
+  padding: var(--sp-1) var(--sp-3);
+  border: 0;
+  border-radius: var(--r-sm);
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-medium);
+}
+
+.next-shell :is(.seg, .setting-segment) > button[aria-pressed="true"] {
+  background: var(--bg-surface);
+  color: var(--fg-strong);
+  box-shadow: var(--shadow-1);
+  font-weight: var(--fw-semibold);
+}
+
+.pl-ring {
+  flex: none;
+  fill: none;
+  stroke: var(--border-default);
+  stroke-width: 10;
+  transform: rotate(-90deg);
+}
+
+.pl-ring circle:last-child { stroke: var(--accent); stroke-linecap: round; }
+.pl-ring circle[stroke-dasharray="0 100"] { stroke: none; }
+
+.next-shell .pl-progress {
+  height: 6px;
+  overflow: hidden;
+  background: var(--bg-muted);
+  border-radius: var(--r-full);
+}
+
+.pl-progress > i { display: block; height: 100%; background: var(--accent); border-radius: inherit; }
+.shell .task-progress progress::-webkit-progress-value { background: var(--accent); }
+
+.next-shell .skel {
+  border-radius: var(--r-sm);
+  background: linear-gradient(90deg, var(--bg-muted) 25%, var(--bg-subtle) 50%, var(--bg-muted) 75%);
+  background-size: 200% 100%;
+}
+
+.next-shell .operation-status {
+  display: grid;
+  gap: var(--sp-2);
+  padding-block: var(--sp-2);
+  color: var(--fg-muted);
+  font-size: var(--fs-sm);
+}
+
+.operation-status .skel {
+  display: block;
+  height: var(--sp-8);
+  max-width: 36rem;
+}
+
+.next-shell :is(.error, .data-result, .study-plans > div, .material-notice)[role="alert"] {
+  background: var(--danger-bg);
+  color: var(--danger);
+  border-radius: var(--r-sm);
+  padding: var(--sp-2) var(--sp-3);
+  overflow-wrap: anywhere;
+  font-size: var(--fs-sm);
+}
+
+.next-shell .library-intake button[aria-busy="true"]::after {
+  content: "";
+  display: inline-block;
+  margin-inline-start: var(--sp-2);
+  width: 0.8em;
+  height: 0.8em;
+  border: 2px solid currentcolor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+}
+
+.next-shell kbd {
+  font: var(--fw-medium) var(--micro-label)/1 var(--font-ui);
+  padding: 3px var(--sp-1);
+  border-radius: var(--r-sm);
+  background: var(--bg-muted);
+  color: var(--fg-muted);
+  border: 1px solid var(--border-default);
+  border-bottom-width: 2px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .next-shell:not(.calm) .pl-switch::after { transition: transform var(--dur-base) var(--ease-out); }
+  .next-shell:not(.calm) .pl-progress > i { transition: width var(--dur-slow) var(--ease-out); }
+  .next-shell:not(.calm) .skel { animation: pl-shimmer 1.2s infinite; }
+  .next-shell:not(.calm) .library-intake button[aria-busy="true"]::after { animation: pl-spin 0.7s linear infinite; }
+}
+
+@keyframes pl-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes pl-shimmer {
+  to { background-position: -200% 0; }
+}
+
+.pl-toasts {
+  position: fixed;
+  z-index: var(--z-toast);
+  inset-inline: var(--sp-4);
+  bottom: calc(var(--sp-6) + env(safe-area-inset-bottom));
+  display: grid;
+  justify-items: center;
+  gap: var(--sp-2);
+  pointer-events: none;
+}
+
+.pl-toast {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-2) var(--sp-2) var(--sp-4);
+  max-width: min(100%, 38rem);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  pointer-events: auto;
+  background: var(--gray-900);
+  color: var(--gray-0);
+  border-radius: var(--r-md);
+  box-shadow: var(--shadow-3);
+  font-size: var(--fs-sm);
+}
+
+.next-shell.dk .pl-toast {
+  background: var(--bg-muted);
+  border: 1px solid var(--border-strong);
+}
+
+.pl-toast > svg { flex: none; color: var(--teal-400); }
+.pl-toast[data-tone="info"] > svg { color: var(--indigo-400); }
+.pl-toast[data-tone="danger"] > svg { color: var(--rose-400); }
+.pl-toast > div { display: flex; flex: none; gap: var(--sp-1); }
+.pl-toast > div[inert] { display: none; }
+.pl-toast:has([inert]) { pointer-events: none; padding: var(--sp-3); }
+
+.next-shell .pl-toast button {
+  background: color-mix(in srgb, currentcolor 12%, transparent);
+  color: inherit;
+  border: none;
+  padding: var(--sp-1) var(--sp-2);
+  min-width: var(--control-height);
+  min-height: var(--control-height);
+  border-radius: var(--r-sm);
+  font-size: var(--fs-xs);
+  font-weight: var(--fw-semibold);
+}
+
+.next-shell .pl-toast button:focus-visible { outline-color: currentcolor; }
+
+@media (width < 900px) {
+  .pl-toasts { bottom: calc(76px + env(safe-area-inset-bottom)); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .next-shell:not(.calm) .pl-toast { animation: pl-rise var(--dur-base) var(--ease-out); }
+}
+
+@keyframes pl-rise {
+  from { opacity: 0; transform: translateY(var(--sp-2)); }
+}

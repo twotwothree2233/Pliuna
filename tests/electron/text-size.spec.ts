@@ -40,7 +40,7 @@ test('text size scales UI and managed text without remounting drafts, then persi
     await page.getByLabel('想从哪里开始？').fill('调整字号后保留的请求草稿')
     await page.getByLabel('想从哪里开始？').evaluate(el => el.setAttribute('data-retained-editor', 'yes'))
     const initial = await metrics(page)
-    expect(initial).toMatchObject({ left: 232, right: 380, task: 13.5, heading: 22 })
+    expect(initial).toMatchObject({ left: 232, right: 380, task: 14, heading: 22 })
     await openSettings(page, '外观')
     await expect(page.getByRole('radio', { name: '100%（默认）', exact: true })).toBeChecked()
     for (const size of [90, 100, 110, 125, 140]) {
@@ -67,7 +67,7 @@ test('text size scales UI and managed text without remounting drafts, then persi
     await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0]!.setContentSize(390, 850))
     await expect(page.getByRole('radio', { name: '140%', exact: true })).toBeChecked()
     const categories = page.getByRole('navigation', { name: '设置分类' })
-    await expect(categories.getByRole('button')).toHaveText(['通用', '外观', 'AI 模型', '插件', '学习', '数据与隐私', '关于'])
+    await expect(categories.getByRole('button')).toHaveText(['通用', '外观', 'AI 模型', '技能', '插件', '学习', '数据与隐私', '关于'])
     await expect(categories).toHaveCSS('overflow-x', 'auto')
     const lastCategory = categories.getByRole('button').last()
     await lastCategory.scrollIntoViewIfNeeded()
@@ -83,7 +83,7 @@ test('text size scales UI and managed text without remounting drafts, then persi
     await app.close(); app = await launch(); page = await app.firstWindow()
     await openSettings(page, '外观')
     await expect(page.getByRole('radio', { name: '140%', exact: true })).toBeChecked()
-    expect(await page.locator('.settings-page h1').evaluate(el => parseFloat(getComputedStyle(el).fontSize))).toBeCloseTo(19 * 1.4, 1)
+    expect(await page.locator('.settings-page h1').evaluate(el => parseFloat(getComputedStyle(el).fontSize))).toBeCloseTo(20 * 1.4, 1)
     // Invalid persisted values must fall back to the original baseline.
     await page.evaluate(() => localStorage.setItem('pliuna-text-size', '999'))
     await page.reload()

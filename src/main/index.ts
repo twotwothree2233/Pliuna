@@ -86,6 +86,7 @@ app.whenReady().then(() => {
   ]))
   updateMenu()
   const window = new BrowserWindow({ title: 'Pliuna', width: 1320, height: 860, minWidth: 390, minHeight: 600, show: false,
+    ...(process.platform === 'darwin' && !webOnly ? { titleBarStyle: 'hidden' as const, titleBarOverlay: true, trafficLightPosition: { x: 16, y: 19 } } : {}),
     webPreferences: { ...(!webOnly ? { preload: join(__dirname, '../preload/index.cjs') } : {}), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true } })
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
   window.webContents.on('will-navigate', event => event.preventDefault())

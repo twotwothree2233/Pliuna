@@ -4,9 +4,169 @@ import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { HostCapabilities, HostRequest, Snapshot } from '../../src/shared/types'
-import type { Plan } from '../../src/shared/study-home'
+import { localDate, type Plan, type StudyPreferences } from '../../src/shared/study-home'
 import type { FlowSnapshot, FlowRateResult } from '../../src/shared/card-flow'
 import type { Flashcard } from '../../src/shared/cards'
+import { launchShell } from '../helpers/shell-launch'
+
+test('overview has one next action and separates the daily goal from review', async ({}, info) => {
+  const directory = await mkdtemp(join(tmpdir(), 'pliuna-overview-goal-'))
+  const app = await launchShell(directory, 'web')
+  try {
+    const page = await app.firstWindow()
+    await page.setViewportSize({ width: 1440, height: 900 })
+    const home = page.locator('.study-dashboard')
+    const primary = home.locator('button.primary')
+    await expect(primary).toHaveCount(1)
+    await expect(primary).toHaveText('创建第一个任务')
+    await expect(home.locator('.home-review h2')).toHaveText('暂无待复习卡片')
+    await expect(home.getByRole('button', { name: /本周掌握/ }).locator('strong')).toHaveText('0')
+    const columns = () => home.locator('.home-next').evaluate(cards => getComputedStyle(cards).gridTemplateColumns.split(' ').length)
+    expect(await columns()).toBe(2)
+    await page.screenshot({ path: info.outputPath('empty.png'), animations: 'disabled' })
+    await primary.click()
+    await page.getByLabel('任务名称').fill('尚未阅读的任务')
+    await page.getByRole('button', { name: '创建任务', exact: true }).click()
+    await expect(page.locator('#message')).toBeVisible()
+    await page.route('**/_pliuna/request', async route => {
+      if (route.request().postDataJSON().type !== 'host.learning.dashboard') return route.continue()
+      const response = await route.fetch()
+      const json = await response.json()
+      json.data.minutes = json.data.goal + 1
+      json.data.due.cards = null
+      json.data.weekly_mastered = null
+      json.data.previous_week_mastered = 5
+      await route.fulfill({ response, json })
+    })
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '概览' }).click()
+    await expect(home.locator('h1')).toContainText('已达成今日目标')
+    await expect(home.locator('h1')).not.toContainText('再坚持')
+    await expect(home.locator('.goal-ring')).toHaveText('100%')
+    await expect(home.locator('.home-review h2')).toHaveText('暂无数据')
+    const mastery = home.getByRole('button', { name: /本周掌握/ })
+    await expect(mastery).toContainText('暂无数据')
+    await expect(mastery).not.toContainText('-100%')
+    await mastery.click()
+    await expect(home.getByLabel('本周掌握明细')).toContainText('暂无数据')
+    await mastery.click()
+    await expect(primary).toHaveCount(1)
+    await expect(primary).toHaveText('新建任务')
+    await expect(home.getByRole('button', { name: '继续学习' })).toHaveCount(0)
+    await expect(home.locator('.home-recent')).toContainText('尚未阅读的任务')
+    await page.setViewportSize({ width: 390, height: 844 })
+    await expect.poll(columns).toBe(1)
+    await expect(primary).toBeInViewport()
+    await page.screenshot({ path: info.outputPath('achieved-narrow.png'), animations: 'disabled' })
+  } finally {
+    await app.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
+
+test('plan notifications target individual revisions and never undo into another task', async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'pliuna-plan-feedback-'))
+  const app = await launchShell(directory, 'desktop')
+  try {
+    const page = await app.firstWindow()
+    const plans = page.locator('.study-plans')
+    const title = plans.getByLabel('计划内容')
+    const checkbox = (name: string) => plans.getByRole('checkbox', { name, exact: true })
+    const notices = page.locator('.pl-toast')
+    const undo = (name: string) => notices.filter({ hasText: name }).getByRole('button', { name: '撤销', exact: true })
+    for (const name of ['甲', '乙', '丙', '丁']) {
+      await title.fill(name)
+      await title.press('Enter')
+      await expect(checkbox(name)).not.toBeChecked()
+    }
+    for (const name of ['甲', '乙', '丙', '丁']) {
+      await checkbox(name).click()
+      await expect(checkbox(name)).toBeChecked()
+    }
+    await expect(notices).toHaveCount(3)
+    await expect(plans.locator('header small')).toHaveText('4 / 4')
+    await expect(plans.getByText('丁', { exact: true })).toHaveCSS('text-decoration-line', 'line-through')
+    await expect(undo('甲')).toHaveCount(0)
+    await undo('丁').click()
+    await expect(checkbox('丁')).not.toBeChecked()
+    await expect(plans.locator('header small')).toHaveText('3 / 4')
+    await expect(plans.getByRole('progressbar')).toHaveAttribute('value', '3')
+    await expect(checkbox('丙')).toBeChecked()
+    await page.reload()
+    await expect(checkbox('丁')).not.toBeChecked()
+    await expect(checkbox('甲')).toBeChecked()
+    await checkbox('甲').click()
+    await expect(checkbox('甲')).not.toBeChecked()
+    await checkbox('乙').click()
+    await expect(checkbox('乙')).not.toBeChecked()
+    const undos = await app.evaluateHandle(({ ipcMain, app }) => {
+      const handlers = (ipcMain as any)._invokeHandlers
+      const request = handlers.get('pliuna:request')
+      const writes: string[] = []
+      handlers.set('pliuna:request', async (event: unknown, input: { type: string; action?: string; id: string }) => {
+        if (input.type === 'host.learning.plan' && input.action === 'set_done') {
+          writes.push(input.id)
+          if (writes.length === 1) await new Promise<void>(resolve => (app as NodeJS.EventEmitter).once('release-undo', resolve))
+          else handlers.set('pliuna:request', request)
+        }
+        return request(event, input)
+      })
+      return writes
+    })
+    await undo('甲').click()
+    try {
+      await expect.poll(async () => (await undos.jsonValue()).length).toBe(1)
+      await undo('乙').click()
+      await expect(notices.getByRole('button', { name: '正在处理…' })).toHaveCount(2)
+      expect(await undos.jsonValue()).toHaveLength(1)
+    } finally {
+      await app.evaluate(({ app }) => app.emit('release-undo'))
+    }
+    await expect(checkbox('甲')).toBeChecked()
+    await expect(checkbox('乙')).toBeChecked()
+    expect(new Set(await undos.jsonValue()).size).toBe(2)
+    await expect(notices.locator('[role=alert]')).toHaveCount(0)
+    await checkbox('丁').click()
+    await expect(undo('丁')).toBeVisible()
+    const updated = await page.evaluate(async () => {
+      const read = async <Result,>(request: HostRequest) => {
+        const response = await window.pliuna.request(request)
+        if (!response.ok) throw Error(response.error.code)
+        return response.data as Result
+      }
+      const host = await read<HostCapabilities>({ type: 'host.capabilities' })
+      const { timezone } = await read<StudyPreferences>({ type: 'host.learning.preferences', action: 'get' })
+      return { host, timezone }
+    })
+    const { host, timezone } = updated
+    const date = localDate(timezone)(Date.now())
+    const changed = await page.evaluate(async ({ host, date, timezone }) => {
+      const result = await window.pliuna.request({ type: 'host.learning.plan', action: 'list', scope: 'global', date, timezone })
+      if (!result.ok) return false
+      const plan = (result.data as { items: Plan[] }).items.find(item => item.title === '丁')!
+      return (await window.pliuna.request({ type: 'host.learning.plan', action: 'update', id: plan.id, expected_revision: plan.revision,
+        workspace_generation: host.workspace_generation, expected_epoch: host.runtime_epoch, operation_key: crypto.randomUUID(), patch: { title: '丁改' } })).ok
+    }, { host, date, timezone })
+    expect(changed).toBe(true)
+    await undo('丁').click()
+    await expect(notices.locator('[role=alert]')).toHaveText('未能撤销，请刷新核对。')
+    await page.screenshot({ path: test.info().outputPath('overview-conflict.png'), animations: 'disabled' })
+    await expect(notices.filter({ hasText: '已撤销' })).toHaveCount(0)
+    await expect(checkbox('丁改')).toBeChecked()
+    await plans.getByRole('button', { name: '刷新计划' }).click()
+    await checkbox('丁改').click()
+    await expect(undo('丁改')).toBeVisible()
+    await page.getByRole('button', { name: '创建第一个任务' }).click()
+    await page.getByLabel('任务名称').fill('隔离任务')
+    await page.getByRole('button', { name: '创建任务', exact: true }).click()
+    await expect(page.locator('#message')).toBeVisible()
+    await expect(notices).toHaveCount(0)
+    await page.locator('.sidebar').getByRole('button', { name: '概览', exact: true }).click()
+    await expect(checkbox('丁改')).not.toBeChecked()
+  } finally {
+    await app.close()
+    await rm(directory, { recursive: true, force: true })
+  }
+})
 
 for (const transport of ['desktop', 'web']) test(`study home: ${transport} reconciles concurrent sessions and revisions`, async ({}, info) => {
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-home-'))

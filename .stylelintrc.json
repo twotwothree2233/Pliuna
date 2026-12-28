@@ -1,0 +1,17 @@
+{
+  "extends": ["stylelint-config-standard"],
+  "ignoreFiles": ["src/renderer/src/tokens.css", "src/renderer/src/legacy-aliases.css"],
+  "rules": {
+    "color-no-hex": true,
+    "color-named": "never",
+    "declaration-property-value-disallowed-list": {
+      "font-size": ["/\\d+(?:\\.\\d+)?px\\b/"],
+      "font": ["/\\d+(?:\\.\\d+)?px\\b/"],
+      "/^border(?:-[a-z]+)*-radius$/": ["/\\d+(?:\\.\\d+)?px\\b/"],
+      "z-index": ["/^-?\\d+$/"]
+    },
+    "selector-class-pattern": null,
+    "no-descending-specificity": null,
+    "declaration-block-single-line-max-declarations": null
+  }
+}

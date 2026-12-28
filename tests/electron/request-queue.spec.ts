@@ -161,6 +161,7 @@ for (const scenario of ['bound', 'partial', 'retry', 'parallel', 'cancel', 'conf
         await expect.poll(async () => (await list()).filter(row => row.run_state === 'running').length).toBe(8)
         await send('配置变化时的原请求')
         const queued = await wait('配置变化时的原请求', 'queued')
+        await expect(page.getByRole('button', { name: /等待执行.*配置变化时的原请求/ })).toBeVisible()
         await call({ type: 'approval.configure', mode: 'manual', model_id: '', confirm_external_processing: false })
         await expect.poll(() => status(queued.request_id)).toMatchObject({ state: 'confirmation_required', code: 'REQUEST_CONFIGURATION_CHANGED' })
         for (const row of held) await call({ type: 'run.cancel', task_id, run_id: row.run_id })

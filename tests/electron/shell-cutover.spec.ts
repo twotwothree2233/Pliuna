@@ -45,7 +45,7 @@ test('retired switch cannot bypass preference migration or change task, queue an
       localStorage.setItem('pliuna-theme', 'paper')
     })
     await restart(false)
-    await expect(page.locator('body')).toHaveClass(/p-paper/)
+    await expect(page.locator('body')).toHaveAttribute('data-paper', 'sepia')
     await expect(page.locator('html')).toHaveCSS('--text-scale', '1.1')
     await page.locator('.task-row').click()
     await chooseTheme(page, 'forest')
@@ -65,7 +65,7 @@ test('retired switch cannot bypass preference migration or change task, queue an
       expect((await call<HostCapabilities>({ type: 'host.capabilities' })).workspace_generation).toBe(workspace_generation)
       expect(await page.evaluate(() => localStorage.getItem('pliuna-theme'))).toBe('paper')
     }
-    await expect(page.locator('body')).toHaveClass(/p-forest/)
+    await expect(page.locator('body.dk[data-accent=teal][data-paper=plain]')).toHaveCount(1)
     await expect(page.locator('.task-row')).toHaveAttribute('aria-current', 'page')
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }) }
 })

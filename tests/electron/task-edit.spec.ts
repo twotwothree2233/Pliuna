@@ -84,15 +84,18 @@ for (const transport of ['desktop', 'web']) test(`task edit: ${transport} preser
     expect(copied).toMatchObject({ ok: true, data: { new_task_id: expect.any(String), revision: 1 } })
     expect(await request({ ...copy, include_materials: true })).toMatchObject({ ok: false, error: { code: 'KEY_REUSED' } })
     expect(await request(copy)).toEqual(copied)
+    const rows = page.locator('.task-list-item')
+    await expect(rows.locator('.task-name')).toHaveText([rename.title, '另一窗口（副本）', copy.title])
     expect(await request({ type: 'host.task.organize', task_id: task.id, field: 'archived', value: true })).toMatchObject({ ok: true })
+    await expect(rows.locator('.task-name')).toHaveText(['另一窗口（副本）', copy.title])
     expect(await request({ ...copy, operation_key: 'archived' })).toMatchObject({ ok: false, error: { code: 'READ_ONLY' } })
     expect(await request({ type: 'host.task.organize', task_id: task.id, field: 'archived', value: false })).toMatchObject({ ok: true })
-    const rows = page.locator('.task-list-item')
     await expect(rows).toHaveCount(3)
+    await expect(rows.last()).toHaveAttribute('draggable', 'true')
     const first = await request({ type: 'host.tasks.page', input: { kind: 'task', limit: 1 } })
     if (!first.ok) throw Error('page failed')
     const directoryPage = first.data as { order_revision: number; next_cursor: string }
-    await rows.last().dragTo(rows.first(), { targetPosition: { x: 30, y: 5 } })
+    await rows.last().dragTo(rows.first(), { sourcePosition: { x: 30, y: 14 }, targetPosition: { x: 30, y: 5 } })
     await expect(page.locator('.task-name')).toHaveText([copy.title, rename.title, '另一窗口（副本）'])
     const move = { type: 'host.task.edit', action: 'move', task_id: task.id, expected_revision: 4, expected_epoch: host.runtime_epoch,
       workspace_generation: host.workspace_generation, operation_key: 'move', order_revision: directoryPage.order_revision, before_task_id: null } as const

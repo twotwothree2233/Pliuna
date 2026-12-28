@@ -8,6 +8,9 @@ import { localDate, shiftDay, type Dashboard, type Plan, type PlanChange, type S
 import { studyKey, studyWrite } from './study-session'
 import { hostRequest } from './host-request'
 import { TaskProgress } from './TaskOrder'
+import { ProgressRing } from './ProgressRing'
+import { OperationStatus } from './OperationStatus'
+import { useUndoNotice } from './Toast'
 import { CardsButton, useCards } from './Flashcards'
 import { WorkspaceIcon } from './WorkspaceIcon'
 import { AgentDialog } from './Dialog'
@@ -62,16 +65,28 @@ function Plans({ host, tasks, open, ask, date, timezone, today, planRevision }: 
     setEditing(plan); setTitle(plan?.title ?? ''); setTask(plan?.task_id ?? ''); setRef(plan?.ref ?? null); setMinutes(plan?.minutes?.toString() ?? '')
     field.current?.focus()
   }
-  async function change(action: PlanChange) {
-    if (pending) return
+  const announce = useUndoNotice<PlanChange>(JSON.stringify([date, timezone, host.workspace_generation, host.runtime_epoch]), pending,
+    action => change(action, true))
+  async function change(action: PlanChange, reversing = false): Promise<boolean> {
+    if (pending) return false
     setPending(true); setError('')
     try {
       const { plan } = await studyWrite<{ plan: Plan }>({ type: 'host.learning.plan', ...studyKey(host), ...action })
       if (action.action === 'create' || action.action === 'update' || plan.removed && editing?.id === plan.id) edit()
       if (plan.removed) setUndo(plan)
-      else if (action.action === 'restore') setUndo(undefined)
+      else if (action.action === 'restore') setUndo(previous => previous?.id === plan.id ? undefined : previous)
       setRefresh(value => value + 1)
-    } catch (reason) { setError(String(reason)) }
+      if (!reversing) {
+        const identity = { id: plan.id, expected_revision: plan.revision }
+        const target = `plan:${plan.id}`
+        if (action.action === 'remove') announce(target, translate('已删除计划：{0}', plan.title), { ...identity, action: 'restore' })
+        else if (action.action === 'set_done') announce(target, translate(plan.done ? '已完成计划：{0}' : '已取消完成：{0}', plan.title),
+          { ...identity, action: 'set_done', done: !plan.done })
+        else if (action.action === 'restore') announce(target, translate('已撤销'))
+        else if (action.action === 'update') announce(target, translate('已更新计划：{0}', plan.title))
+      }
+      return true
+    } catch (reason) { setError(String(reason)); setRefresh(value => value + 1); return false }
     finally { setPending(false) }
   }
   function save() {
@@ -85,7 +100,8 @@ function Plans({ host, tasks, open, ask, date, timezone, today, planRevision }: 
   const completed = items.filter(item => item.done).length
   const latest = editing && items.find(item => item.id === editing.id)
   return <section className="home-card study-plans" aria-label={translate("学习计划")}>
-    <header><b>{date === today ? translate("今日计划") : translate("{0} 计划", date)}</b><small>{completed} / {items.length}</small></header>
+    <header><b>{date === today ? translate("今日计划") : translate("{0} 计划", date)}</b><small aria-live="polite">{completed} / {items.length}</small></header>
+    {!!items.length && <progress aria-label={translate('计划完成进度')} value={completed} max={items.length} />}
     {completed > 0 && completed === items.length && <small role="status">{date === today ? translate("今日") : translate("当日")}{translate("计划全部完成，干得漂亮")}</small>}
     {items.map(item => {
       const identity = { id: item.id, expected_revision: item.revision }
@@ -118,6 +134,7 @@ function Plans({ host, tasks, open, ask, date, timezone, today, planRevision }: 
         <button type="submit">{editing ? translate("保存计划") : translate("添加计划")}</button><button type="button" onClick={() => edit()}>{translate("取消")}</button>
       </fieldset>}
     </form>
+    {pending && <OperationStatus stage={translate('正在保存计划…')} />}
     {error && <div role="alert">{error}<button onClick={() => { setError(''); setRefresh(value => value + 1) }}>{translate("刷新计划")}</button></div>}
   </section>
 }
@@ -158,7 +175,7 @@ function StudyMonth({ calendar, today, initial, close }: { calendar: StudyCalend
           : translate('尚无记录')}</span></div>
         <dl>
           <div><dt>{translate('作答次数')}</dt><dd>{hasRecord ? current?.attempts : '—'}</dd></div>
-          <div><dt>{translate('评分次数')}</dt><dd>{hasRecord ? current?.ratings ?? 0 : '—'}</dd></div>
+          <div><dt>{translate('评分次数')}</dt><dd>{hasRecord ? current?.ratings ?? '—' : '—'}</dd></div>
           <div><dt>{translate('掌握闪卡')}</dt><dd>{hasRecord ? current?.mastered ?? '—' : '—'}</dd></div>
         </dl>
       </footer>
@@ -195,41 +212,58 @@ export function StudyHome(props: HomeProps) {
     return () => { live = false; clearTimeout(timer) }
   }, [reload, props.host, props.planRevision, cards?.status?.flow_revision, cards?.status?.learnable])
   const warning = error && <div role="alert">{error}<button onClick={() => setReload(value => value + 1)}>{translate("重新读取概览")}</button></div>
-  if (!data) return <section className="shell-home">{warning || translate("正在读取学习记录…")}{warning && <button onClick={props.create}>{translate('新建任务')}</button>}</section>
+  if (!data) return <section className="shell-home">{warning || <OperationStatus stage={translate("正在读取学习记录…")} skeleton />}{warning && <button onClick={props.create}>{translate('新建任务')}</button>}</section>
   const { dashboard, date, calendar, timezone, tasks } = data
   const { goal, minutes, streak, accuracy, due, recent } = dashboard
   const percent = Math.min(100, Math.round(minutes / goal * 100))
-  const day = calendar.days.find(item => item.date === selected) ?? calendar.days.at(-1)!
+  const day = calendar.days.find(item => item.date === selected) ?? calendar.days.at(-1)
   const total = calendar.days.reduce((sum, item) => sum + item.active_ms, 0)
-  const latest = recent[0]
+  const latest = recent.find(item => item.task_id && item.document_id)
   const week = calendar.days.slice(-7)
+  const coveredWeek = week.length === 7 && week.every(item => item.date >= calendar.coverage_start)
+  const duration = week.reduce((sum, item) => sum + item.active_ms, 0)
   const grades = dashboard.graded?.slice(0, 10).reverse() ?? []
   const hour = Number(new Intl.DateTimeFormat('en-GB', { hour: '2-digit', timeZone: timezone }).format(Date.now()))
   return <section className="shell-home study-dashboard">{warning}
-    <header className="study-hero">
+    <div className="study-hero">
+      <header>
       <div><span>{hour < 6 ? translate("夜深了，注意休息") : hour < 12 ? translate("早上好") : hour < 18 ? translate("下午好") : translate("晚上好")}{hour >= 6 && translate('，今天也一起往前走一点')}</span>
         <h1>{translate("今天已学")} <strong>{minutes}</strong> {translate("分钟，")}{minutes >= goal ? translate("已达成今日目标") : translate("再坚持 {0} 分钟就达成目标", goal - minutes)}</h1>
         <p>{translate("连续学习")} {streak} {language() === 'en' && streak === 1 ? 'day. ' : translate("天。")}</p>
-        <div className="inline-actions">
-          {latest && <button className="primary" aria-label={translate('继续学习')} onClick={() => props.open(latest.task_id, { document_id: latest.document_id })}>{translate('继续：{0}', latest.title)}</button>}
-          <button className={latest ? undefined : 'primary'} onClick={props.create}>{tasks.length ? translate('新建任务') : translate('创建第一个任务')}</button>
-          {!tasks.length && <><button onClick={props.setup}>{translate('配置模型与审批')}</button><button onClick={props.library}>{translate('先导入资料')}</button></>}
-        </div>
       </div>
       <button className="goal-ring" aria-label={translate("调整今日目标，已完成 {0}%", percent)} onClick={props.settings}>
-        <svg viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="50"/><circle cx="60" cy="60" r="50" pathLength="100" strokeDasharray={`${percent} 100`}/></svg>
-        <b>{percent}</b><small>{translate("% 今日目标")}</small>
+        <ProgressRing value={percent / 100} size={120} />
+        <b>{percent}%</b>
       </button>
-    </header>
-    <div className="home-metrics">
-      <button aria-haspopup="dialog" onClick={() => setCalendarOpen(true)}>{translate("连续学习")}<Trend values={week.map(day => day.active_ms)} /><b><strong>{streak}</strong> {language() === 'en' && streak === 1 ? 'day' : translate("天")}</b><small>{translate("查看日历")}</small></button>
-      <button aria-expanded={detail === 'mastery'} onClick={() => toggle('mastery')}>{translate("本周掌握")}<Trend values={week.map(day => day.mastered ?? 0)} /><b>{dashboard.weekly_mastered == null ? translate("暂无数据") : <><strong>{dashboard.weekly_mastered}</strong> {translate('张')}</>}</b><small>{dashboard.previous_week_mastered ? translate("较上周 {0}%", Math.round(((dashboard.weekly_mastered ?? 0) / dashboard.previous_week_mastered - 1) * 100)) : translate("闪卡")}</small></button>
-      <button aria-expanded={detail === 'quiz'} onClick={() => toggle('quiz')}>{translate("随堂正确率")}<Trend values={grades.map(grade => Number(grade.result === 'correct'))} /><b data-empty={!accuracy || undefined}>{accuracy ? <><strong>{Math.round(accuracy.correct * 100 / accuracy.assessed)}</strong>%</> : translate("暂无数据")}</b><small>{translate("近 30 题")}</small></button>
-      <button aria-expanded={detail === 'due'} onClick={() => toggle('due')}>{translate("待复习")}<b data-empty={due.cards == null || undefined}>{due.cards == null ? translate('暂无数据') : <><strong>{due.cards}</strong> {translate('张')}</>}</b><small>{due.manual ? <>{translate("另有")} {due.manual} {translate("项手动安排到期")}</> : translate('今天到期')}</small></button>
+      </header>
+      <div className="home-next">
+        <section className="home-card home-continue">
+          <header><WorkspaceIcon name="book" />{translate('继续学习')}</header>
+          <h2>{latest?.title ?? (tasks.length ? translate('暂无阅读记录') : translate('尚无任务'))}</h2>
+          {latest && <TaskProgress progress={latest.progress} />}
+          <div className="inline-actions">
+            {latest && <button className="primary" onClick={() => props.open(latest.task_id, { document_id: latest.document_id })}>{translate('继续学习')}<WorkspaceIcon name="chevron" /></button>}
+            <button className={latest ? undefined : 'primary'} onClick={props.create}>{tasks.length ? translate('新建任务') : translate('创建第一个任务')}</button>
+            {!tasks.length && <><button onClick={props.setup}>{translate('配置模型与审批')}</button><button onClick={props.library}>{translate('先导入资料')}</button></>}
+          </div>
+        </section>
+        <section className="home-card home-review">
+          <header><WorkspaceIcon name="cards" />{translate('今日复习')}</header>
+          <h2>{due.cards == null ? translate('暂无数据') : due.cards === 0 ? translate('暂无待复习卡片') : <><strong>{due.cards}</strong> {translate('张')}</>}</h2>
+          {due.manual > 0 && <small>{translate('另有')} {due.manual} {translate('项手动安排到期')}</small>}
+          <button aria-expanded={detail === 'due'} onClick={() => toggle('due')}>{translate('查看待复习项目')}</button>
+        </section>
+      </div>
     </div>
-    {detail === 'due' && <div className="home-card"><CardsButton />{!due.cards && <small>{translate('暂无待复习卡片')}</small>}{dashboard.reviews.map(item => <button key={item.task_id} onClick={() => props.reviewTask(item.task_id)}>{item.title} · {item.count} {translate("项")}</button>)}</div>}
+    {detail === 'due' && <div className="home-card study-breakdown"><CardsButton />{due.cards === 0 && <small>{translate('暂无待复习卡片')}</small>}{dashboard.reviews.map(item => <button key={item.task_id} onClick={() => props.reviewTask(item.task_id)}>{item.title} · {item.count} {translate("项")}</button>)}</div>}
+    <div className="home-metrics">
+      <button aria-haspopup="dialog" disabled={!day} onClick={() => setCalendarOpen(true)}>{translate("连续学习")}<b><strong>{streak}</strong> {language() === 'en' && streak === 1 ? 'day' : translate("天")}</b><small>{translate("查看日历")}</small></button>
+      <button aria-expanded={detail === 'mastery'} onClick={() => toggle('mastery')}>{translate("本周掌握")}{coveredWeek && dashboard.weekly_mastered != null && week.every(item => item.mastered != null) && <Trend values={week.map(item => item.mastered!)} />}<b>{dashboard.weekly_mastered == null ? translate("暂无数据") : <><strong>{dashboard.weekly_mastered}</strong> {translate('张')}</>}</b><small>{dashboard.previous_week_mastered && dashboard.weekly_mastered != null ? translate("较上周 {0}%", Math.round((dashboard.weekly_mastered / dashboard.previous_week_mastered - 1) * 100)) : translate("闪卡")}</small></button>
+      <button aria-expanded={detail === 'quiz'} onClick={() => toggle('quiz')}>{translate("随堂正确率")}<Trend values={grades.map(grade => Number(grade.result === 'correct'))} /><b data-empty={!accuracy || undefined}>{accuracy ? <><strong>{Math.round(accuracy.correct * 100 / accuracy.assessed)}</strong>%</> : translate("暂无数据")}</b><small>{translate("近 30 题")}</small></button>
+      <button aria-haspopup="dialog" disabled={!day} onClick={() => setCalendarOpen(true)}>{translate('学习时长')}{coveredWeek && <Trend values={week.map(item => item.active_ms)} />}<b>{day ? <><strong>{Math.floor(duration / 60000)}</strong> {translate('分钟')}</> : translate('暂无数据')}</b><small>{translate(coveredWeek ? '近 7 天' : '已记录时长')}</small></button>
+    </div>
     {detail === 'mastery' && <section className="home-card study-breakdown" aria-label={translate("本周掌握明细")}>
-      <b>{dashboard.weekly_mastered ? translate("本周首次掌握的闪卡") : translate("本周还没有新掌握的闪卡")}</b>
+      <b>{dashboard.weekly_mastered == null ? translate('暂无数据') : dashboard.weekly_mastered ? translate("本周首次掌握的闪卡") : translate("本周还没有新掌握的闪卡")}</b>
       <small>{translate("首次进入复习阶段且间隔达到 21 天，每张卡只计一次。")}</small>
       {dashboard.mastery_by_task?.map(item => <button key={item.task_id} onClick={() => props.open(item.task_id)}>{item.title} · {item.count} {translate("张")}</button>)}
     </section>}
@@ -240,20 +274,20 @@ export function StudyHome(props: HomeProps) {
         {item.title} · {new Date(item.at).toLocaleString(language(), { timeZone: timezone })} · {{ correct: translate("正确"), incorrect: translate("错误"), partial: translate("部分正确") }[item.result]}{!item.question && translate(" · 原题不可用")}</button>)}
     </section>}
     <div className="home-pair">
-      <Plans key={day.date + timezone} {...props} tasks={tasks} date={day.date} today={date} timezone={timezone} />
-      {calendarOpen && <StudyMonth calendar={calendar} today={date} initial={day.date} close={() => setCalendarOpen(false)} />}
-      <section className="home-card" aria-label={translate("学习日历")}><header><b>{translate("学习热度")}</b><small>{translate("近 18 周 · 共")} {(total / 3600000).toFixed(1)} {translate("小时")}</small></header>
+      <Plans key={(day?.date ?? date) + timezone} {...props} tasks={tasks} date={day?.date ?? date} today={date} timezone={timezone} />
+      {calendarOpen && day && <StudyMonth calendar={calendar} today={date} initial={day.date} close={() => setCalendarOpen(false)} />}
+      {day ? <section className="home-card" aria-label={translate("学习日历")}><header><b>{translate("学习热度")}</b><small>{translate("近 18 周 · 共")} {(total / 3600000).toFixed(1)} {translate("小时")}</small></header>
         <div className="study-heat">{calendar.days.map(item => {
           const level = item.active_ms >= 3600000 ? 4 : item.active_ms >= 1800000 ? 3 : item.active_ms >= 600000 ? 2 : item.active_ms || item.attempts || item.ratings ? 1 : item.date < calendar.coverage_start ? -1 : 0
-          const label = `${item.date} · ${level < 0 ? translate("尚无记录") : translate("{0} 分钟 · {1} 次作答 · {2} 次评分 · 掌握 {3} 张", Math.floor(item.active_ms / 60000), item.attempts, item.ratings ?? 0, item.mastered)}`
+          const label = `${item.date} · ${level < 0 ? translate("尚无记录") : translate("{0} 分钟 · {1} 次作答 · {2} 次评分 · 掌握 {3} 张", Math.floor(item.active_ms / 60000), item.attempts, item.ratings ?? '—', item.mastered ?? '—')}`
           return <button key={item.date} data-level={level} aria-label={label} title={label} aria-pressed={day.date === item.date} onClick={() => setSelected(item.date)} />
         })}</div>
         <div className="heat-caption">{translate("少")}{[0, 1, 2, 3, 4].map(level => <i key={level} data-level={level} />)}{translate("多")}</div>
-        {selected && <small>{day.date} · {day.date < calendar.coverage_start ? translate("时长未知") : translate("{0} 分 {1} 秒", Math.floor(day.active_ms / 60000), Math.floor(day.active_ms / 1000) % 60)} · {day.attempts} {translate("次作答 ·")} {day.ratings ?? 0} {translate("次评分 · 掌握")} {day.mastered} {translate("张")}</small>}
+        {selected && <small>{day.date} · {day.date < calendar.coverage_start ? translate("时长未知") : translate("{0} 分 {1} 秒", Math.floor(day.active_ms / 60000), Math.floor(day.active_ms / 1000) % 60)} · {day.attempts} {translate("次作答 ·")} {day.ratings ?? '—'} {translate("次评分 · 掌握")} {day.mastered ?? '—'} {translate("张")}</small>}
         {day.date !== date && <button onClick={() => setSelected('')}>{translate("回到今天")}</button>}
-      </section>
+      </section> : <p>{translate('暂无数据')}</p>}
     </div>
-    <header><b>{latest ? translate('继续学习') : translate('任务列表')}</b>{latest && <small>{translate('按最近打开')}</small>}</header>
+    {!!(recent.length || tasks.length) && <header><b>{latest ? translate('最近阅读') : translate('任务列表')}</b>{latest && <small>{translate('按最近打开')}</small>}</header>}
     {recent.length ? <div className="home-recent">{recent.map(item => <button key={item.task_id} onClick={() => props.open(item.task_id, { document_id: item.document_id })}>
       <span aria-hidden="true">{Array.from(item.title)[0] || <WorkspaceIcon name="book" />}</span><b>{item.title}</b>
       <small>{new Date(item.last_read_at).toLocaleString(language(), { timeZone: timezone, dateStyle: 'short', timeStyle: 'short' })}</small>
@@ -261,6 +295,6 @@ export function StudyHome(props: HomeProps) {
       {tasks.slice(0, 3).map(item => <button key={item.id} onClick={() => props.open(item.id)}>
         <span aria-hidden="true">{Array.from(item.title)[0]}</span><b>{item.title}</b><TaskProgress progress={item.progress} />
       </button>)}
-    </div> : <h2 className="home-status">{translate('尚无任务')}</h2>}
+    </div> : null}
   </section>
 }
