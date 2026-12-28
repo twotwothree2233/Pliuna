@@ -1,32 +1,15 @@
-import { useEffect, type ReactNode } from 'react'
+import { useEffect, useRef, type MouseEvent, type ReactNode } from 'react'
+import { flushSync } from 'react-dom'
 import { translate } from './i18n'
 import { desktopPlatform } from './desktop-platform'
-import { accents, palettes, styles, widths, type ShellPreferences } from './shell-preferences'
+import { accents, papers, themes, widths, type ShellPreferences } from './shell-preferences'
 
-type Style = ShellPreferences['style']
-type Palette = ShellPreferences['palette']
-export type Preview = Partial<Pick<ShellPreferences, 'style' | 'palette' | 'accent'>>
+export type Preview = Partial<Pick<ShellPreferences, 'paper' | 'accent' | 'width' | 'reduced'>>
 export type AppearanceState = {
   preferences: ShellPreferences
   update(change: Partial<ShellPreferences>): void
   preview(change?: Preview): void
 }
-const combinations: [string, Style, Palette][] = [
-  ['夜幕玻璃','glass','night'], ['森林夜读','glass','forest'], ['深海','glass','ocean'], ['暮色','glass','sunset'],
-  ['石墨','glass','graphite'], ['纸页编辑','paper','paper'], ['拿铁','paper','latte'], ['晴空活力','vivid','sky'],
-  ['樱花','vivid','sakura'], ['薄荷','vivid','mint'], ['雪白极简','minimal','snow'], ['绿屏终端','mono','forest'],
-  ['烛光柔影','soft','candle'], ['云朵柔光','soft','snow']
-]
-const featuredCombinations = [combinations[0]!, combinations[5]!, combinations[7]!, combinations[10]!, combinations[11]!, combinations[12]!]
-const descriptions = { glass:'磨砂 · 光斑', paper:'衬线 · 方角', vivid:'圆角 · 渐变', minimal:'细线 · 平面', mono:'等宽 · 网格', soft:'浮雕 · 光影' }
-const styleIds = Object.keys(styles) as Style[]
-const paletteIds = Object.keys(palettes) as Palette[]
-function Miniature({ style, palette }: { style: Style; palette: Palette }) {
-  return <span aria-hidden="true" className={`swatch p-${palette} look-mini mini-${style}`} data-dark={paletteIds.indexOf(palette) < 6}>
-    <span /><span><i /><i /><i /><em /></span><span><i /><i /></span>
-  </span>
-}
-
 export function SettingRow({ title, hint, children }: { title: string; hint?: ReactNode; children: ReactNode }) {
   return <div className="setting-row"><div><b>{title}</b>{hint && <small>{hint}</small>}</div>{children}</div>
 }
@@ -64,45 +47,69 @@ export function GeneralSettings({ preferences, update }: AppearanceState) {
 }
 
 export function AppearanceSettings({ preferences, update, preview }: AppearanceState) {
-  const { style, palette, accent, readingSize } = preferences
+  const { theme, paper, accent, readingSize } = preferences
+  const reveal = useRef<ViewTransition | null>(null)
   useEffect(() => () => preview(), [preview])
+  function selectTheme(event: MouseEvent<HTMLButtonElement>, next: ShellPreferences['theme']) {
+    reveal.current?.skipTransition()
+    const resolved = next === 'system' ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light') : next
+    if (resolved === document.body.dataset.theme || preferences.reduced || matchMedia('(prefers-reduced-motion: reduce)').matches || !document.startViewTransition) {
+      reveal.current = null
+      update({ theme: next })
+      return
+    }
+    const bounds = event.currentTarget.getBoundingClientRect()
+    const left = event.detail ? event.clientX : bounds.left + bounds.width / 2
+    const top = event.detail ? event.clientY : bounds.top + bounds.height / 2
+    const radius = Math.ceil(Math.hypot(Math.max(left, innerWidth - left), Math.max(top, innerHeight - top)))
+    const root = document.documentElement
+    root.dataset.themeReveal = ''
+    root.style.setProperty('--theme-origin', `${left}px ${top}px`)
+    root.style.setProperty('--theme-radius', `${radius}px`)
+    const transition = document.startViewTransition(() => {
+      if (reveal.current === transition) flushSync(() => update({ theme: next }))
+    })
+    reveal.current = transition
+    void transition.ready.catch(() => {})
+    void transition.finished.finally(() => {
+      if (reveal.current && reveal.current !== transition) return
+      reveal.current = null
+      delete root.dataset.themeReveal
+      root.style.removeProperty('--theme-origin')
+      root.style.removeProperty('--theme-radius')
+    })
+  }
   function choice(change: Preview) {
     return {
       onPointerEnter: (event: React.PointerEvent) => { if (event.pointerType === 'mouse') preview(change) },
-      onPointerLeave: () => preview(),
+      onPointerLeave: change.accent ? undefined : () => preview(),
+      onFocus: (event: React.FocusEvent) => { if (event.currentTarget.matches(':focus-visible')) preview(change) },
+      onBlur: change.accent ? undefined : () => preview(),
       onClick: () => { preview(); update(change) }
     }
   }
   return <div className="shell-appearance">
-    <div className="look-summary"><small>{translate('当前主题：{0}', translate(styles[style]) + ' · ' + translate(palettes[palette]))}</small></div>
-    <div className="look-heading">{translate('推荐组合')}</div>
-    <div className="look-grid look-presets" role="group" aria-label={translate('推荐组合')}>
-      {featuredCombinations.map(([name, shape, color]) => <button key={name} aria-pressed={shape === style && color === palette} onClick={() => update({ style:shape, palette:color })}>
-        <Miniature style={shape} palette={color} /><b>{translate(name)}</b><small>{translate(styles[shape])} · {translate(palettes[color])}</small>
-      </button>)}
-    </div>
-    <details className="look-advanced">
-      <summary>{translate('更多外观选项')}</summary>
-      <div className="look-heading">{translate('风格')}<small>{translate('形状、材质与字体')}</small></div>
-      <div className="look-grid look-styles" role="group" aria-label={translate('风格')}>
-        {styleIds.map(id => <button key={id} aria-label={translate(styles[id])} aria-pressed={style === id} {...choice({ style:id })}>
-          <Miniature style={id} palette={palette} /><b>{translate(styles[id])}</b><small>{translate(descriptions[id])}</small>
-        </button>)}
+    <SettingRow title={translate('模式')}>
+      <div className="setting-segment" role="group" aria-label={translate('模式')}>
+        {(Object.keys(themes) as (keyof typeof themes)[]).map(id =>
+          <button key={id} aria-pressed={theme === id} onClick={event => selectTheme(event, id)}>{translate(themes[id])}</button>)}
       </div>
-      <div className="look-heading">{translate('颜色')}<small>{translate('底色、文字与重点色')}</small></div>
-      <div className="look-palettes" role="group" aria-label={translate('颜色')}>
-        {['深色','浅色'].map((label, index) => <div key={label}><span>{translate(label)}</span>
-          {paletteIds.slice(index * 6, index * 6 + 6).map(id => <button key={id} aria-label={translate(palettes[id])} title={translate(palettes[id])} aria-pressed={palette === id} {...choice({ palette:id })}><span className={`swatch p-${id}`} /></button>)}
-        </div>)}
+    </SettingRow>
+    <SettingRow title={translate('强调色')} hint={translate(accents[accent])}>
+      <div className="look-accents" role="group" aria-label={translate('强调色')}
+        onPointerLeave={event => { if (event.pointerType === 'mouse') preview() }}
+        onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) preview() }}>
+        {(Object.keys(accents) as (keyof typeof accents)[]).map(id =>
+          <button key={id} data-swatch={id} aria-label={translate(accents[id])} title={translate(accents[id])}
+            aria-pressed={accent === id} {...choice({ accent: id })} />)}
       </div>
-      <SettingRow title={translate('重点色')} hint={translate(accents[accent][0])}>
-        <div className="look-accents">{(Object.keys(accents) as (keyof typeof accents)[]).map(id => {
-          const [name, color] = accents[id]
-          return <button key={id} title={translate(name)} aria-label={translate(name)} aria-pressed={accent === id} onClick={() => update({ accent:id })}
-            style={{ color:color || '#888', background:color || 'conic-gradient(#f43f5e,#f59e0b,#10b981,#3b82f6,#8b5cf6,#f43f5e)' }} />
-        })}</div>
-      </SettingRow>
-    </details>
+    </SettingRow>
+    <SettingRow title={translate('讲义底色')}>
+      <div className="setting-segment" role="group" aria-label={translate('讲义底色')}>
+        {(Object.keys(papers) as (keyof typeof papers)[]).map(id =>
+          <button key={id} aria-pressed={paper === id} {...choice({ paper: id })}>{translate(papers[id])}</button>)}
+      </div>
+    </SettingRow>
     <SettingRow title={translate('讲义字号')} hint={`${readingSize}%`}>
       <SettingRange name={translate('讲义字号')} min={85} max={125} step={5} value={readingSize} change={value => update({ readingSize:value })} />
     </SettingRow>

@@ -60,8 +60,12 @@ for (const transport of ['desktop', 'web'] as const) test(`${transport} imports 
     await resources.getByRole('button', { name: '当前任务', exact: true }).click()
     const article = page.getByRole('dialog', { name: '资料详情' })
     const open = async (name: string) => {
-      if (await article.isVisible()) await page.keyboard.press('Escape')
-      await resources.getByRole('button', { name: new RegExp(name.replace('.', '\\.')) }).click()
+      if (await article.isVisible()) {
+        await page.keyboard.press('Escape')
+        await expect(page.locator('.library-scrim')).toHaveCount(0)
+      }
+      await resources.getByRole('group', { name, exact: true }).locator('.record-row').click()
+      await expect(article.locator(':scope > header strong')).toHaveText(name)
     }
     await expect(resources.getByRole('group', { name: '大图.jpg', exact: true })).toBeVisible()
     await open('地图.PNG')

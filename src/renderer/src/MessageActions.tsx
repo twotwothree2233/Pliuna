@@ -42,7 +42,7 @@ function ReadAloud({ text }: { text: string }) {
   return <><button type="button" data-read-aloud title={translate("使用本地中文语音朗读前 300 字")} onClick={read}>{reading ? translate("停止朗读") : translate("朗读")}</button>{error && <small role="status">{error}</small>}</>
 }
 
-export function MessageActions({ message, children, controls }: { message: TaskMessage; children?: ReactNode; controls?: VersionControls }) {
+export function MessageActions({ message, children, controls, saveNote }: { message: TaskMessage; children?: ReactNode; controls?: VersionControls; saveNote?(): void }) {
   const composer = useContext(MessageComposer)
   const [feedback, setFeedback] = useState('')
   useEffect(() => {
@@ -53,7 +53,7 @@ export function MessageActions({ message, children, controls }: { message: TaskM
   if (!composer || !message.text.trim() || message.truncated) return children
   const user = message.role === 'user'
   const partial = message.kind === 'message.assistant.partial'
-  if (!user && message.delivery !== 'learning-sidebar') return children
+  if (!user && message.delivery !== 'learning-sidebar' && message.kind !== 'harness.answer') return children
   async function copy() {
     try { await navigator.clipboard.writeText(message.text); setFeedback(translate("已复制 ✓")) }
     catch { setFeedback(translate("复制失败")) }
@@ -70,6 +70,7 @@ export function MessageActions({ message, children, controls }: { message: TaskM
     {controls && <button type="button" className={partial ? 'reply-continue' : undefined} disabled={controls.locked} onClick={controls.generate}>{partial ? translate("继续生成") : translate("重新生成")}</button>}
     {!user && !partial && composer.choose && <button type="button" onClick={() => composer.choose?.(message)}>{translate("引用并追问")}</button>}
     {!user && !partial && composer.choose && <ReadAloud text={message.text} />}
+    {!user && !partial && saveNote && <button type="button" onClick={saveNote}>{translate('存为笔记')}</button>}
     {children}
   </div>
 }

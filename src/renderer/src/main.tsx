@@ -12,7 +12,8 @@ import { availableModels, type ModelState } from './ModelSettings'
 import { hostRequest } from './host-request'
 import { NextShell } from './NextShell'
 import { TaskEntry } from './TaskEntry'
-import { useTaskOrder } from './TaskOrder'
+import { useTaskOrder, validProgress } from './TaskOrder'
+import { ProgressRing } from './ProgressRing'
 import { applySync } from './sync'
 import { AgentPanel } from './AgentPanel'
 import type { RequestAction, ApprovalLocation } from './RequestLinks'
@@ -51,11 +52,15 @@ import { setSubmissionWorkspace, useLearningSubmission, useOpenManagedForms, typ
 import { clearThreadDraft, setDraftWorkspace } from './use-window-draft'
 import { SubmissionRecovery } from './SubmissionRecovery'
 import { useMaterialWrites } from './material-writes'
+import './tokens.css'
+import './legacy-aliases.css'
 import './style.css'
 import './shell.css'
 import './learning-sidebar.css'
 import './sidebar-motion.css'
+import './window-titlebar.css'
 import './button-interactions.css'
+import './components.css'
 import './scrollbars.css'
 import scrollbarStyles from './scrollbars.css?inline'
 import { autoHideScrollbars } from './scrollbars'
@@ -232,7 +237,7 @@ function ManagedView({ view, taskId, viewOffset, enabled, refresh, onDirty, onSu
     const shadow = root.current!.shadowRoot ?? root.current!.attachShadow({ mode: 'open' })
     if (checked.error) { shadow.replaceChildren(); register(view.id, null); return }
     const style = document.createElement('style')
-    style.textContent = 'button,input,textarea,select{font-size:calc(13.3333px * var(--text-scale,1))}\n' + managedTextStyles(checked.css) + '\n' + managedThemeStyles(checked.css) + '\n' + scrollbarStyles
+    style.textContent = 'button,input,textarea,select{font-size:var(--fs-sm)}\n' + managedTextStyles(checked.css) + '\n' + managedThemeStyles(checked.css) + '\n' + scrollbarStyles
     const host = document.createElement('div')
     host.dataset.view = 'v-' + view.id
     host.inert = held.current
@@ -1271,13 +1276,13 @@ function App() {
             {group === 'pinned' && <div className="sidebar-pinned"><WorkspaceIcon name="pin" />{translate('已置顶')}</div>}
             {items.map(task => {
               const current = active && task.id === snapshot?.task.id
-              const progress = task.state === 'active' && task.phase === 'ready' && task.progress?.total ? task.progress : undefined
+              const progress = task.state === 'active' && task.phase === 'ready' && validProgress(task.progress) ? task.progress : undefined
               const description = progress ? translate('已完成 {0} / {1} 节', progress.completed, progress.total) : directoryStatus(task)
               return <TaskEntry key={task.id} task={task} orderEntry={orderEntry} selected={current} refresh={refresh}
                 open={destination => void select(task.id, destination)} organize={(field, button) => void organizeTask(task, field, button)}
                 feedback={(text, error = false) => setOrganizationFeedback({ text, error })} row={
                   <button className="task-row" aria-label={task.title} aria-description={description} aria-current={current ? 'page' : undefined} title={`${task.title} · ${description}`} onClick={() => { if (filterOpen) closeTaskFilter(); void select(task.id) }}>
-                    <WorkspaceIcon name="book" />
+                    {progress ? <ProgressRing value={progress.completed / progress.total} size={18} /> : <WorkspaceIcon name="book" />}
                     <span className="task-name">{task.title}</span>
                     <span className="sidebar-task-meta" aria-hidden="true">
                       {progress ? `${progress.completed}/${progress.total}` : task.state !== 'active' ? directoryStatus(task) : task.phase !== 'ready' && <i data-phase={task.phase} />}

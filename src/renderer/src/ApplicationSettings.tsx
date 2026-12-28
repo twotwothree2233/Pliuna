@@ -12,7 +12,7 @@ import { AgentSkills, type SkillNavigation } from './AgentSkills'
 export type SettingsPage = 'general' | 'appearance' | 'models' | 'skills' | 'plugins' | 'archive' | 'storage' | 'study' | 'data' | 'about'
 const sections: [SettingsPage, string, ...string[]][] = [
   ['general','通用','界面语言','启动时打开','减少动态效果','折叠侧栏'],
-  ['appearance','外观','推荐组合','随机搭配','风格','颜色','重点色','讲义字号','文字大小','讲义行宽','显示本节目录'],
+  ['appearance','外观','模式','跟随系统','颜色','强调色','讲义底色','讲义字号','文字大小','讲义行宽','显示本节目录'],
   ['models','AI 模型','模型服务','本次模型','回答风格','权限与审批','审批方式','审批模型'],
   ['skills','技能','Skills','我的技能','内置技能','导入技能','SKILL.md'], ['plugins','插件','插件与主流程'],
   ['study','学习','学习偏好','每日目标','复习提醒','每日新卡上限','自动生成卡片','统计时区'],

@@ -79,8 +79,12 @@ export function RequestComposer({children,taskId,thread,hidden,epoch,isCurrent,a
   },
  })
  const unknown = importUnknown || resolutionUnknown || !!submission.pending
+ const needsReview = importUnknown || resolutionUnknown || (!!submission.pending && !(submission.busy && submission.pending === starting))
  const queued = requests.find(item => item.state === 'queued')?.request_id
  const running = !!(run || starting || queued || stopping)
+ const phase = stopping ? 'stopping' : run ? 'running' : starting ? 'starting' : queued ? 'queued' : 'idle'
+ const transition = phase === 'stopping' ? translate('正在停止 Agent…') : phase === 'starting' ? translate('正在启动 Agent…')
+   : phase === 'queued' ? translate('请求已排队') : undefined
  const sendDisabled = !active||!modelId||!usable||busy||working||submission.busy||unknown||selected.length>50
  const actionLabel = running ? translate('停止 Agent') : continueTask ? translate('启动 Agent') : translate('发送消息')
  async function stopAgent() {
@@ -258,7 +262,8 @@ export function RequestComposer({children,taskId,thread,hidden,epoch,isCurrent,a
   <button disabled={!modelId||working||unknown||!active} onClick={()=>void resolve(row,true)}>{translate('仅用成功材料继续')}</button>
   <button disabled={!modelId||working||unknown||!active||row.materials.some((item:Row)=>item.state==='failed'&&!replacement[`${row.request_id}:${item.operation_id}`])} onClick={()=>void resolve(row,false)}>{translate('使用全部材料继续')}</button>
  </>}</div></article>}</AgentDialog>}
- <form hidden={hidden} className="composer learning-composer-form" onSubmit={e=>{e.preventDefault();void submit()}}>
+ <form hidden={hidden} className="composer learning-composer-form" data-phase={phase} onSubmit={e=>{e.preventDefault();void submit()}}>
+ {transition && !needsReview && <small role="status" className="composer-transition">{transition}</small>}
  {link && <div className="composer-materials message-link"><span title={link.preview}>{link.kind === 'edit' ? translate("编辑后重发") : translate("引用")}：{link.preview}</span><button type="button" disabled={draftLocked} onClick={conversation?.clear}>{translate("取消关联")}</button></div>}
  {!clarificationId && setGuidance && guidance && <div className="composer-materials learning-composer">
   {guidance.kind === 'new' ? <><label>{guidance.source ? translate("材料选区") : guidance.question ? translate("当前练习") : translate("新学习问题")} <select value={guidance.mode} onChange={event => setGuidance({...guidance,mode:event.target.value as HelpMode})}>
@@ -311,14 +316,15 @@ export function RequestComposer({children,taskId,thread,hidden,epoch,isCurrent,a
  {running && clarificationId && <button className="agent-launch" type="submit" disabled={sendDisabled || stopping || !!starting} aria-label={translate('发送消息')} title={translate('发送消息')}>
   <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d="M12 20V4m-7 7 7-7 7 7" /></svg>
  </button>}
- <button className="primary agent-launch" type={running ? 'button' : 'submit'} aria-label={actionLabel} title={actionLabel}
+ <button className="primary agent-launch" type={running ? 'button' : 'submit'} aria-label={actionLabel} title={transition ?? actionLabel}
+  data-stop={running} aria-busy={stopping} aria-description={transition}
   disabled={running ? stopping : sendDisabled}
   onClick={running ? event => { event.preventDefault(); void stopAgent() } : undefined}>
   <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true">
    {running ? <rect x="5" y="5" width="14" height="14" rx="3" /> : <path d="M6 5.6a1.6 1.6 0 0 1 2.4-1.4l11 6.4a1.6 1.6 0 0 1 0 2.8l-11 6.4A1.6 1.6 0 0 1 6 18.4Z" />}
   </svg>
- </button></div></div>{(unknown||error||submission.notice)&&<div className="composer-feedback">
- {unknown&&<div role="alert">{translate("提交结果待核对。输入和材料已保留。")}
+ </button></div></div>{(needsReview||error||submission.notice)&&<div className="composer-feedback">
+ {needsReview&&<div role="alert">{translate("提交结果待核对。输入和材料已保留。")}
  <SubmissionRecovery submission={submission} disabled={working || busy} retryDisabled={!active} />
  {(importUnknown || resolutionUnknown) && !submission.pending && <button type="button" onClick={()=>{void materialWrites.check(taskId,'composer');setResolutionUnknown(false)}}>{translate('已核对原结果')}</button>}</div>}
  {submission.notice&&<p role="status">{submission.notice}</p>}{error&&<p role="alert">{error}</p>}</div>}</form>

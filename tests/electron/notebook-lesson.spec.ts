@@ -60,7 +60,29 @@ for (const transport of ['desktop', 'web'] as const) test(`create a note from a 
     const annotation = page.getByRole('dialog', { name: '标注' })
     await line.click({ button: 'right' })
     await addNote.click()
+    await expect(annotation).toBeVisible()
+    expect(await page.evaluate(() => CSS.highlights.has('study-focus'))).toBe(false)
+    for (const ink of ['y', 'g', 'p', 'b']) {
+      const button = annotation.locator(`[data-ink=${ink}]`)
+      await button.click()
+      await expect(line).toHaveClass(new RegExp(`study-ink-${ink}`))
+      const swatch = await button.locator('i').evaluate(node => getComputedStyle(node).backgroundColor)
+      await expect(button).toHaveCSS('border-color', swatch)
+      const colors = await line.evaluate((paragraph, { ink, swatch }) => {
+        const probe = document.createElement('span')
+        probe.style.backgroundColor = `color-mix(in srgb, ${swatch} var(--annotation-opacity), transparent)`
+        document.body.append(probe)
+        const expected = getComputedStyle(probe).backgroundColor
+        probe.remove()
+        return { expected, block: getComputedStyle(paragraph).backgroundColor,
+          selection: getComputedStyle(paragraph, `::highlight(study-${ink})`).backgroundColor }
+      }, { ink, swatch })
+      expect(colors.expected).not.toBe('rgba(0, 0, 0, 0)')
+      expect(colors.block).toBe(colors.expected)
+      expect(colors.selection).toBe(colors.expected)
+    }
     await annotation.getByRole('button', { name: '取消' }).click()
+    await expect(line).not.toHaveClass(/study-ink-/)
     await expect(page.locator('.annotation-entry')).toContainText('标注与笔记 · 0')
     await line.evaluate(node => {
       const range = document.createRange()
@@ -89,7 +111,7 @@ for (const transport of ['desktop', 'web'] as const) test(`create a note from a 
     await annotation.getByRole('button', { name: '保存笔记' }).click()
     await expect(annotation).toBeHidden()
     await expect(page.locator('.annotation-entry')).toContainText('标注与笔记 · 1')
-    const openNotes = page.locator('.shell-tabs').getByRole('button', { name: '笔记', exact: true })
+    const openNotes = page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '笔记', exact: true })
     await openNotes.click()
     const notebook = page.getByRole('region', { name: '任务笔记' })
     await expect(notebook.getByRole('article')).toContainText('批注末尾')
@@ -126,7 +148,10 @@ for (const transport of ['desktop', 'web'] as const) test(`create a note from a 
     await page.locator('.agent-message[data-author=assistant]').getByText(answer).click({ button: 'right' })
     await page.getByRole('menuitem', { name: '存为笔记' }).click()
     await expect(notebook.getByLabel('笔记内容')).toHaveText(answer)
+    const latest = page.locator('.pl-toast [role=status]').last()
+    await expect(latest).toHaveText('已打开笔记草稿')
     await notebook.getByRole('button', { name: '保存', exact: true }).click()
+    await expect(latest).toHaveText('笔记已保存')
     const reply = notebook.getByRole('article').filter({ hasText: answer })
     await reply.getByRole('button', { name: '制卡', exact: true }).click()
     await reply.getByLabel('正面').fill('负特征值有什么意义？')
@@ -287,7 +312,7 @@ for (const transport of ['desktop', 'web'] as const) test(`create a note from a 
     await reference.first().getByRole('button', { name: '取消关联' }).click()
     await expect(reference).toHaveCount(1)
     await expect(reference).toContainText(answer)
-    const tabs = page.locator('.shell-tabs')
+    const tabs = page.getByRole('navigation', { name: '主导航' })
     await tabs.getByRole('button', { name: '学习', exact: true }).click()
     await line.evaluate(node => {
       const range = document.createRange()
@@ -306,7 +331,7 @@ for (const transport of ['desktop', 'web'] as const) test(`create a note from a 
     await expect(draft).toBeFocused()
     await draft.press('ControlOrMeta+End')
     await page.keyboard.insertText('我的补充')
-    await tabs.getByRole('button', { name: '资料', exact: true }).click()
+    await tabs.getByRole('button', { name: '资料库', exact: true }).click()
     await page.locator('.material-list-row .record-row').filter({ hasText: '向量补充资料' }).click()
     const reader = page.getByRole('dialog', { name: '资料详情' })
     await reader.locator('.record-value-text').evaluate(node => {
@@ -331,7 +356,7 @@ for (const transport of ['desktop', 'web'] as const) test(`create a note from a 
     await manual.getByRole('button', { name: '编辑笔记' }).click()
     const editing = notebook.getByRole('textbox', { name: '编辑笔记' })
     await editing.press('ControlOrMeta+Home')
-    await tabs.getByRole('button', { name: '资料', exact: true }).click()
+    await tabs.getByRole('button', { name: '资料库', exact: true }).click()
     await page.locator('.material-list-row .record-row').filter({ hasText: '向量补充资料' }).click()
     await reader.locator('.record-value-text').evaluate(node => {
       const range = document.createRange()
@@ -339,7 +364,7 @@ for (const transport of ['desktop', 'web'] as const) test(`create a note from a 
       document.getSelection()!.removeAllRanges(); document.getSelection()!.addRange(range)
     })
     await reader.locator('.record-value-text').dispatchEvent('contextmenu', { bubbles: true, cancelable: true })
-    await page.getByRole('menuitem', { name: '插入笔记' }).click()
+    await page.locator('.library-scrim').getByRole('menuitem', { name: '插入笔记' }).click()
     await expect(editing).toBeFocused()
     await expect(editing.locator('[data-note-source]')).toHaveCount(3)
     expect(await copyMarkdown(editing)).toMatch(/^> 示例一[\s\S]*我的补充/)

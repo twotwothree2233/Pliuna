@@ -9,6 +9,7 @@ import type { HostCapabilities, TaskListItem } from '../../shared/types'
 import { fromAnnotation, type Faces, type Flashcard } from '../../shared/cards'
 import { CardFields, useCards } from './Flashcards'
 import { studyKey, studyWrite } from './study-session'
+import { useToast } from './Toast'
 import { InlineMarkup } from './InlineMarkup'
 import { NoteMarkdown } from './NoteMarkdown'
 import type { NoteDrafts as Drafts } from './note-drafts'
@@ -68,6 +69,10 @@ function useNotebook(task: string) {
 type Reply = { task: string; id: string; text: string }
 function NoteEditor({ item, task, host, reply, drafts, recovery, initialColor, deleting = false, saved, close }: { item?: Entry; task: string; reply?: Reply; drafts: Drafts; recovery?: string; initialColor?: Ink; host: HostCapabilities; deleting?: boolean; saved(updated: Entry): void; close(): void }) {
   const draftKey = recovery ?? item?.id ?? (reply ? `reply:${reply.id}` : 'new')
+  const notify = useToast()
+  useEffect(() => {
+    if (reply?.task === task && !item) notify({ message: translate('已打开笔记草稿'), tone: 'info', target: `reply-note:${reply.id}` })
+  }, [reply, task, item, notify])
   const previous = drafts.get(draftKey)
   const revision = item?.revision ?? previous?.revision ?? 0
   const cached = previous?.revision === revision ? previous : undefined
@@ -111,8 +116,10 @@ function NoteEditor({ item, task, host, reply, drafts, recovery, initialColor, d
             : { ...base, action: 'update', id: item.id, expected_revision: item.revision, note, color })
         saved({ ...receipt, note, color, task_id: task, message_id: item?.message_id ?? message, card_id: item?.card_id })
       }
+      if (!deleting) notify({ message: translate('笔记已保存'), target: reply ? `reply-note:${reply.id}` : undefined })
       dismiss()
     } catch (reason) {
+      notify({ message: translate('请核对笔记操作结果'), tone: 'danger' })
       setError(reason instanceof Error ? reason.message.replace(/^[A-Z_]+: /, '') : String(reason))
     } finally { setPending(false) }
   }

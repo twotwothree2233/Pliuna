@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { launchShell } from '../helpers/shell-launch'
 import { frame, modelServer, synthetic, textStream, toolStream } from '../helpers/model-server'
 import { enableDesktopDemoPlugin, serveMutation, submitDesktopMutation } from '../helpers/desktop-plugin'
-import { configureModel } from '../helpers/settings-ui'
+import { closeSettings, configureModel } from '../helpers/settings-ui'
 import type { HostCapabilities, HostRequest } from '../../src/shared/types'
 import type { CardProposal } from '../../src/shared/card-drafts'
 import type { Annotation } from '../../src/shared/annotations'
@@ -69,6 +69,26 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
   try {
     const page = await app.firstWindow()
     page.setDefaultTimeout(12000)
+    async function captureView(view: 'overview' | 'learning' | 'practice' | 'library' | 'settings') {
+      const original = page.viewportSize()!
+      await page.mouse.move(1, 1)
+      try {
+        for (const [width, height] of [[1440, 900], [390, 844]] as const) {
+          await page.setViewportSize({ width, height })
+          await expect.poll(() => page.evaluate(() => [innerWidth, innerHeight])).toEqual([width, height])
+          for (const colorScheme of ['light', 'dark'] as const) {
+            await page.emulateMedia({ colorScheme, reducedMotion: 'reduce' })
+            await expect(page.locator('body')).toHaveAttribute('data-theme', colorScheme)
+            await page.evaluate(() => document.fonts.ready.then(() => undefined))
+            expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width)
+            await page.screenshot({ path: info.outputPath(`${view}-${colorScheme}-${width}.png`), animations: 'disabled' })
+          }
+        }
+      } finally {
+        await page.emulateMedia({ colorScheme: null, reducedMotion: null })
+        await page.setViewportSize(original)
+      }
+    }
     await page.setViewportSize({ width: 1320, height: 860 })
     const errors: string[] = []
     page.on('pageerror', error => errors.push(error.message))
@@ -96,7 +116,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await page.screenshot({ path: info.outputPath('empty.png') })
     for (const [index, label] of ['学习', '练习', '资料', '概览'].entries()) {
       await page.keyboard.press(`ControlOrMeta+${(index + 1) % 4 + 1}`)
-      await expect(page.getByRole('navigation', { name: label === '概览' ? '主导航' : '我的学习' }).getByRole('button', { name: label, exact: true })).toHaveAttribute('aria-current', 'page')
+      await expect(page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: label === '资料' ? '资料库' : label, exact: true })).toHaveAttribute('aria-current', 'page')
       await expect(page.getByRole('dialog')).toHaveCount(0)
       await page.screenshot({ path: info.outputPath(`empty-${index}.png`) })
       if (label === '资料') {
@@ -121,7 +141,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await expect(page.locator('.study-hero')).toBeVisible()
     await expect(page.locator('.shell-connection')).toHaveAttribute('title', /v\d+\./)
     await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '资料库' }).click()
-    await page.getByRole('navigation', { name: '我的学习' }).getByRole('button', { name: '学习', exact: true }).click()
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '学习', exact: true }).click()
     await page.getByLabel('新任务草稿').fill('先保留问题')
     await page.getByLabel('新任务草稿').press('Enter')
     await page.getByRole('dialog').getByText('取消').click()
@@ -132,7 +152,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     const draft = page.locator('#message')
     await expect(draft).toHaveValue('先保留问题')
     await draft.clear()
-    const nav = page.locator('.shell-tabs nav, .shell-bottom')
+    const nav = page.getByRole('navigation', { name: '主导航' })
     const overview = page.locator('.sidebar nav, .shell-bottom').getByRole('button', { name: '概览', exact: true })
     await expect(page.getByRole('heading', { name: '还没有讲义' })).toBeVisible()
     const command = async (label: string, shell = page) => {
@@ -182,6 +202,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await page.getByRole('button', { name: '将文本保存为材料' }).click()
     const resource = page.getByRole('group', { name: '线性代数笔记' })
     await expect(resource).toBeVisible()
+    await captureView('library')
     await page.getByRole('button', { name: 'PDF', exact: true }).click()
     await expect(resource).toBeHidden()
     await page.getByRole('button', { name: '文本', exact: true }).click()
@@ -192,9 +213,13 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await resource.getByRole('button', { name: '引用到 Agent' }).click()
     await expect(attachment).toBeVisible()
     await page.screenshot({ path: info.outputPath('library.png') })
-    await resource.getByText('取消绑定', { exact: true }).click()
+    const binding = resource.getByRole('switch', { name: '绑定到当前任务：线性代数笔记' })
+    await expect(binding).toBeChecked()
+    await binding.click()
     await expect(attachment).toHaveCount(0)
-    await resource.getByText('绑定', { exact: true }).click()
+    await expect(binding).not.toBeChecked()
+    await binding.click()
+    await expect(binding).toBeChecked()
     await resource.getByRole('button', { name: '引用到 Agent' }).click()
     await expect(attachment).toBeVisible()
     await draft.fill('请解释特征值与特征向量。')
@@ -202,6 +227,11 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await page.locator('.agent').getByRole('button', { name: '特征值与特征向量', exact: true }).click()
     const line = page.locator('.material-document').getByText(paragraph, { exact: true })
     await expect(line).toBeVisible()
+    await expect(line).toHaveCSS('font-size', '16px')
+    await expect(line).toHaveCSS('line-height', '29.6px')
+    await expect(line).toHaveCSS('font-family', /sans-serif/)
+    await expect(line).toBeInViewport()
+    await captureView('learning')
     await page.locator('.material-outline').getByText('直观理解').click()
     await expect(page.locator('.study-context')).toContainText('直观理解')
     await draft.fill('先保留这份草稿，不提交。')
@@ -221,8 +251,10 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await expect(plans.getByLabel('复习方程')).toBeChecked()
     await plans.getByText('删除', { exact: true }).click()
     await expect(plans.getByLabel('复习方程')).toHaveCount(0)
-    await plans.getByText('撤销删除').click()
+    await expect(plans.getByText('撤销删除')).toBeVisible()
+    await page.locator('.pl-toast').filter({ hasText: '已删除计划：复习方程' }).getByRole('button', { name: '撤销' }).click()
     await expect(plans.getByLabel('复习方程')).toBeChecked()
+    await expect(page.locator('.pl-toast [role=status]').filter({ hasText: '已撤销' })).toBeVisible()
     await page.locator('.goal-ring').click()
     await page.getByLabel('每日目标（分钟）').fill('75')
     await page.getByLabel('自动生成卡片').check()
@@ -236,7 +268,12 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await draft.fill('先保留这份草稿，不提交。')
     await overview.click()
     await page.screenshot({ path: info.outputPath('home.png') })
+    await captureView('overview')
+    await expect(page.locator('.study-dashboard button.primary')).toHaveCount(1)
+    await expect(page.locator('.study-dashboard button.primary')).toHaveAccessibleName('继续学习')
     await page.getByRole('button', { name: '继续学习' }).click()
+    await expect(page.locator('.shell-crumb')).toContainText('线性代数')
+    await expect(line).toBeVisible()
     await page.getByLabel('任务工具').click()
     await page.getByRole('button', { name: '查看复习安排' }).click()
     await expect(page.getByRole('dialog', { name: '学习记录与复习' })).toBeVisible()
@@ -252,6 +289,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await expect(page.getByLabel('练习方式').getByRole('button')).toHaveText(['闪卡', '小测验', 'Agent 出题', '错题本'])
     await expect(exercise.locator('.choice-number').first()).toBeVisible()
     await page.screenshot({ path: info.outputPath('practice.png') })
+    await captureView('practice')
     await expect(line).toBeHidden()
     await expect(exercise).not.toContainText('正确答案')
     await expect(exercise.locator('fieldset math')).toBeVisible()
@@ -284,6 +322,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await expect(sectionBar.getByRole('button', { name: /制卡/ })).toHaveCount(0)
     await expect(sectionBar.getByRole('button', { name: '上一节' })).toBeDisabled()
     await expect(sectionBar.locator('.section-title')).toHaveText('直观理解')
+    await expect(page.locator('.material-document [data-learning-section]').first()).toBeInViewport({ ratio: 0.95 })
     await sectionBar.screenshot({ path: info.outputPath('section-bar.png') })
     for (const width of [440, 300, 230]) {
       const fits = await sectionBar.evaluate((bar, size) => {
@@ -297,13 +336,16 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await page.getByRole('button', { name: '完成本节' }).click()
     const proposal = page.getByRole('dialog', { name: '模型制卡审批' })
     await expect(proposal.getByRole('checkbox')).toHaveCount(3)
+    await expect(page.locator('.pl-toast [role=status]').last()).toHaveText('制卡草稿待审批')
     await page.screenshot({ path: info.outputPath('card-approval.png') })
     await proposal.getByText('拒绝并放弃').click()
     await expect(proposal).toContainText('已拒绝，未写入卡片')
+    await expect(page.locator('.pl-toast [role=status]').last()).toHaveText('未添加闪卡')
     await proposal.getByLabel('关闭弹窗').click()
     await expect(page.locator('.study-caption')).toContainText('已完成 1 / 2 节')
     const sidebarTask = page.locator('#pane-left .task-row[aria-current=page]')
     await expect(sidebarTask.locator('.sidebar-task-meta')).toHaveText('1/2')
+    await expect(sidebarTask.locator('.pl-ring circle:last-child')).toHaveAttribute('stroke-dasharray', '50 100')
     await expect(sidebarTask.locator('progress')).toHaveCount(0)
     await expect(page.locator('.section-check')).toHaveCount(1)
     await expect(progress).toHaveText('50%')
@@ -372,14 +414,14 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     for (const width of [1440, 1024, 900, 899, 390, 320, 1320]) {
       await page.setViewportSize({ width, height: 800 })
       await expect.poll(() => page.evaluate(() => innerWidth)).toBe(width)
-      await expect(nav.getByRole('button')).toHaveCount(width < 900 ? 6 : 4)
+      await expect(nav.getByRole('button')).toHaveCount(width < 900 ? 6 : 7)
       await expect(page.locator('.shell-rail')).toHaveCount(0)
-      const demo = width < 900 ? [0, width, 0, 738] : width < 980 ? [56, width - 76, 0, 780] : width < 1180 ? [56, width - 466, 380, 780] : [232, width - 642, 380, 780]
+      const demo = width < 900 ? [0, width, 0, 738] : width < 980 ? [56, width - 56, 0, 800] : width < 1180 ? [56, width - 436, 380, 800] : [232, width - 612, 380, 800]
       await expect.poll(() => page.evaluate(() => {
         const sizes = ['.sidebar', '.shell-main', '.agent'].map(selector => document.querySelector<HTMLElement>(selector)?.offsetWidth ?? 0)
         const header = document.querySelector<HTMLElement>('.shell-tabs')!
         return [...sizes, document.querySelector<HTMLElement>('.shell-main')!.offsetHeight, header.offsetHeight, header.scrollWidth - header.clientWidth]
-      })).toEqual([...demo, 58, 0])
+      })).toEqual([...demo, 52, 0])
       await expect(line).toBeVisible()
       if (width === 320) {
         await nav.getByRole('button', { name: '概览' }).click()
@@ -413,7 +455,29 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await expect(separator).toHaveAttribute('aria-valuenow', '242')
     await separator.dblclick()
     await expect(separator).toHaveAttribute('aria-valuenow', '232')
+    const toolbar = page.getByRole('group', { name: '划词工具栏' })
     await line.scrollIntoViewIfNeeded()
+    await line.evaluate(element => window.getSelection()!.selectAllChildren(element))
+    await expect(toolbar).toBeVisible()
+    expect(await toolbar.evaluate(element => {
+      const bounds = element.getBoundingClientRect()
+      const reader = document.querySelector('.learning-scroll')!.getBoundingClientRect()
+      const range = document.getSelection()!.getRangeAt(0).getBoundingClientRect()
+      return bounds.left >= reader.left && bounds.right <= reader.right && bounds.top >= reader.top && bounds.bottom <= reader.bottom &&
+        (bounds.bottom <= range.top || bounds.top >= range.bottom)
+    })).toBe(true)
+    await page.screenshot({ path: info.outputPath('selection-toolbar.png') })
+    await line.evaluate(node => node.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, code: 'KeyH', isComposing: true })))
+    await expect(toolbar).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(toolbar).toHaveCount(0)
+    await page.keyboard.press('h')
+    await expect(page.getByText('标注与笔记 · 0')).toBeVisible()
+    await line.evaluate(element => window.getSelection()!.selectAllChildren(element))
+    await page.keyboard.press('Alt+h')
+    await page.getByRole('dialog', { name: '标注', exact: true }).getByLabel('关闭标注').click()
+    await page.locator('.pl-toast').filter({ hasText: '已添加标注' }).getByRole('button', { name: '撤销' }).click()
+    await expect(page.getByText('标注与笔记 · 0')).toBeVisible()
     await line.evaluate(element => {
       const next = element.parentElement!.querySelectorAll('p')[1]!
       const range = document.createRange()
@@ -421,8 +485,8 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
       const selection = window.getSelection()!
       selection.removeAllRanges(); selection.addRange(range)
     })
-    await expect(page.getByLabel('划词工具栏')).toHaveCount(0)
-    await page.keyboard.press('Alt+h')
+    await expect(toolbar).toBeVisible()
+    await page.keyboard.press('h')
     const editor = page.getByRole('dialog', { name: '标注', exact: true })
     await expect(editor).toContainText('跨段落')
     await expect(editor.locator('blockquote')).toContainText('定义与方程')
@@ -492,7 +556,8 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await expect.poll(() => page.evaluate(() => CSS.highlights.get('study-p')?.size)).toBe(0)
     await expect(line).toHaveClass(/study-ink-b/)
     expect(await page.evaluate(() => CSS.highlights.get('study-b')?.size)).toBe(0)
-    await page.getByText('撤销删除', { exact: true }).click()
+    await expect(page.getByText('撤销删除', { exact: true })).toBeVisible()
+    await page.locator('.pl-toast').filter({ hasText: '已删除标注' }).getByRole('button', { name: '撤销' }).click()
     await expect(page.getByText('标注与笔记 · 2')).toBeVisible()
     await page.locator('#pane-left').getByRole('button', { name: '闪卡' }).click()
     const practiceCards = page.getByRole('region', { name: '闪卡' })
@@ -504,12 +569,12 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await page.keyboard.press('1')
     await expect(practiceCards.getByText('今日已学 1 张')).toBeVisible()
     await practiceCards.locator('.flash-face').click()
-    await practiceCards.getByText('很熟', { exact: true }).click()
+    await practiceCards.getByText('简单', { exact: true }).click()
     await expect(practiceCards.getByText('今日已学 2 张')).toBeVisible()
     await page.screenshot({ path: info.outputPath('continuous-review.png') })
     await practiceCards.getByRole('button', { name: '卡片库', exact: true }).click()
     await practiceCards.getByText('评分历史').first().click()
-    await expect(practiceCards.getByText(/· 很熟 · 间隔 8 天/)).toBeVisible()
+    await expect(practiceCards.getByText(/· 简单 · 间隔 8 天/)).toBeVisible()
     await practiceCards.getByText('返回闪卡').click()
     await expect(practiceCards.locator('.flash-face')).toHaveAttribute('data-back', 'false')
     await page.getByLabel('练习方式').getByText('错题本').click()
@@ -529,6 +594,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await proposal.getByRole('checkbox').last().uncheck()
     await proposal.getByText('批准并加入 · 2 张').click()
     await expect(proposal).toContainText('已加入卡片库 · 2 张')
+    await expect(page.locator('.pl-toast [role=status]').last()).toHaveText('已保存 2 张闪卡')
     await proposal.getByLabel('关闭弹窗').click()
     const rpc = async <Result,>(input: HostRequest) => {
       const reply = await page.evaluate(request => window.pliuna.request(request), input)
@@ -568,6 +634,22 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await rpc({ type: 'approval.configure', mode: 'manual', model_id: '', confirm_external_processing: false })
     await nav.getByRole('button', { name: '学习' }).click()
     await line.scrollIntoViewIfNeeded()
+    for (const action of ['toolbar', 'drag']) {
+      await line.evaluate(element => window.getSelection()!.selectAllChildren(element))
+      await expect(toolbar).toBeVisible()
+      if (action === 'toolbar') await toolbar.getByRole('button', { name: '追问' }).click()
+      else await line.evaluate(element => {
+        const dataTransfer = new DataTransfer()
+        element.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer }))
+        document.querySelector('.agent')!.dispatchEvent(new DragEvent('drop', { bubbles: true, dataTransfer, cancelable: true }))
+      })
+      await expect(draft).toBeFocused()
+      const reference = page.getByRole('group', { name: '讲义选段' })
+      await expect(reference).toContainText(paragraph)
+      await reference.getByRole('button', { name: '取消关联' }).click()
+      await expect(reference).toHaveCount(0)
+      await expect(draft).toHaveValue('先保留这份草稿，不提交。')
+    }
     await line.evaluate(element => window.getSelection()!.selectAllChildren(element))
     await line.click({ button: 'right' })
     await page.getByRole('menuitem', { name: '引用', exact: true }).click()
@@ -630,11 +712,27 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await expect(initial.getByLabel('下一版')).toBeEnabled()
     await draft.fill(quote)
     await response.getByText('引用并追问').click()
+    await expect(response.getByRole('button', { name: '存为笔记' })).toBeVisible()
+    await draft.press('End')
+    await draft.pressSequentially('/skills')
+    await page.getByRole('listbox', { name: '命令' }).locator('[id$="-skills"]').click()
+    await closeSettings(page)
+    await expect(draft).toBeFocused()
     await expect(draft).toHaveValue(quote)
     await expect(page.locator('.message-link')).toContainText(explanation)
     await page.screenshot({ path: info.outputPath('message-quote.png') })
     await page.getByRole('button', { name: '发送消息' }).click()
     await expect(page.locator('.agent')).toContainText('例如乘以负二。')
+    const beforeDraft = await rpc<{ items: unknown[] }>({ ...card, action: 'list' })
+    await answer('例如乘以负二。').getByText('例如乘以负二。', { exact: true }).click({ button: 'right' })
+    await page.getByRole('menuitem', { name: '从消息制卡' }).click()
+    await expect(proposal.getByRole('checkbox')).toHaveCount(3)
+    await expect(page.locator('.pl-toast [role=status]').last()).toHaveText('制卡草稿待审批')
+    await proposal.getByText('拒绝并放弃').click()
+    await expect(proposal).toContainText('已拒绝，未写入卡片')
+    await expect(page.locator('.pl-toast [role=status]').last()).toHaveText('未添加闪卡')
+    await proposal.getByLabel('关闭弹窗').click()
+    expect((await rpc<{ items: unknown[] }>({ ...card, action: 'list' })).items).toHaveLength(beforeDraft.items.length)
     await draft.fill(interrupt)
     await page.getByRole('button', { name: '发送消息' }).click()
     await expect(page.locator('.reply-stream')).toContainText(start)
@@ -651,10 +749,25 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await page.getByRole('button', { name: '用户菜单' }).click()
     await page.getByRole('menuitem', { name: '外观' }).click()
     const settings = page.getByRole('dialog', { name: '应用设置' })
-    await settings.getByText('更多外观选项').click()
-    await settings.getByRole('button', { name: '纸页', exact: true }).click()
-    await settings.getByRole('button', { name: '暖纸', exact: true }).click()
+    await expect(settings).toBeVisible()
+    await captureView('settings')
+    await settings.getByRole('button', { name: '浅色', exact: true }).click()
+    await settings.getByRole('button', { name: '护眼米色', exact: true }).click()
     await settings.getByLabel('显示讲义章节目录').uncheck()
+    if (transport === 'web') {
+      const original = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }))
+      await page.setViewportSize({ width: 1840, height: 900 })
+      for (const [name, width] of [['紧凑', 560], ['宽松', 860], ['标准', 680]] as const) {
+        await settings.getByRole('button', { name, exact: true }).click()
+        await expect.poll(() => page.locator('.material-document').evaluate(article => article.clientWidth)).toBe(width)
+      }
+      await page.setViewportSize(original)
+      await settings.getByRole('radio', { name: '125%', exact: true }).check()
+      await expect(line).toHaveCSS('font-size', '20px')
+      await settings.getByRole('slider', { name: /讲义字号/ }).press('End')
+      await expect(line).toHaveCSS('font-size', '25px')
+      await settings.getByRole('radio', { name: '100%（默认）', exact: true }).check()
+    }
     await settings.getByRole('slider', { name: /讲义字号/ }).press('End')
     await settings.getByRole('button', { name: '通用' }).click()
     await settings.getByRole('checkbox', { name: '减少动态效果' }).check()
@@ -664,7 +777,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await expect(draft).toHaveValue('先保留这份草稿，不提交。')
     await draft.fill('')
     await page.reload()
-    await expect(page.locator('body.next-shell.s-paper.p-paper.calm')).toHaveCount(1)
+    await expect(page.locator('body.next-shell.lt.calm[data-paper=sepia]')).toHaveCount(1)
     await expect(initial).toContainText('1 / 2')
     await expect(answer(start)).toContainText(start + '然后求特征向量。')
     await page.getByRole('button', { name: `编辑自：${followUp}` }).click()
@@ -677,6 +790,9 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
     await expect(line).toBeVisible()
     await expect(page.locator('.material-outline')).toBeHidden()
     await expect(page.locator('.shell-grid')).toHaveCSS('--reading-scale', '1.25')
+    await expect(line).toHaveCSS('font-size', '20px')
+    await expect(page.locator('.learning-scroll:has(.material-document)')).toHaveCSS('background-color', 'rgb(247, 241, 227)')
+    await expect(page.locator('#pane-right')).not.toHaveCSS('background-color', 'rgb(247, 241, 227)')
     if (transport === 'web') {
       await page.route('**/_pliuna/request', route => route.request().postDataJSON().type === 'host.learning.fragment'
         ? route.fulfill({ json: { ok: false, error: { code: 'UNAVAILABLE', message: 'fixture unavailable' } } }) : route.fallback())
@@ -686,8 +802,11 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
       await retry.click()
       await expect(line).toBeVisible()
     }
+    await line.scrollIntoViewIfNeeded()
     await line.evaluate(element => window.getSelection()!.selectAllChildren(element))
-    await expect(page.getByLabel('划词工具栏')).toHaveCount(0)
+    await expect(toolbar).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(toolbar).toHaveCount(0)
     const retainedStudy = async () => ({
       cards:(await rpc<{items:{id:string}[]}>({...card,action:'list'})).items.map(item=>item.id),
       materials:(await rpc<{materials:{document_id:string}[]}>({type:'host.learning.materials',task_id})).materials.map(item=>item.document_id),
@@ -730,7 +849,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
       await restored.mouse.up()
       await expect(restored.locator('.flow-stats')).toContainText('连续记得 2 张')
       await expect(restored.locator('.flash-face')).toHaveAttribute('data-back', 'false')
-      await restored.locator('.shell-tabs').getByText('学习', { exact: true }).click()
+      await restored.getByRole('navigation', { name: '主导航' }).getByText('学习', { exact: true }).click()
       await expect.poll(() => restored.evaluate(() => CSS.highlights.get('study-p')?.size)).toBeGreaterThan(1)
       await restored.getByRole('navigation', { name: '主导航' }).getByRole('button', { name: '概览', exact: true }).click()
       await expect(restored.locator('.study-hero h1')).toContainText('75 分钟')
@@ -752,7 +871,7 @@ for (const transport of ['desktop', 'web'] as const) test(`next shell: ${transpo
       await persisted.locator('summary').first().click()
       await persisted.getByText('重新练习').click()
       await expect(restored.getByRole('region', { name: '随堂检查' })).toBeInViewport()
-      await restored.locator('.shell-tabs nav').getByText('练习').click()
+      await restored.getByRole('navigation', { name: '主导航' }).getByText('练习').click()
       await restored.getByLabel('练习方式').getByText('小测验').click()
       await expect(restored.getByRole('region', { name: '随堂检查' })).toContainText('这个方向保持不变，伸缩系数为二。')
     }
@@ -795,6 +914,8 @@ test('next shell: pause, resume and stop keep the original request identity', as
       const { request_id, run_id } = (await requests())[0]!
       await row.getByRole('button', { name: '暂停', exact: true }).click()
       await expect.poll(async () => (await requests())[0]).toMatchObject({ request_id, run_id, run_state: 'waiting' })
+      await expect(row.getByRole('button', { name: '继续', exact: true })).toBeEnabled()
+      await expect(row.locator('.agent-work[data-awaiting=true]')).toHaveCount(0)
       if (!index) {
         await row.getByRole('button', { name: '继续', exact: true }).click()
         await expect(page.locator('.agent')).toContainText('已继续原请求。')
@@ -803,6 +924,7 @@ test('next shell: pause, resume and stop keep the original request identity', as
         await expect(page.getByRole('dialog')).toHaveCount(0)
       }
       await expect.poll(async () => (await requests())[0]).toMatchObject({ request_id, run_id, run_state: index ? 'cancelled' : 'completed' })
+      if (index) await expect(row.locator('[data-execution=cancelled]')).toContainText('本次执行已停止')
       expect(await requests()).toHaveLength(index + 1)
     }
     expect(calls).toBe(3)

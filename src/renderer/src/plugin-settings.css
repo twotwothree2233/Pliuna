@@ -1,5 +1,6 @@
 .plugin-settings-content { container: plugins / inline-size; min-width: 0; }
 .plugin-settings-content :is(button,select) { min-height: 34px; }
+
 .plugin-settings-content :is(.plugin-task,fieldset,.plugin-toolbar,.plugin-actions,.plugin-workflow,.check) {
   display: flex; align-items: center; gap: 8px; min-width: 0;
 }
@@ -13,18 +14,18 @@
 .plugin-toolbar .plugin-refresh { padding: 0; width: 34px; color: var(--muted); background: transparent; border-color: transparent; }
 .plugin-toolbar .plugin-refresh:enabled:hover { color: var(--fg); background: var(--soft); }
 .plugin-settings-content .settings-operation-status:not(:empty) { margin: 0 0 12px; }
-.plugin-settings-content .settings-operation-status[data-error=true] { color: var(--warn); }
+.plugin-settings-content .settings-operation-status[data-error="true"] { color: var(--warn); }
 .plugin-empty { display: grid; justify-items: center; text-align: center; gap: 6px; padding: 42px 14px; border-radius: var(--radius-md); background: var(--soft); }
 .plugin-empty .workspace-glyph { width: 30px; height: 30px; color: var(--muted); margin-bottom: 10px; stroke-width: 1.1; }
-.plugin-settings-content small,.plugin-state,.plugin-info,.plugin-card summary,.plugin-card .plugin-note { font-size: calc(11.5px * var(--text-scale)); color: var(--muted); }
+.plugin-settings-content small,.plugin-state,.plugin-info,.plugin-card summary,.plugin-card .plugin-note { font-size: var(--fs-xs); color: var(--muted); }
 .plugin-card { border: 1px solid var(--line); border-radius: var(--radius-md); margin-bottom: 12px; background: var(--panel); }
 .plugin-card > header { display: grid; grid-template-columns: auto minmax(0,1fr) auto auto; align-items: center; gap: 12px; padding: 16px; }
 .plugin-icon { display: grid; place-items: center; width: 36px; height: 36px; background: var(--soft); border-radius: var(--radius-md); }
 .plugin-icon .workspace-glyph { width: 19px; height: 19px; }
-.plugin-name h3 { font-size: calc(13px * var(--text-scale)); margin: 0 0 3px; }
+.plugin-name h3 { font-size: var(--fs-sm); margin: 0 0 3px; }
 .plugin-state { display: flex; align-items: center; gap: 6px; max-width: 125px; }
-.plugin-state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentColor; flex: none; }
-.plugin-state[data-ready=true]::before { background: #34ad79; }
+.plugin-state::before { content: ''; width: 6px; height: 6px; border-radius: 50%; background: currentcolor; flex: none; }
+.plugin-state[data-ready="true"]::before { background: var(--success); }
 .plugin-actions,.plugin-workflow { flex-wrap: wrap; }
 .plugin-card .plugin-note,.plugin-card .error { margin: -3px 16px 12px; }
 .plugin-workflow,.plugin-card details { border-top: 1px solid var(--line); }
@@ -41,6 +42,7 @@
 .plugin-feature { padding-top: 12px; border-top: 1px solid var(--line); }
 .plugin-feature button { margin: 8px 6px 0 0; }
 .plugin-preview pre { background: var(--soft); border-radius: var(--radius-md); padding: 12px; max-height: 260px; overflow: auto; }
+
 @container plugins (max-width: 540px) {
   .plugin-card > header { grid-template-columns: auto minmax(0,1fr) auto; gap: 10px; padding: 12px; }
   .plugin-card > header .plugin-actions { grid-column: 1 / -1; max-width: none; }

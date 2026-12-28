@@ -48,7 +48,7 @@ export function CitationReader({ task, source }: { task: string; source: Learnin
   useLayoutEffect(() => {
     if (!body || request) return
     const target = root.current?.querySelector<HTMLElement>('[data-citation-target]')
-    const scroll = target?.closest<HTMLElement>('.compare-scroll,.learning-scroll')
+    const scroll = target?.closest<HTMLElement>('.compare-scroll,.learning-scroll,.reply-source-scroll')
     if (!target || !scroll) return
     const align = () => { scroll.scrollTop += target.getBoundingClientRect().top - scroll.getBoundingClientRect().top - scroll.clientHeight * .32 }
     align()
@@ -110,11 +110,13 @@ export function CitationPreview({task,material,message}:{task:string;material?:s
     const root = marker.current?.parentElement
     if (!root) return
     let active:HTMLElement|undefined, timer:ReturnType<typeof setTimeout>
+    let sequence = 0
     const hide = () => { clearTimeout(timer); active=undefined;setPreview(undefined) }
     const show = (event:Event) => {
       const button = event.target instanceof Element && event.target.closest<HTMLElement>('[data-learning-source]')
       if (!button || !button.dataset.learningSource || button===active) return
       hide(); active=button
+      const ticket = ++sequence
       const source_key = button.dataset.learningSource
       timer=setTimeout(async () => {
         let title=translate("引用来源"), source:LearningSource | undefined
@@ -124,20 +126,24 @@ export function CitationPreview({task,material,message}:{task:string;material?:s
           title=citationLabel({...result, page:result.original_pdf?.page})
           source=result
         } catch {}
-        if (active!==button || !button.isConnected) return
+        if (ticket !== sequence || active!==button || !button.isConnected) return
         const rect=button.getBoundingClientRect()
         setPreview({left:Math.max(8,Math.min(innerWidth-328,rect.left)),top:rect.bottom+200<innerHeight?rect.bottom+6:Math.max(6,rect.top-195),title,source})
       },240)
     }
     root.addEventListener('mouseover',show);root.addEventListener('focusin',show)
+    window.addEventListener('resize', hide)
+    window.addEventListener('scroll', hide, true)
     const events=['mouseout','focusout','click','keydown','scroll']
     for (const name of events) root.addEventListener(name,hide,true)
     return () => {
       active=undefined;clearTimeout(timer)
+      window.removeEventListener('resize', hide)
+      window.removeEventListener('scroll', hide, true)
       root.removeEventListener('mouseover',show);root.removeEventListener('focusin',show)
       for (const name of events) root.removeEventListener(name,hide,true)
     }
   },[task,material,message])
   return <><span hidden ref={marker}/>{preview && createPortal(<div className="citation-tooltip" role="tooltip" style={{left:preview.left,top:preview.top}}><strong>{preview.title}</strong>
-    {preview.source ? <CitationContent source={preview.source}/> : <p>{translate("来源已失效或无法读取。")}</p>}</div>,document.body)}</>
+    {preview.source ? <CitationContent source={preview.source}/> : <p>{translate("来源已失效或无法读取。")}</p>}</div>,marker.current?.closest('.next-shell') ?? document.body)}</>
 }

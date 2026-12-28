@@ -1,86 +1,82 @@
+:root[data-theme-reveal]::view-transition { pointer-events:none }
+
+:root[data-theme-reveal]::view-transition-old(root),
+:root[data-theme-reveal]::view-transition-new(root) {
+  animation:none;
+  mix-blend-mode:normal;
+}
+
+@media (prefers-reduced-motion:no-preference) {
+  :root[data-theme-reveal]::view-transition-new(root) {
+    animation:theme-reveal calc(var(--dur-slow) + var(--dur-fast)) var(--ease-out) both;
+  }
+}
+
+@keyframes theme-reveal {
+  from { clip-path:circle(0 at var(--theme-origin)) }
+  to { clip-path:circle(var(--theme-radius) at var(--theme-origin)) }
+}
+
+@media (height < 720px) {
+  .shell-appearance > .setting-row { padding-block:10px }
+}
+
+.shell-appearance + .settings-section {
+  display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap;
+  gap:12px; margin:0; padding-top:12px;
+}
+.shell-appearance + .settings-section > :is(h2,.text-size-options) { margin:0 }
+
+@media (width >= 900px) {
+  .settings-content:has(.shell-appearance) { isolation:isolate; scroll-padding-top:calc(30px + var(--fs-xl) * 1.37) }
+
+  .next-shell .settings-page:has(> .shell-appearance) {
+    padding-block:0 12px;
+
+    & > h1 {
+      position:sticky; top:0; z-index:var(--z-sticky);
+      margin:0; padding-block:18px 12px; background:var(--bg-surface,var(--raise));
+    }
+  }
+}
+
 .setting-row { display:flex; align-items:center; justify-content:space-between; gap:20px; padding:15px 0; border-bottom:1px solid var(--line) }
 .setting-row:last-child { border:0 }
 .setting-row > div:first-child { min-width:0 }
-.setting-row b,.data-controls b { display:block; font-size:calc(14px * var(--text-scale)); line-height:20px; font-weight:600 }
-.setting-row small,.application-settings .data-controls small,.application-settings .settings-about small { display:block; font-size:calc(12.5px * var(--text-scale)); line-height:17px; color:var(--quiet); margin:3px 0 0 }
+.setting-row b,.data-controls b { display:block; font-size:var(--fs-md); line-height:20px; font-weight:600 }
+.setting-row small,.application-settings .data-controls small,.application-settings .settings-about small { display:block; font-size:var(--fs-sm); line-height:17px; color:var(--quiet); margin:3px 0 0 }
 .setting-segment,.setting-actions { display:flex; align-items:center; flex:none; gap:8px; max-width:100%; flex-wrap:wrap }
-.setting-segment { padding:3px; border-radius:10px; background:var(--soft); gap:2px }
-.setting-segment button { padding:6px 12px; font-size:calc(12.5px * var(--text-scale)); line-height:17px; border:0; border-radius:8px; color:var(--muted) }
-.setting-segment button[aria-pressed=true] { color:var(--fg); background:var(--tabOn); box-shadow:var(--tabShadow); font-weight:600 }
-.settings-page :is(.setting-actions,.look-summary,.settings-about,.settings-subpages) button,.settings-page .data-controls > div > button { padding:8px 14px; font-size:13px; font-weight:600; line-height:18px; background:var(--soft); border:0; border-radius:10px }
-.settings-page :is(.setting-actions,.look-summary,.settings-about,.settings-subpages) button:enabled:hover:not([aria-current=page],.primary),.settings-page .data-controls > div > button:enabled:hover:not(.danger) { background:var(--button-hover) }
-.next-shell .setting-row input[type=checkbox] { appearance:none; position:relative; width:42px; height:24px; flex:none; margin:0; padding:0; border-radius:99px; border:1px solid var(--line); background:var(--soft); cursor:pointer; transition:background .25s }
-.next-shell .setting-row input[type=checkbox]::before { content:''; position:absolute; top:2px; left:2px; width:18px; height:18px; border-radius:50%; background:white; box-shadow:0 1px 4px #0004; transition:transform .25s }
-.next-shell .setting-row input[type=checkbox]:checked { background:var(--accent); border-color:transparent }
-.next-shell .setting-row input[type=checkbox]:checked::before { transform:translateX(18px) }
-.settings-page input.setting-range { appearance:none; width:200px; height:6px; flex:none; padding:0; border:0; margin:0; border-radius:6px; background:linear-gradient(var(--accent),var(--accent)) left center no-repeat,var(--soft); cursor:pointer }
-.setting-range::-webkit-slider-thumb { appearance:none; width:18px; height:18px; border-radius:50%; background:white; box-shadow:0 1px 5px #0005,0 0 0 4px color-mix(in srgb,var(--accent) 25%,transparent) }
+.settings-page :is(.setting-actions,.look-summary,.settings-about,.settings-subpages) button,.settings-page .data-controls > div > button { padding:8px 14px; font-size:var(--fs-sm); font-weight:600; line-height:18px; background:var(--soft); border:0; border-radius:var(--r-md) }
+.settings-page :is(.setting-actions,.look-summary,.settings-about,.settings-subpages) button:enabled:hover:not([aria-current="page"],.primary),.settings-page .data-controls > div > button:enabled:hover:not(.danger) { background:var(--button-hover) }
+.next-shell .setting-row input[type="checkbox"] { appearance:none; position:relative; width:42px; height:24px; flex:none; margin:0; padding:0; border-radius:var(--r-full); border:1px solid var(--line); background:var(--soft); cursor:pointer; transition:background .25s }
+.next-shell .setting-row input[type="checkbox"]::before { content:''; position:absolute; top:2px; left:2px; width:18px; height:18px; border-radius:50%; background:var(--gray-0); box-shadow:var(--shadow-3); transition:transform .25s }
+.next-shell .setting-row input[type="checkbox"]:checked { background:var(--accent); border-color:transparent }
+.next-shell .setting-row input[type="checkbox"]:checked::before { transform:translateX(18px) }
+.settings-page input.setting-range { appearance:none; width:200px; height:6px; flex:none; padding:0; border:0; margin:0; border-radius:var(--r-sm); background:linear-gradient(var(--accent),var(--accent)) left center no-repeat,var(--soft); cursor:pointer }
+.setting-range::-webkit-slider-thumb { appearance:none; width:18px; height:18px; border-radius:50%; background:var(--gray-0); box-shadow:0 1px 5px var(--scrim),0 0 0 4px color-mix(in srgb,var(--accent) 25%,transparent) }
+
 @media (forced-colors:active) {
-  .next-shell .setting-row input[type=checkbox],.settings-page input.setting-range { appearance:auto }
+  .next-shell .setting-row input[type="checkbox"],.settings-page input.setting-range { appearance:auto }
 }
-.look-summary { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:-4px 0 14px; color:var(--quiet) }
-.look-summary small { font-size:11.5px }
-.settings-page .look-summary button { white-space:nowrap; font-size:12px; padding:8px 12px }
-.look-heading { display:flex; align-items:baseline; gap:8px; font-size:12px; line-height:17px; font-weight:600; color:var(--muted); margin:14px 0 9px }
-.look-heading small { font-size:11px; color:var(--quiet); font-weight:400 }
-.look-grid { display:grid; grid-template-columns:repeat(6,minmax(0,1fr)); gap:9px }
-.look-presets { grid-template-columns:repeat(7,minmax(0,1fr)); gap:8px }
-.look-grid button { min-width:0; padding:5px 5px 7px; border:1.5px solid transparent; border-radius:12px; text-align:center; transition:transform .2s }
-.look-grid button:enabled:hover:where(:not([aria-pressed=true])) { background:var(--soft) }
-.look-grid button[aria-pressed=true] { border-color:var(--accent); background:color-mix(in srgb,var(--accent) 8%,transparent) }
-.look-grid button > b,.look-grid button > small { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
-.look-grid button > b { font-weight:600; font-size:12.5px; line-height:17px }
-.look-grid button > small { font-size:10.5px; color:var(--quiet); line-height:14px; margin-top:1px }
-.look-presets button > b { font-size:11.5px; line-height:16px }
-.look-presets button > small { font-size:10px; margin-top:0 }
-.look-mini { display:flex; gap:4px; padding:5px; height:62px; border-radius:9px; background:var(--bg); overflow:hidden; box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 10%,transparent); margin-bottom:6px; --mini-radius:6px }
-.look-presets .look-mini { height:46px; margin-bottom:5px }
-.look-mini > span { position:relative; display:block; border-radius:var(--mini-radius); background:var(--surf) }
-.look-mini > span:first-child { flex:0 0 9px }
-.look-mini > span:nth-child(n+2) { flex:1.6; padding:7px 6px; display:flex; flex-direction:column; gap:4px }
-.look-mini > span:nth-child(3) { flex:1 }
-.look-mini i { height:3.5px; border-radius:2px; background:color-mix(in srgb,var(--fg) 45%,transparent); width:86% }
-.look-mini i:first-child { height:5px; width:62%; background:var(--fg) }
-.look-mini i:last-of-type { width:58% }
-.look-mini em { position:absolute; right:6px; bottom:6px; width:16px; height:9px; border-radius:5px; background:var(--accent) }
-.mini-glass { background:radial-gradient(60px 40px at 20% 10%,color-mix(in srgb,var(--accent) 55%,transparent),transparent 70%),radial-gradient(60px 40px at 90% 100%,color-mix(in srgb,var(--accent) 30%,transparent),transparent 70%),var(--bg) }
-.mini-glass > span { background:color-mix(in srgb,var(--surf) 55%,transparent); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 12%,transparent) }
-.mini-paper { gap:0; padding:0; --mini-radius:0 }
-.mini-paper > span:first-child,.mini-vivid > span:first-child { background:var(--railBg) }
-.mini-paper > span:last-child { background:var(--bg); border-left:1px solid color-mix(in srgb,var(--fg) 14%,transparent) }
-.mini-paper em { border-radius:0; height:2px; width:22px; bottom:9px }
-.mini-vivid { --mini-radius:9px; gap:5px; background:radial-gradient(60px 50px at 0 0,color-mix(in srgb,var(--accent) 28%,transparent),transparent 70%),var(--bg) }
-.mini-vivid > span { box-shadow:0 3px 8px #0002 }
-.mini-vivid em { background:linear-gradient(90deg,var(--accent),color-mix(in srgb,var(--accent) 50%,#8b5cf6)) }
-.mini-minimal { --mini-radius:4px; gap:3px }
-.mini-minimal > span,.mini-mono > span { box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fg) 16%,transparent) }
-.mini-minimal em { border-radius:3px }
-.mini-mono { --mini-radius:1px; gap:3px; --grid-line:color-mix(in srgb,var(--fg) 9%,transparent); background-image:linear-gradient(var(--grid-line) 1px,transparent 1px),linear-gradient(90deg,var(--grid-line) 1px,transparent 1px); background-size:8px 8px }
-.mini-mono i:first-child { width:40%; background:var(--accent) }
-.mini-mono em { border-radius:0; width:12px }
-.mini-soft { --mini-radius:9px; gap:7px; padding:7px }
-.mini-soft > span { background:var(--bg); box-shadow:3px 3px 6px #0004,-2px -2px 5px #fffc }
-.mini-soft[data-dark=true] > span { box-shadow:3px 3px 6px #0009,-2px -2px 5px color-mix(in srgb,var(--fg) 8%,transparent) }
-.mini-soft em { box-shadow:2px 2px 5px color-mix(in srgb,var(--accent) 45%,transparent) }
-.look-palettes { display:grid; gap:9px; margin-bottom:10px }
-.look-palettes > div { display:flex; align-items:center; gap:12px; margin-bottom:14px }
-.look-palettes > div > span { width:30px; font-size:11px; color:var(--quiet) }
-.look-palettes button,.look-accents button { position:relative; padding:0; border:0; border-radius:50%; width:30px; height:30px; transition:transform .2s }
-.look-palettes .swatch { display:block; width:100%; height:100%; border-radius:inherit; background:linear-gradient(135deg,var(--bg) 50%,var(--accent) 50%); box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--ink) 14%,transparent) }
-.look-palettes button::after { content:attr(title); position:absolute; top:100%; left:50%; transform:translateX(-50%); margin-top:4px; font-size:10.5px; color:var(--quiet); white-space:nowrap }
-@media (hover:hover) and (prefers-reduced-motion:no-preference) {
-  .next-shell:not(.calm) .look-grid button:enabled:hover:not(:active) { transform:translateY(-2px) }
-  .next-shell:not(.calm) :is(.look-palettes,.look-accents) button:enabled:hover:not(:active) { transform:scale(1.12) }
+.look-accents { display:flex; flex-wrap:wrap; gap:var(--sp-2) }
+.look-accents [data-swatch="indigo"] { --swatch:var(--accent-indigo) }
+.look-accents [data-swatch="teal"] { --swatch:var(--accent-teal) }
+.look-accents [data-swatch="amber"] { --swatch:var(--accent-amber) }
+.look-accents [data-swatch="rose"] { --swatch:var(--accent-rose) }
+
+.look-accents button[data-swatch] {
+  --button-motion:box-shadow var(--dur-fast),scale var(--dur-fast) var(--button-ease);
+
+  display:grid; place-items:center; width:32px; height:32px; border-radius:var(--r-full);
+  padding:0; border:3px solid var(--bg-surface); background:var(--swatch);
 }
-.look-palettes button[aria-pressed=true] { box-shadow:0 0 0 2px var(--popBg),0 0 0 4px var(--accent) }
-.look-accents { display:flex; flex-wrap:wrap; gap:7px }
-.look-accents button { width:24px; height:24px }
-.look-accents button[aria-pressed=true] { box-shadow:0 0 0 2px var(--popBg),0 0 0 3.5px currentColor }
-.look-accents button[aria-pressed=true]::after { content:''; position:absolute; left:8px; top:6px; width:5px; height:9px; border:solid white; border-width:0 2px 2px 0; transform:rotate(45deg) }
+.look-accents button[aria-pressed="true"] { box-shadow:0 0 0 2px var(--fg-strong) }
+
+.look-accents button[aria-pressed="true"]::after {
+  content:''; width:5px; height:10px; border:solid var(--fg-on-accent); border-width:0 2px 2px 0; transform:translateY(-1px) rotate(45deg);
+}
+
 @media (width < 900px) {
-  .look-styles { grid-template-columns:repeat(3,minmax(0,1fr)) }
-  .look-presets { grid-template-columns:repeat(4,minmax(0,1fr)) }
   .setting-row { flex-wrap:wrap; gap:10px }
-  .setting-row:has(input[type=checkbox]) > div:first-child { flex:1 1 160px }
-  .look-palettes > div { gap:clamp(6px,3vw,12px) }
+  .setting-row:has(input[type="checkbox"]) > div:first-child { flex:1 1 160px }
 }

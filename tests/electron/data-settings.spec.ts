@@ -40,12 +40,27 @@ for (const transport of ['desktop','web']) test(`data settings on ${transport}`,
     await button('取消清理').click()
     if (transport==='desktop') {
       const path=join(directory,'test.zip')
-      await app.evaluate(({dialog},filePath)=>{
-        dialog.showSaveDialog=async()=>({canceled:false,filePath})
+      await app.evaluate(({app,dialog},filePath)=>{
+        dialog.showSaveDialog=async()=>{
+          await new Promise<void>(resolve=>(app as NodeJS.EventEmitter).once('test-export-ready',resolve))
+          return {canceled:false,filePath}
+        }
         dialog.showOpenDialog=async()=>({canceled:false,filePaths:[filePath]})
       },path)
+      await page.emulateMedia({reducedMotion:'reduce'})
       await button('导出 ZIP').click()
+      try {
+        await expect(button('导出 ZIP')).toBeDisabled()
+        await expect(page.locator('.data-controls')).toHaveAttribute('aria-busy','true')
+        await expect(page.locator('.data-result')).toHaveText('正在等待数据操作结果…')
+        await expect(page.locator('.data-result')).not.toContainText('%')
+        await expect(page.locator('.data-result button')).toHaveCount(0)
+      } finally {
+        await app.evaluate(({app})=>app.emit('test-export-ready'))
+      }
       await expect(page.getByText(/备份已导出/)).toBeVisible()
+      await expect(page.locator('.pl-toast [role=status]')).toHaveText('数据操作已完成')
+      await expect(page.locator('.pl-toast button').first()).toBeHidden()
       expect((await readFile(path)).toString('ascii',0,2)).toBe('PK')
       await call({type:'task.create',title:'导出后新增'})
       expect(await call({type:'host.tasks'})).toHaveLength(2)
@@ -117,7 +132,7 @@ for (const transport of ['desktop','web']) test(`data settings on ${transport}`,
     await page.keyboard.press('Escape')
     await page.evaluate(()=>window.dispatchEvent(new Event('click-notice')))
     await expect(page.getByRole('region',{name:'闪卡'}).locator('.flash-face')).toBeEnabled()
-    await page.locator('.shell-tabs').getByText('学习',{exact:true}).click()
+    await page.getByRole('navigation', { name: '主导航' }).getByText('学习',{exact:true}).click()
     await open();await button('预览清理').click();await button('确认清空对话').click()
     await expect(page.getByText(/已清理独立对话/)).toBeVisible()
     await page.keyboard.press('Escape')

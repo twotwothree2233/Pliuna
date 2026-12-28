@@ -81,6 +81,7 @@ for (const transport of ['desktop', 'web'] as const) test(`card flow: read-only 
     await app.close()
     app = await launchShell(root, transport, { cardFlowReadOnly: true })
     const viewer = await app.firstWindow()
+    await expect(viewer.locator('#pane-left .task-row')).toHaveAccessibleName('恢复检查')
     await viewer.locator('#pane-left button[title="闪卡"]').click()
     await expect(viewer.getByText('闪卡维护中 · 只读')).toBeVisible()
     await expect(viewer.locator('.flash-workspace').getByRole('button', { name: '恢复检查' })).toHaveAttribute('aria-pressed', 'true')
@@ -89,7 +90,7 @@ for (const transport of ['desktop', 'web'] as const) test(`card flow: read-only 
     await expect(library.locator('article')).toContainText('保留原题')
     await expect(library.locator('textarea,article button')).toHaveCount(0)
     await library.getByText('评分历史').click()
-    await expect(library.getByText(/很熟 · 间隔/)).toBeVisible()
+    await expect(library.getByText(/简单 · 间隔/)).toBeVisible()
     await expect(viewer.locator('.flash-face,.flash-rates')).toHaveCount(0)
   } finally {
     await app.close()
@@ -176,6 +177,7 @@ for (const transport of ['desktop', 'web'] as const) test(`card flow: checkpoint
       })
       await cards.locator('.flash-rates button').last().click()
       await expect(cards.getByRole('alert')).toBeVisible()
+      await page.screenshot({ path: test.info().outputPath('practice-failure.png') })
       await expect(face).toHaveAttribute('data-back', 'true')
       expect((await get()).stats.answers).toBe(0)
       await cards.getByText('重试', { exact: true }).click()
@@ -199,11 +201,12 @@ for (const transport of ['desktop', 'web'] as const) test(`card flow: continuous
     await page.getByText('创建第一个任务', { exact: true }).click()
     await page.getByLabel('任务名称').fill('连续学习')
     await page.getByRole('button', { name: '创建任务', exact: true }).click()
-    await page.locator('.shell-tabs').getByText('练习', { exact: true }).click()
+    await page.getByRole('navigation', { name: '主导航' }).getByText('练习', { exact: true }).click()
     await page.getByLabel('练习方式').getByText('闪卡', { exact: true }).click()
     const cards = page.getByRole('region', { name: '闪卡', exact: true })
     const face = cards.locator('.flash-face'), rates = cards.locator('.flash-rates button')
     await expect(cards.getByText('暂无卡片', { exact: true }).last()).toBeVisible()
+    await page.screenshot({ path: test.info().outputPath('practice-empty.png') })
     const library = cards.getByRole('button', { name: '卡片库' })
     await library.click()
     for (const front of ['第一题 $x$', '第二题']) {
@@ -214,11 +217,29 @@ for (const transport of ['desktop', 'web'] as const) test(`card flow: continuous
     }
     await cards.getByText('返回闪卡').click()
     await expect(face).toContainText('第一题')
+    await expect(cards.locator('.flow-stats')).toContainText('第 1 次作答')
+    await page.screenshot({ path: test.info().outputPath('practice-front.png') })
     await expect(cards).toBeFocused()
-    await page.keyboard.press('1')
-    await expect(rates).toHaveCount(0)
+    await expect(rates.locator('b')).toHaveText(['重来', '困难', '良好', '简单'])
+    await expect(cards.locator('.flash-rates button:disabled')).toHaveCount(4)
+    await expect(face).not.toContainText('详解')
+    await expect(rates.locator('small')).toHaveCount(0)
+    for (const key of ['1','2','3','4']) await page.keyboard.press(key)
+    const front = (await face.boundingBox())!
+    await page.mouse.move(front.x + 48, front.y + 32)
+    await page.mouse.down()
+    await page.mouse.move(front.x + 195, front.y + 32, { steps: 5 })
+    await page.mouse.up()
+    await expect(face).toHaveAttribute('data-back', 'false')
+    const disabled = (await rates.last().boundingBox())!
+    await page.mouse.click(disabled.x + 10, disabled.y + 10)
+    await expect(face).toContainText('第一题')
+    await expect(cards.getByText('撤销评分')).toHaveCount(0)
+    await cards.focus()
     await page.keyboard.press('Space')
     await expect(rates).toHaveCount(4)
+    await expect(cards.locator('.flash-rates button:enabled')).toHaveCount(4)
+    await expect(rates.locator('small')).toHaveCount(4)
     await expect(rates.first()).toContainText('很快再练')
     await library.click()
     await cards.getByLabel('正面').pressSequentially('1 2')
@@ -229,9 +250,31 @@ for (const transport of ['desktop', 'web'] as const) test(`card flow: continuous
     await page.setViewportSize({ width: 320, height: 720 })
     await expect.poll(() => face.evaluate(node => node.scrollWidth <= node.clientWidth + 1 && [...node.querySelectorAll('.formatted-content-equation')].every(eq => eq.scrollHeight <= eq.clientHeight + 1))).toBe(true)
     await expect(face.locator('strong').first()).toHaveCSS('animation-name', 'none')
+    await page.screenshot({ path: test.info().outputPath('practice-narrow.png') })
     await page.setViewportSize({ width: 1280, height: 800 })
     await cards.evaluate(node => { node.scrollTop = node.scrollHeight })
+    let release!: () => void
+    let submissions = 0
+    if (transport === 'web') {
+      const blocked = new Promise<void>(resolve => { release = resolve })
+      await page.route('**/_pliuna/request', async route => {
+        const request = route.request().postDataJSON()
+        if (request.type === 'host.learning.card_flow' && request.action === 'rate') {
+          submissions++
+          await blocked
+        }
+        await route.continue()
+      })
+    }
     await page.keyboard.press('4')
+    if (transport === 'web') {
+      try {
+        await expect.poll(() => submissions).toBe(1)
+        await expect(cards.locator('.flash-rates button:disabled')).toHaveCount(4)
+        await page.keyboard.press('1')
+        expect(submissions).toBe(1)
+      } finally { release() }
+    }
     await expect(face).toContainText('第二题')
     await expect(cards).toBeFocused()
     await expect.poll(() => cards.evaluate(node => node.scrollTop)).toBe(0)
@@ -249,6 +292,8 @@ for (const transport of ['desktop', 'web'] as const) test(`card flow: continuous
     await page.mouse.move(start + 130, top, { steps: 4 })
     await page.mouse.up()
     await expect(cards.getByText('今日已学 2 张')).toBeVisible()
+    await expect(cards.locator('.flow-summary dd')).toHaveText(['2', '0', '0'])
+    await expect(cards.getByRole('button', { name: '返回概览' })).toBeVisible()
     await cards.getByText('继续练习').click()
     await expect(face).toHaveAttribute('data-back', 'false')
     await page.keyboard.press('Space')
@@ -370,6 +415,10 @@ for (const transport of ['desktop', 'web'] as const) test(`card flow: overview a
     await page.getByRole('button', { name: /待复习/ }).first().click()
     await page.locator('.home-card').getByRole('button', { name: '闪卡', exact: true }).click()
     const cards = page.locator('.card-flow'), face = cards.locator('.flash-face')
+    await expect(cards.locator('h3')).toHaveText('暂无卡片')
+    await cards.getByRole('button', { name: '返回概览' }).click()
+    await expect(page.locator('.study-dashboard')).toBeVisible()
+    await page.locator('#pane-left button[title="闪卡"]').click()
     await expect(cards.locator('h3')).toHaveText('暂无卡片')
     async function read<Result>(input: HostRequest) {
       const response = await page.evaluate(value => window.pliuna.request(value), input)

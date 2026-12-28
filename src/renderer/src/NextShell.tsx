@@ -6,10 +6,13 @@ import { fitPanels, panelMode } from './workspace-layout'
 import { usePageMotion, useTabIndicator } from './page-motion'
 import { WorkspaceIcon } from './WorkspaceIcon'
 import { AgentDialog } from './Dialog'
-import { desktopPlatform } from './desktop-platform'
+import { desktopPlatform, shortcutLabel } from './desktop-platform'
+import { CommandPalette } from './CommandPalette'
 import { hostRequest } from './host-request'
 import { TaskCapabilities } from './TaskEntry'
 import { TaskProgress } from './TaskOrder'
+import { OperationStatus } from './OperationStatus'
+import { ToastProvider } from './Toast'
 import { StudyHome } from './StudyHome'
 import { useStudySession } from './study-session'
 import { StudyContext, type AgentCommand, type StudyDocument } from './StudyWorkspace'
@@ -19,7 +22,8 @@ import { CardsButton, CardsProvider, Practice, cardsReadOnly, type PracticeStart
 import { MistakeBook } from './MistakeBook'
 import { useSubmissionWorkspace } from './submission-workspace'
 import { LearningContinuityPanel } from './LearningContinuity'
-import { accents, panelSizes, readShellPreferences, shellStorageKey, type ShellPreferences } from './shell-preferences'
+import { panelSizes, readShellPreferences, shellStorageKey, type ShellPreferences } from './shell-preferences'
+import { useMediaQuery } from './use-media-query'
 import { LearningSidebar } from './LearningSidebar'
 import { Notebook } from './Notebook'
 import { NoteDrafts } from './note-drafts'
@@ -32,6 +36,7 @@ const views = [
   ['home', '概览', 'home'], ['learning', '学习', 'book'], ['answers', '练习', 'cards'], ['resources', '资料', 'folder']
 ] as const
 type View = typeof views[number][0]
+const viewKeys = { home: '1', learning: '2', answers: '3', resources: '4' } as const
 type Side = 'left' | 'right'
 type Overlay = 'left' | 'right' | 'full' | null
 export interface Navigation {
@@ -100,28 +105,23 @@ function useAppearance() {
   const [temporary, preview] = useState<Preview>()
   useLayoutEffect(() => setLanguage(preferences.language), [preferences.language])
   const update = (patch: Partial<ShellPreferences>) => setPreferences(previous => ({ ...previous, ...patch }))
-  const { style, palette, accent, width, reduced } = { ...preferences, ...temporary }
+  const { theme, paper, accent, width, reduced } = { ...preferences, ...temporary }
+  const systemDark = useMediaQuery('(prefers-color-scheme: dark)')
+  const dark = theme === 'dark' || (theme === 'system' && systemDark)
   useLayoutEffect(() => {
-    const dark = ['night', 'forest', 'ocean', 'sunset', 'graphite', 'candle'].includes(palette)
-    const classes = ['next-shell', `s-${style}`, `p-${palette}`, dark ? 'dk' : 'lt', `reading-${width}`]
+    const classes = ['next-shell', dark ? 'dk' : 'lt', `reading-${width}`]
     if (reduced) classes.push('calm')
     const body = document.body
     body.classList.add(...classes)
-    const [, primary, secondary] = accents[accent]
-    if (primary) {
-      body.style.setProperty('--gA', primary)
-      body.style.setProperty('--gB', secondary)
-      body.style.setProperty('--gM', primary)
-      body.style.setProperty('--accent', primary)
-      body.style.setProperty('--accentInk', dark ? primary : `color-mix(in srgb,${primary} 62%,#000)`)
-      body.style.setProperty('--onAccent', dark ? '#0c0c14' : '#fff')
-      body.style.setProperty('--onGradP', '#fff')
-    }
+    Object.assign(body.dataset, { theme: dark ? 'dark' : 'light', paper })
     return () => {
       body.classList.remove(...classes)
-      for (const name of ['--gA', '--gB', '--gM', '--accent', '--accentInk', '--onAccent', '--onGradP']) body.style.removeProperty(name)
+      delete body.dataset.theme
+      delete body.dataset.paper
     }
-  }, [style, palette, accent, width, reduced])
+  }, [dark, paper, width, reduced])
+  useLayoutEffect(() => { document.body.dataset.accent = accent }, [accent])
+  useLayoutEffect(() => () => { delete document.body.dataset.accent }, [])
   useLayoutEffect(() => {
     try { localStorage.setItem(shellStorageKey, JSON.stringify({ ...preferences, unifiedSidebar: true })) } catch {}
   }, [preferences])
@@ -142,7 +142,9 @@ function useCapabilities(navigation: Navigation) {
   return capabilities
 }
 
-function TaskSwitcher({ title, tasks, snapshot, select, create }: Pick<Navigation, 'tasks' | 'snapshot' | 'select' | 'create'> & { title: string }) {
+function TaskSwitcher({ page, tasks, snapshot, select, create }: Pick<Navigation, 'tasks' | 'snapshot' | 'select' | 'create'> & { page: string }) {
+  const task = snapshot?.task.title
+  const title = task ? `${task} / ${page}` : page
   const popup = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   const [open, setOpen] = useState(false)
@@ -158,7 +160,7 @@ function TaskSwitcher({ title, tasks, snapshot, select, create }: Pick<Navigatio
       panel.style.top = `${anchor.bottom + 6}px`
       panel.showPopover()
       move(Math.max(0, tasks.findIndex(task => task.id === snapshot?.task.id)))
-    }}><span>{title}</span><WorkspaceIcon name="chevron" /></button>
+    }}>{task && <><span>{task}</span><span aria-hidden="true">/</span></>}<strong>{page}</strong><WorkspaceIcon name="chevron" /></button>
     <div ref={popup} popover="auto" className="task-switcher" onToggle={event => setOpen(event.currentTarget.matches(':popover-open'))} onKeyDown={event => {
       if (event.nativeEvent.isComposing || (event.key !== 'ArrowDown' && event.key !== 'ArrowUp')) return
       event.preventDefault()
@@ -221,11 +223,17 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
   const sheet = overlay === 'full' ? 'right' : overlay
   useLayoutEffect(() => {
     if (!sheet) {
-      overlayOrigin.current?.focus({ preventScroll: true })
+      const origin = overlayOrigin.current
+      if (origin) {
+        const target = origin.isConnected && origin.getClientRects().length && !origin.closest('[inert],[hidden]')
+          ? origin : document.querySelector<HTMLElement>('#pane-left:not([hidden]) nav [aria-current=page],.shell-bottom [aria-current=page]')
+        target?.focus({ preventScroll: true })
+      }
       overlayOrigin.current = null
       return
     }
-    if (document.activeElement instanceof HTMLElement) overlayOrigin.current = document.activeElement
+    if (document.activeElement instanceof HTMLElement && document.activeElement !== document.body) overlayOrigin.current = document.activeElement
+    else overlayOrigin.current = document.querySelector(sheet === 'left' ? '.shell-tabs [aria-controls=pane-left]' : '.shell-bottom [aria-controls=pane-right]')
     document.getElementById(`toggle-${sheet}`)?.focus({ preventScroll: true })
   }, [sheet])
   const [focus, setFocus] = useState(false)
@@ -236,8 +244,6 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
   const notesPage = !!snapshot && noteTask === snapshot.task.id && !snapshot.task_archived
   const [replyNote, setReplyNote] = useState<{ task: string; id: string; text: string }>()
   const [commands, setCommands] = useState(false)
-  const [filter, setFilter] = useState('')
-  const [highlight, setHighlight] = useState(0)
   const [width, setWidth] = useState(innerWidth)
   const { narrow, compact, dockAgent } = panelMode(width)
   const [expanded, setExpanded] = useState<Side | 'none' | null>(null)
@@ -248,6 +254,7 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
   const [suggestions, setSuggestions] = useState<HTMLDivElement | null>(null)
   const [bookFromCards, setBookFromCards] = useState(false)
   function openPractice(start: PracticeStart) {
+    initialSelection.current = false
     setNoteTask(undefined)
     setOverlay(null)
     if (start === 'book' && flash !== 'book') setBookFromCards(flash !== undefined)
@@ -268,11 +275,13 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
   useLayoutEffect(() => {
     const card = tourControls.current?.closest<HTMLElement>('.agent-dialog')
     if (step === null || !card) return
-    const targets = ['#pane-left', '.shell-tabs nav', '#pane-right', '#pane-left .command-trigger']
-    const fallback = ['.shell-bottom', '.shell-bottom', '.shell-bottom button:last-child', '.shell-tabs .command-trigger']
+    const targets = ['#pane-left', '#pane-left nav', '#pane-right', '#pane-left .command-trigger']
+    const fallback = ['.shell-tabs [aria-controls=pane-left]', '.shell-bottom', '.shell-tabs #toggle-right,.shell-bottom [aria-controls=pane-right]', '.shell-tabs .command-trigger']
     const place = () => {
       const target = document.querySelector(targets[step]!)
-      const bounds = (target?.getClientRects().length ? target : document.querySelector(fallback[step]!))?.getBoundingClientRect()
+      const visible = target?.getClientRects().length && !target.closest('[hidden]')
+      const anchor = visible ? target : document.querySelector(fallback[step]!) ?? document.querySelector(`${narrow ? '.shell-bottom' : '#pane-left'} [data-view=learning]`)
+      const bounds = anchor?.getBoundingClientRect()
       if (!bounds) return
       const left = Math.min(innerWidth - card.offsetWidth - 12, Math.max(12, bounds.right + card.offsetWidth + 24 < innerWidth ? bounds.right + 12 : bounds.left - card.offsetWidth - 12))
       const preferred = bounds.height < 80 ? (bounds.top > innerHeight / 2 ? bounds.top - card.offsetHeight - 12 : bounds.bottom + 12) : bounds.top + bounds.height / 2 - card.offsetHeight / 2
@@ -307,7 +316,6 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
     position: active === 'notes' ? views.length : views.findIndex(([id]) => id === active),
     selector: ':scope > section:not([hidden]), :scope > .content:not([hidden])'
   })
-  const tabBar = useTabIndicator(narrow || overlay ? '' : active)
   const practiceBar = useTabIndicator(active === 'answers' ? practiceMode : '')
   function openNotes(reply?: { id: string; text: string }, task?: TaskListItem) {
     const id = task?.id ?? snapshot?.task.id
@@ -378,23 +386,7 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
     else if (view === 'home') setHome(true)
     else navigation.navigate(view)
   }
-  const openCommands = () => { setFilter(''); setHighlight(0); setCommands(true) }
-  const actions = [
-    { label: translate("快捷键与帮助"), run: () => setHelp(true) }, { label: translate("新手引导"), run: () => setStep(0) },
-    { label: translate("新建任务"), run: navigation.create }, ...views.map(([id, label]) => ({ label: translate(label), run: () => go(id) })),
-    { label: translate("外观"), run: () => navigation.settings('appearance') }, { label: translate("设置"), run: () => navigation.settings() },
-    { label: translate("存储与恢复"), run: () => navigation.settings('storage') },
-    { label: translate("数据与隐私"), run: () => navigation.settings('data') },
-    { label: translate("关于 Pliuna"), run: () => navigation.settings('about') },
-    ...(capabilities?.features.some(item => item.id === 'host.learning.preferences' && item.available) ? [{ label: translate("学习偏好"), run: () => navigation.settings('study') }] : []),
-    ...(snapshot && capabilities?.features.some(item => item.id === 'host.learning.mistake' && item.available) ? [{ label: translate("打开错题本"), run: () => openPractice('book') }] : []),
-    ...snapshot && !overview ? [
-      { label: translate("已发布内容与动态表单"), run: navigation.published },
-      { label: translate("作答记录"), run: () => { if (navigation.canLeave()) navigation.records() } }
-    ] : [],
-    { label: translate("学习 Agent"), run: showAgent }, ...tasks.map(task => ({ label: task.title, run: () => navigation.select(task.id) }))
-  ].filter(action => action.label.toLowerCase().includes(filter.trim().toLowerCase()))
-  function execute(action: typeof actions[number]) { setCommands(false); action.run() }
+  const openCommands = () => setCommands(true)
   useEffect(() => {
     const keyboard = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.isComposing || event.repeat || event.altKey || document.querySelector('[role=dialog]')) return
@@ -417,14 +409,16 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
     document.addEventListener('keydown', keyboard)
     return () => document.removeEventListener('keydown', keyboard)
   })
-  const tabs = (icons: boolean) => <>{views.filter(([id]) => icons || id !== 'home').map(([id, label, glyph]) => <button key={id} data-view={id} title={translate(label)} aria-label={translate(label)} aria-current={active === id && !overlay ? 'page' : undefined} onClick={() => go(id)}>
-    {icons && <WorkspaceIcon name={glyph} />}{(!icons || narrow) && translate(label)}
-  </button>)}
-    {snapshot && !overview && !snapshot.task_archived && capabilities && <button data-view="notes" aria-current={notesPage && !overlay ? 'page' : undefined} onClick={() => openNotes()}>
-      {icons && <WorkspaceIcon name="edit" />}{translate('笔记')}
-    </button>}
-  </>
-  const agentButton = <button aria-label={translate("学习 Agent")} aria-expanded={visible('right')} onClick={() => toggle('right')}><WorkspaceIcon name="sparkle" />Agent{agentPending ? ` · ${agentPending}` : ''}</button>
+  const destinations = [
+    ...views.map(([id, label, glyph]) => ({ id, label: translate(label), glyph, run: () => go(id) })),
+    ...snapshot && !overview && !snapshot.task_archived && capabilities
+      ? [{ id: 'notes', label: translate('笔记'), glyph: 'edit', run: () => openNotes() } as const] : []
+  ]
+  const tabs = destinations.map(({ id, label, glyph, run }) =>
+    <button key={id} data-view={id} title={label} aria-label={label} aria-current={active === id && !overlay ? 'page' : undefined} onClick={run}>
+      <WorkspaceIcon name={glyph} />{label}
+    </button>)
+  const agentButton = <button aria-label={translate("学习 Agent")} aria-controls="pane-right" aria-expanded={visible('right')} onClick={() => toggle('right')}><WorkspaceIcon name="sparkle" />Agent{agentPending ? ` · ${agentPending}` : ''}</button>
   const settings = <button aria-label={translate("应用设置")} title={translate("设置")} onClick={() => navigation.settings()}><WorkspaceIcon name="settings" /></button>
   const covered = narrow && !!overlay
   const studying = !notesPage && !overview && connected && snapshot?.task.state === 'active' && !snapshot.task_archived && !navigation.settingsOpen && !taskInert && !commands && !help && step === null && reviewKey !== taskKey
@@ -433,8 +427,6 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
   const search = <button className="command-trigger" aria-label={translate("命令面板")} title={translate("命令面板")} onClick={openCommands}><WorkspaceIcon name="search" /></button>
   const cardsTitle = translate('闪卡')
   const pageTitle = notesPage ? translate('笔记') : flash === 'book' ? translate('错题本') : practicing ? cardsTitle : active === 'home' ? translate('概览') : active === 'resources' ? translate('资料') : active === 'answers' ? translate('练习') : tab === 'learning' || !snapshot ? translate('讲义') : tab === 'execution' || tab === 'data' ? translate('记录') : translate('内容')
-  const taskLabel = snapshot?.task.title.split(/\s+·\s+/, 1)[0]
-  const title = active === 'resources' ? translate('资料库') : taskLabel ? `${taskLabel} / ${active === 'answers' ? translate('练习') : pageTitle}` : pageTitle
   const { leftWidth, rightWidth } = fitPanels(width, preferences, visible('left'), visible('right'))
   const popup = usePopup(`${taskKey}:${active}`, () => appearance.preview(undefined))
   const [libraryQuery, setLibraryQuery] = useState<string>()
@@ -456,6 +448,7 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
   const drafts = snapshot && noteDrafts.get(draftScope(snapshot.task.id))
   const keepDraft = snapshot && !snapshot.task_archived && !overview && !!drafts?.size
   return <StudyContext.Provider value={{ insertNote: snapshot?.task.state === 'active' && !snapshot.task_archived && capabilities ? insertNote : undefined, saveReply: openNotes, taskNotes: task => openNotes(undefined, task), ...skillState, commands: agentCommands, capabilities, suggestions, setSuggestions, page: pageTitle, taskTitle: snapshot?.task.title ?? '', document: lesson, publish, learn: () => go('learning'), ask: navigation.focusComposer }}>
+  <ToastProvider scope={taskKey || JSON.stringify([capabilities?.workspace_generation, capabilities?.runtime_epoch])}>
   {snapshot && usageKey === taskKey && <TaskUsageAction taskId={snapshot.task.id} epoch={snapshot.runtime_epoch} closeDialog={() => setUsageKey('')} />}
   <CardsProvider host={capabilities} task={snapshot?.task.id} open={openPractice} revision={snapshot?.harness?.review_revision}>
   <Appearance.Provider value={appearance}><LayoutContext.Provider value={{ narrow, contentVisible: !notesPage && !practicing && !overview && !covered, visible, toggle }}>
@@ -471,7 +464,8 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
       setReturnPoint({ taskKey, restore: citation.restore })
       navigation.openStudy(snapshot.task.id, target)
     }} />}
-    <div className="app shell" data-narrow={narrow || undefined} data-left={visible('left')} data-right={visible('right')} data-outline={preferences.outline} onClickCapture={event => {
+    <div className="app shell" data-mac-titlebar={window.pliuna?.platform === 'darwin' && window.pliuna.transport !== 'web' || undefined}
+      data-narrow={narrow || undefined} data-left={visible('left')} data-right={visible('right')} data-outline={preferences.outline} onClickCapture={event => {
       const button = event.target instanceof Element && event.target.closest<HTMLButtonElement>('button[data-note-source]')
       if (!button || !button.dataset.noteSource) return
       event.preventDefault(); event.stopPropagation()
@@ -495,18 +489,19 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
       <div className="shell-grid" style={{ '--task-width': `${leftWidth}px`, '--agent-width': `${rightWidth}px`, '--reading-scale': preferences.readingSize / 100 } as React.CSSProperties}>
         {narrow && <button className="shell-scrim" hidden={!covered} inert={!covered} tabIndex={-1} aria-label={translate("收起面板")} onClick={() => setOverlay(null)} />}
         <LearningSidebar navigation={navigation} narrow={narrow} expanded={visible('left')} toggle={() => toggle('left')}
-          current={notesPage ? 'notes' : flash === 'book' ? 'book' : practicing ? 'cards' : active} go={go} modifier={modifier}
+          current={active} practice={active === 'answers' ? practiceMode : undefined} destinations={destinations} modifier={modifier} version={capabilities?.app_version}
           search={() => { setOverlay(null); openCommands() }} help={() => { setOverlay(null); setHelp(true) }}>
           <TaskCapabilities.Provider value={capabilities}>{sidebar(!practicing && (active === 'learning' || active === 'answers' || notesPage))}</TaskCapabilities.Provider>
         </LearningSidebar>
         {!narrow && visible('left') && <Splitter side="left" width={leftWidth} />}
         <main ref={workspace} id="main-workspace" className="shell-main" inert={covered || (!overview && taskInert)}>
           <header className="shell-tabs">
-            {narrow && <button aria-label={translate("切换任务栏")} onClick={() => toggle('left')}><WorkspaceIcon name="panel" /></button>}
+            {narrow && <button aria-label={translate("切换任务栏")} aria-controls="pane-left" aria-expanded={visible('left')} onClick={() => toggle('left')}><WorkspaceIcon name="panel" /></button>}
             {returning && <button type="button" className="note-citation-back" onClick={() => openNotes()}><WorkspaceIcon name="chevron" />{translate('返回笔记')}</button>}
-            {overview ? <strong className="overview-title"><WorkspaceIcon name="home" />{translate('概览')}</strong> : !narrow && <nav ref={tabBar} aria-label={translate("我的学习")}>{tabs(false)}</nav>}
-            {!overview && <TaskSwitcher title={title} tasks={tasks} snapshot={snapshot} select={navigation.select} create={navigation.create} />}
-            <span className="shell-connection" data-online={connected} title={capabilities ? `v${capabilities.app_version}` : connected ? translate("基础模式") : translate("等待连接")}>{connected ? translate('本地 · 已连接') : translate("离线")}</span>
+            {overview ? <strong className="overview-title"><WorkspaceIcon name="home" />{translate('概览')}</strong> :
+              <TaskSwitcher page={active === 'resources' ? translate('资料库') : pageTitle} tasks={tasks} snapshot={snapshot} select={navigation.select} create={navigation.create} />}
+            {active === 'learning' && tab === 'learning' && <TaskProgress progress={lesson?.progress} />}
+            {!connected && <span className="shell-offline" role="status">{translate('离线')}</span>}
             {narrow && search}
             {snapshot && !overview && !practicing && <button aria-label={translate("任务工具")} title={translate("任务工具")} popoverTarget="task-tools"><WorkspaceIcon name="more" /></button>}
             {narrow ? (!snapshot || overview || practicing) && settings : !overview && <><button aria-label={translate("专注")} title={translate("专注")} aria-pressed={focus} onClick={() => setFocus(!focus)}><WorkspaceIcon name="focus" /></button>
@@ -522,7 +517,7 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
               settings={() => navigation.settings('study')} ask={navigation.askPlan} open={navigation.openStudy}
               setup={() => navigation.settings('models')} library={() => go('resources')}
               reviewTask={id => { if (!navigation.canLeave()) return; if (id !== snapshot?.task.id) navigation.select(id); setReviewKey(JSON.stringify([capabilities.workspace_generation, capabilities.runtime_epoch, id])) }} /> :
-            response === undefined ? <section className="shell-home">{translate('正在读取学习记录…')}</section> :
+            response === undefined ? <section className="shell-home"><OperationStatus stage={translate('正在读取学习记录…')} skeleton /></section> :
             <section className="shell-home"><h1>{tasks.length ? translate('选择任务') : translate('尚无任务')}</h1><div className="inline-actions">{homeActions}</div>
               {tasks.map(task => <button key={task.id} onClick={() => navigation.select(task.id)}><WorkspaceIcon name="book" />{task.title}<TaskProgress progress={task.progress} /><WorkspaceIcon name="chevron" /></button>)}
             </section>)}
@@ -541,7 +536,7 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
           {(notesPage || returning || keepDraft) && capabilities && drafts && <Notebook hidden={!notesPage} insertion={notesPage && insertion?.taskKey === taskKey ? insertion : undefined} inserted={() => setInsertion(undefined)} key={JSON.stringify([taskKey, replyNote?.id])} navigation={navigation} host={capabilities} reply={replyNote} task={snapshot.task} drafts={drafts} />}
           {!notesPage && practicing && capabilities && (flash === 'book' ? <MistakeBook key={taskKey} host={capabilities} task={snapshot?.task.id} close={() => setFlash(bookFromCards ? 'cards' : undefined)} quiz={() => go('answers', true)}
             locate={(task, target) => { if (navigation.canLeave()) { setFlash(undefined); navigation.openStudy(task, target) } }} /> :
-            <Practice host={capabilities} tasks={tasks} autoStart={flash} task={snapshot?.task.state === 'active' && !snapshot.task_archived ? snapshot.task.id : undefined} />)}
+            <Practice host={capabilities} tasks={tasks} autoStart={flash} home={() => go('home')} task={snapshot?.task.state === 'active' && !snapshot.task_archived ? snapshot.task.id : undefined} />)}
           <div className="content" hidden={notesPage || overview || practicing}>{content}</div>
         </main>
         {!narrow && visible('right') && <Splitter side="right" width={rightWidth} />}
@@ -558,7 +553,7 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
           {agent}
         </aside>
       </div>
-      {narrow && <nav className="shell-bottom" aria-label={translate("主导航")} inert={covered}>{tabs(true)}{!overview && agentButton}</nav>}
+      {narrow && <nav className="shell-bottom" aria-label={translate("主导航")} inert={covered}>{tabs}{!overview && agentButton}</nav>}
       {!preferences.guided && !covered && !navigation.settingsOpen && !commands && !help && step === null && !snapshot && active === 'home' && <aside className="shell-tour">
         <span aria-hidden="true">👋</span><div><b>{translate('第一次来？')}</b><small>{translate('花 30 秒认识一下界面')}</small></div>
         <button className="primary" onClick={() => setStep(0)}>{translate('开始')}</button><button aria-label={translate('跳过')} onClick={finishTour}>×</button>
@@ -590,21 +585,37 @@ export const NextShell = forwardRef<WorkspaceHandle, WorkspaceProps & { navigati
         <button className="primary" onClick={() => step === tour.length - 1 ? finishTour() : setStep(step + 1)}>{step === tour.length - 1 ? translate("完成") : translate("下一步")}</button>
         </div>
       </AgentDialog>}
-      {commands && <AgentDialog title={translate("命令面板")} close={() => setCommands(false)}><div className="command-input"><WorkspaceIcon name="search" /><input type="search" placeholder={translate('搜索命令或任务…')} aria-label={translate("搜索命令或任务")} value={filter} onChange={event => { setFilter(event.target.value); setHighlight(0) }} onKeyDown={event => {
-        if (event.nativeEvent.isComposing || !actions.length) return
-        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
-          event.preventDefault()
-          const index = (highlight + (event.key === 'ArrowDown' ? 1 : -1) + actions.length) % actions.length
-          setHighlight(index)
-          document.getElementById(`shell-action-${index}`)?.scrollIntoView({ block: 'nearest' })
-        }
-        if (event.key === 'Enter' && actions[highlight]) {
-          event.preventDefault()
-          execute(actions[highlight])
-        }
-      }} /></div><div className="shell-commands">{actions.map((action, index) => <button key={index} id={`shell-action-${index}`} aria-current={index === highlight} onMouseMove={() => setHighlight(index)} onClick={() => execute(action)}>{action.label}</button>)}{!actions.length && <p>{translate("没有匹配的任务或命令")}</p>}</div>
-        <footer className="command-footer"><kbd>↑↓</kbd>{translate('选择')}<kbd>Enter</kbd>{translate('执行')}<kbd>Esc</kbd>{translate('关闭')}</footer></AgentDialog>}
+      {commands && <CommandPalette close={() => setCommands(false)} groups={[
+        { heading: translate('导航'), items: [
+          ...destinations.map(({ id, label, run }) => ({
+            label: id === 'resources' ? translate('资料库') : label, run,
+            shortcut: id === 'notes' ? undefined : shortcutLabel(viewKeys[id])
+          })),
+          { label: translate('学习 Agent'), run: showAgent }
+        ] },
+        { heading: translate('操作'), items: [
+          { label: translate('新建任务'), shortcut: shortcutLabel('N'), run: navigation.create },
+          { label: translate('快捷键与帮助'), shortcut: '?', run: () => setHelp(true) },
+          { label: translate('新手引导'), run: () => setStep(0) },
+          ...snapshot && capabilities?.features.some(item => item.id === 'host.learning.mistake' && item.available) ?
+            [{ label: translate('打开错题本'), run: () => { if (navigation.canLeave()) openPractice('book') } }] : [],
+          ...snapshot && !overview ? [
+            { label: translate('已发布内容与动态表单'), run: navigation.published },
+            { label: translate('作答记录'), run: () => { if (navigation.canLeave()) navigation.records() } }
+          ] : []
+        ] },
+        { heading: translate('外观与设置'), items: [
+          { label: translate('设置'), shortcut: shortcutLabel(','), run: () => navigation.settings() },
+          { label: translate('外观'), run: () => navigation.settings('appearance') },
+          { label: translate('存储与恢复'), run: () => navigation.settings('storage') },
+          { label: translate('数据与隐私'), run: () => navigation.settings('data') },
+          { label: translate('关于 Pliuna'), run: () => navigation.settings('about') },
+          ...capabilities?.features.some(item => item.id === 'host.learning.preferences' && item.available) ?
+            [{ label: translate('学习偏好'), run: () => navigation.settings('study') }] : []
+        ] },
+        { heading: translate('任务'), items: tasks.map(task => ({ label: task.title, run: () => navigation.select(task.id) })) }
+      ]} />}
       {children}
     </div>
-  </MenuContext.Provider></LayoutContext.Provider></Appearance.Provider></CardsProvider></StudyContext.Provider>
+  </MenuContext.Provider></LayoutContext.Provider></Appearance.Provider></CardsProvider></ToastProvider></StudyContext.Provider>
 })

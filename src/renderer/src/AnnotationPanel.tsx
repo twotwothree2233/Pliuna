@@ -15,10 +15,11 @@ import { CardFields, useCards } from './Flashcards'
 import { useCardDrafts } from './CardDrafts'
 import { fromAnnotation, type Draft } from '../../shared/cards'
 import { useWorkspaceMenu } from './WorkspaceMenu'
+import { useUndoNotice } from './Toast'
 
 const inks = Object.keys(annotationColors) as Ink[]
 export const inkOptions = (apply: (ink: Ink) => void, current?: Ink) => inks.map(ink => ({
-  label: translate(annotationColors[ink]), color: { y: '#f5b82e', g: '#22c55e', p: '#ec4899', b: '#3b82f6' }[ink], checked: current === ink, run: () => apply(ink)
+  label: translate(annotationColors[ink]), color: `var(--annotation-${ink})`, checked: current === ink, run: () => apply(ink)
 }))
 type Filter = Ink | 'all' | 'notes' | 'lost' | 'cards'
 type Props = { article: RefObject<HTMLElement | null>; fragment: LearningFragment; title: string; task: string; host: HostCapabilities; writable: boolean; modelId: string;
@@ -110,7 +111,7 @@ export function AnnotationPanel({ article, highlight, fragment, title, task, hos
   }
   useLayoutEffect(() => {
     const root = article.current
-    if (!root || !CSS.highlights || !items.length) return
+    if (!root || !CSS.highlights || (!items.length && !newAnchor)) return
     const doc = articleText(root, fragment), painted = new Map<string, Range[]>()
     const headings = Array.from(root.querySelectorAll<HTMLElement>('[data-learning-section]')).reverse()
     const labels = new Map<string, string>()
@@ -127,6 +128,9 @@ export function AnnotationPanel({ article, highlight, fragment, title, task, hos
       const filled = paintPassage(spans, groups.get(color)!, color, surfaces, bounds)
       for (const [paragraph, range] of filled) paragraphs.set(paragraph, { item, range })
       painted.set(item.id, spans)
+    }
+    if (newAnchor?.version === version && resolveAnchor(doc, newAnchor).state === 'exact') {
+      paintPassage(highlightRanges(doc.pieces, newAnchor), groups.get(ink)!, ink, surfaces, bounds)
     }
     const clearRuns = mergeParagraphs(paragraphs)
     setSections(labels)
@@ -160,13 +164,13 @@ export function AnnotationPanel({ article, highlight, fragment, title, task, hos
       for (const surface of surfaces) for (const color of inks) surface.classList.remove(`study-ink-${color}`)
       for (const [color, group] of groups) if (CSS.highlights.get(`study-${color}`) === group) CSS.highlights.delete(`study-${color}`)
     }
-  }, [article, fragment, items, editing?.id, ink, menu, writable, pending, ask, cards])
+  }, [article, fragment, items, editing?.id, newAnchor, ink, menu, writable, pending, ask, cards])
 
   function locate(anchor: Anchor) {
     if (!article.current) return
     const doc = articleText(article.current, fragment)
     if (anchor.version !== version || resolveAnchor(doc, anchor).state !== 'exact') return
-    return locatePassage(article.current, highlightRanges(doc.pieces, anchor))
+    return locatePassage(article.current, highlightRanges(doc.pieces, anchor), 'annotation')
   }
   async function open(item: Annotation) {
     edit(item, locate(item.anchor))
@@ -188,7 +192,14 @@ export function AnnotationPanel({ article, highlight, fragment, title, task, hos
     } : null
     return () => { highlight.current = null }
   })
-  async function change(action: AnnotationChange, showEditor = true) {
+  const announce = useUndoNotice<AnnotationChange>(JSON.stringify([task, document_id, version, writable, host.workspace_generation, host.runtime_epoch]),
+    async action => !!await change(action, false, true))
+  useEffect(() => {
+    if (!undo?.undo_until) return
+    const timeout = setTimeout(() => setUndo(undefined), Math.max(0, undo.undo_until - Date.now()))
+    return () => clearTimeout(timeout)
+  }, [undo])
+  async function change(action: AnnotationChange, showEditor = true, reversing = false) {
     if (pending || !writable) return
     setPending(true); setError('')
     try {
@@ -201,8 +212,15 @@ export function AnnotationPanel({ article, highlight, fragment, title, task, hos
         if (action.action === 'reanchor' && editing?.id === annotation.id) { setNote(note); setInk(ink) }
       } else {
         setEditing(undefined)
-        if (action.action === 'remove') setUndo(annotation)
-        if (action.action === 'restore') setUndo(undefined)
+        if (action.action === 'remove' && !reversing) setUndo(annotation)
+        if (action.action === 'restore') setUndo(previous => previous?.id === annotation.id ? undefined : previous)
+      }
+      if (!reversing) {
+        const target = `annotation:${annotation.id}`
+        if (action.action === 'create') announce(target, translate('已添加标注'), { action: 'remove', ...identity(annotation) })
+        else if (action.action === 'remove') announce(target, translate('已删除标注'), { action: 'restore', ...identity(annotation) }, annotation.undo_until ?? 0)
+        else if (action.action === 'restore') announce(target, translate('已撤销'))
+        else announce(target, translate('已更新标注'))
       }
       refresh()
       return annotation

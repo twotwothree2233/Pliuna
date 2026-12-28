@@ -9,11 +9,10 @@ import { studyKey, studyWrite } from './study-session'
 import './flashcards.css'
 import { DraftProvider, useCardDrafts } from './CardDrafts'
 import { reviewNotifier } from './review-reminder'
-import { ContinuousPractice } from './ContinuousPractice'
+import { ContinuousPractice, ratingLabels } from './ContinuousPractice'
 import type { FlowStatus } from '../../shared/card-flow'
 import { flowChannel } from './card-flow-recovery'
 
-const labels = () => ([translate('忘了'), translate('模糊'), translate('记得'), translate('很熟')])
 export type PracticeStart = 'cards' | 'book' | { task_id: string; card_id: string }
 const continuousCards = (host?: HostCapabilities) => !!host?.features.some(feature => feature.id === 'host.learning.card_flow' && feature.available)
 export const cardsReadOnly = (host?: HostCapabilities) => !!host?.features.some(feature => feature.id === 'host.learning.card_flow' && feature.reason === 'READ_ONLY')
@@ -113,7 +112,7 @@ function CardHistory({ card }: { card: Flashcard }) {
     finally { setPending(false) }
   }
   return <details onToggle={event => { if (event.currentTarget.open && cursor === undefined) void more() }}><summary>{translate("评分历史")}</summary>
-    {entries.map(item => <small key={item.item_id}>{new Date(item.at).toLocaleString(language())} · {labels()[item.rating - 1]} {item.due_at === null
+    {entries.map(item => <small key={item.item_id}>{new Date(item.at).toLocaleString(language())} · {ratingLabels()[item.rating - 1]} {item.due_at === null
       ? item.kind === 'extra' ? translate('· 额外练习') : translate('· 短期强化')
       : `${translate('· 间隔')} ${interval(item.due_at - item.at)}`}</small>)}
     {error && <p role="alert">{error}</p>}
@@ -183,11 +182,11 @@ function MaintenanceLibrary({ host, task, tasks }: { host: HostCapabilities; tas
   </section>
 }
 
-export function Practice({ host, task, tasks, autoStart }: { host: HostCapabilities; task?: string; tasks: TaskListItem[]; autoStart: PracticeStart }) {
+export function Practice({ host, task, tasks, autoStart, home }: { host: HostCapabilities; task?: string; tasks: TaskListItem[]; autoStart: PracticeStart; home(): void }) {
   const cards = useCards()!
   const retry = typeof autoStart === 'object' ? autoStart : undefined
   if (cardsReadOnly(host)) return <MaintenanceLibrary key={task} host={host} task={task} tasks={tasks} />
-  return <ContinuousPractice key={`${host.workspace_generation}:${host.runtime_epoch}`} host={host} retry={retry} status={cards.status} refresh={cards.refresh}>
+  return <ContinuousPractice key={`${host.workspace_generation}:${host.runtime_epoch}`} host={host} retry={retry} status={cards.status} refresh={cards.refresh} home={home}>
     {task && <Library key={task} host={host} task={task} changed={cards.refresh} />}
   </ContinuousPractice>
 }

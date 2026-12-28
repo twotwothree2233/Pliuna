@@ -228,7 +228,7 @@ export function AgentSkills({ ref, catalog, generation, monty, locked, onBusy }:
                 {skill.display_name && <strong>{skill.display_name}</strong>}<b>/{skill.name}</b><small>{skill.description}</small>
               </button>
               {item.source === 'user' && <small>{translate(triggerLabels[item.trigger ?? 'manual'])}</small>}
-              {item.unavailable ? <small>{translate('需渐进模式')}</small> : <button role="switch" aria-label={translate('启用技能 /{0}', skill.name)} aria-checked={item.enabled} disabled={disabled}
+              {item.unavailable ? <small>{translate('需渐进模式')}</small> : <button className="pl-switch" role="switch" aria-label={translate('启用技能 /{0}', skill.name)} title={translate('启用技能 /{0}', skill.name)} aria-checked={item.enabled} disabled={disabled}
                 onClick={() => void commit({ type: 'host.skills.set_enabled', ...stamp(), id: item.id, expected_revision: item.revision, enabled: !item.enabled })} />}
               <button disabled={disabled} aria-label={translate('查看技能 /{0}', skill.name)} onClick={() => view(skill)}><WorkspaceIcon name={builtin ? 'doc' : 'edit'} /></button>
             </div>

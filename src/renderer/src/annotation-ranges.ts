@@ -251,7 +251,7 @@ export function mergeParagraphs(paragraphs: ReadonlyMap<Element, { item: Annotat
 
 let clearFocus: (() => void) | undefined
 
-export function locatePassage(article: HTMLElement, spans: Range[]) {
+export function locatePassage(article: HTMLElement, spans: Range[], purpose: 'navigation' | 'annotation' = 'navigation') {
   for (const span of spans) {
     const details = span.startContainer.parentElement?.closest('details')
     if (details) details.open = true
@@ -259,8 +259,8 @@ export function locatePassage(article: HTMLElement, spans: Range[]) {
   const first = spans[0], scroll = article.closest('.learning-scroll')
   if (first && scroll) {
     scroll.scrollTop += first.getBoundingClientRect().top - scroll.getBoundingClientRect().top - 120
-    if (CSS.highlights) {
-      clearFocus?.()
+    clearFocus?.()
+    if (purpose === 'navigation' && CSS.highlights) {
       const pulse = new Highlight(), formulas = new Set<Element>()
       paintPassage(spans, pulse, 'focus', formulas)
       pulse.priority = 1

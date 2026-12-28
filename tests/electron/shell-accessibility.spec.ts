@@ -3,7 +3,7 @@ import { launchShell } from '../helpers/shell-launch'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { accents, palettes, styles } from '../../src/renderer/src/shell-preferences'
+import { accents, papers } from '../../src/renderer/src/shell-preferences'
 
 for (const transport of ['desktop', 'web'] as const) test(`reading contrast and 200% zoom on ${transport}`, async ({}, info) => {
   const directory = await mkdtemp(join(tmpdir(), 'pliuna-contrast-'))
@@ -13,11 +13,14 @@ for (const transport of ['desktop', 'web'] as const) test(`reading contrast and 
     page.setDefaultTimeout(5000)
     await expect(page.locator('.shell-connection')).toHaveAttribute('title', /v\d+\./)
     expect(await page.evaluate(() => window.pliuna.transport ?? 'desktop')).toBe(transport)
-    const ratios = await page.evaluate(({ styles, palettes, accents }) => {
+    const ratios = await page.evaluate(({ papers, accents }) => {
       const probe = document.createElement('body')
       document.documentElement.append(probe)
+      probe.innerHTML = '<div class="material-workspace"><div class="learning-scroll"><article class="material-document"></article></div></div>'
+      const reader = probe.querySelector('.learning-scroll')!
       const luminance = (hex: string) => {
-        const values = hex.trim().slice(1).match(/../g)!.map(pair => {
+        const digits = hex.trim().slice(1)
+        const values = (digits.length === 3 ? digits.replace(/./g, '$&$&') : digits).match(/../g)!.map(pair => {
           const channel = parseInt(pair, 16) / 255
           return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4
         })
@@ -25,20 +28,24 @@ for (const transport of ['desktop', 'web'] as const) test(`reading contrast and 
       }
       const results: number[] = []
       try {
-        for (const style of styles) for (const palette of palettes) {
-          probe.className = `next-shell s-${style} p-${palette}`
-          for (const [, primary] of accents) {
-            probe.style.setProperty('--accent', primary)
+        probe.className = 'next-shell'
+        for (const paper of papers) for (const theme of ['light', 'dark']) {
+          for (const accent of accents) {
+            Object.assign(probe.dataset, { theme, accent, paper })
             const css = getComputedStyle(probe)
             const text = luminance(css.getPropertyValue('--text'))
             const backgrounds = ['--bg', '--surf', '--raise', '--sunk'].map(token => luminance(css.getPropertyValue(token)))
-            results.push(Math.min(...backgrounds.map(surface => (Math.max(surface, text) + 0.05) / (Math.min(surface, text) + 0.05))))
+            const reading = getComputedStyle(reader)
+            const ink = luminance(reading.getPropertyValue('--read-fg'))
+            const fill = luminance(reading.getPropertyValue('--read-bg'))
+            results.push(Math.min((Math.max(ink, fill) + 0.05) / (Math.min(ink, fill) + 0.05),
+              ...backgrounds.map(surface => (Math.max(surface, text) + 0.05) / (Math.min(surface, text) + 0.05))))
           }
         }
       } finally { probe.remove() }
       return results
-    }, { styles: Object.keys(styles), palettes: Object.keys(palettes), accents: Object.values(accents) })
-    expect(ratios).toHaveLength(648)
+    }, { papers: Object.keys(papers), accents: Object.keys(accents) })
+    expect(ratios).toHaveLength(16)
     await info.attach('minimum-contrast', { body: String(Math.min(...ratios)), contentType: 'text/plain' })
     expect(Math.min(...ratios)).toBeGreaterThanOrEqual(4.5)
     await app.evaluate(({ BrowserWindow }) => {

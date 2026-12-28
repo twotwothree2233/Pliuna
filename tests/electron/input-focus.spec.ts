@@ -37,7 +37,7 @@ for (const transport of ['web','desktop'] as const) test(`input boundaries: ${tr
     await name.fill('输入框测试')
     await expect(name).toHaveCSS('outline-offset','-2px')
     await page.getByRole('button',{name:'创建任务',exact:true}).click()
-    await page.locator('.shell-tabs').getByRole('button',{name:'笔记',exact:true}).click()
+    await page.getByRole('navigation', { name: '主导航' }).getByRole('button',{name:'笔记',exact:true}).click()
     await page.getByRole('button',{name:'筛选笔记'}).click()
     await checkSearch('.notebook-search')
   } finally {

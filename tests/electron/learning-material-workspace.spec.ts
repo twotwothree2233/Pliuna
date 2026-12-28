@@ -421,6 +421,9 @@ test('keeps published learning material in the center across desktop and two Web
     const directory = main.getByRole('navigation', { name: '学习材料目录' })
     const currentFirst = directory.getByRole('button', { name: 'First', exact: true })
     await materialLink('First').click()
+    const lessonProgress = main.locator('.shell-tabs > .task-progress')
+    await expect(lessonProgress).toHaveText('40%')
+    await expect(lessonProgress.getByRole('progressbar')).toHaveAccessibleName('已完成 2 / 5 节')
     const continueReading = directory.getByRole('button', { name: 'Continue reading', exact: true })
     const nestedChapter = directory.getByRole('button', { name: 'Compare two scales', exact: true })
     const expandChapter = directory.getByRole('button', { name: '展开：Continue reading', exact: true })
@@ -432,6 +435,15 @@ test('keeps published learning material in the center across desktop and two Web
     await expect(article.getByRole('heading', { name: 'Compare two scales' })).toBeFocused()
     await expect(article.getByRole('heading', { name: 'Compare two scales' })).toBeInViewport()
     await expect(nestedChapter).toHaveAttribute('aria-current', 'location')
+    expect(await article.getByRole('heading', { name: 'Compare two scales' }).evaluate(heading =>
+      heading.getBoundingClientRect().top >= heading.closest('.learning-scroll')!.getBoundingClientRect().top)).toBe(true)
+    const scrollArea = main.locator('.material-layout > .learning-scroll')
+    await scrollArea.hover()
+    await desktop.mouse.wheel(0, -2000)
+    await expect(directory.getByRole('button', { name: 'Published First', exact: true })).toHaveAttribute('aria-current', 'location')
+    await expect(lessonProgress).toHaveText('40%')
+    expect(await transport(progressQuery, webB)).toMatchObject({ revision: 2, completed_keys: [changedKey, unchangedKey] })
+    await nestedChapter.click()
     const readerWidth = () => main.locator('.material-layout > .learning-scroll').evaluate(reader => reader.clientWidth)
     const splitWidth = await readerWidth()
     await main.getByRole('button', { name: '收起目录', exact: true }).press('Enter')
@@ -489,6 +501,7 @@ test('keeps published learning material in the center across desktop and two Web
     const revisedFirst = (await transport<LearningMaterialPage>(materialQuery)).materials.find(item => item.document_id === firstDocument.document_id)!
     await expect(transport({ ...complete, operation_key: randomUUID(), expected_revision: 2 }, webB)).rejects.toThrow('SOURCE_STALE')
     expect(await transport({ ...progressQuery, version: revisedFirst.version }, webA)).toMatchObject({ revision: 2, completed_keys: [unchangedKey] })
+    await expect(lessonProgress).not.toHaveText('40%')
     await expect(transport({ ...mark, ...annotationKey() }, webB)).rejects.toThrow('SOURCE_STALE')
     const relocation = await transport<Resolution>({ ...annotationBase, action: 'resolve', id: markId, target_version: revisedFirst.version }, webB)
     expect(relocation.state).toBe('exact')
@@ -822,7 +835,7 @@ test('keeps published learning material in the center across desktop and two Web
         const pane = workspace.querySelector(selector)!.getBoundingClientRect()
         return [Math.round(pane.top - frame.top), Math.round(frame.bottom - pane.bottom)]
       })
-    })).toEqual([[-10, -10], [0, 0], [0, 0]])
+    })).toEqual([[0, 0], [0, 0], [0, 0]])
     expect(unpack(await web({ type: 'host.learning.reading', task_id, action: 'view' }))).toMatchObject({ document_id: free.document_id, block_id: free.block_id })
     // Simulate loss of the reply by consuming no response for the original operation.
     const expected_epoch = (unpack<{ runtime_epoch: string }>(await web({ type: 'task.snapshot', task_id }))).runtime_epoch

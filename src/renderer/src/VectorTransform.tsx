@@ -60,8 +60,8 @@ export function VectorTransform({data}:{data:Transform}) {
       <defs><pattern id={grid} width="19" height="19" patternUnits="userSpaceOnUse"><path d="M0 19V0H19" stroke="currentColor" opacity=".18" fill="none"/></pattern></defs>
       <rect x="-133" y="-133" width="266" height="266" fill={`url(#${grid})`}/><path d="M-133 0H133 M0 -133V133" stroke="currentColor" opacity=".45"/>
       {directions(matrix).map(degrees => <path key={degrees} d="M-190 0H190" transform={`rotate(${degrees})`} stroke="currentColor" strokeDasharray="4 5" opacity=".5"/>)}
-      {arrow(animated,'#ed8b35')}{arrow(vector,'#498eff')}
-      <circle cx={horizontal*scale} cy={-vertical*scale} r="6" stroke="white" strokeWidth="2" fill="#498eff"/>
+      {arrow(animated,'var(--diagram-transformed)')}{arrow(vector,'var(--diagram-original)')}
+      <circle cx={horizontal*scale} cy={-vertical*scale} r="6" stroke="var(--gray-0)" strokeWidth="2" fill="var(--diagram-original)"/>
     </svg>
     <div><b>{translate("动手试试")}</b><p>{translate("拖动蓝色向量 v，橙色是 Av。虚线表示特征方向。")}</p>
       <output>v = {format(vector)}<br/>Av = {format(output)}<br/>{translate("夹角：")}{angle===undefined?translate("未定义"):`${angle.toFixed(1)}°`}</output>

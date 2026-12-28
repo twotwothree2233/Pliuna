@@ -4,6 +4,7 @@ import { InlineMarkup } from './InlineMarkup'
 import { Component, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { StudyContext } from './StudyWorkspace'
 import { AnnotationPanel, inkOptions, type HighlightActions } from './AnnotationPanel'
+import { SelectionToolbar } from './SelectionToolbar'
 import { useWorkspaceMenu } from './WorkspaceMenu'
 import { AgentDialog, DialogFocus } from './Dialog'
 import { studyKey, studyWrite } from './study-session'
@@ -74,7 +75,8 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, quiz, writab
   const paneVisible = useWorkspaceContentVisible(), visible = active && paneVisible
   const reading = useRef(new Map<string, MaterialLocation>()), saved = useRef<string | undefined>(undefined)
   const positionTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
-  const lastJump = useRef(0)
+  const positionFrame = useRef(0)
+  const settleUntil = useRef(0)
   const targetKey = location.documentId ? `document:${location.documentId}` : location.requestId ? `request:${location.requestId}` : ''
   const pageMaterial = catalog?.materials.find(item => location.documentId ? item.document_id === location.documentId : location.requestId && item.request_id === location.requestId)
   const material = targetKey ? located?.key === targetKey ? pageMaterial && located.material ? pageMaterial : located.material : pageMaterial : catalog?.materials[0]
@@ -85,7 +87,11 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, quiz, writab
   const historical = !!(location.version && material && location.version !== material.version)
   const language = useLanguage()
   const parsed = useMemo(() => projectMaterial(fragment, material?.sources), [fragment, material?.sources, language])
-  useLayoutEffect(() => () => clearTimeout(positionTimer.current), [historical, visible])
+  useLayoutEffect(() => () => {
+    clearTimeout(positionTimer.current)
+    cancelAnimationFrame(positionFrame.current)
+    settleUntil.current = 0
+  }, [historical, visible, location, documentId, fragment?.version, quiz])
 
   useEffect(() => {
     let live = true
@@ -149,9 +155,12 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, quiz, writab
   const unavailable = !!(ready && targetKey && located?.key === targetKey && !located.material)
   useEffect(() => { if (unavailable) setDirectoryOpen(true) }, [unavailable])
 
+  function showPosition(next: MaterialLocation) {
+    setReadingLocation(previous => previous?.documentId === next.documentId && previous?.blockId === next.blockId && previous?.sectionKey === next.sectionKey ? previous : next)
+  }
   function savePosition(next: MaterialLocation) {
     if (!next.documentId) return
-    setReadingLocation(previous => previous?.documentId === next.documentId && previous?.blockId === next.blockId && previous?.sectionKey === next.sectionKey ? previous : next)
+    showPosition(next)
     if (historical) return
     reading.current.set(next.documentId, next)
     if (!writable) return
@@ -163,18 +172,22 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, quiz, writab
     void hostRequest({ type: 'host.learning.reading', task_id: taskId, action: 'save', anchor }).catch(() => { if (saved.current === identity) saved.current = undefined })
   }
   function rememberReading() {
-    if (!visible || !documentId || lastTarget.current !== location || performance.now() - lastJump.current < 350) return
+    if (!visible || quiz || !documentId || lastTarget.current !== location || performance.now() < settleUntil.current) return
     clearTimeout(positionTimer.current)
-    positionTimer.current = setTimeout(() => {
+    cancelAnimationFrame(positionFrame.current)
+    positionFrame.current = requestAnimationFrame(() => {
       const area = scroll.current
       if (!area || !area.getClientRects().length) return
       const top = area.getBoundingClientRect().top + 16
-      const nodes = [...area.querySelectorAll<HTMLElement>('[data-learning-block]')]
-      const headings = [...area.querySelectorAll<HTMLElement>('[data-learning-section]')].filter(node => node.getClientRects().length)
-      const heading = headings.filter(node => node.getBoundingClientRect().top <= top + 12).at(-1)
-      const block = heading?.closest<HTMLElement>('[data-learning-block]') ?? nodes.find(node => node.getBoundingClientRect().bottom > top)
-      savePosition({ documentId, blockId: block?.dataset.learningBlock, sectionKey: heading?.dataset.learningSection })
-    }, 450)
+      const headings = sections.map(node => document.getElementById(learningSectionAnchor(taskId, documentId, node.blockId, node.key)))
+        .filter((node): node is HTMLElement => !!node && area.contains(node) && !!node.getClientRects().length)
+      const atEnd = area.scrollTop > 0 && area.scrollTop + area.clientHeight >= area.scrollHeight - 1
+      const heading = atEnd ? headings.at(-1) : headings.filter(node => node.getBoundingClientRect().top <= top + 12).at(-1) ?? headings[0]
+      const block = heading?.closest<HTMLElement>('[data-learning-block]') ?? [...area.querySelectorAll<HTMLElement>('[data-learning-block]')].find(node => node.getBoundingClientRect().bottom > top)
+      const next = { documentId, blockId: block?.dataset.learningBlock, sectionKey: heading?.dataset.learningSection }
+      showPosition(next)
+      positionTimer.current = setTimeout(() => savePosition(next), 450)
+    })
   }
   const choose = (next: MaterialLocation) => {
     onNavigate()
@@ -222,7 +235,7 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, quiz, writab
     if (heading) { const details = heading.closest('details'); if (details) details.open = true }
     const next = heading || block || article
     if (location.documentId || location.requestId) {
-      lastJump.current = performance.now()
+      settleUntil.current = performance.now() + 350
       jump(next, !location.passive)
       if (location.selection && location.version === fragment.version) {
         const doc = articleText(article, fragment)
@@ -285,9 +298,10 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, quiz, writab
   useLayoutEffect(() => {
     if (!publish || !documentId || !fragment || !material || fragment.document_id !== documentId) return
     const target = currentNode && !historical ? { document_id: documentId, version: fragment.version, block_id: currentNode.blockId, section_key: currentNode.key } : undefined
-    publish({ taskId, title: material.title, fragment, historical, section, target })
+    publish({ taskId, title: material.title, fragment, historical, section, target,
+      progress: progress && !completion.error ? { completed: progress.completed_keys.length, total: progress.total } : undefined })
     return () => publish(undefined)
-  }, [publish, taskId, documentId, fragment, material?.title, historical, section, currentKey])
+  }, [publish, taskId, documentId, fragment, material?.title, historical, section, currentKey, progress, completion.error])
   const exercises = fragment?.blocks.filter(block => block.kind === 'exercise') ?? []
   const quizIndex = Math.max(0, exercises.findIndex(block => block.id === quizBlock))
   usePageMotion(scroll, quiz ? exercises[quizIndex]?.id ?? '' : documentId ?? '', {
@@ -347,7 +361,10 @@ export function LearningMaterialWorkspace({ taskId, cursor, active, quiz, writab
         <div className="inline-actions"><button disabled={deleting} onClick={() => setRemoval(undefined)}>{translate('取消')}</button>
           <button disabled={deleting || !writable} onClick={deleteMaterial}>{deleting ? translate('删除中') : translate('确认删除')}</button></div>
       </section></div></DialogFocus>}
-      <div className="workspace-scroll learning-scroll" ref={scroll} tabIndex={quiz ? 0 : undefined} onKeyDown={event => {
+      <div className="workspace-scroll learning-scroll" ref={scroll} tabIndex={quiz ? 0 : undefined}
+        onWheel={() => { settleUntil.current = 0 }} onTouchMove={() => { settleUntil.current = 0 }}
+        onPointerDown={event => { if (event.target === event.currentTarget) settleUntil.current = 0 }} onKeyDown={event => {
+        if (['PageUp', 'PageDown', 'Home', 'End', 'ArrowUp', 'ArrowDown'].includes(event.key)) settleUntil.current = 0
         if (!quiz || event.defaultPrevented || event.nativeEvent.isComposing || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
         if (!(event.target instanceof HTMLElement) || event.target.closest('textarea,select,input:not([type=radio]),[contenteditable=true],details,[role=dialog]')) return
         if (/^[1-9a-i]$/i.test(event.key)) {
@@ -570,19 +587,6 @@ function MaterialDocument({ material, reading, closeDirectory, quizId, markQuest
       label: line ? translate("{0} · 第 {1} 行", block.title ?? block.locator ?? material.title, line.line) : material.title }
   }, [material.document_id, material.title, fragment, markup, reading])
   useEffect(() => {
-    const keydown = (event: KeyboardEvent) => {
-      const actions = highlight.current
-      if (!actions || !event.altKey || event.code !== 'KeyH' || event.isComposing || event.repeat) return
-      const selected = readSelection()
-      if (!selected) return
-      event.preventDefault()
-      const apply = actions.reanchor ?? actions.create
-      apply(selected.anchor)
-    }
-    document.addEventListener('keydown', keydown)
-    return () => document.removeEventListener('keydown', keydown)
-  }, [readSelection])
-  useEffect(() => {
     if (!reading || !writable || !onAsk) return
     const agent = article.current?.closest('.shell-grid')?.querySelector<HTMLElement>('.agent')
     const root = article.current
@@ -703,6 +707,9 @@ function MaterialDocument({ material, reading, closeDirectory, quizId, markQuest
     ] })
   }
   return <article ref={article} className="material-document" data-material-id={material.document_id} data-compact-citations={compactCitations && quizId === undefined || undefined} tabIndex={-1} onContextMenu={contextMenu}>
+    {reading && writable && fragment && <SelectionToolbar key={`${taskId}:${fragment.version}`} article={article}
+      read={readSelection} highlight={highlight} ask={onAsk && (selected => onAsk(selected.focus, selected.label, undefined, selected.text))}
+      cards={proposals && modelId ? anchor => proposals.generate(anchor, modelId) : undefined} />}
     {annotations && host && fragment && <AnnotationPanel key={`${host.workspace_generation}:${fragment.version}`} article={article} highlight={highlight} host={host} modelId={modelId} task={taskId} fragment={fragment} title={material.title} writable={writable} closeDirectory={closeDirectory} ask={onAsk} />}
     {copyFailed && <p role="status">{translate('请手动复制')}</p>}
     <h2><InlineMarkup text={material.title} /></h2>

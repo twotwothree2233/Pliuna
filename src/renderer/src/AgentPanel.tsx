@@ -106,18 +106,21 @@ function WorkHistory({ taskId, run, epoch, onRequestAction }: { taskId: string; 
 function AgentActivity({ run, approval }: { run: import('../../shared/types').HarnessRunProjection; approval?: string }) {
   const { activity } = run
   const [expanded, setExpanded] = useState(true)
-  if (!activity || run.preview || !['running', 'waiting'].includes(run.state)) return null
-  const active = activity.tools.find(tool => tool.state === 'running')
-  const thinking = activity.tools.length ? translate('正在分析工具结果') : translate('思考中')
+  if (run.preview?.text || !['running', 'waiting'].includes(run.state)) return null
+  const tools = activity?.tools ?? []
+  const active = tools.find(tool => tool.state === 'running')
+  const thinking = tools.length ? translate('正在分析工具结果') : translate('思考中')
   const label = approval ?? (run.state === 'waiting' ? runStatus(run) : active ? toolLabel(active.name)
-    : activity.thinking ? thinking : translate('正在处理…'))
+    : activity?.thinking ? thinking : translate('正在处理…'))
+  const awaiting = !approval && !active && !tools.length && (run.state === 'running' || run.wait_reason === 'model_generating')
   const header = <><WorkspaceIcon name="sparkle" /><span role="status">{label}</span></>
-  return <div className="agent-work" data-waiting={run.state === 'waiting'}>
-    {activity.tools.length ? <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+  return <div className="agent-work" data-waiting={run.state === 'waiting'} data-awaiting={awaiting}>
+    {tools.length ? <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
       {header}<span className="agent-work-chevron" aria-hidden="true" />
     </button> : <div>{header}</div>}
-    {expanded && activity.tools.length > 0 && <ol aria-label={translate('工具调用')}>
-      {activity.tools.map(tool => <li key={tool.id} data-state={tool.state}>
+    {awaiting && <small>{translate('等待回复')}</small>}
+    {expanded && tools.length > 0 && <ol aria-label={translate('工具调用')}>
+      {tools.map(tool => <li key={tool.id} data-state={tool.state}>
         <WorkspaceIcon name={tool.state === 'done' ? 'check' : tool.state === 'failed' ? 'help' : 'refresh'} />
         <div><span>{toolLabel(tool.name)}</span><code>{tool.name}</code></div>
         <small>{tool.state === 'done' ? translate('已完成') : tool.state === 'failed' ? translate('未完成') : translate('正在执行')}</small>
@@ -169,6 +172,8 @@ export function AgentPanel({ snapshot, run, locate, busy, queue, onRequestAction
   const approvals = pending.filter(p => p.handling === 'awaiting_human')
   const surfaceChecks = snapshot?.surface_updates.filter(update => update.reset_requires_confirmation) ?? []
   const needsDecision = approvals.length > 0 || surfaceChecks.length > 0
+  const streaming = !!run && snapshot?.harness?.runs.some(item => item.id === run.id && item.preview?.text &&
+    (item.state === 'running' || item.wait_reason === 'model_generating'))
   const status = !snapshot ? translate("未选择任务") : needsDecision ? translate("等待你确认") : queue?.unknown ? translate("发送结果待核对") : queue?.confirmation ? translate("需要你确认") : pending.length ? translate("正在评估权限") : snapshot.surface_updates.length ? translate("正在检查内容更新") : !run && queue?.pending ? translate("等待材料与排队") : runStatus(current)
   const phase = queue?.unknown || queue?.confirmation || needsDecision || current?.state === 'failed' || current?.state === 'interrupted' ? 'attention' : run ? 'running' : current?.state === 'completed' ? 'done' : 'idle'
   const queueAttention = !!queue && (queue.unknown || queue.confirmation > 0 || queue.pending > 0 && !run)
@@ -212,9 +217,9 @@ export function AgentPanel({ snapshot, run, locate, busy, queue, onRequestAction
     const showControls = !!execution && (!!live || !!messageNotice)
     const review = pending.find(item => item.message_ids?.includes(message.id))
     return <>
-      {live && harness?.activity && <AgentActivity key={harness.id} run={harness} approval={review && (review.handling === 'awaiting_human' ? translate('等待你批准') : translate('正在评估权限'))} />}
-      {(messageNotice || showControls) && <div className="conversation-actions">
-        {messageNotice && <small>{messageNotice}</small>}
+      {live && harness && <AgentActivity key={harness.id} run={harness} approval={review && (review.handling === 'awaiting_human' ? translate('等待你批准') : translate('正在评估权限'))} />}
+      {(messageNotice || showControls) && <div className="conversation-actions" data-execution={execution?.state ?? request?.state}>
+        {messageNotice && <small role="status">{messageNotice}</small>}
         {harness?.missing_requirement_ids.length && !['queued','running','waiting'].includes(harness.state) ? <small>{translate("未交付：")}{harness.missing_requirement_ids.map(id => id === 'reply' ? translate("答复") : id).join('、')}</small> : null}
         {harness?.state === 'running' && <button type="button" disabled={busy} onClick={() => snapshot && void act({ type: 'harness.pause', task_id: snapshot.task.id, run_id: harness.id })}>{translate("暂停")}</button>}
         {harness?.wait_reason === 'paused' && <button type="button" disabled={busy} onClick={() => snapshot && void act({ type: 'harness.resume', task_id: snapshot.task.id, run_id: harness.id })}>{translate("继续")}</button>}
@@ -247,12 +252,12 @@ export function AgentPanel({ snapshot, run, locate, busy, queue, onRequestAction
       ...(typeof change === 'string' ? {target:change} : change) })
   }
   return <>
-    <header className="agent-heading" data-phase={phase} data-generating={phase === 'running' && current?.wait_reason === 'model_generating'}>
+    <header className="agent-heading" data-phase={phase} data-generating={!!streaming && !needsDecision && !queueAttention}>
     {browsing ? <div className="thread-heading"><button type="button" className="agent-icon" aria-label={translate('返回对话')} title={translate('返回对话')} onClick={closeThreads}><WorkspaceIcon name="chevron" /></button>
       <strong>{translate('会话列表')}</strong><small>{threads.length}</small></div> : <>
       <b><WorkspaceIcon name="sparkle" /><span>{translate("学习 Agent")}{(threads.length > 1 || threads[threadIndex]?.title) && <small title={threadTitle}>{threadTitle}</small>}</span></b>
       {(phase === 'idle' || phase === 'done') && !announceStatus && !queueAttention && <span className="agent-status">{translate("空闲")}</span>}
-      {announceStatus && <span className="agent-status" role="status" title={status}>{status}</span>}
+      {announceStatus && <span className="agent-status" role="status" title={status}>{streaming && !needsDecision && !queueAttention && !pending.length && !snapshot.surface_updates.length ? translate('正在回复') : status}</span>}
     </>}
     <div className="agent-actions">
       {snapshot?.agent_thread && <>

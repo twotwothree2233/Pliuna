@@ -79,7 +79,9 @@ test('desktop and Web manage the same skill without replacing a pinned draft', a
     }
     await pick()
     const toggle = panel(web).getByRole('switch', { name: `启用技能 /${name}` })
-    await toggle.click()
+    await expect(toggle).toHaveAttribute('aria-checked', 'true')
+    expect((await toggle.boundingBox())!.height).toBeGreaterThanOrEqual(32)
+    await toggle.press('Space')
     await expect(toggle).toHaveAttribute('aria-checked', 'false')
     const stale = desktop.getByText('技能已变更或不可用，请重新选择后发送。', { exact: true })
     await refresh(desktop)

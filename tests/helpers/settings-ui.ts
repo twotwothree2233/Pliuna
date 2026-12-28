@@ -1,5 +1,5 @@
 import { expect, type Page } from '@playwright/test'
-import { palettes } from '../../src/renderer/src/shell-preferences'
+import { accents, papers, themes, readShellPreferences, shellStorageKey } from '../../src/renderer/src/shell-preferences'
 export const settingsButton = /^(?:应用设置|设置(?: (?:⌘ ,|Ctrl\+,))?)$/
 export async function openSettings(page: Page, section: '外观'|'模型服务'|'权限与审批'|'插件与主流程'|'存储与恢复'='模型服务') {
   const dialog = page.getByRole('dialog',{name:'应用设置',exact:true})
@@ -22,7 +22,6 @@ export async function openSettings(page: Page, section: '外观'|'模型服务'|
   }
   const category = section === '插件与主流程' ? '插件' : section === '外观' ? section : 'AI 模型'
   await dialog.getByRole('button',{name:category,exact:true}).click()
-  if (section === '外观' && !await dialog.locator('.look-advanced[open]').count()) await dialog.getByText('更多外观选项').click()
 }
 export async function closeSettings(page: Page) {
   await page.getByRole('button',{name:/^返回工作台/}).click()
@@ -32,13 +31,18 @@ export async function closeSettings(page: Page) {
 export async function chooseModel(page: Page, id: string) { await openSettings(page); await page.getByLabel('本次模型',{exact:true}).selectOption(id);await closeSettings(page) }
 export async function chooseTheme(page: Page, theme: string) {
   await openSettings(page,'外观')
-  const migrated: Record<string, keyof typeof palettes> = { midnight: 'night', dusk: 'sunset', moss: 'forest', blueprint: 'sky' }
-  const palette = migrated[theme] ?? theme as keyof typeof palettes
-  const choice = page.getByRole('dialog', { name: '应用设置' }).getByRole('button', { name: palettes[palette], exact: true })
-  await choice.click()
-  await expect(choice).toHaveAttribute('aria-pressed', 'true')
-  await expect(page.locator('body')).toHaveClass(new RegExp(`\\bp-${palette}\\b`))
+  const migrated: Record<string, string> = { midnight: 'night', dusk: 'sunset', moss: 'forest', blueprint: 'sky' }
+  const preference = readShellPreferences({ getItem: key => key === shellStorageKey ? JSON.stringify({ palette: migrated[theme] ?? theme }) : null })
+  const dialog = page.getByRole('dialog', { name: '应用设置' })
+  for (const name of [themes[preference.theme], accents[preference.accent], papers[preference.paper]]) {
+    const choice = dialog.getByRole('button', { name, exact: true })
+    if (await choice.getAttribute('aria-pressed') !== 'true') await choice.click()
+    await expect(choice).toHaveAttribute('aria-pressed', 'true')
+  }
   await closeSettings(page)
+  await expect(page.locator('body')).toHaveAttribute('data-theme', preference.theme)
+  await expect(page.locator('body')).toHaveAttribute('data-accent', preference.accent)
+  await expect(page.locator('body')).toHaveAttribute('data-paper', preference.paper)
 }
 export async function configureModel(page: Page, input: { id: string; url: string; key: string; model: string; context: number; output?: number; remember?: boolean }) {
   const response=await page.evaluate(async input=>window.pliuna.request({type:'model.configure',configuration:{id:input.id,base_url:input.url,wire_model_id:input.model,context_tokens:input.context,...(input.output===undefined?{}:{max_output_tokens:input.output}),compatibility_profile:'chat-max-tokens'},api_key:input.key,confirm_memory_only:true,remember_connection:!!input.remember,...(input.remember?{confirm_plaintext_storage:true as const}:{})}),input)

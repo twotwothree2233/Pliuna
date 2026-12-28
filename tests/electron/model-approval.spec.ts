@@ -134,13 +134,28 @@ test('agent activity disappears as soon as the answer starts streaming', async (
     await page.getByRole('button', {name:'创建第一个任务'}).click()
     await page.getByLabel('任务名称').fill('过程显示测试')
     await page.getByRole('button', {name:'创建任务', exact:true}).click()
+    let release!: () => void
+    const starting = new Promise<void>(resolve => { release = resolve })
+    await page.route('**/_pliuna/request', async route => {
+      if (route.request().postDataJSON().type === 'request.submit') await starting
+      await route.continue()
+    })
     await page.getByLabel('想从哪里开始？').fill('解释加法')
     await page.getByRole('button', {name:/发送消息/}).click()
+    try {
+      await expect(page.locator('.composer-transition')).toHaveText('正在启动 Agent…')
+      await expect(page.getByRole('button', { name: '停止 Agent' })).toBeEnabled()
+    } finally { release() }
     await expect(page.locator('.agent-work')).toContainText('思考中')
+    await expect(page.locator('.agent-work')).toContainText('等待回复')
     await expect.poll(() => Boolean(reply)).toBe(true)
     reply!.writeHead(200, {'content-type':'text/event-stream'})
     reply!.write(frame({role:'assistant', content:'加法表示'}))
     await expect(page.locator('.reply-stream')).toContainText('加法表示')
+    await expect(page.locator('.reply-stream')).toHaveAttribute('aria-busy', 'true')
+    await expect(page.locator('.agent-heading')).toHaveAttribute('data-generating', 'true')
+    await page.emulateMedia({ reducedMotion: 'reduce' })
+    expect(await page.locator('.reply-stream').evaluate(node => getComputedStyle(node, '::after').animationName)).toBe('none')
     await expect(page.locator('.agent-work')).toHaveCount(0)
     const viewport = page.locator('.agent-state-scroll')
     reply!.write(frame({content:'合并。\n' + '1 + 1 = 2\n'.repeat(60)}))
@@ -151,6 +166,7 @@ test('agent activity disappears as soon as the answer starts streaming', async (
     await expect(viewport).toHaveJSProperty('scrollTop', 0)
     reply!.end(frame({}, 'stop') + 'data: [DONE]\n\n')
     await expect(page.getByRole('article', { name:'Agent 消息' })).toContainText('加法表示合并。')
+    await expect(page.locator('.reply-stream[aria-busy=true]')).toHaveCount(0)
     await expect(page.locator('.agent-history button')).toHaveAttribute('aria-expanded', 'false')
     await page.locator('.agent-history button').click()
     await expect(page.locator('.agent-history')).toContainText('请求模型生成')

@@ -43,6 +43,10 @@ jobs:
       - name: Install pinned dependencies
         # Cached build side effects can turn framework symlinks into copies.
         run: pnpm install --frozen-lockfile --config.side-effects-cache=false
+      - name: Lint renderer styles
+        run: pnpm lint:css
+      - name: Verify theme contrast
+        run: node scripts/check-contrast.mjs
       - name: Check Electron framework links
         id: electron_distribution
         if: runner.os == 'macOS'

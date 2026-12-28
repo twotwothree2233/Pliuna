@@ -73,8 +73,13 @@ export function useTaskOrder(tasks: TaskListItem[], order: { revision: number; n
   }
 }
 
+export function validProgress(progress: TaskListItem['progress']): progress is NonNullable<TaskListItem['progress']> {
+  return !!progress && Number.isSafeInteger(progress.total) && progress.total > 0 &&
+    Number.isSafeInteger(progress.completed) && progress.completed >= 0 && progress.completed <= progress.total
+}
+
 export function TaskProgress({ progress }: Pick<TaskListItem, 'progress'>) {
-  if (!progress?.total) return null
+  if (!validProgress(progress)) return null
   const { completed, total } = progress
   return <span className="task-progress" title={translate("已完成 {0} / {1} 节", completed, total)}>
     <progress aria-label={translate("已完成 {0} / {1} 节", completed, total)} value={completed} max={total} />{Math.floor(completed * 100 / total)}%

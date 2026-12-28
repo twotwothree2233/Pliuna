@@ -1,4 +1,6 @@
 const paths = {
+  warning: 'M8 2 15 14H1ZM8 6v3m0 2.3v.2',
+  info: 'M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0ZM8 7v4m0-6v.2',
   play: 'M5 3l8 5-8 5z',
   stop: 'M4 4h8v8H4z',
   usage: 'M3 13V9m5 4V3m5 10V6',

@@ -1,65 +1,74 @@
 .shell #pane-left {
-  --side-panel:var(--surf); --side-paper:var(--raise); --side-title:var(--fg); --side-text:var(--text); --side-muted:var(--quiet);
-  --side-line:var(--line); --side-brand:var(--accentInk); --side-active:var(--accent-soft); --side-hover:var(--soft);
-  background:var(--side-panel); padding:0 13px; border:1px solid var(--side-line); border-radius:var(--r);
-  box-shadow:var(--shadow); color:var(--side-text); white-space:nowrap; overflow:auto; user-select:none;
-  font-family:-apple-system,BlinkMacSystemFont,'PingFang SC','Microsoft YaHei',sans-serif
+  --side-panel:var(--sidebar); --side-paper:var(--raise); --side-title:var(--fg); --side-text:var(--text); --side-muted:var(--muted);
+  --side-line:var(--line); --side-brand:var(--accent-fg); --side-active:var(--accent-soft); --side-hover:var(--soft);
+
+  background:var(--side-panel); padding:0 12px; border-inline-end:1px solid var(--side-line);
+  color:var(--side-text); white-space:nowrap; overflow:auto; user-select:none;
+  font-family:var(--font-ui)
 }
+
 #pane-left button {
   display:flex; align-items:center; justify-content:center; gap:9px; min-width:32px; min-height:32px; padding:0;
-  background:none; border:0; border-radius:9px; color:inherit; font-weight:inherit; transition:var(--button-motion)
+  background:none; border:0; border-radius:var(--r-md); color:inherit; font-weight:inherit; transition:var(--button-motion)
 }
-#pane-left button:hover:not(:disabled,[aria-disabled=true],.task-row,.sidebar-brand) { background:var(--side-hover) }
+#pane-left button:hover:not(:disabled,[aria-disabled="true"],.task-row,.sidebar-brand) { background:var(--side-hover) }
 #pane-left .workspace-glyph { width:18px; height:18px; flex:none }
 #pane-left > header { display:flex; flex:none; align-items:center; justify-content:space-between; height:64px; padding:0 1px 0 8px; margin-bottom:8px; color:var(--side-muted) }
-#pane-left .sidebar-brand { color:var(--side-title); font-size:21px; font-weight:690; letter-spacing:-.8px; gap:10px }
+#pane-left .sidebar-brand { color:var(--side-title); font-size:var(--fs-xl); font-weight:690; letter-spacing:-.8px; gap:10px }
 #pane-left .sidebar-brand:hover { background:none }
+
 #pane-left .sidebar-brand b {
-  display:grid; place-items:center; width:30px; height:30px; border-radius:10px; color:var(--onGrad); background:var(--grad);
-  font:italic bold 21px/1 system-ui; padding-right:2px; box-shadow:var(--glow)
+  display:grid; place-items:center; width:30px; height:30px; border-radius:var(--r-md); color:var(--fg-on-accent); background:var(--grad);
+  font:italic bold var(--fs-xl)/1 system-ui; padding-right:2px; box-shadow:var(--glow)
 }
 #pane-left :is(nav,.sidebar-tools) { display:grid; flex:none; gap:3px; padding-bottom:12px; margin-bottom:12px; border-bottom:1px solid var(--side-line) }
-#pane-left :is(nav,.sidebar-tools) button { width:100%; min-height:36px; justify-content:flex-start; padding:0 11px; gap:11px; font-size:calc(13.5px * var(--text-scale)); font-weight:500 }
+#pane-left :is(nav,.sidebar-tools) button { width:100%; min-height:36px; justify-content:flex-start; padding:0 11px; gap:11px; font-size:var(--fs-md); font-weight:500 }
 #pane-left :is(nav,.sidebar-tools) .workspace-glyph { width:17px; height:17px }
-#pane-left .sidebar-tools button:first-child { background:var(--side-paper); color:var(--side-title); border:1px solid var(--side-line); box-shadow:0 2px 4px #26276708; margin-bottom:3px }
-#pane-left .sidebar-tools button:first-child:enabled:hover { border-color:var(--side-brand); color:var(--side-brand) }
-#pane-left :is(kbd,small) { margin-left:auto; color:var(--side-muted); font:500 11.5px var(--body) }
-#pane-left nav small { padding:1px 7px; background:var(--side-active); border-radius:7px; color:var(--side-brand) }
-#pane-left nav button[aria-current=page]:not(:disabled),#pane-left .task-list-item.selected { background:var(--side-active); color:var(--side-brand); font-weight:600 }
+#pane-left .sidebar-tools .command-trigger { background:var(--side-paper); color:var(--side-muted); border:1px solid var(--side-line); box-shadow:var(--shadow-1) }
+#pane-left .sidebar-tools .command-trigger:enabled:hover { border-color:var(--side-brand); color:var(--side-brand) }
+#pane-left .command-trigger kbd { background:var(--bg-subtle); padding:2px 4px; border-radius:var(--r-sm) }
+#pane-left nav .sidebar-practice[aria-pressed="true"] { color:var(--side-brand) }
+#pane-left :is(kbd,small) { margin-left:auto; color:var(--side-muted); font:500 var(--fs-xs) var(--body) }
+#pane-left nav small { padding:1px 7px; background:var(--side-active); border-radius:var(--r-sm); color:var(--side-brand) }
+#pane-left nav button[aria-current="page"]:not(:disabled),#pane-left .task-list-item.selected { background:var(--side-active); color:var(--side-brand); font-weight:600 }
+#pane-left nav[data-indicator]::before { background:var(--side-active); box-shadow:none; border-radius:var(--r-md) }
+#pane-left nav[data-indicator] button[aria-current="page"]:not(:disabled) { background:transparent }
 #pane-left .sidebar-directory { display:flex; flex-direction:column; flex:1; min-height:120px }
-#pane-left .sidebar-heading { height:36px; padding:0 0 0 11px; color:var(--side-title); font-size:calc(13px * var(--text-scale)) }
+#pane-left .sidebar-heading { height:36px; padding:0 0 0 11px; color:var(--side-title); font-size:var(--fs-sm) }
 #pane-left .sidebar-heading b { font-weight:620; margin-right:auto; overflow:hidden; text-overflow:ellipsis }
-#pane-left .sidebar-heading button { color:var(--side-muted); min-width:28px; min-height:28px; border-radius:7px }
+#pane-left .sidebar-heading button { color:var(--side-muted); min-width:28px; min-height:28px; border-radius:var(--r-sm) }
 #pane-left .sidebar-heading button:hover { color:var(--side-brand) }
 #pane-left .sidebar-heading .workspace-glyph { width:16px; height:16px }
 #pane-left .sidebar-heading:has(input) { padding-left:0; gap:2px }
-#pane-left .sidebar-heading input { flex:1; min-width:0; width:0; height:32px; padding:0 9px; border:1px solid var(--side-line); border-radius:8px; background:var(--input); color:var(--side-title); font-size:inherit }
+#pane-left .sidebar-heading input { flex:1; min-width:0; width:0; height:32px; padding:0 9px; border:1px solid var(--side-line); border-radius:var(--r-md); background:var(--input); color:var(--side-title); font-size:inherit }
 #pane-left .sidebar-heading input::-webkit-search-cancel-button { display:none }
-#pane-left .sidebar-all[aria-expanded=true] { font-size:18px }
+#pane-left .sidebar-all[aria-expanded="true"] { font-size:var(--fs-xl) }
 #pane-left .task-list { overflow-x:hidden; padding:4px 0 12px }
 #pane-left .task-list-feedback { white-space:normal }
 #pane-left .sidebar-group + .sidebar-group { margin-top:9px; padding-top:9px; border-top:1px solid var(--side-line) }
-#pane-left .sidebar-pinned { display:flex; align-items:center; gap:6px; margin:1px 11px 6px; color:var(--side-muted); font-size:calc(11px * var(--text-scale)) }
+#pane-left .sidebar-pinned { display:flex; align-items:center; gap:6px; margin:1px 11px 6px; color:var(--side-muted); font-size:var(--fs-xs) }
 #pane-left .sidebar-pinned .workspace-glyph { width:13px; height:13px }
-#pane-left .task-list-item { margin:0 0 3px; align-items:center; border-radius:10px; transition:background-color .18s, color .18s }
+#pane-left .task-list-item { margin:0 0 3px; align-items:center; border-radius:var(--r-md); transition:background-color .18s, color .18s }
 #pane-left .task-list-item:not(.selected):hover { background:var(--side-hover) }
-#pane-left .task-row { min-height:37px; padding:0 4px 0 11px; gap:11px; min-width:0; background:none; font-size:calc(13.5px * var(--text-scale)); font-weight:500 }
+#pane-left .task-row { min-height:37px; padding:0 4px 0 11px; gap:11px; min-width:0; background:none; font-size:var(--fs-md); font-weight:500 }
 #pane-left .task-row .workspace-glyph { width:17px; height:17px; color:var(--side-muted) }
 #pane-left .task-row[aria-current] { font-weight:620 }
-#pane-left .task-row[aria-current] .workspace-glyph { color:inherit; fill:color-mix(in srgb,currentColor 10%,transparent) }
-#pane-left .sidebar-task-meta { display:flex; align-items:center; justify-content:flex-end; color:var(--side-muted); font-size:calc(11.5px * var(--text-scale)); font-weight:500; font-variant-numeric:tabular-nums; transition:opacity .16s }
+#pane-left .task-row[aria-current] .workspace-glyph { color:inherit; fill:color-mix(in srgb,currentcolor 10%,transparent) }
+#pane-left .sidebar-task-meta { display:flex; align-items:center; justify-content:flex-end; color:var(--side-muted); font-size:var(--fs-xs); font-weight:500; font-variant-numeric:tabular-nums; transition:opacity .16s }
 #pane-left .sidebar-task-meta:empty { display:none }
-#pane-left .sidebar-load { width:100%; color:var(--side-muted); font-size:12px }
-#pane-left .sidebar-empty { color:var(--side-muted); margin:6px 11px; font-size:12px; white-space:normal }
+#pane-left .sidebar-load { width:100%; color:var(--side-muted); font-size:var(--fs-xs) }
+#pane-left .sidebar-empty { color:var(--side-muted); margin:6px 11px; font-size:var(--fs-xs); white-space:normal }
 #pane-left .task-row:hover { background:none }
 #pane-left .task-row-actions { padding:0 4px 0 0; transition:opacity .16s }
-#pane-left .task-row-actions button { min-width:26px; min-height:26px; font-size:11px }
-#pane-left .task-row i[data-phase=running] { width:10px; height:10px; border-radius:50%; border:2px solid var(--side-active); border-top-color:var(--side-brand); border-left-color:var(--side-brand); animation:sidebar-spin 1.3s linear infinite }
-#pane-left .task-row i[data-phase=review] { width:7px; height:7px; border-radius:50%; background:var(--warn) }
+#pane-left .task-row-actions button { min-width:26px; min-height:26px; font-size:var(--fs-xs) }
+#pane-left .task-row i[data-phase="running"] { width:10px; height:10px; border-radius:50%; border:2px solid var(--side-active); border-top-color:var(--side-brand); border-left-color:var(--side-brand); animation:sidebar-spin 1.3s linear infinite }
+#pane-left .task-row i[data-phase="review"] { width:7px; height:7px; border-radius:50%; background:var(--warn) }
+
 @keyframes sidebar-spin { to { transform:rotate(360deg) } }
+
 @media (hover:hover) and (pointer:fine) {
   #pane-left .task-row { grid-area:1/1/2/-1; padding-right:11px }
-  #pane-left .task-row-actions { grid-area:1/1/2/-1; justify-self:end; z-index:1 }
+  #pane-left .task-row-actions { grid-area:1/1/2/-1; justify-self:end; z-index:var(--z-sticky) }
   #pane-left .task-row .sidebar-task-meta { display:flex; min-width:22px }
   #pane-left .task-list-item:is(:hover,:has(:focus-visible)) .sidebar-task-meta { opacity:0 }
   #pane-left .task-list-item:not(:hover,:has(:focus-visible)) .task-row-actions { opacity:0 }
@@ -74,7 +83,5 @@
 #pane-left[data-compact] :is(header,nav button,.sidebar-tools button) { justify-content:center; padding:0; width:100% }
 #pane-left[data-compact] .sidebar-account { padding:0 5px }
 #pane-left[data-compact] :is(span,kbd,small) { display:none }
+
 @media (width < 900px) { .shell #pane-left { width:min(282px,85vw) } }
-@media (width >= 900px) {
-  .shell #pane-left { margin:calc(-1 * var(--gap)) 0 calc(-1 * var(--gap)) calc(-1 * var(--gap)) }
-}

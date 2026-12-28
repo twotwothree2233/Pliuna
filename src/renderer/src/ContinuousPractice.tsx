@@ -12,7 +12,9 @@ import { forgetFlow, notifyFlow, pendingFlow, rememberFlow, type PendingFlow } f
 
 const type = 'host.learning.card_flow'
 type Retry = { task_id: string; card_id: string }
-type Props = { host: HostCapabilities; retry?: Retry; status?: FlowStatus; refresh(): void; children: ReactNode }
+type Props = { host: HostCapabilities; retry?: Retry; status?: FlowStatus; refresh(): void; home(): void; children: ReactNode }
+
+export const ratingLabels = () => [translate('重来'), translate('困难'), translate('良好'), translate('简单')]
 
 function hint(preview: FlowPreview) {
   switch (preview.hint) {
@@ -94,7 +96,7 @@ function useActiveTime(host: HostCapabilities, snapshot: FlowSnapshot | undefine
   return { activity, seconds, save }
 }
 
-export function ContinuousPractice({ host, status, retry, refresh, children }: Props) {
+export function ContinuousPractice({ host, status, retry, refresh, home, children }: Props) {
   const [snapshot, setSnapshot] = useState<FlowSnapshot>()
   const [library, setLibrary] = useState(false), [pending, setPending] = useState(false)
   const [error, setError] = useState(''), [back, setBack] = useState<string>()
@@ -104,7 +106,7 @@ export function ContinuousPractice({ host, status, retry, refresh, children }: P
   const current = snapshot?.current, flipped = !!current && back === current.item_id
   const { seconds, activity, save } = useActiveTime(host, snapshot, library || pending || !!error)
   const { askPractice } = useSubmissionWorkspace()
-  const labels = [translate('忘了'), translate('模糊'), translate('记得'), translate('很熟')]
+  const labels = ratingLabels()
   const stats = snapshot?.stats
   const time = [Math.floor(seconds / 60), seconds % 60].map(value => String(value).padStart(2, '0')).join(':')
 
@@ -182,7 +184,10 @@ export function ContinuousPractice({ host, status, retry, refresh, children }: P
       if (['REVISION_CONFLICT','INVALID_REQUEST','NOT_FOUND','READ_ONLY','KEY_REUSED','STALE_WORKSPACE'].includes((reason as { code?: string }).code ?? '')) {
         forgetFlow(request)
         unresolved.current = undefined; lock.current = false; setPending(false)
-        if (serial === sequence.current) await load()
+        if (serial === sequence.current) {
+          await load()
+          if (sequence.current === serial + 1) setError(previous => previous || String(reason))
+        }
       } else setError(String(reason))
     } finally {
       if (serial === sequence.current) { lock.current = false; setPending(false) }
@@ -195,7 +200,7 @@ export function ContinuousPractice({ host, status, retry, refresh, children }: P
   }
 
   function rate(rating: Rating) {
-    if (!current || !snapshot || !flipped || pending || error || !available() || !window.getSelection()?.isCollapsed) return
+    if (!current || !snapshot || !flipped || library || pending || lock.current || error || !available() || !window.getSelection()?.isCollapsed) return
     void submit({ ...studyKey(host), action: 'rate', item_id: current.item_id, expected_flow_revision: snapshot.flow_revision,
       task_id: current.card.task_id, card_id: current.card_id, expected_revision: current.revision, rating,
       elapsed_ms: activity.current.elapsed_ms, active_ranges: structuredClone(activity.current.active_ranges) })
@@ -260,11 +265,13 @@ export function ContinuousPractice({ host, status, retry, refresh, children }: P
           <WorkspaceIcon name="cards" />{library ? translate('返回闪卡') : translate('卡片库')}</button>}
       </header>
       {library ? <>{error && <p role="alert">{error}</p>}{children}</> : <>
-        {stats && <div className="flow-stats"><span>{translate('今日已学 {0} 张', stats.studied)}</span><span>{translate('连续记得 {0} 张', stats.streak)}</span><time aria-label={translate('今日有效时长')}>{time}</time></div>}
+        {stats && <div className="flow-stats">
+          {current && snapshot && <b>{translate('第 {0} 次作答', stats.answers + 1)} · {translate('当前可练 {0} 张', snapshot.learnable)}</b>}
+          <span>{translate('今日已学 {0} 张', stats.studied)}</span><span>{translate('连续记得 {0} 张', stats.streak)}</span><time aria-label={translate('今日有效时长')}>{time}</time></div>}
         {error && <p role="alert">{error} <button disabled={pending} onClick={() => void load()}>{translate('重试')}</button></p>}
         <span className="flow-announcement" role="status">{current && stats ? flipped ? translate('答案') : translate('第 {0} 次作答', stats.answers + 1) : snapshot ? empty : translate('正在读取闪卡')}</span>
         {current ? <>
-          <button key={current.item_id} className="flash-face" data-back={flipped} data-swipe={swipe} data-dragging={!!offset} disabled={pending}
+          <button key={current.item_id} className="flash-face" data-back={flipped} aria-pressed={flipped} data-swipe={swipe} data-dragging={!!offset} disabled={pending || !!error}
             style={{ transform: `translateX(${Math.max(-36, Math.min(36, offset / 3))}px)` }}
             onPointerDown={event => {
               if (!event.isPrimary || event.button !== 0) { cancel(); return }
@@ -289,21 +296,36 @@ export function ContinuousPractice({ host, status, retry, refresh, children }: P
               const delta = event.clientX - point.start, vertical = Math.abs(event.clientY - point.top)
               moved.current ||= Math.max(Math.abs(delta), vertical) > 8
               cancel()
-              if (Math.abs(delta) >= point.threshold && vertical <= Math.abs(delta) * .65) rate(delta < 0 ? 1 : 3)
+              if (flipped && Math.abs(delta) >= point.threshold && vertical <= Math.abs(delta) * .65) rate(delta < 0 ? 1 : 3)
             }} onClick={event => { if ((!event.detail || !moved.current) && !error) setBack(flipped ? undefined : current.item_id) }}>
             <small>{flipped ? translate('答案') : translate('先回忆')}</small>
             <strong key={String(flipped)}>{flipped && <span className="flash-prompt"><PracticeContent text={current.card.front} /></span>}
               <PracticeContent text={flipped ? current.card.back : current.card.front} /></strong>
             <small>{swipe ? translate('松开评为「{0}」', labels[swipe - 1]) : flipped ? translate('点击返回正面') : translate('点击或按 Space 翻面')}</small>
           </button>
-          {flipped ? <><div className="flash-rates">{current.previews.map(preview => <button key={preview.rating} data-preview={swipe === preview.rating} disabled={pending || !!error} onClick={() => rate(preview.rating)}>
-            <kbd>{preview.rating}</kbd><b>{labels[preview.rating - 1]}</b><small>{hint(preview)}</small></button>)}</div>
-            <small className="flash-gesture">{translate('也可以直接拖动卡片：← 忘了 · 记得 →')}</small>
+          {!flipped && <div className="flash-reveal"><button className="primary" disabled={pending || !!error} onClick={() => setBack(current.item_id)}>{translate('查看答案')}<kbd>Space</kbd></button></div>}
+          <div className="flash-rates">{current.previews.map(preview => <button key={preview.rating} data-rating={preview.rating}
+            data-preview={swipe === preview.rating} disabled={!flipped || pending || !!error} onClick={() => rate(preview.rating)}>
+            <kbd>{preview.rating}</kbd><b>{labels[preview.rating - 1]}</b>{flipped && <small>{hint(preview)}</small>}</button>)}</div>
+          {flipped && <>
+            {current.card.source_refs.map((source, index) => <small className="flash-source" key={index}>
+              {translate('卡片来源：{0}', 'quote' in source ? source.quote : 'message_id' in source ? translate('消息')
+                : 'annotation_id' in source ? translate('标注') : translate('讲义'))}
+            </small>)}
+            <small className="flash-gesture">{translate('也可以直接拖动卡片：← 重来 · 良好 →')}</small>
             {askPractice && <button className="practice-ask" disabled={pending} onClick={() => askPractice(current.card.task_id, { kind: 'card', id: current.card_id, question: current.card.front, correct: current.card.back })}><WorkspaceIcon name="sparkle" />{translate('问 Agent')}</button>}
-          </> : <div className="flash-reveal"><button className="primary" disabled={pending || !!error} onClick={() => setBack(current.item_id)}>{translate('查看答案')}<kbd>Space</kbd></button></div>}
+          </>}
         </> : snapshot ? <section className="flash-queue"><div className="practice-emblem"><WorkspaceIcon name="cards" /></div><h3>{empty}</h3>
           {snapshot.wake_at !== null && <small>{translate('下次 {0}', new Date(snapshot.wake_at).toLocaleString(language()))}</small>}
-          {!!snapshot.extra_available && <div className="inline-actions"><button className="primary" disabled={pending} onClick={() => void load('extra')}>{snapshot.extra_available === 1 ? translate('再试一次') : translate('继续练习')}</button></div>}
+          {snapshot.stats.answers > 0 && <dl className="flow-summary">
+            <div><dt>{translate('今日作答')}</dt><dd>{snapshot.stats.answers}</dd></div>
+            <div><dt>{translate('短期强化')}</dt><dd>{snapshot.stats.reinforcement}</dd></div>
+            <div><dt>{translate('额外练习')}</dt><dd>{snapshot.stats.extra}</dd></div>
+          </dl>}
+          <div className="inline-actions">
+            {!!snapshot.extra_available && <button className="primary" disabled={pending || !!error} onClick={() => void load('extra')}>{snapshot.extra_available === 1 ? translate('再试一次') : translate('继续练习')}</button>}
+            <button disabled={pending} onClick={home}>{translate('返回概览')}</button>
+          </div>
         </section> : !error && <p>{translate('正在读取闪卡')}</p>}
       </>}
     </div>
